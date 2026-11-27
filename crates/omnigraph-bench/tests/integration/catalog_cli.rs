@@ -92,7 +92,7 @@ fn shared_catalog_leaves_the_volume_to_the_host() {
             .unwrap()
             .definition;
     assert_eq!(shared.defaults.protocol.reset, None);
-    assert_eq!(shared.scenarios.len(), 79);
+    assert_eq!(shared.scenarios.len(), 80);
     let (filesystem, reset) = if cfg!(target_os = "macos") {
         ("apfs", "local-clonefile")
     } else {
@@ -115,6 +115,55 @@ fn shared_catalog_leaves_the_volume_to_the_host() {
     }
 }
 #[test]
+fn a_swept_scenario_shows_its_block_run_and_every_point() {
+    let shown = run(&root(), &["show", "concurrent-writes", "--json"], true);
+    let value = &shown["value"];
+    assert_eq!(value["measured_step"]["ordinal"], 1);
+    assert!(
+        value["measured_step"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("--- concurrent measured\nwriter x${W}:"),
+        "the entry echoes no step, so the block's text is read off the workload"
+    );
+    assert_eq!(value["repetitions"], 1);
+    assert_eq!(
+        value["block"],
+        serde_json::json!({"warmup_seconds": 5, "duration_seconds": 30})
+    );
+    let points = value["points"].as_array().unwrap();
+    assert_eq!(
+        points
+            .iter()
+            .map(|point| point["sweep"]["W"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 4, 8, 16]
+    );
+    assert_eq!(points[0]["planned_sha256"], value["planned_sha256"]);
+    let distinct: std::collections::BTreeSet<_> = points
+        .iter()
+        .map(|point| point["planned_sha256"].as_str().unwrap())
+        .collect();
+    assert_eq!(distinct.len(), 5, "every swept value is a point of its own");
+
+    let single = run(&root(), &["show", "tiny-read", "--json"], true);
+    assert!(single["value"].get("block").is_none());
+    assert!(single["value"].get("points").is_none());
+    let refused = run(
+        &root(),
+        &["run", "tiny-read", "--duration-seconds", "5", "--json"],
+        false,
+    );
+    assert_eq!(refused["diagnostics"][0]["code"], "invalid_run_input");
+    assert!(
+        refused["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("measures no `--- concurrent measured` block"),
+        "{refused}"
+    );
+}
+#[test]
 fn human_and_machine_help_need_no_catalog_or_cache() {
     let directory = tempfile::tempdir().unwrap();
     for args in [
@@ -134,7 +183,7 @@ fn human_and_machine_help_need_no_catalog_or_cache() {
     let help = run(directory.path(), &["help", "--json"], true);
     assert_eq!(help["value"]["config_version"], 2);
     let commands = help["value"]["commands"]["subcommands"].as_array().unwrap();
-    for name in ["list", "show", "run", "cache", "init", "help"] {
+    for name in ["list", "show", "check", "run", "cache", "init", "help"] {
         assert!(commands.iter().any(|c| c["name"] == name));
     }
     assert!(
@@ -149,6 +198,38 @@ fn human_and_machine_help_need_no_catalog_or_cache() {
             .contains("exactly one")
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+#[test]
+fn long_version_names_the_source_commit_and_tree_state_the_build_was_stamped_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let version = |flag: &str| {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(directory.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let name = format!("omnigraph-bench {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(version("-V"), format!("{name}\n"));
+
+    let long = version("--version");
+    let lines: Vec<&str> = long.lines().collect();
+    assert_eq!(lines.len(), 3, "{long}");
+    assert_eq!(lines[0], name);
+    let commit = lines[1].strip_prefix("source commit: ").expect(&long);
+    assert!(
+        commit == "unknown"
+            || ([40, 64].contains(&commit.len())
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        "{long}"
+    );
+    let dirty = lines[2].strip_prefix("source tree dirty: ").expect(&long);
+    assert!(["true", "false", "unknown"].contains(&dirty), "{long}");
 }
 #[test]
 fn argument_and_domain_errors_have_versioned_json() {
@@ -234,6 +315,48 @@ fn copy_pair(directory: &Path) {
         directory.join("workloads/tiny_read.gqt"),
     )
     .unwrap();
+}
+#[test]
+fn init_on_a_measured_block_writes_a_scenario_without_a_step() {
+    let directory = tempfile::tempdir().unwrap();
+    for folder in ["fixtures", "workloads"] {
+        fs::create_dir(directory.path().join(folder)).unwrap();
+        fs::copy(
+            root()
+                .join("benchmarks")
+                .join(folder)
+                .join("concurrent_writes.gqt"),
+            directory.path().join(folder).join("concurrent_writes.gqt"),
+        )
+        .unwrap();
+    }
+    run(
+        directory.path(),
+        &[
+            "init",
+            "--fixture",
+            "fixtures/concurrent_writes.gqt",
+            "--workload",
+            "workloads/concurrent_writes.gqt",
+            "--step",
+            "1",
+            "--output",
+            "custom.yaml",
+            "--json",
+        ],
+        true,
+    );
+    let written = fs::read_to_string(directory.path().join("custom.yaml")).unwrap();
+    assert!(!written.contains("measured_step"), "{written}");
+    let show = run(
+        directory.path(),
+        &["show", "custom", "--config", "custom.yaml", "--json"],
+        true,
+    );
+    assert_eq!(show["value"]["measured_step"]["ordinal"], 1);
+    assert_eq!(show["value"]["block"]["duration_seconds"], 30);
+    assert_eq!(show["value"]["repetitions"], 5);
+    assert_eq!(show["value"]["points"].as_array().unwrap().len(), 5);
 }
 #[test]
 fn init_emits_a_valid_exact_selector_and_never_replaces_existing_output() {
@@ -694,6 +817,121 @@ fn the_catalog_names_no_environment_and_no_twin() {
     assert!(workloads.is_empty(), "{workloads:?}");
 }
 
+/// `check` on an empty graph of the fixture's schema: a workload that compiles
+/// passes with its rows ignored; one naming a property the schema lacks fails
+/// with the step and the compiler's error.
+#[test]
+fn check_runs_a_workload_on_an_empty_graph_and_names_the_step_that_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
+    fs::write(
+        directory.path().join("workloads/broken_read.gqt"),
+        read.replace("$i.val as val", "$i.nope as val"),
+    )
+    .unwrap();
+    for (workload, name) in [
+        ("workloads/tiny_read.gqt", "custom"),
+        ("workloads/broken_read.gqt", "broken"),
+    ] {
+        run(
+            directory.path(),
+            &[
+                "init",
+                "--fixture",
+                "fixtures/tiny_graph.gqt",
+                "--workload",
+                workload,
+                "--step",
+                "1",
+                "--name",
+                name,
+                "--output",
+                &format!("{name}.yaml"),
+                "--json",
+            ],
+            true,
+        );
+    }
+    let checked = run(
+        directory.path(),
+        &["check", "custom", "--catalog", "custom.yaml", "--json"],
+        true,
+    );
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 2, "{checked}");
+    let failed = run(
+        directory.path(),
+        &["check", "broken", "--catalog", "broken.yaml", "--json"],
+        false,
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(
+        failed["diagnostics"][0]["code"], "scenario_failed",
+        "{failed}"
+    );
+    assert_eq!(failed["diagnostics"][0]["path"], "broken", "{failed}");
+    let message = failed["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("step 1 (query)") && message.contains("nope"),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["value"]["scenarios"][0]["status"], "failed",
+        "{failed}"
+    );
+    assert_eq!(failed["value"]["scenarios"][0]["steps"], 2, "{failed}");
+}
+/// `check` relaxes what depends on the data and drops the fixture's loads: a
+/// fixture loading from a path that does not exist and a workload whose rows,
+/// shape and `affected:` count are wrong check `ok`.
+#[test]
+fn check_relaxes_data_expectations_and_drops_the_fixture_loads() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
+        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode append header\n--- expect ok\n";
+    fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
+    let workload = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt"))
+        .unwrap()
+        .replace("{\"key\":\"a\",\"val\":1}", "{\"key\":\"zzz\",\"val\":0}")
+        .replace("key: String\nval: I64", "key: I64\nval: String")
+        + "\n--- mutate\nquery add() { insert Item { key: \"c\", val: 3 } }\n--- expect affected: nodes=42 edges=3\n";
+    fs::write(directory.path().join("workloads/wrong_read.gqt"), workload).unwrap();
+    run(
+        directory.path(),
+        &[
+            "init",
+            "--fixture",
+            "fixtures/loading_graph.gqt",
+            "--workload",
+            "workloads/wrong_read.gqt",
+            "--step",
+            "1",
+            "--name",
+            "relaxed",
+            "--output",
+            "relaxed.yaml",
+            "--json",
+        ],
+        true,
+    );
+    let checked = run(
+        directory.path(),
+        &["check", "relaxed", "--catalog", "relaxed.yaml", "--json"],
+        true,
+    );
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 3, "{checked}");
+}
 /// Two catalogs on one call: a name resolves in the first that declares it,
 /// `show` names that catalog, `list --json` answers one inventory per catalog.
 #[test]

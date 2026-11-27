@@ -14,6 +14,107 @@ const EXPECT_OK: &str = "--- expect ok\n";
 
 const GENERATED_PERSON: &str = "tables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: person-, width: 3}\n";
 
+/// `source_policy`: one embedded-only base per directory a `load csv` reads by
+/// URI, a base inside another dropped, `None` without a URI source, and a
+/// `file://` directory that does not exist refused with the source named.
+#[test]
+fn source_policy_is_one_base_per_source_directory_with_nested_bases_dropped() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+        load("s3://bucket/data/people.csv"),
+        load("s3://bucket/data/more/people2.csv"),
+        load("s3://bucket/data/people3.csv"),
+        load("s3://other/x.csv"),
+    );
+    let case = parse_case("sources", &text).unwrap();
+    assert_eq!(
+        case.load_sources(),
+        [
+            "s3://bucket/data/people.csv",
+            "s3://bucket/data/more/people2.csv",
+            "s3://bucket/data/people3.csv",
+            "s3://other/x.csv",
+        ]
+    );
+    let policy = case
+        .source_policy()
+        .unwrap()
+        .expect("four URI sources give a policy");
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://bucket/data/", "s3://other/"]);
+    let none = parse_case("no_sources", &format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}")).unwrap();
+    assert!(none.source_policy().unwrap().is_none());
+    let missing = parse_case(
+        "missing",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}",
+            load("file:///definitely/not/a/directory/x.csv")
+        ),
+    )
+    .unwrap();
+    let refused = missing.source_policy().unwrap_err();
+    assert!(
+        refused.contains("file:///definitely/not/a/directory/x.csv"),
+        "{refused}"
+    );
+}
+
+/// `source_policy` cuts after the path's last `/`, never inside the authority:
+/// sibling directories sharing a prefix stay apart, a pathless source is refused,
+/// and one `file://` directory under two spellings (a symlink) is one base.
+#[test]
+fn source_policy_cuts_segments_refuses_a_pathless_uri_and_canonicalizes_file_directories() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let siblings = parse_case(
+        "siblings",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+            load("s3://b/data/x.csv"),
+            load("s3://b/data2/y.csv"),
+            load("s3://b/data-x/z.csv"),
+            load("s3://b/data/sub/w.csv"),
+        ),
+    )
+    .unwrap();
+    let policy = siblings.source_policy().unwrap().unwrap();
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://b/data-x/", "s3://b/data/", "s3://b/data2/"]);
+    let pathless = parse_case(
+        "pathless",
+        &format!("{HDR}{SCHEMA}{SEED}{}", load("s3://bucket")),
+    )
+    .unwrap();
+    let refused = pathless.source_policy().unwrap_err();
+    assert!(refused.contains("the URI has no path"), "{refused}");
+    let real = tempfile::tempdir().unwrap();
+    let holder = tempfile::tempdir().unwrap();
+    let link = holder.path().join("alias");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let aliased = parse_case(
+        "aliased",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}",
+            load(&format!("file://{}/a.csv", real.path().display())),
+            load(&format!("file://{}/b.csv", link.display())),
+        ),
+    )
+    .unwrap();
+    let policy = aliased
+        .source_policy()
+        .expect("one directory under two spellings is one base, not an overlap refusal")
+        .unwrap();
+    assert_eq!(policy.bases().len(), 1, "{:?}", policy.bases());
+}
+
 #[test]
 fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
     let text = format!(
@@ -207,6 +308,7 @@ async fn generated_load_calls_the_host_once_before_checking_its_expectation() {
         &uri,
         None,
         &host,
+        &host,
     )
     .await;
     assert!(result.err().unwrap().contains("load succeeded"));
@@ -258,6 +360,7 @@ async fn generated_load_repeats_the_same_recipe_in_a_loop() {
         &uri,
         None,
         &host,
+        &host,
     )
     .await
     .unwrap();
@@ -308,6 +411,7 @@ async fn generated_load_observes_typed_errors_for_single_and_multiple_calls() {
             session,
             &uri,
             None,
+            &host,
             &host,
         )
         .await
@@ -467,6 +571,85 @@ fn a_recipe_or_a_merge_is_a_session_statement() {
         }
     );
     assert_eq!(step.sessions[1].name, "branch merge");
+}
+
+const BARE_RUNNER: &str = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n";
+const PERSON: &str = "--- schema\nnode Person {\n    name: String @key\n}\n";
+const SWEPT: &str =
+    "--- bench\nwarmup_seconds: 2\nduration_seconds: 30\nrepetitions: 3\nsweep: { W: [2, 4, 8] }\n";
+
+/// A case whose one block is `header` with a `writer` label of `workers`
+/// (`x2`, `x${W}`) beside one reader, under the bench section `bench`.
+fn block_case(bench: &str, header: &str, workers: &str) -> String {
+    format!(
+        "{HDR}{BARE_RUNNER}{bench}{PERSON}{SEED}{header}\nwriter {workers}: query put() {{ insert Person {{ name: \"bob\" }} }}\nreader: query all() {{ match {{ $p: Person }} return {{ $p.name }} }}\n--- expect\nwriter: ok\nreader: ok\n"
+    )
+}
+
+#[test]
+fn a_measured_block_runs_under_a_bench_section_whose_swept_name_binds_before_parsing() {
+    let text = block_case(SWEPT, "--- concurrent measured", "x${W}");
+    let case = parse_case("measured", &text).unwrap();
+    assert_eq!(
+        case.bench,
+        Some(BenchSection {
+            warmup_seconds: 2,
+            duration_seconds: 30,
+            repetitions: Some(3),
+            sweep: Some(Sweep {
+                name: "W".into(),
+                values: vec![2, 4, 8]
+            }),
+        })
+    );
+    assert_eq!(case.swept(), Some(("W", 2)), "a bare parse binds the first");
+    let block = case.measured_block().unwrap();
+    assert_eq!(block.sessions.len(), 3);
+    assert!(block.is_free_running() && !case.needs_dst());
+    assert!(PlainHost.admit_case(&case).is_ok());
+    assert!(
+        case.steps()[0]
+            .source
+            .starts_with("--- concurrent measured\nwriter x${W}:"),
+        "the case keeps the text as written"
+    );
+
+    let at_eight = parse_case_at("measured", &text, Some(8)).unwrap();
+    assert_eq!(at_eight.swept(), Some(("W", 8)));
+    assert_eq!(at_eight.measured_block().unwrap().sessions.len(), 9);
+    let outside = parse_case_at("measured", &text, Some(3)).unwrap_err();
+    assert!(
+        outside
+            .first()
+            .message
+            .contains("W = 3 is not a value of the sweep [2, 4, 8]")
+    );
+
+    let fixed = "--- bench\nduration_seconds: 5\n";
+    let unswept = parse_case(
+        "measured",
+        &block_case(fixed, "--- concurrent measured", "x2"),
+    )
+    .unwrap();
+    assert_eq!(unswept.swept(), None);
+    assert_eq!(unswept.bench.as_ref().unwrap().warmup_seconds, 0);
+    assert!(parse_case_at("measured", unswept.source(), Some(2)).is_err());
+}
+
+#[test]
+fn a_measured_block_with_an_order_line_is_refused_under_its_own_header() {
+    let fixed = "--- bench\nduration_seconds: 5\n";
+    let text = block_case(fixed, "--- concurrent measured", "x2").replace(
+        "--- expect\n",
+        "order: writer start, reader start\n--- expect\n",
+    );
+    let refused = refusal_at("measured", &text);
+    assert!(
+        refused.starts_with(
+            "line 18: `--- concurrent measured` is a free-running block and takes no `order:` line"
+        ),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -2720,6 +2903,7 @@ async fn writer_header_claims_main_in_one_version_that_moves_no_head() {
             &uri,
             None,
             &PlainHost,
+            &(),
         )
         .await
         .unwrap();
@@ -2877,7 +3061,7 @@ async fn traversal_pin_survives_settings_steps_and_rebind() {
         };
         let stage = match step {
             Step::Settings(s) => {
-                run_settings_step(&PlainHost, &mut session, s, None)
+                run_settings_step(&(), &mut session, s, None)
                     .unwrap_or_else(|f| panic!("{}: {}", f.label, f.message));
                 settings_steps += 1;
                 let name = s.statements[0].statement_name();
@@ -3259,7 +3443,7 @@ fn execute_case<'a>(
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
     async move {
         let (session, uri, _dir) = open_case_store(case, Engine::V2).await?;
-        execute_steps(case, path, bless, session, &uri, None, &PlainHost)
+        execute_steps(case, path, bless, session, &uri, None, &PlainHost, &())
             .await
             .map(|_| ())
     }
@@ -3324,6 +3508,21 @@ impl ExecutionHost for RecordingHost {
         PlainHost.finish_seams(guard)
     }
 
+    fn reopen<'a>(
+        &'a self,
+        uri: &'a str,
+        storage: Option<Arc<dyn StorageAdapter>>,
+    ) -> futures::future::BoxFuture<'a, Result<Omnigraph, omnigraph::error::OmniError>> {
+        assert!(Arc::ptr_eq(
+            self.storage.as_ref().unwrap(),
+            storage.as_ref().unwrap()
+        ));
+        self.events.lock().unwrap().push("reopen".into());
+        async move { PlainHost.reopen(uri, storage).await }.boxed()
+    }
+}
+
+impl Observer for RecordingHost {
     fn observe_fault(&self, _error: &omnigraph::error::OmniError) {
         self.faults
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3360,19 +3559,6 @@ impl ExecutionHost for RecordingHost {
                 .unwrap()
                 .push(format!("assertion {}", value()["status"]));
         }
-    }
-
-    fn reopen<'a>(
-        &'a self,
-        uri: &'a str,
-        storage: Option<Arc<dyn StorageAdapter>>,
-    ) -> futures::future::BoxFuture<'a, Result<Omnigraph, omnigraph::error::OmniError>> {
-        assert!(Arc::ptr_eq(
-            self.storage.as_ref().unwrap(),
-            storage.as_ref().unwrap()
-        ));
-        self.events.lock().unwrap().push("reopen".into());
-        async move { PlainHost.reopen(uri, storage).await }.boxed()
     }
 }
 
@@ -3421,6 +3607,7 @@ async fn engine_operation_finishes_before_failed_expectation() {
         &uri,
         None,
         &host,
+        &host,
     )
     .await;
     assert!(result.is_err());
@@ -3449,6 +3636,7 @@ async fn restart_preserves_supplied_storage_and_returns_current_session() {
         session,
         &uri,
         Some(storage),
+        &host,
         &host,
     )
     .await
@@ -3575,6 +3763,22 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             &[(BatchBound, 12)],
         ),
         ("bind_shape_bind_before_any_write", &[(BindShape, 14)]),
+        ("body_shape_bench_duration_of_zero", &[(BodyShape, 7)]),
+        ("body_shape_bench_names_a_rate", &[(BodyShape, 7)]),
+        (
+            "body_shape_bench_names_a_rate_with_no_value",
+            &[(BodyShape, 7)],
+        ),
+        (
+            "body_shape_bench_sweep_values_do_not_rise",
+            &[(BodyShape, 7)],
+        ),
+        (
+            "body_shape_bench_sweeps_a_lower_case_name",
+            &[(BodyShape, 7)],
+        ),
+        ("body_shape_bench_sweeps_two_names", &[(BodyShape, 7)]),
+        ("body_shape_bench_without_a_duration", &[(BodyShape, 7)]),
         (
             "body_shape_branches_count_above_the_cap",
             &[(BodyShape, 14)],
@@ -3634,12 +3838,23 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
         ),
         ("query_parse_unclosed_brace", &[(QueryParse, 14)]),
         ("runner_config_timeout_as_a_word", &[(RunnerConfig, 2)]),
+        ("section_order_bench_after_the_steps", &[(SectionOrder, 20)]),
+        (
+            "section_order_bench_without_a_measured_block",
+            &[(SectionOrder, 7)],
+        ),
         ("section_order_branches_after_a_step", &[(SectionOrder, 19)]),
+        (
+            "section_order_measured_block_without_a_bench_section",
+            &[(SectionOrder, 14)],
+        ),
         (
             "section_order_schema_after_a_step",
             &[(SectionOrder, 12), (SectionOrder, 17)],
         ),
         ("section_order_seam_before_an_expect", &[(SectionOrder, 16)]),
+        ("section_order_two_measured_blocks", &[(SectionOrder, 22)]),
+        ("step_kind_concurrent_scripted_measured", &[(StepKind, 16)]),
         ("step_kind_mutation_under_query", &[(StepKind, 14)]),
         (
             "substitution_placement_branches_header_names_the_marker",

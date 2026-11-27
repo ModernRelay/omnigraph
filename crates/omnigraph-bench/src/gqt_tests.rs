@@ -632,7 +632,7 @@ fn clone_is_a_reset_level_of_its_own_on_local_and_s3_stores() {
 fn an_s3_environment_derives_the_clone_reset() {
     let catalog = crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml")).unwrap();
     assert_eq!(catalog.definition.defaults.protocol.reset, None);
-    assert_eq!(catalog.definition.scenarios.len(), 79);
+    assert_eq!(catalog.definition.scenarios.len(), 80);
     let plan = catalog
         .plan_in("tiny-read", &GqtEnvironment::embedded(s3_backend()))
         .unwrap();
@@ -778,6 +778,64 @@ async fn selected_read_restart_mutation_branch_and_single_load_use_engine_receip
         assert!(sample.verification.following_assertions > 0);
         assert!(sample.merge.is_none());
     }
+}
+/// A fixture's `load csv` steps read under a policy the build installs: a
+/// `--- csv` section written beside the build, a `file://` source, and a second
+/// one after a `--- restart` that reopens with the same policy; all three load.
+#[tokio::test]
+async fn an_authored_fixture_loads_its_csv_sections_and_uri_sources() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().canonicalize().unwrap();
+    let sources = entry.join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    std::fs::write(sources.join("more.csv"), "key,val\nc,3\n").unwrap();
+    std::fs::write(sources.join("after.csv"), "key,val\nd,4\n").unwrap();
+    let fixture = format!(
+        "# issue: none\n# notes: Seed rows, a section, a file source and a second one after a restart.\n\n\
+         --- runner\ntimeout_ms: 60000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n\
+         --- schema\nnode Item {{ key: String @key val: I64 }}\n\n\
+         --- seed\n{{\"type\":\"Item\",\"data\":{{\"key\":\"a\",\"val\":1}}}}\n\n\
+         --- csv people.csv\nkey,val\nb,2\n\n\
+         --- mutate\nload csv \"people.csv\" into node:Item mode append header\n--- expect ok\n\n\
+         --- mutate\nload csv \"file://{sources}/more.csv\" into node:Item mode append header\n--- expect ok\n\n\
+         --- restart\n\n\
+         --- mutate\nload csv \"file://{sources}/after.csv\" into node:Item mode append header\n--- expect ok\n",
+        sources = sources.display()
+    );
+    let fixture_path = entry.join("fixture.gqt");
+    std::fs::write(&fixture_path, fixture).unwrap();
+    let plan = DatasetBuildPlan {
+        dataset: DatasetRecipe::Gqt {
+            source: read_source(&fixture_path).unwrap(),
+        },
+        index_queries: None,
+        recipe_sha256: "0".repeat(64),
+        environment: recorded_environment(),
+        reset: crate::case::ResetMode::LocalClonefile,
+        needs_indices: false,
+    };
+    let active = entry.join("active");
+    let scratch = entry.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let (logical, _) =
+        crate::dataset_worker::build_dataset(&plan, active.to_str().unwrap(), &scratch, None)
+            .await
+            .unwrap();
+    assert!(
+        scratch.join("people.csv").is_file(),
+        "the section is written beside the build"
+    );
+    let main = logical
+        .branches
+        .iter()
+        .find(|branch| branch.name == "main")
+        .unwrap();
+    let items = main
+        .node_tables
+        .iter()
+        .find(|table| table.name == "Item")
+        .unwrap();
+    assert_eq!(items.rows, 4, "{logical:?}");
 }
 /// `repetitions` of `plan` on `kind` as the run loop prepares them: a
 /// restored route gets a verified copy of the frozen template, read-through
@@ -1076,11 +1134,18 @@ fn request_budget_and_projection_budget_are_admitted_before_io() {
 }
 
 pub(crate) async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
+    let record = authority_record(plan("tiny-read")).await;
+    crate::gqt_record::validate(&record).unwrap();
+    record
+}
+
+/// One repetition of `plan` on a fresh dataset under the legacy fixture's
+/// machine, build and backend evidence, as the record a run would publish.
+async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1 {
     use crate::gqt_record::{GqtMeasurementsV1, GqtRunIdentityV1, GqtRunRecordV1};
     use crate::record::{
         AcquisitionStatusV1, AcquisitionV1, EvidenceStrengthV1, WallClockSummaryV1,
     };
-    let plan = plan("tiny-read");
     let directory = tempfile::tempdir().unwrap();
     let active = directory.path().join("active");
     let scratch = directory.path().join("scratch");
@@ -1118,7 +1183,7 @@ pub(crate) async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
     let mut invocation = legacy.invocation;
     invocation.invocation_id.replace_range(25..26, "C");
     let elapsed = sample.elapsed_us;
-    let record = GqtRunRecordV1 {
+    GqtRunRecordV1 {
         format_version: 1,
         invocation,
         run: GqtRunIdentityV1 {
@@ -1167,9 +1232,7 @@ pub(crate) async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
             layer_presence: legacy.measurements.layer_presence,
             claim_policy: legacy.measurements.claim_policy,
         },
-    };
-    crate::gqt_record::validate(&record).unwrap();
-    record
+    }
 }
 fn rehash_record(record: &mut crate::gqt_record::GqtRunRecordV1) {
     record.run.point_id = crate::model::typed_sha256(&record.run.run_spec).unwrap();
@@ -1519,6 +1582,9 @@ async fn expected_parameter_error_does_not_claim_a_warming_engine_read() {
 #[path = "gqt_served_tests.rs"]
 mod served;
 
+#[path = "gqt_concurrent_tests.rs"]
+mod concurrent;
+
 #[tokio::test]
 async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
     use crate::gqt_record::GqtSutIdentityV1;
@@ -1630,5 +1696,16 @@ fn child_environment_passes_every_renewing_credential_source() {
             !names.contains(&name),
             "{name} reaches the measured process"
         );
+    }
+}
+
+/// The endpoint names the harness's own store client reads must reach the
+/// child too, or the product writes to another service than the one the
+/// harness listed.
+#[test]
+fn child_environment_passes_every_endpoint_name_the_store_client_reads() {
+    let names = crate::gqt_runner::CHILD_ENVIRONMENT;
+    for name in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"] {
+        assert!(names.contains(&name), "{name} is not passed to the child");
     }
 }

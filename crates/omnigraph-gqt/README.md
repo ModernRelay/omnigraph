@@ -51,10 +51,24 @@ environments:
 ```
 
 With schema and seed, the complete scenario executes against a fresh graph
-for each environment. These two target/storage combinations are implemented.
-With `--store`, direct engine execution opens an existing `file://`, `s3://`
-or `az://` root matching the declared `local-filesystem`, `s3-compatible` or
-`azure-blob-storage` backend. It skips initialization, seed loading and
+for each environment. These two target/storage combinations are implemented,
+and two more: `omnigraph-engine-dst` with `storage: s3-compatible` or
+`storage: google-cloud-storage` runs the case on a simulated bucket, an
+in-memory store the engine reaches at an `s3://` or `gs://` root through the
+paths a real bucket takes (the control adapter's client and Lance's store of
+that scheme), with no endpoint and no network. The simulated GCS bucket
+conditions writes on the object generation and refuses a write conditioned on
+its ETag, as Google Cloud Storage does. `--store` is refused there, since the
+bucket starts empty. A cross-section of the corpus declares both buckets beside
+its other environments, one seed each: branch create, delete and merge,
+proposals and snapshots, Blob writes, index builds and the fault seams around
+them (`grep -l 'storage: google-cloud-storage' cases/`). Declare them on a case
+whose storage path no enrolled case already takes, not on every case: each
+adds two DST runs. No GQT statement runs `cleanup` or reads the change feed,
+so neither runs on a simulated bucket here.
+With `--store`, direct engine execution opens an existing `file://`, `s3://`,
+`az://` or `gs://` root matching the declared `local-filesystem`,
+`s3-compatible`, `azure-blob-storage` or `google-cloud-storage` backend. It skips initialization, seed loading and
 automatic index building; ordinary steps may change the supplied store, and
 seams and concurrent blocks are refused there. An `omnigraph-engine-dst`
 environment takes `--store` with a `file://` root instead: the in-memory
@@ -299,8 +313,8 @@ declares, built before step 1 on every route, so no step, label, report
 row, measure row or DST observation names it; a failure is a setup failure
 as a seed's is. `count` is in `1..=10000`, the loop's cap. `${branch}` is
 the only marker the body admits, and the recipe is validated once with the
-longest name substituted; a `${` in the header is refused as on any header
-line. The section is refused before `--- seed`, after any step, and twice:
+longest name substituted; a `${` in the header is refused as on any section
+header. The section is refused before `--- seed`, after any step, and twice:
 
 ```yaml
 --- branches generate: v1 seed: 0 count: 64 prefix: w from: main
@@ -500,7 +514,9 @@ DST runner only. `--- concurrent` is a free-running block, which takes no
 up to three sessions, six seeded orders above, each pass on a fresh store,
 `timeout_ms` budgeting one pass) and the DST runner once per session with
 the seed's interleaving. A scripted block without its script and a
-free-running block with one are refused.
+free-running block with one are refused. `--- concurrent measured` is the
+free-running block `omnigraph-bench` times (§Measured block below); this
+runner runs it as any free-running block.
 
 ```text
 --- concurrent scripted
@@ -610,6 +626,51 @@ block's rows are the drain, not the interleaving the script named. Store
 requests are the only points an entry can name in this version; seams and
 in-process gates as entries, control statements as sessions and sessions on
 separate handles are later extensions.
+
+### Measured block
+
+`--- concurrent measured` marks the free-running block a measuring host
+times, and a `--- bench` section directly after `--- runner` describes that
+run. The two require each other, and a case holds one measured block.
+
+```text
+--- bench
+warmup_seconds: 5
+duration_seconds: 30
+sweep: { W: [1, 2, 4, 8, 16] }
+
+--- concurrent measured
+writer x${W}: load generate: v1 seed: 42 mode: append
+  tables:
+    - kind: node
+      name: Chunk
+      rows: 4096000
+      commits: 1000
+      columns:
+        slug: {kind: key, prefix: cw-, width: 7}
+        n: {kind: ordinal, start: 100000, step: 1}
+reader x4: query seeded_row() { match { $c: Chunk { slug: "seed-0017" } } return { $c.n } }
+--- expect
+writer: ok
+reader: ok
+```
+
+The section is YAML: `duration_seconds` (1 to 3600), and optionally
+`warmup_seconds` (0 to 3600, 0 when absent), `repetitions` (1 to 10000) and
+`sweep: { <NAME>: [<n>, ...] }`, one name of the form `[A-Z][A-Z0-9_]*`, at
+most 16 characters, with 1 to 16 rising values between 1 and 4096. A `rate:`
+key is refused: it belongs to an open-loop driver, which no host runs.
+`${<NAME>}` on any line outside the section is replaced by one value of the
+sweep before the file is parsed, so `writer x${W}` is a worker count.
+
+This runner and the DST runner read the sweep and nothing else of the
+section: they bind its first value and run the block as any free-running
+block, every worker once per pass, under the bound of 8 workers per label.
+`omnigraph-bench` runs the case once per value of the sweep, each value a
+point of its own, and loops every worker through the warmup and then the
+duration; its README (Measured blocks) says what it records. There a dealt
+recipe must hold the rows its workers take, since worker `w` on its run `s`
+loads row `w + n·s` and a stream that runs out fails the block.
 
 ## Plan expectations
 

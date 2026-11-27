@@ -285,13 +285,16 @@ last chooses consistency over availability [K17, ch. 9].
 
 **E6. It is checked.** The server resolves the caller from its token; a client
 cannot name itself. The server checks every action against the installed
-policy. The engine checks every write when a policy is installed, before the
-first lasting effect, so a denied write changes nothing. A direct CLI write to
-a cluster graph uses that cluster's policy. Reads through the engine or the
+policy. An admitted identity can discover every registered graph's ID and
+display name. Its access report describes the actions its credential may
+perform on a ready graph, including an empty set. The engine checks every
+write against the installed policy before the first lasting effect, so a
+denied write changes nothing. A direct CLI write to a cluster graph uses
+that cluster's policy. Reads through the engine or the
 direct CLI are not checked `D9`, and a direct or embedded caller states its
-own actor. A served graph with no policy denies every authenticated request,
-unless the operator lets static tokens read it. An operator can also start a
-server with no authentication. Both choices are logged at startup. A policy
+own actor. A served graph with no policy denies authenticated graph data
+operations, unless the operator lets static tokens read it. An operator can
+also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A write that selects with
 `match` needs permission to read as well as to change `G15`. The CLI,
@@ -662,7 +665,8 @@ statement. "See" names the invariant or the design that bears on it.
 | `G12` | `read:9` | Types and properties carry descriptions, and nothing searches them | No design yet |
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
-| `G15` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ edition 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G15` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G16` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 
 ## Decisions
 
