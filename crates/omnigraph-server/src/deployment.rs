@@ -204,6 +204,11 @@ fn refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
     }
 }
 
+fn admission_refusal(state: &AppState, error: omnigraph_cluster::Diagnostic) -> ApiError {
+    state.operations.retire_if_displaced(&error);
+    refusal(error)
+}
+
 fn observation_changed() -> ApiError {
     ApiError::new(
         crate::api::ErrorCode::ServiceUnavailable,
@@ -369,6 +374,30 @@ pub(crate) async fn lookup(
     }))
 }
 
+/// Report the observed status even if it proves another process owns the lock.
+async fn observe_status(
+    state: &AppState,
+    owner: &omnigraph_cluster::ClusterAdmission,
+    id: Option<&str>,
+    caller: &DeploymentCaller,
+) -> Result<(DeploymentStatus, Option<ApiError>), ApiError> {
+    let status = match owner.storage_binding() {
+        Some(binding) => {
+            omnigraph_cluster::deployment_status_with_binding(binding, id, caller).await
+        }
+        None => omnigraph_cluster::deployment_status(owner.canonical_root(), id, caller).await,
+    }
+    .map_err(refusal)?;
+    let lost = (status.lock_id.as_deref() != Some(owner.lock_id())).then(|| {
+        state.operations.contain();
+        ApiError::conflict(format!(
+            "[cluster_admission_lost] admission {} has lost its exact lock; inspect the current owner and look up submitted work by its original ID",
+            owner.lock_id(),
+        ))
+    });
+    Ok((status, lost))
+}
+
 async fn lookup_status(
     state: &AppState,
     actor: &AuthenticatedActor,
@@ -379,9 +408,9 @@ async fn lookup_status(
     let (status, in_progress) = state
         .deployments
         .observe(id, || async {
-            omnigraph_cluster::deployment_status(owner.canonical_root(), id, &caller)
+            observe_status(state, owner, id, &caller)
                 .await
-                .map_err(refusal)
+                .map(|(status, _)| status)
         })
         .await?;
     let active = active_result(state, status.lookup.as_ref(), status.result_revision);
@@ -417,7 +446,7 @@ pub(crate) async fn plan(
     let preview =
         omnigraph_cluster::prepare_deployment_preview(&request.deployment, owner, &caller)
             .await
-            .map_err(refusal)?;
+            .map_err(|error| admission_refusal(&state, error))?;
     validate_serving_candidate(&state, owner, preview.serving)?;
     let live = state
         .routing
@@ -429,7 +458,7 @@ pub(crate) async fn plan(
     omnigraph_cluster::plan_captured_deployment(&request.deployment, owner, &caller, &live)
         .await
         .map(Json)
-        .map_err(refusal)
+        .map_err(|error| admission_refusal(&state, error))
 }
 
 #[utoipa::path(
@@ -511,13 +540,11 @@ async fn execute(
 ) -> Result<DeploymentOutput, ApiError> {
     // An original identity is observation-only. Validate immutable input through
     // the shared executor before returning it, without closing graph admission.
-    let status = omnigraph_cluster::deployment_status(
-        owner.canonical_root(),
-        Some(&request.deployment_id),
-        &caller,
-    )
-    .await
-    .map_err(refusal)?;
+    let (status, lost) =
+        observe_status(&state, &owner, Some(&request.deployment_id), &caller).await?;
+    if let Some(error) = lost {
+        return Err(error);
+    }
     if !matches!(status.lookup, Some(DeploymentLookup::NotRecorded)) {
         let mut effects_started = false;
         let deployment = omnigraph_cluster::apply_captured_deployment(
@@ -531,7 +558,7 @@ async fn execute(
             &mut effects_started,
         )
         .await
-        .map_err(refusal)?;
+        .map_err(|error| admission_refusal(&state, error))?;
         return Ok(DeploymentOutput {
             active: active_result(&state, Some(&deployment), status.result_revision),
             deployment,
@@ -543,7 +570,7 @@ async fn execute(
     let preview =
         omnigraph_cluster::prepare_deployment_preview(&request.deployment, &owner, &caller)
             .await
-            .map_err(refusal)?;
+            .map_err(|error| admission_refusal(&state, error))?;
     let affected = preview.affected_graphs;
     validate_serving_candidate(&state, &owner, preview.serving)?;
     let desired = request.deployment.graph_ids();
@@ -645,8 +672,7 @@ async fn execute(
     .await;
     let applied = match applied {
         Ok(applied) => applied,
-        Err(error) if error.code == "cluster_admission_superseded" => {
-            state.operations.contain();
+        Err(error) if state.operations.retire_if_displaced(&error) && !effects_started => {
             return Err(refusal(error));
         }
         Err(error) if !effects_started => {
@@ -674,6 +700,7 @@ async fn execute(
     let contracts = omnigraph_cluster::applied_deployment_contracts(&owner, result.result_revision)
         .await
         .map_err(|error| {
+            state.operations.retire_if_displaced(&error);
             uncertain(format!(
                 "deployment applied; activation contracts unavailable: {}",
                 error.message

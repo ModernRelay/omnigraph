@@ -145,7 +145,9 @@ admission records its lock ID and advances the admission generation by a
 conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
 stamp attempt, up to six submissions per object per admission. An unresolved
-response requires read-back or recovery. Only fresh bootstrap initializes
+response requires read-back or recovery. When a served deployment or operation-record
+request detects a replaced lock or stamp, it closes process admission before
+returning, including for read-only observations. Only fresh bootstrap initializes
 ledger v3. Ordinary serving and writes refuse earlier ledger versions.
 The historical stopped-writer converter handles v1 and v2 and writes v2.
 Unknown versions and `state.lock: false` refuse. There is no offline/online

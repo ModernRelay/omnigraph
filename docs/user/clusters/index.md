@@ -211,7 +211,9 @@ Direct graph commands stamp the ledger once per cluster root. Stamping preserves
 
 On `cluster_stamp_contention` or `cluster_stamp_outcome_unknown`, inspect cluster
 status and the retained lock. Settle outstanding I/O before transferring an unleased
-lock by exact ID. Retire a superseded admission and look up work by its original ID.
+lock by exact ID. A serving process that observes its lock or stamp has been replaced
+closes admission for all graphs, including when a preview or operation lookup detects
+the change. Look up prior work by its original ID with the current owner.
 
 A completed read-only preflight refusal releases a newly acquired direct lock.
 Accepted work, cancellation and uncertain effects retain it for reconciliation.
