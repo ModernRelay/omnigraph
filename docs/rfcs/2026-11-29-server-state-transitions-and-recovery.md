@@ -280,7 +280,7 @@ name nothing reuses (rule 2). Version retention, when it is built, must keep
 this true: before it deletes a version it leaves a durable floor that a
 writer checks after its own create succeeds, as SlateDB's boundary files do.
 
-**An interrupted takeover** has no state of its own. Each claim is one
+**An interrupted branch takeover** has no state of its own. Each claim is one
 publication. A successor that dies after claiming some branches leaves each
 of them at an epoch no process holds, where every writer is refused until
 the next claim, and leaves the rest unclaimed and visibly so. The next owner
@@ -300,9 +300,25 @@ object, verifies the lock and checks admission for its purpose against
 those exact contents. Its conditional put changes only the stamp and
 requires a lower recorded generation. Its own stamp already suffices.
 A higher generation or a different lock ID at the same generation is a
-refusal. A version conflict requires fresh checks on the winner, including
-authorization. An uncertain stamp is a control write in doubt and follows
-the admission's settlement rules.
+refusal. Stamping the ledger preserves `state_revision`, deployment IDs,
+inputs, progress and results.
+
+Each admission may submit one stamp and up to five retries per object,
+including a conditional create in that budget. This counts logical stamp
+attempts. The storage layer handles transport retries and read-back within
+an attempt. Only a definite version conflict permits a new attempt.
+Reread the winning object and recheck the current lock, generation,
+admission purpose and authorization against that version.
+A newly outstanding deployment takes its usual exact-ID path. A bootstrap
+handoff still requires the version in its receipt. If the sixth submission
+conflicts, make the same read and checks. If another stamp attempt would be
+needed, return a typed contention refusal naming the object and attempt
+count. A lost reply enters the existing control-write settlement path.
+Reading back this admission's valid stamp can prove success. Reading the
+old version alone leaves the PUT in doubt. Retain the unsettled key and
+start no dependent work until settlement proves the stamp.
+[Storage outcomes](2026-10-19-storage-outcomes-and-restartable-ownership.md) ·
+[Operation write outcomes](../../crates/omnigraph-cluster/src/operations.rs)
 
 The server takes over the ledger before serving. With the same lifetime
 lock, online apply uses that stamp. Direct apply and exact-ID reconciliation
@@ -332,6 +348,16 @@ Local roots retain their existing exclusion requirement because their
 conditional update uses a separate read, compare and put.
 [Operation records](2026-10-29-remote-optimize-through-the-serving-owner.md) ·
 [Storage outcomes and ownership](2026-10-19-storage-outcomes-and-restartable-ownership.md#7-restartable-ownership-the-lock-lease)
+
+**A crash between the stamps.** Suppose B stamps the ledger and dies before
+sending its operation-record stamp. The ledger carries B's admission and
+the operation record still carries A's. B has neither served nor started
+an operation. C acquires its own lock, checks the ledger for its purpose
+and stamps it from B's version. C then validates and stamps the operation
+record from the version it actually reads. A's pending operation PUT can
+still win there until C's stamp lands. C preserves any winning update and
+claims each graph's `main` before making it writable. A completed stamp
+stays in place even if the next stamp exhausts its retry budget.
 
 **Detached candidates.** A proposal and an unattached snapshot publish a
 detached `__manifest` version that no linear version takes, and §5 of the
@@ -699,12 +725,13 @@ one storage request and records its result.
 | 1 | Restore a graph blocked at boot while a peer serves. Hold the former owner's put, preview a schema change, then apply it. In separate runs, interrupt after the schema attempt starts and reconcile by exact ID under a new admission. | Preview leaves the manifest version unchanged. The accepted intent uses the post-claim base, the schema lands once, the late put loses and the peer stays available during apply. Reconciliation proves the original commit or a competing occupant at its exact version. Missing evidence keeps the same ID outstanding without replay. | [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) and [deployment failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs) |
 | 1 | A branch delete passes its check on `main` and stalls before the tombstone. The successor claims `main` and the branch. The delete resumes. | Target: the tombstone is refused, and the branch stays readable and writable at the successor. Today the tombstone lands; this is the regression for the delete's new order. | Catalog in-source tests |
 | 1 | Deliver the earlier owner's ledger acceptance and operation-record write before and after the corresponding stamp. Also resume an acceptance that reads the ledger only after the stamp, and a displaced startup retrying its stamp. | Each late put loses or is refused on the current stamp. Each earlier winning update is preserved. A winning acceptance leaves startup reporting the outstanding ID. | [Cluster failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs) · [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
+| 1 | For each control object, inject five definite conflicts with winners that still permit the transfer and let attempt six succeed. Repeat with six such conflicts. Separately lose a stamp reply and read back either the new stamp or the old version while the PUT is still pending. | Each retry uses the winner's version. Six conflicts produce the typed refusal and exactly six logical stamp attempts. A lost reply goes to settlement. Only a proved stamp lets dependent work start. A completed ledger stamp survives failure on the operation record. | Cluster failpoints · Boot tests |
 | 1 | Kill a server after it accepts a deletion. After settling prior I/O and transferring ownership, try serving, direct apply, recovery under a different ID and recovery without the required grant. Then reconcile the exact ID under a fresh lock, transfer ownership and serve again. Separately run direct apply on a settled cluster after shutdown. | None of the first four attempts changes the ledger or deletes data. The authorized reconciler stamps the original outstanding record, completes the deletion and returns its receipt. The successor observes the same result. Direct apply stamps under its own lock and publishes one result. | Cluster failpoints · Boot tests |
 | 1 | Race the first operation-record create with takeover in both orders. Also boot with a foreign or malformed record. | The winning operation survives when its create arrives first. When the successor creates first, the old create loses. Foreign or malformed bytes are preserved, recorded operations refuse and a healthy graph answers a query. | Cluster in-source tests · Boot tests |
 | 1 | Hand off a fresh S3 bootstrap receipt. In a second run change the ledger version between receipt verification and stamping. | The first handoff preserves the original result and serves with the successor's stamp. The changed ledger prevents the second handoff from serving, and replaying the receipt grants no admission. | [Bootstrap tests](../../crates/omnigraph-cluster/src/deployment/bootstrap.rs) |
 | 1 | Deliver a copy of a conditional tag create after the proposal's tag was removed. | The dropped proposal stays unaddressable by its commit ID and cannot be published. | Catalog in-source tests |
 | 2 | Remove a graph and declare it again. Then deliver a file, a `__manifest` version and a delete, each from the old root's lifetime. | The create succeeds under a new root. The new graph's head, rows and objects are unchanged. | Cluster in-source tests |
-| 2 | Hold a writer between upload and manifest publication. Vary store modification time and collector time independently, including an observed age of exactly seven days and a fresh upload with the collector more than seven days ahead. | At up to seven days the file survives and the commit opens. Beyond it the unreferenced file is eligible even with a short write. Attribute selection to the two recorded timestamps. | Collector tests |
+| 2 | Hold a writer between upload and manifest publication. Vary store modification time and collector time independently, including an observed age of exactly seven days and a fresh upload with the collector more than seven days ahead. If the sweep selects the file, delay its DELETE until after the writer publishes. | At up to seven days the sweep selects no such file and the committed rows can be read. Beyond the bound, record both timestamps and show that delivering the selected DELETE makes the committed data file unreadable. | Collector tests |
 | 3 | On a root whose `main` is claimed, a process never admitted, and an owner displaced by that claim, each run `cleanup`. | `writer_fenced` before any delete. Every object is present. | The collector family of engine failpoints |
 | 3 | A collector publishes its release and stalls. A branch create at a released commit is tried. The collector's deletes then land. | The create is refused. After the deletes, every pin of every retained `__manifest` version on every live branch opens. | Collector tests; engine failpoints |
 | 3 | Race a release with a branch create at a commit the release would drop. | One lands first. The other reloads, and is refused or plans again. | Engine failpoints |
@@ -739,6 +766,49 @@ and tag format, file naming in the storage layout, and, for the pinned
 and [cleanup](../dev/lance-fences.md#cleanup). This RFC relies on no Lance
 behavior those fences do not already pin.
 
+### Native S3 qualification
+
+Run the following cases against an AWS S3 bucket named by
+`OMNIGRAPH_S3_TEST_BUCKET`, with a fresh prefix per run. Extend the
+[CLI real-server journey](../../crates/omnigraph-cli/tests/integration/cli_cluster_e2e.rs)
+using the [cluster S3 suite](../../crates/omnigraph-cluster/tests/s3_cluster.rs)
+for storage assertions. Hold the outgoing conditional request in a test
+fixture outside its sender. Once the fixture has the full request, kill the
+server with `SIGKILL`, wait for its exit, and let the successor acquire the
+normal lease. At the specified point, forward the original signed request
+to S3 while its signature is valid. Record the key, precondition and S3
+response. A losing PUT must fail its precondition on that key. An
+authentication or transport error fails the test. A configured qualification
+run fails if any case skips or uses an S3-compatible emulator.
+
+1. **Branch publication.** Seed acknowledged commits on `main` and a peer
+   branch. Hold A's next manifest PUT. In one run deliver it before B's
+   claim lands. B's first authenticated read must show A's new row. Verify
+   that A's commit is the head of `main`, occurs once in history and has
+   the original head as its parent. In a second run deliver it after the
+   claim. S3 rejects the stale create, `main` retains its original graph
+   commit and the row is absent. B's next write succeeds. In both runs
+   verify the acknowledged rows and ancestry on both branches and the
+   peer's original head.
+2. **Deployment acceptance.** In a separate run hold A's conditional PUT
+   accepting deployment D. If it wins before B's ledger stamp, ordinary
+   startup reports `cluster_deployment_outstanding` and cannot serve.
+   After the documented recovery checks, reconcile D by exact ID and
+   verify its retained input and result on restart. If B stamps the clean
+   ledger first, S3 rejects A's PUT, D is absent and B serves.
+3. **Crash between stamps.** Hold A's PUT adding a known operation ID to a
+   valid record and kill A. Park B after S3 confirms its `state.json` stamp
+   and before it sends its `operations.json` stamp, then kill B. Read both
+   objects directly and verify the B and A stamps respectively. Admit C.
+   In one run, park C after it stamps the ledger and reads the operation
+   record. Deliver A's PUT, wait for S3 to accept it, then release C.
+   C's first operation stamp conflicts. C rereads and preserves the operation
+   exactly once under its original ID. In the other run deliver A's PUT after C's
+   stamp. S3 rejects it and the ID stays absent. Inspect the durable record
+   before any status lookup can settle it. In both runs verify C owns
+   both stamps, the ledger's deployment history survived, and C can serve
+   a graph write after claiming `main`.
+
 ### Findings outside this decision
 
 The survey behind the inventory also found the following. None follows from
@@ -770,7 +840,9 @@ issue; two have one. The startup refusal can land first.
    branch create and tags.
 4. **The control-object stamp**, using step 1's admission generation and
    step 2's ledger version. Serving, direct apply and exact-ID recovery must
-   all understand the stamp before it becomes a write precondition.
+   all understand the stamp before it becomes a write precondition. Qualifying
+   takeover on AWS S3 requires all [native S3 cases](#native-s3-qualification)
+   to pass there.
 
 `implementation` moves to `in-progress` when the first of steps 2 to 4
 lands, and to `complete` when all three have. Step 1 moves the writer-epoch
