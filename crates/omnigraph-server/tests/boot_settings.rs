@@ -558,6 +558,8 @@ async fn oidc_root_mismatch_refuses_even_beside_valid_native_trust_before_recove
 
 #[tokio::test]
 async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
+    use sha2::{Digest, Sha256};
+
     let mut tokens = data_tokens::DataTokens::new();
     let store = converged_cluster_dir("").await;
     let config = tempfile::tempdir().unwrap();
@@ -591,6 +593,22 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
         .contains("serving-root binding")
     );
 
+    let check_witness = |config: &omnigraph_server::ServerConfig, previous: &[u8]| {
+        let owner = config.cluster_admission.as_ref().unwrap();
+        let ledger = assert_serving_stamp(store.path(), previous, owner.lock_id());
+        let state: Value = serde_json::from_slice(&ledger).unwrap();
+        assert_eq!(
+            config.witness.state_revision,
+            state["state_revision"].as_u64().unwrap()
+        );
+        let expected_cas = format!("sha256:{:x}", Sha256::digest(&ledger));
+        assert_eq!(
+            config.witness.state_cas.as_deref(),
+            Some(expected_cas.as_str())
+        );
+        ledger
+    };
+    let ledger = fs::read(store.path().join("__cluster/state.json")).unwrap();
     tokens.document["canonical_root"] = serde_json::json!(canonical_root);
     fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
     let managed = omnigraph_server::load_server_settings_with_data_token_trust(
@@ -603,7 +621,7 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     .await
     .unwrap()
     .with_shutdown_grace(std::time::Duration::from_secs(7));
-    let witnessed = managed.config().witness.state_cas.clone();
+    let ledger = check_witness(managed.config(), &ledger);
     assert_eq!(managed.canonical_root(), canonical_root);
     assert_eq!(
         managed.config().shutdown_grace,
@@ -617,7 +635,7 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     drop(managed);
     admission.release_after_settlement().await.unwrap();
     let mut legacy = cluster_settings(&config_path).await.unwrap();
-    assert_eq!(witnessed, legacy.witness.state_cas);
+    let ledger = check_witness(&legacy, &ledger);
     legacy
         .cluster_admission
         .take()
@@ -636,7 +654,8 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     .await
     .unwrap();
     assert_eq!(direct.canonical_root(), canonical_root);
-    assert_eq!(direct.config().witness.state_cas, witnessed);
+    check_witness(direct.config(), &ledger);
+    assert!(!config.path().join("__cluster").exists());
 }
 
 #[tokio::test]
