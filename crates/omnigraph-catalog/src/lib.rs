@@ -1781,14 +1781,20 @@ impl ManifestCoordinator {
     }
 
     /// Bind a freshly opened coordinator before sharing it with any writer.
+    /// The publisher keeps the image the open read.
     pub fn bind_writer_admission(&mut self, generation: u64) {
-        self.publisher = Self::default_batch_publisher(
-            &self.root_uri,
-            self.active_branch.as_deref(),
-            self.native_branch.as_deref(),
-            self.dataset.session(),
-            Some(generation),
-        );
+        self.publisher = self
+            .publisher
+            .bound_to_admission(self.native_branch.as_deref(), generation)
+            .unwrap_or_else(|| {
+                Self::default_batch_publisher(
+                    &self.root_uri,
+                    self.active_branch.as_deref(),
+                    self.native_branch.as_deref(),
+                    self.dataset.session(),
+                    Some(generation),
+                )
+            });
         self.main_publisher = std::sync::OnceLock::new();
     }
 

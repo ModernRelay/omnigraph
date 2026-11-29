@@ -15828,6 +15828,7 @@ fn publisher_holding(uri: &str, row: &super::state::WriterEpochRow) -> GraphName
         row.epoch,
         0,
         holders.next_claim_order(),
+        None,
     );
     GraphNamespacePublisher::new_holding(uri, None, holders)
 }
@@ -16259,7 +16260,7 @@ fn v17_a_holder_counts_only_on_the_native_ref_of_its_claim() {
     assert!(holders.holds_nothing());
     let key = HolderKey::resolve("/graphs/a", Some("feature")).unwrap();
     let first_claim = holders.next_claim_order();
-    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim);
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
     assert!(!holders.holds_nothing());
     for (other_root, other_branch) in [("/graphs/a", None), ("/graphs/b", Some("feature"))] {
         let other = HolderKey::resolve(other_root, other_branch).unwrap();
@@ -16279,8 +16280,9 @@ fn v17_a_holder_counts_only_on_the_native_ref_of_its_claim() {
         1,
         9,
         holders.next_claim_order(),
+        None,
     );
-    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim);
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
     holders.release(&key, Some("feature.01"), None, Some(4));
     assert_eq!(
         holders.held(&key, Some("feature.02"), None),
@@ -17173,7 +17175,7 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
         }
     }
     assert_eq!(next.held_writer_version(None), Some(version));
-    holders.record_claim(&key, None, first.admission, 1, before, first_order);
+    holders.record_claim(&key, None, first.admission, 1, before, first_order, None);
     holders.settle_claim_version(&key, first_order, Some(version + 20));
     holders.settle_claim_version(&key, first_order, None);
     assert_eq!(next.held_writer_version(None), Some(version));
@@ -17219,7 +17221,7 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
         .dataset
         .version()
         .version;
-    holders.record_claim(&key, None, next.admission, 4, current, old_order);
+    holders.record_claim(&key, None, next.admission, 4, current, old_order, None);
     assert_eq!(next.held_writer_version(None), Some(accepted));
 }
 
@@ -17471,6 +17473,90 @@ async fn v17_a_main_entry_above_a_recreated_roots_epoch_is_refused_once_and_clea
         ),
         (version + 1, 0)
     );
+}
+
+/// Binding a coordinator to a cluster admission keeps the image its open
+/// read, so the first publish under the admission rereads none of those rows.
+#[tokio::test]
+async fn binding_an_admission_keeps_the_image_the_open_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let session = crate::lance_access::control_session();
+    let (mut coordinator, _, _) =
+        ManifestCoordinator::open_with_lineage_and_contract(uri, None, &session)
+            .await
+            .unwrap();
+    let image = coordinator
+        .publisher
+        .cached_rows(&coordinator.dataset)
+        .expect("the open holds the image it read");
+
+    coordinator.bind_writer_admission(7);
+
+    assert_eq!(coordinator.writer_admission(), Some(7));
+    assert_eq!(
+        coordinator.publisher.cached_rows(&coordinator.dataset),
+        Some(image)
+    );
+}
+
+/// A graph created again at its root reads epoch 0 on main while this process
+/// still holds an epoch from the root before it, equal to or above what a
+/// claim there publishes. The claim lands on rows that hold no epoch, so it
+/// is what the process holds from here on and its publishes land: `main` has
+/// no native name to tell the two roots apart, with or without an admission.
+#[tokio::test]
+async fn a_claim_on_a_recreated_root_replaces_what_the_process_held_before_it() {
+    for (admission, earlier_claims) in [(None, 0), (None, 1), (Some(41u64), 0), (Some(41u64), 1)] {
+        let case = format!("admission={admission:?} earlier_claims={earlier_claims}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        // Another process's owners raise the epoch first, so this process
+        // holds an epoch above the one its claim on the new root publishes.
+        for _ in 0..earlier_claims {
+            let mut earlier = publisher_in(uri, None, &Arc::default());
+            earlier.admission = admission.map(|generation| generation - 1);
+            earlier.claim_writer_epoch(&main).await.unwrap();
+        }
+        let holders = Arc::default();
+        let mut owner = publisher_in(uri, None, &holders);
+        owner.admission = admission;
+        let held = owner.claim_writer_epoch(&main).await.unwrap().epoch;
+        assert_eq!(held, earlier_claims + 1, "{case}");
+        publish_a_commit(&owner, None).await.unwrap();
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        let mut again = publisher_in(uri, None, &holders);
+        again.admission = admission;
+        let claim = again.claim_writer_epoch(&main).await.unwrap();
+        let claimed = claim.published.dataset.version().version;
+        assert_eq!(claim.epoch, 1, "{case}");
+        assert_eq!(again.held_writer_version(None), Some(claimed), "{case}");
+
+        let landed = publish_a_commit(&again, None)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the claim's owner is refused: {error}"));
+        assert_eq!(
+            (
+                landed.dataset.version().version,
+                landed.known_state.writer_epoch
+            ),
+            (claimed + 1, 1),
+            "{case}"
+        );
+        assert_eq!(again.held_writer_version(None), Some(claimed + 1), "{case}");
+    }
 }
 
 /// The branch row of `native` forked from main at `parent_version`, as a
