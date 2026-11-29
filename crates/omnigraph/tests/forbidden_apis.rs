@@ -1026,6 +1026,7 @@ gateway_surfaces! {
         "cached_rows",
         "adopt_image",
         "rekey_image",
+        "writer_admission",
         "held_writer_version",
         "withdraw_held_version",
         "release_writer_epoch",
