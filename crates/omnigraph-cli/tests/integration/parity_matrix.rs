@@ -236,6 +236,44 @@ fn assert_blob_stat_parity(
     local_json
 }
 
+/// A stat of the branch head resolves each arm's own head, and the server's
+/// boot claim puts its `main` one manifest version past the local twin's. The
+/// two arms agree on everything but the snapshot they resolved, and on the
+/// Blob they answer as `at_snapshot`, the stat of the seeded snapshot, did.
+fn assert_blob_stat_head_parity(
+    case: &str,
+    local: &std::process::Output,
+    remote: &std::process::Output,
+    at_snapshot: &serde_json::Value,
+) {
+    assert!(
+        local.status.success() && remote.status.success(),
+        "{case}: a head stat failed\nlocal: {local:?}\nremote: {remote:?}"
+    );
+    let mut local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+    let mut remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
+    for (arm, value) in [("local", &mut local_json), ("remote", &mut remote_json)] {
+        let resolved = value["target"]["resolved_snapshot"].take();
+        assert!(
+            resolved
+                .as_str()
+                .is_some_and(|resolved| !resolved.is_empty()),
+            "{case}: {arm} stat omitted its exact resolved target"
+        );
+    }
+    assert_eq!(
+        local_json, remote_json,
+        "{case}: head stat metadata diverges beyond the resolved snapshot"
+    );
+    for field in ["kind", "size", "etag", "uri"] {
+        assert_eq!(
+            local_json.get(field),
+            at_snapshot.get(field),
+            "{case}: `{field}` at the head differs from the seeded snapshot's"
+        );
+    }
+}
+
 /// A failure's message: the `error` of its JSON envelope on stdout, or the
 /// first line of its human report, before its status lines.
 fn normalized_blob_error(output: &std::process::Output) -> String {
@@ -1326,6 +1364,10 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
         "--json",
     ]);
     let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote);
+    let (local, remote) = p.run(&[
+        "blob", "stat", "node", "Document", "readme", "content", "--json",
+    ]);
+    assert_blob_stat_head_parity("managed Blob stat", &local, &remote, &local_managed);
     assert_eq!(local_managed["kind"], "managed");
     assert_eq!(local_managed["size"], BLOB_NODE_BYTES.len());
     assert!(
@@ -1346,6 +1388,10 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
         "--json",
     ]);
     let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote);
+    let (local, remote) = p.run(&[
+        "blob", "stat", "node", "Document", "external", "content", "--json",
+    ]);
+    assert_blob_stat_head_parity("external Blob stat", &local, &remote, &local_external);
     assert_eq!(local_external["kind"], "external");
     assert_eq!(
         local_external["uri"],
