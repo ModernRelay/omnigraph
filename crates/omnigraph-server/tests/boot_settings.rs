@@ -2587,6 +2587,21 @@ async fn live_deployment_installs_updates_preserves_and_removes_catalogue_policy
     live_deployment_fixture("catalogue").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_preview_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_preview").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_operation_lookup_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_lookup").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_observes_new_owner_and_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_lock").await;
+}
+
 async fn live_deployment_fixture(mode: &str) {
     use omnigraph_cluster::{CapturedDeployment, DeploymentStatus};
     use omnigraph_server::{GraphId, GraphKey, RegistryLookup, ServerConfigMode};
@@ -2679,6 +2694,17 @@ async fn live_deployment_fixture(mode: &str) {
     fs::write(temp.path().join("policy.yaml"), "version: 1\ngroups:\n  admins: [operator]\n  readers: [reader]\nrules:\n  - id: admins\n    allow:\n      actors: { group: admins }\n      actions: [schema_apply, read, invoke_query]\n  - id: readers\n    allow:\n      actors: { group: readers }\n      actions: [read]\n").unwrap();
     fs::write(temp.path().join("cluster-policy.yaml"), "version: 1\ngroups:\n  admins: [operator]\nrules:\n  - id: manage\n    allow:\n      actors: { group: admins }\n      actions: [config_manage]\n").unwrap();
     fs::write(temp.path().join("cluster.yaml"), "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\n  peer:\n    schema: ./peer.pg\npolicies:\n  access:\n    file: ./policy.yaml\n    applies_to: [knowledge, peer]\n  management:\n    file: ./cluster-policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    if mode.starts_with("superseded_") {
+        let policy = fs::read_to_string(temp.path().join("policy.yaml")).unwrap();
+        fs::write(
+            temp.path().join("policy.yaml"),
+            policy.replace(
+                "[schema_apply, read, invoke_query]",
+                "[schema_apply, read, invoke_query, maintain, branch_create]",
+            ),
+        )
+        .unwrap();
+    }
     if mode == "merge" {
         let policy = fs::read_to_string(temp.path().join("policy.yaml")).unwrap();
         fs::write(temp.path().join("policy.yaml"), policy.replace("[schema_apply, read, invoke_query]", "[schema_apply, read, invoke_query, change, branch_create, branch_merge, branch_delete]")).unwrap();
@@ -2717,6 +2743,14 @@ async fn live_deployment_fixture(mode: &str) {
     )
     .await
     .unwrap();
+    let state = if mode == "superseded_lookup" {
+        state.with_operation_settings(omnigraph_server::OperationSettings {
+            enabled: true,
+            ..Default::default()
+        })
+    } else {
+        state
+    };
     let app = build_app(state.clone());
     let key = GraphKey::cluster(GraphId::try_from("knowledge").unwrap());
     let RegistryLookup::Ready(original) = state.routing().registry.get(&key) else {
@@ -2747,6 +2781,83 @@ async fn live_deployment_fixture(mode: &str) {
     assert_eq!(code, StatusCode::FORBIDDEN);
     let (initial_status, _, _) = status(&app, None).await;
     let id = initial_status.next_deployment_id();
+
+    if mode.starts_with("superseded_") {
+        let post = |path: &str, body: Value| {
+            Request::post(path)
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header("authorization", "Bearer operator-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        let lock_observation = mode == "superseded_lock";
+        let preview = mode == "superseded_preview";
+        let candidate = omnigraph_cluster::capture_deployment(temp.path()).unwrap();
+        let observe = || {
+            if preview {
+                post(
+                    "/cluster/plan",
+                    serde_json::json!({"deployment": candidate}),
+                )
+            } else if lock_observation {
+                get_request("/cluster/deployments", "operator-token")
+            } else {
+                get_request(
+                    "/graphs/knowledge/operations/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "operator-token",
+                )
+            }
+        };
+        let (status, body) = json_response(&app, observe()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let write_peer = |name| post("/graphs/peer/branches", serde_json::json!({"name": name}));
+        let (status, body) = json_response(&app, write_peer("healthy")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Change one exact control object. The peer graph remains writable
+        // until this process acts on the observed replacement.
+        let object = if lock_observation {
+            "lock.json"
+        } else if preview {
+            "state.json"
+        } else {
+            "operations.json"
+        };
+        let path = temp.path().join("__cluster").join(object);
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let replacement = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        if lock_observation {
+            value["lock_id"] = serde_json::json!(replacement);
+        } else {
+            let generation = value["admission_stamp"]["generation"].as_u64().unwrap();
+            value["admission_stamp"] = serde_json::json!({
+                "lock_id": replacement, "generation": generation + 1
+            });
+        }
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let (status, answer) = json_response(&app, observe()).await;
+        if lock_observation {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["status"]["lock_id"], replacement);
+            assert_eq!(answer["active"], false);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["code"], "conflict");
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cluster_admission_superseded"),
+                "{answer}"
+            );
+        }
+        let (status, peer) = json_response(&app, write_peer("displaced")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{peer}");
+        assert!(state.operation_runtime().snapshot().startup_uncertain);
+        return;
+    }
 
     if mode == "catalogue" {
         let config_path = temp.path().join("cluster.yaml");

@@ -155,7 +155,8 @@ operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
 A direct graph command reuses its admission on subsequent opens of that root.
 After stamp contention inspect the current lock and status before retrying.
-After supersession look up prior work by its original ID. Finish outstanding
+A server that observes a replaced lock or stamp closes admission on every graph.
+Look up prior work by its original ID with the current owner. Finish outstanding
 work with its originating build before upgrading. Missing graph roots and schema
 drift require authoritative repair or backup restoration.
 
