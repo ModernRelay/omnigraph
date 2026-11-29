@@ -24,7 +24,8 @@ blocked_on:
 
 An object store checks no owner on a request. A server that replaces another
 cannot prove that the earlier owner has stopped, or that every request it
-sent has arrived. This RFC proposes that a takeover never needs that proof.
+sent has arrived. In this proposal, an S3 server taking over another
+server's lease can fence its predecessor without that proof.
 Three rules make the effects an earlier owner can still cause either lose,
 land where nothing reads them, or stay harmless at any delay:
 
@@ -47,11 +48,10 @@ incarnation, and `cleanup` prepares a release, inventories merge-input
 tags and publishes the completed decision before it deletes history.
 
 Unchanged: ordinary readiness, the version CAS and the writer epoch's check.
-The lock lease still decides who is admitted, and the ledger records which
-admission was. Nothing waits for an earlier owner. Two cases stay outside
-the rules and are stated where they arise: the sweep of files no manifest
-names still rests on an assumption about time, and a branch delete an
-earlier owner had begun can still finish. Every object here is Omnigraph's.
+The cluster lock still controls admission, and the ledger records the
+admission that stamped it. The sweep of files no manifest names still
+rests on an assumption about time, and a branch delete an earlier owner
+had begun can still finish. Every object here is Omnigraph's.
 What an orchestrator decides, and where an outside attestation is still
 required, is listed once under
 [the boundary with an orchestrator](#the-boundary-with-an-orchestrator).
@@ -138,8 +138,8 @@ Three names are kept apart.
 - The **cluster control plane** is Omnigraph's own layer: the cluster lock
   and its lease, the ledger, the operation record and deployments, in
   `omnigraph-cluster` and the server
-  ([control plane](../dev/control-plane.md)). Every object this RFC changes
-  is Omnigraph's, and only the Omnigraph server and CLI write it.
+  ([control plane](../dev/control-plane.md)). Omnigraph owns these objects
+  and the protocol for writing them.
 - An **orchestrator** is whatever starts and stops Omnigraph processes: a
   person, a supervisor or a hosted service's operator. It is outside this
   repository, and this RFC gives it no object to write.
@@ -147,34 +147,51 @@ Three names are kept apart.
   cluster's `graphs/`. A standalone root is opened directly and has no
   cluster admission.
 
-Omnigraph decides the following from storage alone:
+Omnigraph uses these durable records to answer specific questions.
 
 | Question | Decided by |
 |---|---|
-| May this process be admitted? | The cluster lock and its lease |
-| May the admitted server serve? | The ledger: an outstanding deployment refuses |
-| May this process write a branch or a control object? | The claim and the stamp (rule 1) |
-| May this object be deleted? | The release (rule 3) |
+| Who holds the native cluster lock? | The lock record. On S3, serving processes use its lease for succession. |
+| Is serving blocked by an outstanding deployment? | The deployment ledger |
+| Which admission can publish on a claimed branch or update a stamped control object? | The branch claim or the object's stamp (rule 1) |
+| Which history may `cleanup` reclaim? | The completed release on `main`, subject to the collector's authority and retained roots (rule 3) |
+| May a deployment remove a managed graph root? | The authorized deployment records deletion as `Started` for that exact root before issuing deletes. |
 
-An orchestrator decides when and where to start or stop a process. For a
-takeover it supplies no evidence. It need not show that the earlier process
-stopped, and no rule here reads a Pod state, an exit code or a timer of
-its. What it reads from Omnigraph is the typed refusal a start ends with,
-`/readyz`, the deployment status and `held` in the branch listing. How a
+An orchestrator decides when and where to start or stop a process, which
+credentials it receives and when to restore traffic. Ordinary S3
+server-to-server lease takeover requires no external attestation that the
+previous server stopped. Omnigraph observes the lease and performs its own
+conditional writes. The orchestrator can observe a startup refusal,
+`/readyz`, deployment status and `held` in the branch listing. How a
 supervisor reads a refusal's code is an
 [unresolved question](#unresolved-questions).
 
-An outside attestation is still required in these places. This RFC removes
-none of them.
+The operator remains responsible for these conditions.
 
+- **Retained unleased locks.** A direct S3 writer can leave its lock held
+  even with a clean ledger. Before an exact-ID `force-unlock`, stop the
+  owner, establish that its graph and control I/O has settled, and exclude
+  new admissions and competing unlocks until the delete completes. The
+  command checks the lock ID before sending an unconditional delete.
+  [Writer topology](../user/deployment.md#writer-topology)
+- **Azure recovery.** Azure uses a separate admission-wrapper lease.
+  Identify and stop its owner before breaking a stranded lease, then run
+  any required cluster unlock or reconciliation under the wrapper.
+  [Azure admission](../user/deployment.md#azure-blob-preview)
 - **Recovering an outstanding deployment.** Reconciliation by exact ID
   keeps its documented stopped-writers and I/O-settlement checks
   ([Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment)).
 - **The first release on an existing root**, which needs evidence that
   earlier `cleanup` deletes have settled
   ([compatibility](#compatibility-and-reversibility)).
-- **The stamp-only upgrade route and the ledger upgrade**, run with writers
-  stopped.
+- **Destructive history cleanup.** Before starting or resuming a sweep,
+  quiesce long-lived Blob readers and readers of snapshots the policy
+  removes. An open reader's snapshot can be absent from the durable
+  retention roots.
+  [Cleanup prerequisites](../user/operations/maintenance.md)
+- **Format upgrades.** Run the stamp-only upgrade and the ledger upgrade
+  with writers stopped. Ledger conversion also requires prior graph and
+  control I/O to have settled. [Ledger conversion](../user/clusters/index.md#direct-deployments-and-conversion)
 - **Raw and older writers.** Keeping them out stays the operator's job.
 - **Local roots**, which keep their exclusion requirement for the control
   objects.
@@ -349,15 +366,17 @@ successor's version instead, the owner check refuses it before its put.
 
 Only the holder of the current lock may transfer a stamp. It reads the
 object, verifies the lock and checks admission for its purpose against
-those exact contents. Its conditional put changes only the stamp: it writes
-its lock ID and the recorded generation raised by one. That write on the
-ledger is where the admission generation is issued, and the operation
-record is stamped with the same pair. An admission that finds its own stamp
-writes nothing. One that has stamped and later finds a higher generation, or
-another lock ID at its own, is superseded and refused. Stamping the ledger
-preserves `state_revision`, deployment IDs, inputs, progress and results.
-`state_revision` counts changes to the ledger's deployment content, and a
-stamp is not one.
+those exact contents. The ledger alone issues the generation. On transfer
+its conditional put writes the current lock ID and the previous ledger
+generation plus one. A retry that finds the pair it already wrote reuses
+that generation. Stamping preserves `state_revision`, deployment IDs,
+inputs, progress and results.
+
+The operation-record stamp copies the exact pair issued by the ledger. Its
+conditional put preserves the operation contents and can skip generations
+when an admission ended between stamps. An exact match already satisfies
+the stamp. Once an admission has its pair, a higher generation or a
+different lock ID at that generation is a refusal on either object.
 
 Each admission may submit one stamp and up to five retries per object,
 including a conditional create in that budget. This counts logical stamp
@@ -379,6 +398,15 @@ start no dependent work until settlement proves the stamp.
 The server takes over the ledger before serving. With the same lifetime
 lock, online apply uses that stamp. Direct apply and exact-ID reconciliation
 take over the ledger under their own locks before their first effect.
+Direct CLI writes and maintenance on a managed graph take
+`GraphOperation` admission. Before opening a writable handle, that path
+stamps the ledger and binds the resulting pair to the handle. On a branch
+claimed by a previous owner, the publishing command must take its own
+claim with `--claim` and the actor's `branch_claim` permission. A publish
+without that claim returns `writer_fenced`.
+[CLI writable open](../../crates/omnigraph-cli/src/admission.rs) ·
+[Direct claims](2026-11-09-writer-epoch-fence.md)
+
 An outstanding deployment admits only its authorized reconciler, after the
 documented stopped-writers and I/O-settlement checks. If the earlier owner's
 acceptance wins the CAS, ordinary startup reads the outstanding ID and
@@ -622,11 +650,11 @@ Against [the architectural invariants](../dev/invariants.md):
   time it rests on.
 - **6, identity is not inferred from a path.** A graph root stops being
   derived from a name and becomes a recorded identity.
-- **11, bounded and observable.** Nothing waits and no timer bounds an
-  earlier owner. Each refusal is typed: `writer_fenced` for a displaced
-  collector, the reclaimed refusal for a branch or a tag at a released
-  commit, and a refusal of its own for a claim, a stamp or a control-object
-  write under a superseded admission.
+- **11, bounded and observable.** After admission, the branch claim and
+  control stamps fence pending writes at their storage versions. A
+  displaced collector gets `writer_fenced`. Branches and tags at released
+  commits receive the reclaimed refusal. Claims, stamps and control-object
+  writes under a superseded admission also return a typed refusal.
 - **12, one source of truth.** The branch row records its takeover. The
   completed release on `main` records eligibility below each floor. A
   collector can reconstruct the sweep after a crash from that release and
@@ -787,6 +815,7 @@ one storage request and records its result.
 | 1 | Deliver the earlier owner's ledger acceptance and operation-record write before and after the corresponding stamp. Also resume an acceptance that reads the ledger only after the stamp, and a displaced startup retrying its stamp. | Each late put loses or is refused on the current stamp. Each earlier winning update is preserved. A winning acceptance leaves startup reporting the outstanding ID. | [Cluster failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs) · [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
 | 1 | For each control object, inject five definite conflicts with winners that still permit the transfer and let attempt six succeed. Repeat with six such conflicts. Separately lose a stamp reply and read back either the new stamp or the old version while the PUT is still pending. | Each retry uses the winner's version. Six conflicts produce the typed refusal and exactly six logical stamp attempts. A lost reply goes to settlement. Only a proved stamp lets dependent work start. A completed ledger stamp survives failure on the operation record. | Cluster failpoints · Boot tests |
 | 1 | Kill a server after it accepts a deletion. After settling prior I/O and transferring ownership, try serving, direct apply, recovery under a different ID and recovery without the required grant. Then reconcile the exact ID under a fresh lock, transfer ownership and serve again. Separately run direct apply on a settled cluster after shutdown. | None of the first four attempts changes the ledger or deletes data. The authorized reconciler stamps the original outstanding record, completes the deletion and returns its receipt. The successor observes the same result. Direct apply stamps under its own lock and publishes one result. | Cluster failpoints · Boot tests |
+| 1 | Cleanly shut down server A. Run an authorized direct CLI `load --claim` under admission B to add a known row on `main`. Try to start a server while B's unleased lock is retained. After B exits and its I/O settles, exclude concurrent admissions and unlocks, unlock B by exact ID, then start server C. | The first restart reports `state_lock_held` and leaves B's lock and stamp intact. Check each owner's ledger pair and the corresponding generation on `main`. The three lock IDs are distinct and the generations consecutive. The ledger's `state_revision` stays constant. C reads B's row and can publish the next write. | [CLI direct S3 journey](../../crates/omnigraph-cli/tests/integration/cli_cluster_e2e.rs) |
 | 1 | Race the first operation-record create with takeover in both orders. Also boot with a foreign or malformed record. | The winning operation survives when its create arrives first. When the successor creates first, the old create loses. Foreign or malformed bytes are preserved, recorded operations refuse and a healthy graph answers a query. | Cluster in-source tests · Boot tests |
 | 1 | Hand off a fresh S3 bootstrap receipt. In a second run change the ledger version between receipt verification and stamping. | The first handoff preserves the original result and serves with the successor's stamp. The changed ledger prevents the second handoff from serving, and replaying the receipt grants no admission. | [Bootstrap tests](../../crates/omnigraph-cluster/src/deployment/bootstrap.rs) |
 | 1 | Deliver a copy of a conditional tag create after the proposal's tag was removed. | The dropped proposal stays unaddressable by its commit ID and cannot be published. | Catalog in-source tests |
@@ -828,6 +857,29 @@ behavior those fences do not already pin.
 
 ### Native S3 qualification
 
+In addition to normal graph access and lease maintenance, boot and takeover
+need `s3:GetObject` on the control objects and lease records, and
+`s3:ListBucket` for lease observation and confirmed absence. The table
+lists the conditional `s3:PutObject` requests under `__cluster/`.
+
+| Object | Required write |
+|---|---|
+| `lock.json` | Create if absent. To acquire from a released or superseded owner, replace only with `If-Match` on the ETag read. |
+| `lease/<lock-id>/beat-<seq>.json`, `lease/<old-lock-id>/superseded.json` | Create with `If-None-Match: *` to renew a lease or initiate ordinary takeover, respectively. |
+| `state.json` | Replace the existing ledger using `If-Match` on its ETag. Fresh bootstrap alone also needs create-if-absent permission. |
+| `operations.json` | On confirmed absence, create with `If-None-Match: *`. Stamp a valid existing record with `If-Match` on its ETag. Both writes are boot requirements even when no recorded operation is requested. |
+
+Qualify both operation-record paths on clean boot using a role restricted
+to the documented conditional writes on these keys. In separate trials,
+deny the supersession marker and verify the old lock and stamps survive,
+then deny the required PUT on a valid operation record and verify the
+completed ledger stamp survives and the operation stamp still belongs to
+the predecessor. Each denial must surface as a permission failure and end
+the attempt. Omnigraph owns these request semantics and native S3 tests. The
+managed control plane owns IAM policy, rollout order and qualification with
+its deployed serving role. It must qualify clean boot even when recorded
+operations are disabled, and qualify lease takeover before enabling it.
+
 Run the following cases against an AWS S3 bucket named by
 `OMNIGRAPH_S3_TEST_BUCKET`, with a fresh prefix per run. Extend the
 [CLI real-server journey](../../crates/omnigraph-cli/tests/integration/cli_cluster_e2e.rs)
@@ -856,18 +908,21 @@ run fails if any case skips or uses an S3-compatible emulator.
    After the documented recovery checks, reconcile D by exact ID and
    verify its retained input and result on restart. If B stamps the clean
    ledger first, S3 rejects A's PUT, D is absent and B serves.
-3. **Crash between stamps.** Hold A's PUT adding a known operation ID to a
+3. **Crash between stamps.** Start with both records stamped `(A, 1)`,
+   where A is the lock ID. Hold A's PUT adding a known operation ID to the
    valid record and kill A. Park B after S3 confirms its `state.json` stamp
-   and before it sends its `operations.json` stamp, then kill B. Read both
-   objects directly and verify the B and A stamps respectively. Admit C.
+   and before it sends its `operations.json` stamp, then kill B. Read the
+   objects directly. The ledger must contain `(B, 2)` and the operation
+   record must still contain `(A, 1)`. Admit C.
    In one run, park C after it stamps the ledger and reads the operation
    record. Deliver A's PUT, wait for S3 to accept it, then release C.
    C's first operation stamp conflicts. C rereads and preserves the operation
-   exactly once under its original ID. In the other run deliver A's PUT after C's
-   stamp. S3 rejects it and the ID stays absent. Inspect the durable record
-   before any status lookup can settle it. In both runs verify C owns
-   both stamps, the ledger's deployment history survived, and C can serve
-   a graph write after claiming `main`.
+   exactly once under its original ID. In the other run deliver A's PUT
+   after C's stamp. S3 rejects it and the ID stays absent. Inspect the
+   durable record before any status lookup can settle it. In both runs
+   assert that `state.json` and `operations.json` each contain `(C, 3)`,
+   the ledger's deployment history and `state_revision` survived, and C
+   can serve a graph write after claiming `main`.
 
 ### Findings outside this decision
 
@@ -889,8 +944,9 @@ issue; two have one. The startup refusal can land first.
 
 1. **The control-object stamp**, under a new ledger version. It comes first
    because it issues the admission generation that step 2 records. Serving,
-   direct apply and exact-ID recovery must all understand the stamp before
-   it becomes a write precondition.
+   direct graph operations (including maintenance), direct apply and
+   exact-ID recovery must all acquire their ledger stamp before the
+   generation becomes a write precondition.
 2. **The claim reaches the server.** Phases 2 and 3 of the writer-epoch RFC
    ([rollout](2026-11-09-writer-epoch-fence.md#rollout),
    [issue 1528](https://github.com/ModernRelay/omnigraph/issues/1528)). This
@@ -979,6 +1035,5 @@ RFC's field, not this one's. The support boundary in the invariants and
   issued by taking it over. `state_revision` stays a count of changes to the
   ledger's deployment content, and the constraint that an older binary
   keeps reading `state.json` is dropped. The stamp therefore ships first.
-  Added the boundary with an orchestrator: every object here is Omnigraph's,
-  an orchestrator supplies no evidence for a takeover, and the places that
-  still need an outside attestation are listed once.
+  The boundary with an orchestrator scopes evidence-free succession to a
+  leased S3 server and records the operator's recovery obligations.
