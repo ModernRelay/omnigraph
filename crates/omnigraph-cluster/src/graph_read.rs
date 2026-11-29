@@ -22,8 +22,8 @@ pub struct GraphReadAuthority {
 impl GraphReadAuthority {
     /// Capture before opening a graph for a genuinely read-only operation.
     /// A stored-query consumer supplies the CAS of its captured query registry.
-    /// Standalone reads retain their existing open contract. A v1 cluster must
-    /// complete the stopped-writer conversion to v2 for read-only access.
+    /// A cluster read requires a recorded graph incarnation. Standalone reads use
+    /// the existing read-only open.
     pub async fn capture(
         graph_uri: &str,
         expected_state_cas: Option<&str>,
@@ -69,13 +69,7 @@ impl GraphReadAuthority {
         if expected_state_cas.is_some_and(|expected| expected != state_cas) {
             return Err(revision_changed());
         }
-        if state.version < 2 {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "convert the stopped v1 ledger to v2 for read-only graph access",
-            ));
-        }
+        crate::admission::require_current_version(&state)?;
         if state.outstanding_deployment_id().is_some() {
             return Err(Diagnostic::error(
                 "cluster_deployment_outstanding",
@@ -87,7 +81,11 @@ impl GraphReadAuthority {
             .applied_revision
             .schema_contracts
             .expect("validated deployment ledger has exact achieved contracts");
-        let graph_id = admitted_graph_id(&store.canonical_root()?, &contracts, graph_uri)?;
+        let graph_id = admitted_graph_id(
+            &store.canonical_root()?,
+            &state.applied_revision.graph_roots,
+            graph_uri,
+        )?;
         let expected_contract = contracts[&graph_id].clone();
         Ok(Some(Self {
             store,

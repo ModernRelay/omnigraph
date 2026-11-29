@@ -4756,6 +4756,7 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
         .unwrap();
     runtime.block_on(async {
         // Install an actual applied ledger. Admission opens no graph datasets.
+        let root = format!("s3://{bucket_name}/cluster");
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("people.pg"),
@@ -4764,7 +4765,7 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
         .unwrap();
         std::fs::write(
             dir.path().join("cluster.yaml"),
-            "version: 1\ngraphs:\n  people:\n    schema: people.pg\n",
+            format!("version: 1\nstorage: {root}\ngraphs:\n  people:\n    schema: people.pg\n"),
         )
         .unwrap();
         let applied = apply_deployment(
@@ -4775,12 +4776,78 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
         )
         .await
         .unwrap();
-        assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
-        let state = std::fs::read_to_string(dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE))
+        let DeploymentLookup::Complete { result } = applied else {
+            panic!("fixture deployment did not complete");
+        };
+        assert!(result.converged);
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "people")
+            .await
             .unwrap();
-        let root = format!("s3://{bucket_name}/cluster");
+        if let Some(lock) = omnigraph_cluster::deployment_status(
+            &root,
+            None,
+            &DeploymentCaller::storage_owner(None),
+        )
+        .await
+        .unwrap()
+        .lock_id
+        {
+            omnigraph_cluster::force_unlock_storage_root(&root, &lock)
+                .await
+                .unwrap();
+        }
+        // Activation takes roots and contracts from a single applied revision.
+        // Each newly opened engine validates its physical root before claiming.
+        let serving = omnigraph_cluster::acquire_cluster_admission(
+            &root,
+            omnigraph_cluster::ClusterAdmissionPurpose::Serve,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let db = Omnigraph::open_with_io_scope(&uri, serving.io_scope().unwrap())
+            .await
+            .unwrap();
+        let calls = omnigraph_dst::cost::arm_with_paths();
+        omnigraph_dst::cost::set_label("ServingActivationSnapshot");
+        let (snapshot, contracts) = serving
+            .activation_snapshot(result.result_revision, &["people".into()])
+            .await
+            .unwrap();
+        assert_eq!(snapshot.graphs[0].root.to_str(), Some(uri.as_str()));
+        assert_eq!(contracts["people"], db.schema_contract_digest());
+        omnigraph_dst::cost::set_label("ServingGraphBinding");
+        let db = serving.bind_graph(db).await.unwrap();
+        assert_eq!(db.writer_admission(), Some(serving.writer_generation()));
+        for label in ["ServingActivationSnapshot", "ServingGraphBinding"] {
+            let reads = calls
+                .path_log()
+                .into_iter()
+                .filter(|(call_label, verb, path)| {
+                    call_label == label
+                        && *verb == "a.get"
+                        && path == "cluster/__cluster/state.json"
+                })
+                .count();
+            assert_eq!(reads, 1, "{label} state reads");
+        }
+        let mut rows = calls.render_calls();
+        omnigraph_dst::cost::disarm();
+        drop(db);
+        let serving_lock_id = serving.lock_id().to_owned();
+        serving.release_after_settlement().await.unwrap();
+        // The direct-admission cost row starts with no lock object. Remove
+        // only this simulated fixture's successfully released serving lock.
+        let storage = omnigraph_storage::storage_for_uri(&root).unwrap();
+        let lock = format!("{root}/{}", omnigraph_cluster::CLUSTER_LOCK_FILE);
+        let released: serde_json::Value =
+            serde_json::from_str(&storage.read_text(&lock).await.unwrap()).unwrap();
+        assert_eq!(released["lock_id"], serving_lock_id);
+        assert!(released["release_id"].is_string());
+        storage.delete(&lock).await.unwrap();
+
         let binding = CapturedStorageBinding::capture(
-            &format!("{root}/graphs/people.omni"),
+            &uri,
             &StorageDestination::S3 {
                 region: "us-east-1".into(),
                 endpoint: None,
@@ -4788,16 +4855,6 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
             },
         )
         .unwrap();
-        let storage = omnigraph_storage::storage_handle_for_binding(&binding, None)
-            .unwrap()
-            .adapter();
-        storage
-            .write_text(
-                &format!("{root}/{}", omnigraph_cluster::CLUSTER_STATE_FILE),
-                &state,
-            )
-            .await
-            .unwrap();
         let mut command = DirectGraphAdmissions::default();
         let ledger = omnigraph_dst::cost::arm_with_paths();
         for (label, fresh) in [
@@ -4823,7 +4880,7 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
                 .count();
             assert_eq!(stamps, usize::from(fresh), "{label} ledger stamp PUTs");
         }
-        let rows = ledger.render_calls();
+        rows.push_str(&ledger.render_calls());
         omnigraph_dst::cost::disarm();
         rows
     })
@@ -8405,7 +8462,7 @@ async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
         let db = Omnigraph::open_with_io_scope(uri, owner.io_scope().unwrap())
             .await
             .unwrap();
-        session(owner.bind_graph(db).unwrap())
+        session(owner.bind_graph(db).await.unwrap())
     }
 
     #[derive(PartialEq, Eq)]
@@ -8450,7 +8507,9 @@ async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
 
         let admit = || acquire_cluster_admission(&root, ClusterAdmissionPurpose::Serve);
         let owner_a = admit().await.unwrap().unwrap();
-        let uri = format!("{root}/graphs/test.omni");
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "test")
+            .await
+            .unwrap();
         let generation = owner_a.writer_generation();
         let a = open_admitted(&uri, &owner_a).await;
         assert_eq!(a.claim_branch_writer("main").await.unwrap(), 1);
@@ -8488,8 +8547,10 @@ async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
         set_publication_fault(None);
         assert_eq!(fault.hits(), 1);
         assert!(
-            key.as_ref()
-                .starts_with("cluster/graphs/test.omni/__manifest/_versions/"),
+            key.as_ref().starts_with(&format!(
+                "{}/__manifest/_versions/",
+                uri.strip_prefix(&format!("s3://{bucket_name}/")).unwrap()
+            )),
             "{key}"
         );
         // The selected future has dropped the entire mutation before its reply.

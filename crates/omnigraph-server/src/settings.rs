@@ -680,6 +680,8 @@ pub(crate) fn server_bearer_tokens_from_env() -> Result<Vec<(String, String)>> {
 
 #[cfg(test)]
 mod tests {
+    use omnigraph_cluster::test_support::applied_graph_path;
+
     use std::collections::BTreeMap;
 
     use super::{
@@ -1679,7 +1681,7 @@ graphs:
                 .await
                 .unwrap();
         }
-        let archive = dir.path().join("graphs/archive.omni");
+        let archive = applied_graph_path(dir.path(), "archive");
         let reader = Omnigraph::open_read_only(archive.to_str().unwrap())
             .await
             .unwrap();
@@ -1705,7 +1707,11 @@ graphs:
         assert_eq!(snapshot.quarantined_graphs[0].graph_id, "knowledge");
         assert_eq!(
             snapshot.quarantined_graphs[0].root,
-            PathBuf::from("s3://assets/cluster/graphs/knowledge.omni"),
+            PathBuf::from("s3://assets/cluster/graphs").join(
+                applied_graph_path(dir.path(), "knowledge")
+                    .file_name()
+                    .unwrap()
+            ),
         );
         assert!(snapshot.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "external_blob_base_overlaps_storage_root"
@@ -1744,11 +1750,15 @@ graphs:
             graphs[1].startup_failure,
             Some(StartupFailure::InvalidConfiguration)
         );
-        assert_eq!(graphs[0].uri, "s3://assets/cluster/graphs/archive.omni");
+        assert_eq!(
+            graphs[0].uri,
+            format!(
+                "s3://assets/cluster/graphs/{}",
+                archive.file_name().unwrap().to_str().unwrap()
+            )
+        );
         for graph in &mut graphs {
-            graph.uri = dir
-                .path()
-                .join(format!("graphs/{}.omni", graph.graph_id))
+            graph.uri = applied_graph_path(dir.path(), &graph.graph_id)
                 .to_string_lossy()
                 .to_string();
         }
@@ -1801,7 +1811,7 @@ graphs:
         let snapshot = omnigraph_cluster::read_serving_snapshot(dir.path())
             .await
             .unwrap();
-        let rejected_root = dir.path().join("graphs/knowledge.omni");
+        let rejected_root = applied_graph_path(dir.path(), "knowledge");
         let saved_root = dir.path().join("saved-knowledge");
         std::fs::rename(&rejected_root, &saved_root).unwrap();
         for failure in [

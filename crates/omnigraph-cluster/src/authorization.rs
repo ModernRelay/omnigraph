@@ -526,34 +526,29 @@ pub(crate) async fn authorize_candidate(
             })
             .collect::<BTreeSet<_>>();
         for graph in affected_graphs {
+            let root = backend.applied_graph_root(state, &graph)?;
             if !captured.resources.contains_key(&graph_address(&graph))
-                && !backend
-                    .graph_root_exists(&backend.graph_root(&graph))
-                    .await
-                    .map_err(|error| {
-                        refusal(
-                            "graph_unavailable",
-                            graph_address(&graph),
-                            error.to_string(),
-                        )
-                    })?
+                && !backend.graph_root_exists(root).await.map_err(|error| {
+                    refusal(
+                        "graph_unavailable",
+                        graph_address(&graph),
+                        error.to_string(),
+                    )
+                })?
             {
                 // The applied identity still authorizes removing an already
                 // absent graph; it must never be recreated to inspect recovery.
                 continue;
             }
-            Omnigraph::ensure_no_pending_recovery_with_storage(
-                &backend.graph_root(&graph),
-                backend.graph_storage(&backend.graph_root(&graph))?,
-            )
-            .await
-            .map_err(|error| {
-                refusal(
-                    "policy_recovery_required",
-                    graph_address(&graph),
-                    error.to_string(),
-                )
-            })?;
+            Omnigraph::ensure_no_pending_recovery_with_storage(root, backend.graph_storage(root)?)
+                .await
+                .map_err(|error| {
+                    refusal(
+                        "policy_recovery_required",
+                        graph_address(&graph),
+                        error.to_string(),
+                    )
+                })?;
         }
         Some(policies)
     };

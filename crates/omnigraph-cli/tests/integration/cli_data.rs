@@ -1,6 +1,7 @@
 //! Data commands: load/query/mutate/branch/commit/export/snapshot/policy/embed/maintenance.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use assert_cmd::Command;
@@ -7023,7 +7024,7 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     // The same graph addressed by its store answers from the cluster's
     // applied ledger, exactly as the root target does, and an unapplied
     // `storage:` in the cluster's configuration moves neither answer.
-    let store = cluster.path().join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(cluster.path(), "knowledge");
     let by_store = || {
         parse_stdout_json(&output_success(
             cli().arg("access").arg("--target").arg(&store).args([
@@ -7038,6 +7039,30 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let mut expected = main.clone();
     expected["target"] = json!(store.to_string_lossy());
     assert_eq!(by_store(), expected);
+    let by_uri = |uri: &str| {
+        let mut command = cli();
+        command.args([
+            "access",
+            "--target",
+            uri,
+            "--as",
+            "act-bruno",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        command
+    };
+    let file_uri = format!("file://{}", store.display());
+    let report = parse_stdout_json(&output_success(&mut by_uri(&file_uri)));
+    assert_eq!(report["graph_id"], main["graph_id"]);
+    assert_eq!(report["actions"], main["actions"]);
+    assert_eq!(report["graph_wide"], main["graph_wide"]);
+    let retired = store.with_file_name("knowledge.01K00000000000000000000024.omni");
+    fs::create_dir(&retired).unwrap();
+    let refusal = parse_stdout_json(&output_failure(&mut by_uri(retired.to_str().unwrap())));
+    assert_eq!(refusal["code"], "not_found", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     let config = cluster.path().join("cluster.yaml");
     let applied = fs::read_to_string(&config).unwrap();
     let elsewhere = tempdir().unwrap();
@@ -7289,7 +7314,7 @@ rules:
 fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
     let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
     let root = cluster.path().to_path_buf();
-    let store = root.join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(&root, "knowledge");
     let temp = tempdir().unwrap();
     let mutation = temp.path().join("insert.gq");
     write_query_file(

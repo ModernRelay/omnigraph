@@ -200,7 +200,11 @@ with the build that accepted their exact inputs before upgrading.
 Direct apply requires the serving owner to stop and hand off its lock. Start the
 server after apply settles to activate the applied revision.
 
-Bootstrap a fresh storage root with ledger v3. Existing v1 and v2 roots
+The ledger records the physical root for each graph. Removing and declaring the
+same ID again creates a new graph with its own files and history. Target the
+cluster and select the graph by ID to reach its current root.
+
+Bootstrap a fresh storage root with ledger v4. Existing v1, v2 and v3 roots
 remain usable with their original toolchain. The historical
 `cluster upgrade-ledger` command produces ledger v2.
 

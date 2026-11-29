@@ -431,14 +431,7 @@ impl ClusterStore {
     /// Canonical identity of the same store used for the serving snapshot.
     /// This is metadata only; it does not reread the config or ledger.
     pub(crate) fn canonical_root(&self) -> Result<String, Diagnostic> {
-        if self.kind() == StorageKind::Local {
-            let path = std::fs::canonicalize(&self.display_root).map_err(|err| {
-                Diagnostic::error("storage_root_invalid", "storage", err.to_string())
-            })?;
-            Ok(format!("file://{}", path.to_string_lossy()))
-        } else {
-            Ok(self.root.clone())
-        }
+        canonical_storage_root(&self.root)
     }
 
     fn uri(&self, relative: &str) -> String {
@@ -449,40 +442,87 @@ impl ClusterStore {
         format!("{}/{}", self.display_root, relative)
     }
 
-    /// Derived graph root for `<id>`: `<storage>/graphs/<id>.omni`. A plain
-    /// local path for `file://` roots (byte-compatible, directly usable by
-    /// the engine); the remote URI the engine opens natively otherwise.
-    pub(crate) fn graph_root(&self, graph_id: &str) -> String {
-        let root = if self.kind().is_object_store() {
-            &self.root
-        } else {
-            &self.display_root
-        };
-        format!("{root}/graphs/{graph_id}.omni")
+    /// Locate an original name-based graph for the stopped v1 ledger inspection.
+    pub(crate) fn legacy_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
+            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
+        }
+        let cluster = self.canonical_root()?;
+        Ok(format!(
+            "{}/graphs/{graph}.omni",
+            cluster.trim_start_matches("file://").trim_end_matches('/')
+        ))
     }
 
-    /// Refuse symlink/alias substitution before accepting or resuming deletion.
-    /// The immutable intent stores this exact layout identity, never a caller's
-    /// arbitrary prefix or the target of a graph-directory symlink.
-    pub(crate) fn canonical_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
-        let mut diagnostics = Vec::new();
-        crate::config::validate_id("graph", "graph", graph, &mut diagnostics);
-        if let Some(error) = diagnostics.into_iter().next() {
-            return Err(error);
+    /// Allocate a physical root for a new graph lifetime. The deployment
+    /// records the result before its first graph write and reuses it on recovery.
+    pub(crate) fn new_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
+            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
         }
-        let expected = format!(
-            "{}/graphs/{graph}.omni",
-            self.canonical_root()?.trim_start_matches("file://")
-        );
-        let actual = crate::admission::canonical_graph_uri(&self.graph_root(graph))?;
-        if actual != expected {
+        let cluster = self.canonical_root()?;
+        let cluster = cluster.trim_start_matches("file://").trim_end_matches('/');
+        let root = format!("{cluster}/graphs/{graph}.{}.omni", ulid::Ulid::new());
+        self.validate_managed_graph_root(graph, &root)?;
+        Ok(root)
+    }
+
+    /// Accept only the recorded incarnation under this exact cluster. Check
+    /// local path identity too, including when only an ancestor exists.
+    pub(crate) fn validate_managed_graph_root(
+        &self,
+        graph: &str,
+        root: &str,
+    ) -> Result<(), Diagnostic> {
+        let cluster = self.canonical_root()?;
+        let cluster = cluster.trim_start_matches("file://").trim_end_matches('/');
+        let leaf = root
+            .strip_prefix(cluster)
+            .and_then(|path| path.strip_prefix("/graphs/"));
+        if leaf.and_then(crate::graph_id::managed_graph_id) != Some(graph)
+            || crate::admission::canonical_graph_uri(root)? != root
+        {
             return Err(Diagnostic::error(
                 "cluster_graph_root_mismatch",
                 graph,
-                "graph root is outside the admitted cluster's canonical graph layout",
+                "recorded graph root differs from the graph's canonical cluster layout",
             ));
         }
-        Ok(expected)
+        if self.kind() == StorageKind::Local {
+            // A dangling link has no canonical target yet. Reject it as well
+            // so a later create or recovery cannot follow it outside the root.
+            for path in Path::new(root).ancestors().take(2) {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(Diagnostic::error(
+                            "cluster_graph_root_mismatch",
+                            graph,
+                            "managed graph storage contains a symbolic link",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Diagnostic::error(
+                            "storage_root_invalid",
+                            graph,
+                            err.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn applied_graph_root<'a>(
+        &self,
+        state: &'a ClusterState,
+        graph: &str,
+    ) -> Result<&'a str, Diagnostic> {
+        let root = state.graph_root(graph)?;
+        self.validate_managed_graph_root(graph, root)?;
+        Ok(root)
     }
 
     pub(crate) async fn delete_managed_graph_root(
@@ -490,13 +530,7 @@ impl ClusterStore {
         graph: &str,
         recorded_root: &str,
     ) -> Result<(), Diagnostic> {
-        if self.canonical_managed_graph_root(graph)? != recorded_root {
-            return Err(Diagnostic::error(
-                "cluster_graph_root_mismatch",
-                graph,
-                "graph deletion root differs from its accepted identity",
-            ));
-        }
+        self.validate_managed_graph_root(graph, recorded_root)?;
         self.adapter
             .delete_prefix(recorded_root)
             .await
@@ -677,9 +711,11 @@ impl ClusterStore {
             // remains present, while list/authorization failures stay loud.
             return self.adapter.exists(graph_uri).await;
         }
-        Path::new(graph_uri.trim_start_matches("file://"))
-            .try_exists()
-            .map_err(StorageError::from)
+        match std::fs::symlink_metadata(graph_uri.trim_start_matches("file://")) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StorageError::from(err)),
+        }
     }
 
     // ---- recovery sidecars ----

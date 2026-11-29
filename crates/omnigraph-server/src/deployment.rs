@@ -184,9 +184,10 @@ fn caller(state: &AppState, actor: &AuthenticatedActor) -> Result<DeploymentCall
 }
 
 fn admission(state: &AppState) -> Result<&omnigraph_cluster::ClusterAdmission, ApiError> {
-    state.cluster_admission.as_ref().ok_or_else(|| {
-        ApiError::conflict("online deployment requires a v2 cluster with serving admission")
-    })
+    state
+        .cluster_admission
+        .as_ref()
+        .ok_or_else(|| ApiError::conflict("online deployment requires cluster serving admission"))
 }
 
 fn refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
@@ -697,19 +698,16 @@ async fn execute(
             in_progress: false,
         });
     };
-    let contracts = omnigraph_cluster::applied_deployment_contracts(&owner, result.result_revision)
+    let (snapshot, contracts) = owner
+        .activation_snapshot(result.result_revision, &affected)
         .await
         .map_err(|error| {
             state.operations.retire_if_displaced(&error);
             uncertain(format!(
-                "deployment applied; activation contracts unavailable: {}",
+                "deployment applied; achieved serving snapshot unavailable: {}",
                 error.message
             ))
         })?;
-    let snapshot =
-        omnigraph_cluster::read_deployment_serving_snapshot(owner.canonical_root(), &affected)
-            .await
-            .map_err(|_| uncertain("deployment applied; achieved serving snapshot unavailable"))?;
     let settings = crate::settings::deployment_settings_from_snapshot(
         std::path::Path::new(owner.canonical_root()),
         snapshot,
@@ -761,6 +759,13 @@ async fn execute(
         };
         prepared.admission = Some(owner.clone());
         if let Some(engine) = live.get(&id) {
+            let live_root = omnigraph_cluster::canonical_graph_uri(engine.uri())
+                .map_err(|error| uncertain(error.message))?;
+            if live_root != uri {
+                return Err(uncertain(format!(
+                    "live graph {id} differs from its achieved storage root"
+                )));
+            }
             let policy = prepared
                 .pending
                 .policy

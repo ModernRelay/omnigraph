@@ -22,6 +22,8 @@ use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
 pub mod seams;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 
 mod admission;
 mod authorization;
@@ -353,7 +355,12 @@ async fn plan_config_dir_impl(
             Err(error) => Some(error.clone()),
         }
     });
-    if let Err(error) = annotate_plan_changes(&backend, &mut changes, scope_error.as_ref()) {
+    if let Err(error) = annotate_plan_changes(
+        &backend,
+        prior_state.as_ref(),
+        &mut changes,
+        scope_error.as_ref(),
+    ) {
         diagnostics.push(error);
     }
     if let Some(error) = scope_error {

@@ -414,7 +414,7 @@ fn authorize(
 
 fn admission(state: &AppState) -> Result<ClusterAdmission, ApiError> {
     state.cluster_admission.clone().ok_or_else(|| {
-        ApiError::conflict("a recorded operation requires a v2 cluster with serving admission")
+        ApiError::conflict("a recorded operation requires cluster serving admission")
     })
 }
 
