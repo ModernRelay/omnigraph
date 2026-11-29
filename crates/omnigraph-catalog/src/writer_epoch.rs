@@ -200,6 +200,27 @@ impl WriterEpochHolders {
         }
     }
 
+    /// A lower epoch read from storage can mean the root was recreated, or
+    /// the storage read preceded a new local claim. Clear only a holder the
+    /// read proved older or the exact one already held before that read.
+    pub(crate) fn release_fenced(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+        fenced: Fenced,
+        before_load: Option<u64>,
+    ) {
+        let mut held = self.lock();
+        if held.get(key).is_some_and(|entry| {
+            entry.matches(native, admission)
+                && Some(entry.epoch) == fenced.held
+                && (entry.epoch < fenced.current || Some(entry.claim_order) == before_load)
+        }) {
+            held.remove(key);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<HolderKey, HeldEpoch>> {
         self.held
             .lock()
@@ -236,14 +257,6 @@ pub(crate) struct Fenced {
     pub(crate) held: Option<u64>,
     pub(crate) read: Option<u64>,
     pub(crate) current: u64,
-}
-
-impl Fenced {
-    /// A read below the held epoch came from an older load. That refusal
-    /// cannot revoke the newer claim now in the registry.
-    pub(crate) fn displaced_holder(self) -> Option<u64> {
-        self.held.filter(|held| *held < self.current)
-    }
 }
 
 /// The check of one attempt: `held` is what the process holds on the chain

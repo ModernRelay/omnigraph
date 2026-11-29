@@ -17206,7 +17206,8 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
         super::writer_epoch::EpochAssertion::Publish,
     )
     .unwrap_err();
-    assert_eq!(older_load.displaced_holder(), None);
+    holders.release_fenced(&key, None, next.admission, older_load, Some(old_order));
+    assert_eq!(next.held_writer_version(None), Some(current));
     holders.settle_claim_version(&key, old_order, Some(current + 1));
     assert_eq!(next.held_writer_version(None), Some(current));
     holders.settle_claim_version(&key, old_order, None);

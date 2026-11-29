@@ -555,8 +555,8 @@ impl HeldVersion<'_> {
             self.settle(None);
             self.native = native.map(str::to_owned);
         } else if self.claim_order != claim {
-            // These rows may predate our process's latest claim. Only a
-            // refusal proving that the held epoch is older may release it.
+            // These rows may predate the current claim. The fencing check
+            // decides whether the holder was displaced before this load.
             self.keep();
         }
         claim
@@ -764,12 +764,14 @@ impl GraphNamespacePublisher {
     /// publication: `writer_fenced` when another process claimed it (RFC
     /// "Branch existence in the catalog" §Delete step 1).
     async fn refuse_if_fenced_inner(&self) -> Result<()> {
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
         let native = dataset.manifest().branch.clone();
         self.assert_writer_epoch(
             rows.writer_epoch.as_ref(),
             native.as_deref(),
             EpochAssertion::Publish,
+            before_load,
         )?;
         Ok(())
     }
@@ -808,6 +810,7 @@ impl GraphNamespacePublisher {
         row: Option<&WriterEpochRow>,
         native: Option<&str>,
         assertion: EpochAssertion,
+        before_load: Option<u64>,
     ) -> Result<EpochVerdict> {
         let row = row.filter(|row| row.native.as_deref() == native);
         let current = row.map_or(0, |row| row.epoch);
@@ -848,9 +851,9 @@ impl GraphNamespacePublisher {
             assertion,
         )
         .map_err(|fenced| {
-            if let (Some(key), Some(held)) = (self.holder_key.get(), fenced.displaced_holder()) {
+            if let Some(key) = self.holder_key.get() {
                 self.holders
-                    .release(key, native, self.admission, Some(held));
+                    .release_fenced(key, native, self.admission, fenced, before_load);
             }
             OmniError::manifest_writer_fenced(
                 self.branch.as_deref().unwrap_or("main"),
@@ -2003,6 +2006,7 @@ impl GraphNamespacePublisher {
             // Route a retryable `load_publish_state` error through the SAME retry
             // path as a retryable `merge_rows` conflict below, so typed contention
             // composes with the publisher retry instead of aborting the publish.
+            let before_load = held.claim_order;
             let loaded = match self.load_publish_state().await {
                 Ok(loaded) => loaded,
                 Err(err)
@@ -2039,6 +2043,7 @@ impl GraphNamespacePublisher {
                 writer_epoch.as_ref(),
                 native_branch.as_deref(),
                 EpochAssertion::Publish,
+                before_load,
             )?;
             self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)
                 .await?;
@@ -2414,6 +2419,7 @@ impl GraphNamespacePublisher {
     /// writer epoch against what the claim first read, and the incarnation.
     async fn prepare_claim(&self, claim: &mut ClaimIntent) -> Result<PreparedClaim> {
         self.holder_key()?;
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState {
             dataset,
             mut rows,
@@ -2432,6 +2438,7 @@ impl GraphNamespacePublisher {
             rows.writer_epoch.as_ref(),
             native.as_deref(),
             EpochAssertion::Claim { read },
+            before_load,
         )?;
         self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)
             .await?;
@@ -2547,6 +2554,8 @@ impl GraphNamespacePublisher {
                     rows.writer_epoch.as_ref(),
                     native,
                     EpochAssertion::Claim { read },
+                    // This is a historical attempted version, not a fresh root read.
+                    None,
                 )?;
                 Err(err)
             }
@@ -2790,6 +2799,7 @@ impl GraphNamespacePublisher {
     /// writer epoch under the intent's assertion, the intent's own entries.
     async fn prepare_row(&self, intent: &RowIntent) -> Result<PreparedRow> {
         self.holder_key()?;
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
         let stamp = guard_stamp(&dataset)?;
         if intent.chain.is_none() {
@@ -2801,6 +2811,7 @@ impl GraphNamespacePublisher {
             rows.writer_epoch.as_ref(),
             native.as_deref(),
             intent.assertion(),
+            before_load,
         )?;
         let version = dataset.version().version;
         let entries = intent.entries_for(&rows, version)?;
