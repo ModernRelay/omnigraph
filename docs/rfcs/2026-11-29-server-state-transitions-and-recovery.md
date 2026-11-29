@@ -2,7 +2,7 @@
 rfc: "2026-11-29-server-state-transitions-and-recovery"
 title: "Server state transitions and recovery"
 track: maintainer
-status: draft
+status: accepted
 implementation: not-started
 authors:
   - aaltshuler
@@ -24,7 +24,7 @@ blocked_on:
 
 An object store checks no owner on a request. A server that replaces another
 cannot prove that the earlier owner has stopped, or that every request it
-sent has arrived. In this proposal, an S3 server taking over another
+sent has arrived. This RFC defines how an S3 server taking over another
 server's lease can fence its predecessor without that proof.
 Three rules make the effects an earlier owner can still cause either lose,
 land where nothing reads them, or stay harmless at any delay:
@@ -647,11 +647,11 @@ admission's claim.
 
 ## Invariants
 
-The proposed contract keeps E1, E2, E4, E7, `branch:1` and `reclaim:3`.
+The contract keeps E1, E2, E4, E7, `branch:1` and `reclaim:3`.
 For `reclaim:1`, cleanup protects the selected bases of its captured live
 heads that remain eligible. A later fork can need an ancestor already
 released. Record that qualification in the contract when rule 3 ships.
-On claimed roots the proposed change to `G2` refuses a new sweep from a
+When rule 3 ships, `G2` will refuse a new sweep on a claimed root from a
 displaced writer while allowing an authorized sweep of a completed release
 to finish. `G5`, `G7` and `G15` keep their existing scope.
 [Contract](../dev/contract.md#gaps)
@@ -1047,6 +1047,10 @@ issue; two have one. The startup refusal can land first.
 
 ## Rollout
 
+The first implementation PR for [issue #1589](https://github.com/ModernRelay/omnigraph/issues/1589)
+delivers step 1. Its recovery tests cover bounded stamp retries and a crash
+after the ledger stamp lands and before the operation-record stamp is sent.
+
 1. **The control-object stamp**, under a new ledger version. It comes first
    because it issues the admission generation that step 2 records. Serving,
    direct graph operations (including maintenance), direct apply and
@@ -1144,3 +1148,7 @@ RFC's field, not this one's. The support boundary in the invariants and
   keeps reading `state.json` is dropped. The stamp therefore ships first.
   The boundary with an orchestrator scopes evidence-free succession to a
   leased S3 server and records the deployment operator's recovery obligations.
+- 2026-11-29. Accepted the recovery contract within the stated support
+  boundaries. Implementation starts with the ledger and operation-record
+  stamps. Automatic claims on named branches and a change to branch-delete
+  ordering remain decisions for their respective RFCs.
