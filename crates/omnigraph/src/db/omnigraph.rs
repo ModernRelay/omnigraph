@@ -5190,12 +5190,17 @@ impl Omnigraph {
         let epoch = claimed.claim_writer_epoch().await;
         if target.as_deref() == installed.current_branch()
             && self.install_coordinator(claimed, &installed)
-            && epoch.is_ok()
         {
-            // A schema publication can win the version our first claim tried.
-            // The handle must serve the schema and tables of the claim's head.
+            // A schema publication can win the version the claim first tried,
+            // so the handle serves the schema and tables of the head it now
+            // holds, whether or not the claim landed.
             self.invalidate_read_caches().await;
-            self.reload_schema_view_from_coordinator().await?;
+            let reloaded = self.reload_schema_view_from_coordinator().await;
+            if epoch.is_ok() {
+                // The claim is durable. A reload that fails after it reads
+                // only, and reports the claim as an earlier publication.
+                reloaded.map_err(|error| error.before_effect().after_earlier_publication())?;
+            }
         }
         epoch
     }
