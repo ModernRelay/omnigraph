@@ -212,7 +212,11 @@ impl ClusterStore {
     /// cluster on disk.
     pub(crate) fn for_config_dir(config_dir: &Path) -> Self {
         let absolute = std::path::absolute(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-        let display_root = absolute.to_string_lossy().trim_end_matches('/').to_string();
+        let display_root = absolute
+            .components()
+            .as_path()
+            .to_string_lossy()
+            .into_owned();
         let root = format!("file://{display_root}");
         let storage = storage_handle_for_uri(&root)
             .expect("local storage adapter construction is infallible for file:// roots");
@@ -435,11 +439,12 @@ impl ClusterStore {
     }
 
     fn uri(&self, relative: &str) -> String {
-        format!("{}/{}", self.root, relative)
+        let root = self.root.strip_suffix('/').unwrap_or(&self.root);
+        format!("{root}/{relative}")
     }
 
     fn display(&self, relative: &str) -> String {
-        format!("{}/{}", self.display_root, relative)
+        omnigraph_storage::join_uri(&self.display_root, relative)
     }
 
     /// Locate an original name-based graph for the stopped v1 ledger inspection.

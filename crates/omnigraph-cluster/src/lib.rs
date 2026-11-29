@@ -105,6 +105,17 @@ fn store_for(config_dir: &Path, storage_root: Option<&str>) -> Result<ClusterSto
     }
 }
 
+fn store_for_parsed_config(
+    config_dir: &Path,
+    raw: Option<&RawClusterConfig>,
+) -> Result<ClusterStore, Diagnostic> {
+    let root = raw
+        .and_then(|raw| raw.storage.as_deref())
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    store_for(config_dir, root)
+}
+
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
     let mut outcome = config::capture_desired_source(config_dir.as_ref()).outcome;
     // This release intentionally tightens the historical permissive URI
@@ -442,14 +453,7 @@ async fn plan_config_dir_impl(
 pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -511,14 +515,7 @@ pub async fn force_unlock_config_dir(
 ) -> ForceUnlockOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);

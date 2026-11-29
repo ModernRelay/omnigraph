@@ -3630,9 +3630,13 @@ async fn graph_alias_cannot_bypass_server_admission() {
         String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
         "{output:?}"
     );
-    let unknown = temp.path().join("graphs/unknown.omni");
+    let unknown = temp
+        .path()
+        .join("graphs/unknown.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     fs::create_dir(&unknown).unwrap();
-    let escaped = temp.path().join("graphs/escaped.omni");
+    let escaped = temp
+        .path()
+        .join("graphs/escaped.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     let outside = alias_dir.path().join("outside.omni");
     init_graph(&outside);
     std::os::unix::fs::symlink(&outside, &escaped).unwrap();

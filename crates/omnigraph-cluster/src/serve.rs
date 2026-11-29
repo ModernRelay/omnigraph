@@ -223,21 +223,8 @@ fn store_for_serving_snapshot(config_dir: &Path) -> Result<ClusterStore, Vec<Dia
     // The declared storage: root decides where the ledger/catalog/graphs
     // live; config parse errors surface through the normal validation path.
     let parsed = parse_cluster_config(config_dir);
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match storage_root.as_deref() {
-        Some(root) => match ClusterStore::for_storage_root(root) {
-            Ok(backend) => backend,
-            Err(diagnostic) => return Err(vec![diagnostic]),
-        },
-        None => ClusterStore::for_config_dir(config_dir),
-    };
-    Ok(backend)
+    crate::store_for_parsed_config(config_dir, parsed.raw.as_ref())
+        .map_err(|diagnostic| vec![diagnostic])
 }
 
 /// Read the applied revision directly from a storage root URI — config-free
@@ -469,7 +456,8 @@ async fn cluster_graph_impl(
                 Diagnostic::error(
                     "cluster_graph_root_mismatch",
                     omnigraph_storage::redacted_storage_uri(graph_uri),
-                    "graph path does not name a physical graph incarnation in this cluster",
+                    "this path is inside cluster storage. Select the cluster target and graph ID, \
+                     or declare the graph in cluster.yaml and run `cluster apply`",
                 )
             };
             let graph_id = crate::graph_id::managed_graph_id(&leaf).ok_or_else(mismatch)?;
@@ -1122,6 +1110,18 @@ mod tests {
     async fn cluster_root_detected_only_when_state_ledger_present() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        #[cfg(unix)]
+        for filesystem_root in ["/", "file:///"] {
+            std::fs::write(
+                root.join(crate::CLUSTER_CONFIG_FILE),
+                format!("version: 1\nstorage: '{filesystem_root}'\n"),
+            )
+            .unwrap();
+            let store = store_for_serving_snapshot(root).unwrap();
+            assert_eq!(store.display_root(), "/");
+            assert_eq!(store.canonical_root().unwrap(), "file:///");
+            assert_eq!(store.observations().state_path, "/__cluster/state.json");
+        }
         std::fs::create_dir_all(root.join("graphs")).unwrap();
         let graph_uri = format!(
             "{}/graphs/kb.01K00000000000000000000025.omni",

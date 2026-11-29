@@ -107,7 +107,10 @@ async fn routes_refuse_without_a_grant_an_operator_switch_or_a_cluster() {
     let (status, error) = json_response(&app, post(route, "op-secret", body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert!(
-        error["error"].as_str().unwrap().contains("v2 cluster"),
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires cluster serving admission"),
         "{error}"
     );
 }

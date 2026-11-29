@@ -1690,9 +1690,10 @@ graphs:
             .await
             .unwrap();
         let original_history = reader.list_commits(None).await.unwrap();
-        let mut before = tree_bytes(dir.path());
-        let state_path = dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE);
-        let record_path = dir.path().join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
+        let root = dir.path().canonicalize().unwrap();
+        let mut before = tree_bytes(&root);
+        let state_path = root.join(omnigraph_cluster::CLUSTER_STATE_FILE);
+        let record_path = root.join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
         let mut expected_state: serde_json::Value =
             serde_json::from_slice(&before.remove(&state_path).unwrap()).unwrap();
         assert!(!before.contains_key(&record_path));
@@ -1884,7 +1885,7 @@ graphs:
             expected_state["admission_stamp"] =
                 serde_json::json!({ "generation": generation, "lock_id": lock_id });
         }
-        let mut after = tree_bytes(dir.path());
+        let mut after = tree_bytes(&root);
         let state: serde_json::Value =
             serde_json::from_slice(&after.remove(&state_path).unwrap()).unwrap();
         assert_eq!(state, expected_state);

@@ -787,7 +787,7 @@ pub fn converged_loaded_cluster(graph_id: &str, policy_yaml: Option<&str>) -> Cl
     apply_cluster_fixture(&dir);
 
     // `POLICY_YAML` lets no actor change the protected `main`.
-    let served_root = applied_graph_path(dir, graph_id);
+    let served_root = applied_graph_path(&dir, graph_id);
     seed_as_storage_owner(
         &served_root,
         &fs::read_to_string(fixture("test.jsonl")).unwrap(),
