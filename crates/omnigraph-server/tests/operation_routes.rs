@@ -411,6 +411,13 @@ async fn a_displaced_optimize_retires_before_its_terminal_record_write_issue_152
 
 async fn recorded_ending_fixture(displace: bool) {
     let temp = applied_cluster();
+    if displace {
+        fs::write(
+            temp.path().join("policy.yaml"),
+            POLICY.replace("[maintain, read]", "[maintain, read, change]"),
+        )
+        .unwrap();
+    }
     apply_cluster_fixture(temp.path()).await;
     if displace {
         seed_optimize_fragments(temp.path()).await;
@@ -502,14 +509,54 @@ async fn recorded_ending_fixture(displace: bool) {
             .values()
             .find(|op| op.operation_id == OPERATION_ID)
             .expect("the current owner settles this active operation");
-        assert!(
-            matches!(
-                op.state,
-                omnigraph_cluster::OperationState::Running
-                    | omnigraph_cluster::OperationState::Publishing
-            ),
-            "the successor owns the terminal decision: {op:?}"
+        assert_eq!(
+            op.state,
+            omnigraph_cluster::OperationState::Publishing,
+            "{op:?}"
         );
+        let nonce = op
+            .nonce
+            .as_deref()
+            .expect("the publishing record stores its nonce");
+
+        // The subprocess and its local I/O are gone. The operator transfers
+        // its retained lock by exact ID before a real successor starts.
+        let old_lock = ledger["admission_stamp"]["lock_id"].as_str().unwrap();
+        let root = format!("file://{}", temp.path().display());
+        omnigraph_cluster::force_unlock_storage_root(&root, old_lock)
+            .await
+            .unwrap();
+        drop(successor);
+        let (mut next_child, address) = spawn_server(temp.path(), None);
+        let next = Client {
+            http: reqwest::Client::new(),
+            base: format!("http://{address}"),
+        };
+        next.wait_ready(&mut next_child.0).await;
+        let (status, found) = next.lookup(OPERATION_ID).await;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["operation"]["state"], "publishing", "{found}");
+        assert_eq!(found["operation"]["nonce"], nonce, "{found}");
+        assert_eq!(found["in_progress"], false, "{found}");
+
+        // A fresh accepted main commit settles whether the saved nonce landed.
+        let (status, changed) = next
+            .send(
+                next.http
+                    .post(format!("{}/graphs/knowledge/mutate", next.base))
+                    .bearer_auth("op-secret")
+                    .json(
+                        &json!({"query": "query add() { insert Person { name: \"Successor\" } }"}),
+                    ),
+            )
+            .await;
+        assert_eq!(status, 200, "{changed}");
+        let (status, found) = next.lookup(OPERATION_ID).await;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(found["operation"]["operation_id"], OPERATION_ID, "{found}");
+        assert_eq!(found["operation"]["state"], "failed", "{found}");
+        assert_eq!(found["operation"]["reason"], "not_committed", "{found}");
+        assert_eq!(found["in_progress"], false, "{found}");
         return;
     }
 
