@@ -80,8 +80,8 @@ pub use table_ops::{
 
 use super::commit_graph::GraphCommit;
 use super::manifest::{
-    GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange, SchemaContractRow,
-    TableRegistration, TableTombstone,
+    ClaimPublication, GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange,
+    SchemaContractRow, TableRegistration, TableTombstone,
 };
 use super::schema_state::{
     SchemaContractIdentity, render_schema_contract, snapshot_contract_identity,
@@ -5180,6 +5180,18 @@ impl Omnigraph {
     /// written. Every claim is a takeover: the engine does not decide that
     /// the previous owner is gone.
     pub async fn claim_branch_writer_as(&self, branch: &str, actor: Option<&str>) -> Result<u64> {
+        self.claim_branch_writer_with_outcome_as(branch, actor)
+            .await
+            .map(|(epoch, _)| epoch)
+    }
+
+    /// Claim the writer epoch as [`Self::claim_branch_writer_as`] does,
+    /// returning the held epoch and whether this call published a new version.
+    pub async fn claim_branch_writer_with_outcome_as(
+        &self,
+        branch: &str,
+        actor: Option<&str>,
+    ) -> Result<(u64, ClaimPublication)> {
         self.enforce(
             omnigraph_policy::PolicyAction::BranchClaim,
             &omnigraph_policy::ResourceScope::TargetBranch(branch.to_string()),
@@ -5193,7 +5205,7 @@ impl Omnigraph {
             .open_coordinator_for_branch(target.as_deref())
             .await
             .map_err(OmniError::before_effect)?;
-        let epoch = claimed.claim_writer_epoch().await;
+        let claim = claimed.claim_writer_epoch().await;
         if target.as_deref() == installed.current_branch()
             && self.install_coordinator(claimed, &installed)
         {
@@ -5202,13 +5214,16 @@ impl Omnigraph {
             // holds, whether or not the claim landed.
             self.invalidate_read_caches().await;
             let reloaded = self.reload_schema_view_from_coordinator().await;
-            if epoch.is_ok() {
-                // The claim is durable. A reload that fails after it reads
-                // only, and reports the claim as an earlier publication.
-                reloaded.map_err(|error| error.before_effect().after_earlier_publication())?;
+            if let Ok((_, publication)) = claim {
+                reloaded.map_err(|error| match publication {
+                    ClaimPublication::Published => {
+                        error.before_effect().after_earlier_publication()
+                    }
+                    ClaimPublication::AlreadyHeld => error.before_effect(),
+                })?;
             }
         }
-        epoch
+        claim
     }
 
     /// Drop the unpublished commit `commit_id`, under `commit_drop` on its

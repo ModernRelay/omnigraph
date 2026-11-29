@@ -279,8 +279,10 @@ once the retirement has landed, so its handles probe.
 `Omnigraph::claim_branch_writer_as` claims under `branch_claim` on the branch
 it names, the exclusive schema permit and the branch gate, through a
 coordinator it opens under those gates. A claim on the handle's bound branch
-installs that coordinator and reloads the schema view; a reload that fails
-after the claim landed reports the claim as an earlier publication. The catalog's `claim_writer_epoch`
+installs that coordinator and reloads the schema view. If the reload fails,
+the error reports an earlier publication when this call advanced the epoch.
+If the process already held the epoch, the reload error reports no effect.
+The catalog's `claim_writer_epoch`
 writes the loaded rows with the row at `E + 1` and a fresh attempt id as the
 next `__manifest` version, under `PublishPrecondition::ExactBranchIdentity`:
 the branch's name and Lance-native identifier, with no head compare. A moved

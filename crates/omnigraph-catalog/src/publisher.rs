@@ -294,11 +294,19 @@ pub struct PublishOutcome {
     pub branch_rows: Arc<crate::BranchRows>,
 }
 
+/// Whether this claim wrote a manifest version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimPublication {
+    Published,
+    AlreadyHeld,
+}
+
 /// What a writer epoch claim established.
 #[derive(Debug)]
 pub struct WriterEpochClaim {
     /// The epoch this process holds for the branch from here on.
     pub epoch: u64,
+    pub publication: ClaimPublication,
     /// The version the claim wrote, or the one it loaded when this process
     /// already held the branch.
     pub published: PublishOutcome,
@@ -2486,6 +2494,7 @@ impl GraphNamespacePublisher {
             let known_state = rows.state(version, native.as_deref())?;
             return Ok(PreparedClaim::Held(WriterEpochClaim {
                 epoch: current,
+                publication: ClaimPublication::AlreadyHeld,
                 published: Self::control_fact_outcome(dataset, rows, known_state),
             }));
         }
@@ -2545,6 +2554,7 @@ impl GraphNamespacePublisher {
         );
         Ok(WriterEpochClaim {
             epoch,
+            publication: ClaimPublication::Published,
             published: Self::control_fact_outcome(landed, rows, known_state),
         })
     }

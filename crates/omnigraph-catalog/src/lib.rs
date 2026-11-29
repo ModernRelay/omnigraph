@@ -111,8 +111,8 @@ pub use migrations::stamp_for_system_columns;
 #[cfg(test)]
 use namespace::{branch_manifest_namespace, staged_table_namespace};
 pub use publisher::{
-    CandidateOutcome, GraphHeadExpectation, LineageIntent, PublishPrecondition, RowAttempt,
-    RowIntent, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
+    CandidateOutcome, ClaimPublication, GraphHeadExpectation, LineageIntent, PublishPrecondition,
+    RowAttempt, RowIntent, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
 };
 use publisher::{GraphNamespacePublisher, ManifestBatchPublisher, PublishOutcome};
 pub use state::DatasetEntry;
@@ -2819,17 +2819,20 @@ impl ManifestCoordinator {
     }
 
     /// Claim this branch's writer epoch for this process, on the incarnation
-    /// this coordinator captured, and install the version the claim wrote.
-    /// Answers the epoch the process holds from here on; the process that
-    /// already holds the branch gets its epoch back and writes nothing.
+    /// this coordinator captured, and install the version the claim observed or wrote.
+    /// Answers the epoch the process holds and whether this claim wrote a version.
     #[doc(hidden)]
-    pub async fn claim_writer_epoch(&mut self) -> Result<u64> {
-        let publisher::WriterEpochClaim { epoch, published } = self
+    pub async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
+        let publisher::WriterEpochClaim {
+            epoch,
+            publication,
+            published,
+        } = self
             .publisher
             .claim_writer_epoch(&self.branch_identifier)
             .await?;
         self.install_outcome(published, Vec::new());
-        Ok(epoch)
+        Ok((epoch, publication))
     }
 
     /// The version of this process's last publication on this branch while it

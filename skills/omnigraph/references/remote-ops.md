@@ -81,10 +81,11 @@ omnigraph mutate update_person --target production --graph knowledge \
   --params '{"name":"Ada"}' --if-commit <graph_commit_id> --json
 ```
 
-Any intervening branch commit makes the condition fail without effects. The CLI
-exits `4`; HTTP returns `412` with `precondition_failure: {expected, actual?}`.
-Re-read and decide again. Fetching a head id after the read does not close the
-race.
+An intervening branch commit makes the condition fail. HTTP returns `412` with
+`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+had no earlier effects. A direct command whose `--claim` advanced the writer
+epoch before the mismatch exits `2`. Re-read the data before choosing a new
+condition. Fetching a head id after the read does not close the race.
 
 Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to

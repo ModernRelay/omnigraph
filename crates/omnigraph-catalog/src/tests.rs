@@ -16950,13 +16950,19 @@ async fn v17_a_coordinator_claims_installs_the_version_and_publishes_above_it() 
     let base = coordinator.version();
     let head = coordinator.head().clone();
 
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::Published)
+    );
     assert_eq!(
         (coordinator.version(), coordinator.known_state.writer_epoch),
         (base + 1, 1)
     );
     assert_eq!(coordinator.head(), &head);
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::AlreadyHeld)
+    );
     assert_eq!(coordinator.version(), base + 1);
 
     let committed = coordinator

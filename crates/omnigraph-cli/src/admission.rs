@@ -9,7 +9,7 @@ use omnigraph::storage::{CapturedStorageBinding, storage_for_binding};
 use omnigraph_cluster::{ClusterAdmission, DirectGraphAdmissions};
 use tokio::sync::Mutex;
 
-use crate::command_outcome::EngineWrite;
+use crate::command_outcome::{EngineWrite, PriorWrite, record_prior_write};
 
 #[derive(Default)]
 struct CommandAdmission {
@@ -83,10 +83,13 @@ pub(crate) async fn claim_for_writes(
         targets.retain(|branch| *branch == "main");
     }
     for branch in targets {
-        db.claim_branch_writer_as(branch, actor)
+        let (_, publication) = db
+            .claim_branch_writer_with_outcome_as(branch, actor)
             .await
             .engine_write()?;
-        crate::command_outcome::storage_wrote();
+        if publication == omnigraph::db::ClaimPublication::Published {
+            record_prior_write(PriorWrite::PublishedClaim);
+        }
     }
     Ok(())
 }
@@ -141,7 +144,7 @@ pub(crate) async fn embedded_storage(
             // no longer says that the command took no effect.
             let marker = clone_marker(binding.uri());
             if !storage_for_binding(binding)?.exists(&marker).await? {
-                crate::command_outcome::storage_wrote();
+                record_prior_write(PriorWrite::StorageSetup);
             }
             Ok(omnigraph::storage::storage_read_through(base, binding.uri()).await?)
         }
