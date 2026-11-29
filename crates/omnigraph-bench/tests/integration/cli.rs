@@ -761,6 +761,388 @@ fn the_read_through_route_runs_the_production_loop() {
     }
 }
 
+/// The public catalog plus `tiny-slow` (a thousand items, a four-way cross
+/// product counted under two inequalities, a `timeout_ms: 1000` budget),
+/// `tiny-slow-2` and `tiny-wrong` (one wrong row), under `suite` of `members`.
+#[cfg(not(debug_assertions))]
+fn budget_catalog(directory: &Path, suite: &str, members: &str) -> PathBuf {
+    let slow_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query quadruples() {\n          match { $a: Item $b: Item $c: Item $d: Item $a.key != $b.key $c.key != $d.key }\n          return { count($a) as n }\n      }\n";
+    let read_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    let catalog = catalog_with(
+        directory,
+        &PAIR_YAML.replace(
+            "suites:\n  pair: [tiny-read, tiny-mutate]\nrun: [pair]\n",
+            &format!(
+                "- id: tiny-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/tiny_slow.gqt\n{slow_step}- id: tiny-slow-2\n  fixture: fixtures/many_items.gqt\n  workload: workloads/tiny_slow.gqt\n{slow_step}- id: tiny-wrong\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_wrong.gqt\n{read_step}suites:\n  {suite}: [{members}]\nrun: [{suite}]\n"
+            ),
+        ),
+    );
+    let header = "# issue: none\n# notes: A thousand items, so counting a four-way cross product under two inequalities outruns a one second deadline.\n\n--- runner\ntimeout_ms: 600000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
+    let mut fixture =
+        format!("{header}--- schema\nnode Item {{ key: String @key val: I64 }}\n\n--- seed\n");
+    for n in 0..1000 {
+        fixture.push_str(&format!(
+            "{{\"type\":\"Item\",\"data\":{{\"key\":\"k{n:04}\",\"val\":{n}}}}}\n"
+        ));
+    }
+    fs::write(catalog.join("fixtures/many_items.gqt"), fixture).unwrap();
+    let budgeted = header.replace("timeout_ms: 600000", "timeout_ms: 1000");
+    fs::write(
+        catalog.join("workloads/tiny_slow.gqt"),
+        format!(
+            "{budgeted}--- query branch: main\nquery quadruples() {{\n    match {{ $a: Item $b: Item $c: Item $d: Item $a.key != $b.key $c.key != $d.key }}\n    return {{ count($a) as n }}\n}}\n--- expect unordered\n{{\"n\":998001000000}}\n--- expect shape\nn: I64\n"
+        ),
+    )
+    .unwrap();
+    let wrong = fs::read_to_string(catalog.join("workloads/tiny_read.gqt"))
+        .unwrap()
+        .replace("{\"key\":\"a\",\"val\":1}", "{\"key\":\"a\",\"val\":9}");
+    fs::write(catalog.join("workloads/tiny_wrong.gqt"), wrong).unwrap();
+    catalog
+}
+
+/// `run <suite> --catalog <catalog> --dataset-cache <dir>/cache --local-route
+/// read-through --repetitions 1 --json`, the embedded route's diagnostic run.
+#[cfg(not(debug_assertions))]
+fn run_read_through_json(catalog: &Path, directory: &Path, suite: &str) -> std::process::Output {
+    Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(repository_root())
+        .args(["run", suite, "--catalog"])
+        .arg(catalog)
+        .arg("--dataset-cache")
+        .arg(directory.join("cache"))
+        .args([
+            "--local-route",
+            "read-through",
+            "--repetitions",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// A scenario that runs past its deadline is not finished, not failed: the
+/// suite goes on to the next scenario, which is measured and counted, the
+/// summary names the first with the budget it ran past, and the run exits 0.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_scenario_past_its_deadline_is_not_finished_and_the_next_one_still_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = budget_catalog(directory.path(), "slow-then-read", "tiny-slow, tiny-read");
+    let output = run_read_through_json(&catalog, directory.path(), "slow-then-read");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{result}\n{stderr}");
+    assert_eq!(result["completed_run_count"], 1, "{result}");
+    let runs = result["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{result}");
+    assert_eq!(runs[0]["case_id"], "tiny-read", "{result}");
+    let not_finished = result["not_finished"].as_array().unwrap();
+    assert_eq!(not_finished.len(), 1, "{result}");
+    assert_eq!(not_finished[0]["case_id"], "tiny-slow", "{result}");
+    assert_eq!(not_finished[0]["budget"], "declared-deadline", "{result}");
+    assert_eq!(not_finished[0]["budget_seconds"], 1, "{result}");
+    assert_eq!(not_finished[0]["requested_repetitions"], 1, "{result}");
+    assert_eq!(not_finished[0]["completed_repetitions"], 0, "{result}");
+    assert_eq!(
+        not_finished[0]["completed_elapsed_us"],
+        serde_json::json!([]),
+        "{result}"
+    );
+    let code = not_finished[0]["code"].as_str().unwrap();
+    assert!(
+        code == "operation_deadline_exceeded" || code == "gqt_budget_exceeded",
+        "{result}"
+    );
+    assert!(
+        stderr.contains("tiny-slow not finished within 1 s (0 of 1 repetitions completed; "),
+        "{stderr}"
+    );
+}
+
+/// A defect after a not-finished scenario still ends the run non-zero, and
+/// the failure document carries the row gathered before it; a defect alone
+/// is the base's failure, with no `not_finished` key and no row on stderr.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_defect_after_a_not_finished_scenario_fails_the_run_and_carries_the_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = budget_catalog(
+        directory.path(),
+        "slow-read-wrong",
+        "tiny-slow, tiny-read, tiny-wrong",
+    );
+    let output = run_read_through_json(&catalog, directory.path(), "slow-read-wrong");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{result}\n{stderr}");
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["completed_run_count"], 1, "{result}");
+    let rows = result["not_finished"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{result}");
+    assert_eq!(rows[0]["case_id"], "tiny-slow", "{result}");
+    assert_eq!(rows[0]["budget_seconds"], 1, "{result}");
+    assert!(
+        stderr.contains("1 completed suite run(s), 0 published record(s), 1 not finished:"),
+        "{stderr}"
+    );
+
+    let catalog = budget_catalog(directory.path(), "read-wrong", "tiny-read, tiny-wrong");
+    let output = run_read_through_json(&catalog, directory.path(), "read-wrong");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{result}\n{stderr}");
+    assert!(result.get("not_finished").is_none(), "{result}");
+    assert!(!stderr.contains("not finished"), "{stderr}");
+}
+
+/// Every scenario finished: the `--json` summary has no `not_finished` key
+/// and the human header is the base's.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_suite_with_every_scenario_finished_reports_no_not_finished() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = catalog_with(directory.path(), PAIR_YAML);
+    let output = run_read_through_json(&catalog, directory.path(), "pair");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(result.get("not_finished").is_none(), "{result}");
+    assert_eq!(result["completed_run_count"], 2, "{result}");
+    let output = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(repository_root())
+        .args(["run", "pair", "--catalog"])
+        .arg(&catalog)
+        .arg("--dataset-cache")
+        .arg(directory.path().join("cache"))
+        .args(["--local-route", "read-through", "--repetitions", "1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("completed suite pair (2 runs)"), "{stdout}");
+    assert!(!stdout.contains("not finished"), "{stdout}");
+}
+
+/// A setup step that runs past the workload's budget before the measured step
+/// begins is a defect, `gqt_prepare_failed`, and no not-finished row.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_setup_step_past_the_budget_is_a_defect_not_a_not_finished_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = budget_catalog(directory.path(), "setup-slow", "tiny-read");
+    let header = "# issue: none\n# notes: A slow preparation read before the measured count.\n\n--- runner\ntimeout_ms: 1000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
+    let slow = "--- query branch: main\nquery quadruples() {\n    match { $a: Item $b: Item $c: Item $d: Item $a.key != $b.key $c.key != $d.key }\n    return { count($a) as n }\n}\n--- expect unordered\n{\"n\":998001000000}\n--- expect shape\nn: I64\n\n";
+    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n";
+    fs::write(
+        catalog.join("workloads/prep_slow.gqt"),
+        format!("{header}{slow}{count}"),
+    )
+    .unwrap();
+    let yaml_path = catalog.join("benchmarks.yaml");
+    let yaml = fs::read_to_string(&yaml_path).unwrap().replace(
+        "suites:\n  setup-slow: [tiny-read]\nrun: [setup-slow]\n",
+        "- id: tiny-prep-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/prep_slow.gqt\n  measured_step:\n    ordinal: 2\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as n }\n      }\nsuites:\n  setup-slow: [tiny-prep-slow]\nrun: [setup-slow]\n",
+    );
+    fs::write(&yaml_path, yaml).unwrap();
+    let output = run_read_through_json(&catalog, directory.path(), "setup-slow");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["error"]["code"], "gqt_prepare_failed", "{result}");
+    assert!(result.get("not_finished").is_none(), "{result}");
+}
+
+/// `show --json` reports the budget as `protocol.deadline_seconds`, read off
+/// the workload: a workload at 1500 ms shows 2. Nothing is measured, so this
+/// runs in every build.
+#[test]
+fn show_reports_the_workloads_timeout_as_the_budget() {
+    fn deadlines(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "protocol" {
+                        if let Some(deadline) = child.get("deadline_seconds") {
+                            out.push(deadline.clone());
+                        }
+                    }
+                    deadlines(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| deadlines(i, out)),
+            _ => {}
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for file in [
+        "fixtures/tiny_graph.gqt",
+        "workloads/tiny_read.gqt",
+        "custom.example.yaml",
+    ] {
+        let target = directory.path().join(file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(repository_root().join("benchmarks").join(file), &target).unwrap();
+    }
+    let workload = directory.path().join("workloads/tiny_read.gqt");
+    let source = fs::read_to_string(&workload).unwrap();
+    fs::write(
+        &workload,
+        source.replace("timeout_ms: 600000", "timeout_ms: 1500"),
+    )
+    .unwrap();
+    let output = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(directory.path())
+        .args([
+            "show",
+            "custom-tiny-read",
+            "--config",
+            "custom.example.yaml",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut found = Vec::new();
+    deadlines(&result, &mut found);
+    assert!(
+        !found.is_empty(),
+        "show reports protocol.deadline_seconds: {result}"
+    );
+    for deadline in found {
+        assert_eq!(
+            deadline, 2,
+            "show reads the budget off the workload: {result}"
+        );
+    }
+}
+
+/// `init` writes no deadline, and `show` on the config it wrote reports the
+/// workload's budget. Nothing is measured, so this runs in every build.
+#[test]
+fn init_writes_no_deadline_and_its_config_plans_the_workloads_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    for file in ["fixtures/tiny_graph.gqt", "workloads/tiny_read.gqt"] {
+        let target = directory.path().join(file);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(repository_root().join("benchmarks").join(file), &target).unwrap();
+    }
+    let init = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(directory.path())
+        .args([
+            "init",
+            "--fixture",
+            "fixtures/tiny_graph.gqt",
+            "--workload",
+            "workloads/tiny_read.gqt",
+            "--step",
+            "1",
+            "--output",
+            "custom.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let written = fs::read_to_string(directory.path().join("custom.yaml")).unwrap();
+    assert!(
+        !written.contains("deadline"),
+        "init writes no deadline:\n{written}"
+    );
+    let id = written
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("- id: "))
+        .expect("the written config names its scenario")
+        .trim()
+        .to_owned();
+    let show = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(directory.path())
+        .args(["show", &id, "--config", "custom.yaml", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(
+        shown["value"]["protocol"]["deadline_seconds"], 600,
+        "{shown}"
+    );
+}
+
+/// `suite run --deadline-seconds` is refused as an unknown flag, before the
+/// pair is planned; the same pair without the flag reaches the debug build's
+/// own refusal.
+#[test]
+#[cfg(debug_assertions)]
+fn suite_run_refuses_the_deadline_flag_before_anything_else() {
+    let dataset = repository_root().join("benchmarks/fixtures/tiny_graph.gqt");
+    let queries = repository_root().join("benchmarks/workloads/tiny_read.gqt");
+    let step = [
+        "--measured-step",
+        "1",
+        "--measured-text",
+        "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as key, $i.val as val }\n}\n",
+    ];
+    let with_flag = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .args(["suite", "run", "--dataset"])
+        .arg(&dataset)
+        .arg("--queries")
+        .arg(&queries)
+        .args(step)
+        .args(["--deadline-seconds", "5", "--json"])
+        .output()
+        .unwrap();
+    assert!(!with_flag.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&with_flag.stdout),
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    assert!(
+        text.contains("deadline-seconds"),
+        "the refusal names the flag: {text}"
+    );
+    assert!(
+        !text.contains("release_build_required"),
+        "refused as a flag, not later: {text}"
+    );
+    let without = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .args(["suite", "run", "--dataset"])
+        .arg(&dataset)
+        .arg("--queries")
+        .arg(&queries)
+        .args(step)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&without.stdout).contains("release_build_required"),
+        "{}",
+        String::from_utf8_lossy(&without.stdout)
+    );
+}
+
 /// The clone route end to end over a local store: `OMNIGRAPH_BENCH_PRODUCT`
 /// names the product's `omnigraph`; without it the test says why it skipped.
 #[test]

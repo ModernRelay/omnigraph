@@ -365,6 +365,8 @@ struct HostState {
     error: Option<RunnerError>,
     ready: bool,
     settled: bool,
+    /// Set when the worker's whole-file timer stopped the run.
+    budget_stop: bool,
     merge: Option<GqtMergeEvidence>,
     /// The `commit` record of the operation in flight, by ordinal: taken
     /// into the step receipt when the operation finishes.
@@ -393,6 +395,7 @@ impl HostState {
             error: None,
             ready: false,
             settled: false,
+            budget_stop: false,
             merge: None,
             engine_rss: None,
             concurrent: None,
@@ -878,7 +881,7 @@ pub(crate) async fn execute_gqt_rep_signaled<S: MeasurementSignals + Send>(
             executed,
         )
         .await
-        .unwrap_or_else(|_| Err("queries whole-file timeout exceeded".into()));
+        .unwrap_or_else(|_| Err(whole_file_stop(&host)));
 
         finish_execution(
             &host,
@@ -932,7 +935,7 @@ pub(crate) async fn execute_served_rep_signaled<S: MeasurementSignals + Send>(
         ),
     )
     .await
-    .unwrap_or_else(|_| Err("queries whole-file timeout exceeded".into()))
+    .unwrap_or_else(|_| Err(whole_file_stop(&host)))
     .map_err(|message| crate::gqt_served::redact_error(message, input.target.token.as_deref()));
     let proof = PreparationProofV2::Served {
         server_receipt_sha256: input.receipt.digest().map_err(failure)?,
@@ -1007,7 +1010,7 @@ pub(crate) async fn execute_owned_server_rep_signaled<S: MeasurementSignals + Se
         omnigraph_gqt_core::execute_measured_served(&case, &input.target, &host, &host, selected),
     )
     .await
-    .unwrap_or_else(|_| Err("queries whole-file timeout exceeded".into()))
+    .unwrap_or_else(|_| Err(whole_file_stop(&host)))
     .map_err(redact);
     let proof = PreparationProofV2::OwnedServer {
         server_sha256: input.server_sha256.clone(),
@@ -1186,7 +1189,7 @@ pub(crate) async fn execute_clone_rep_signaled<S: MeasurementSignals + Send>(
         ),
     )
     .await
-    .unwrap_or_else(|_| Err("queries whole-file timeout exceeded".into()));
+    .unwrap_or_else(|_| Err(whole_file_stop(&host)));
     let proof = PreparationProofV2::Clone {
         base_manifest_sha256: input.base_manifest_sha256.clone(),
     };
@@ -1204,6 +1207,20 @@ fn sha256_file(path: &Path) -> RunnerResult<String> {
     Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
+/// The worker's own stop when the file runs past the workload's `timeout_ms`.
+pub(crate) const WHOLE_FILE_TIMEOUT: &str = "queries whole-file timeout exceeded";
+
+/// The code the worker's whole-file stop reports during the measured step:
+/// the scenario's budget, the same number the supervisor holds the step to.
+pub(crate) const BUDGET_EXCEEDED: &str = "gqt_budget_exceeded";
+
+/// The whole-file timer fired: the stop is marked on the host's state, typed,
+/// and the message is what the step's error carries.
+fn whole_file_stop<S>(host: &BenchHost<'_, S>) -> String {
+    host.state.lock().unwrap().budget_stop = true;
+    WHOLE_FILE_TIMEOUT.to_owned()
+}
+
 fn finish_execution<S: MeasurementSignals + Send>(
     host: &BenchHost<'_, S>,
     result: Result<(), String>,
@@ -1213,9 +1230,14 @@ fn finish_execution<S: MeasurementSignals + Send>(
 ) -> RunnerResult<GqtRepObservation> {
     let mut state = host.state.lock().unwrap();
     let error = state.error.take().or_else(|| {
-        result
-            .err()
-            .map(|message| RunnerError::new(stage_code(&state), message))
+        result.err().map(|message| {
+            let code = if state.budget_stop && state.ready && !state.settled {
+                BUDGET_EXCEEDED
+            } else {
+                stage_code(&state)
+            };
+            RunnerError::new(code, message)
+        })
     });
     let Some(elapsed_us) = state.elapsed else {
         return Err(error.unwrap_or_else(|| failure("selected operation never executed")));
@@ -2664,4 +2686,105 @@ pub(crate) fn validate_receipt_treatment(
         return Err("operation receipts disagree with derived cache preparation".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_stop_tests {
+    use super::*;
+
+    struct Quiet;
+    impl MeasurementSignals for Quiet {
+        fn ready(&mut self) -> RunnerResult<()> {
+            Ok(())
+        }
+        fn settled(&mut self, _elapsed: u64) -> RunnerResult<()> {
+            Ok(())
+        }
+    }
+
+    fn bound() -> BoundGqt {
+        crate::catalog::Catalog::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/benchmarks.yaml"),
+        )
+        .unwrap()
+        .plan_in(
+            "tiny-read",
+            &crate::gqt_case::GqtEnvironment::embedded(Backend::LocalFs {
+                filesystem: crate::case::LocalFilesystem::Apfs,
+                storage_class: crate::case::LocalStorageClass::NvmeSsd,
+            }),
+        )
+        .unwrap()
+        .bind(
+            &"a".repeat(64),
+            crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+        )
+        .unwrap()
+    }
+
+    fn stop(
+        bound: &BoundGqt,
+        ready: bool,
+        settled: bool,
+        budget_stop: bool,
+        message: &str,
+    ) -> RunnerError {
+        let mut signals = Quiet;
+        let host = BenchHost {
+            signals: Mutex::new(&mut signals),
+            state: Mutex::new(HostState::new(None)),
+            selected: bound.plan.definition.workload.measured_step.ordinal,
+            kinds: BTreeMap::new(),
+            expected_reads: 0,
+            attribution: bound.plan.definition.protocol.attribution,
+            block: None,
+            sweep: BTreeMap::new(),
+            sessions: Vec::new(),
+        };
+        {
+            let mut state = host.state.lock().unwrap();
+            state.ready = ready;
+            state.settled = settled;
+            state.budget_stop = budget_stop;
+        }
+        finish_execution(
+            &host,
+            Err(message.to_owned()),
+            bound,
+            1,
+            &PreparationProofV2::Clone {
+                base_manifest_sha256: String::new(),
+            },
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn the_whole_file_stop_during_the_measured_step_is_the_budget_code() {
+        let bound = bound();
+        let during = stop(&bound, true, false, true, WHOLE_FILE_TIMEOUT);
+        assert_eq!(during.code, BUDGET_EXCEEDED);
+        assert_eq!(during.message, WHOLE_FILE_TIMEOUT);
+        assert!(during.context.gqt_settled_sample.is_none());
+        assert_eq!(
+            stop(&bound, false, false, true, WHOLE_FILE_TIMEOUT).code,
+            "gqt_prepare_failed",
+            "a stop before the measured step began is a setup defect"
+        );
+        assert_eq!(
+            stop(&bound, true, true, true, WHOLE_FILE_TIMEOUT).code,
+            "gqt_verification_failed",
+            "a stop after the step settled is a verification failure"
+        );
+        assert_eq!(
+            stop(&bound, true, false, false, "engine error").code,
+            "gqt_measure_failed",
+            "another failure during the step is a measure defect"
+        );
+        assert_eq!(
+            stop(&bound, true, false, true, "redacted: the message changed").code,
+            BUDGET_EXCEEDED,
+            "the code is keyed on the stop, not on the message's text"
+        );
+    }
 }

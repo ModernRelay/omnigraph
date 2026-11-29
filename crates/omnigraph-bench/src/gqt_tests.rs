@@ -215,7 +215,8 @@ fn original_pairs_and_suites_preserve_pre_migration_identity() {
         serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-identity.json")).unwrap();
     let baseline = baseline.as_object().unwrap();
     assert_eq!(baseline.len(), 40);
-    for (id, old) in baseline {
+    let mut fresh = serde_json::Map::new();
+    for id in baseline.keys() {
         let scenario = catalog
             .definition
             .scenarios
@@ -226,41 +227,40 @@ fn original_pairs_and_suites_preserve_pre_migration_identity() {
             .plan_in(&scenario.id, &recorded_environment())
             .unwrap();
         plan.revalidate().unwrap();
-        assert_eq!(
-            old["planned_sha256"], plan.planned_sha256,
-            "{}",
-            scenario.id
-        );
-        assert_eq!(old["recipe_sha256"], plan.recipe_sha256);
-        assert_eq!(old["workload_sha256"], plan.queries.sha256);
-        assert_eq!(old["needs_indices"], plan.needs_indices);
         let bound = plan
             .bind(
                 &"a".repeat(64),
                 crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
             )
             .unwrap();
-        assert_eq!(old["bound_point_id"], bound.point_id);
-        assert_eq!(
-            old["measured_step"],
-            serde_json::to_value(&plan.definition.workload.measured_step).unwrap()
+        fresh.insert(
+            id.clone(),
+            serde_json::json!({
+                "planned_sha256": plan.planned_sha256,
+                "recipe_sha256": plan.recipe_sha256,
+                "needs_indices": plan.needs_indices,
+                "cache_condition": plan.cache_condition,
+                "workload_sha256": plan.queries.sha256,
+                "measured_step": plan.definition.workload.measured_step,
+                "environment": plan.definition.environment,
+                "protocol": plan.definition.protocol,
+                "repetitions": scenario.repetitions(&catalog.definition.defaults),
+                "bound_point_id": bound.point_id,
+            }),
         );
-        assert_eq!(
-            old["environment"],
-            serde_json::to_value(&plan.definition.environment).unwrap()
-        );
-        assert_eq!(
-            old["protocol"],
-            serde_json::to_value(&plan.definition.protocol).unwrap()
-        );
-        assert_eq!(
-            old["cache_condition"],
-            serde_json::to_value(&plan.cache_condition).unwrap()
-        );
-        assert_eq!(
-            old["repetitions"],
-            scenario.repetitions(&catalog.definition.defaults)
-        );
+    }
+    if fresh != *baseline {
+        let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gqt-catalog-identity.candidate.json");
+        std::fs::write(&candidate, serde_json::to_string_pretty(&fresh).unwrap()).unwrap();
+        for (id, old) in baseline {
+            assert_eq!(
+                *old,
+                fresh[id],
+                "{id}: the recorded identity moved; the recomputed baseline is at {}",
+                candidate.display()
+            );
+        }
     }
     let suites: std::collections::BTreeMap<String, Vec<(String, u32)>> =
         serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-suites.json")).unwrap();
