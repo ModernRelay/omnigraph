@@ -31,8 +31,8 @@ land where nothing reads them, or stay harmless at any delay:
 
 1. **The new owner writes first.** Its claim takes the next version of the
    chain the earlier owner could still win, and raises the writer epoch. A
-   claim is bound to the cluster admission that made it, so an owner that
-   lost its admission cannot claim again.
+   claim on a managed graph records its cluster admission. Once a successor
+   claims that chain, a superseded admission cannot reclaim it.
 2. **A name is never used twice.** A file counts only when a publication
    names it, so a late file under a name nothing reuses is an orphan.
 3. **A delete follows a published release.** The decision to drop history
@@ -44,7 +44,8 @@ This RFC adopts it as the definition of a completed takeover: a takeover of
 a branch is complete once the successor's claim exists on that branch's
 chain. It applies the same rule to the two cluster control objects, and adds
 rules 2 and 3 where they are missing today: a graph root carries its
-incarnation, and `cleanup` publishes its release before it deletes.
+incarnation, and `cleanup` prepares a release, inventories merge-input
+tags and publishes the completed decision before it deletes history.
 
 Unchanged: ordinary readiness, the version CAS and the writer epoch's check.
 The lock lease still decides who is admitted, and gains one number. Nothing
@@ -116,10 +117,10 @@ a boundary several RFCs lean on.
 | Situation | What a caller or operator sees |
 |---|---|
 | A replacement server reports ready. | As today. `/readyz` says the process can serve. It says nothing about an earlier owner. |
-| A caller needs an earlier owner cut off from a branch. | It reads the branch's `writer_epoch` and `held` in `branch list --detailed`. `held: true` means a fresh read of the chain shows the claim this process landed as its current epoch. From that version on, no publish by an earlier owner lands on the branch, and an owner whose admission was superseded cannot claim it again. |
+| A caller needs an earlier owner cut off from a branch. | On a managed graph, `held: true` in `branch list --detailed` means a fresh read of this branch incarnation shows the claim held by the serving admission. An older admission cannot publish over that claim or claim the chain again. |
 | The earlier owner's commit arrives late. | Before the claim lands it is a commit of the earlier generation, and the first read after the claim shows it. After the claim it is refused, and the earlier owner's next publish answers `writer_fenced`. |
-| A displaced process runs `cleanup` on a root whose `main` is claimed. | Its release is refused `writer_fenced` and it deletes nothing. A run that had already published its release may finish at any delay. On a root nobody has claimed, a release refuses no one. |
-| A branch is created at a commit a release dropped. | Refused, as a read of a reclaimed commit is today. The current head is never released. |
+| A displaced process starts `cleanup` on a claimed root. | It gets `writer_fenced` before any delete, even when the release is unchanged. A run authorized before takeover may finish the sweep of a completed release. The orphan sweep also requires the clock bound in rule 2. |
+| A fork uses a historical commit. | A commit protected in its own right remains a fork point. A released commit or a pin held solely for one merge cannot start a branch. If the new fork selects an already released merge base, merge reports reclamation and ordinary cleanup continues. |
 | A graph is removed from a deployment and declared again. | It gets a new root. A file that arrives late under the old root neither blocks the create nor appears in the new graph. |
 | The earlier owner's deployment acceptance or operation-record write arrives late. | On an object-store root the store refuses it once the successor has stamped the object. |
 
@@ -208,20 +209,47 @@ sequence: `v17_a_fenced_owner_that_claims_again_publishes_and_fences_its_success
 decides who may claim and cannot stop that: a server that stalls inside its
 claim wakes after its successor has claimed. The cluster lock therefore
 gains an **admission generation**, a number that rises with every admission
-and survives release. A claim made under a cluster admission records its
-generation in the row, and is refused, typed, on every attempt whose loaded
-row records a higher one. The comparison is on the chain the claim swaps
-on, so the version CAS orders it as it orders the epoch. An owner whose
-admission was superseded cannot raise an epoch its successor has claimed. On
-a branch the successor has not yet claimed it still can, and that branch's
-takeover is not complete. A standalone root has no admission; a claim there
-stays an operator's decision, as the writer-epoch RFC has it.
+and survives release. Each managed graph handle captures the admission that
+opened it. Its claims, publishes, retries and delayed completions keep that
+identity for their lifetime. A claim writes its generation into the epoch
+row. Every attempt compares against the row on the chain it will swap and
+returns a typed refusal for a higher generation. Until the successor claims
+that particular branch, takeover of the branch is incomplete.
 
-**The claim precedes writability.** A graph becomes writable at boot, or
-later, when an online deployment opens a graph that was blocked or is new
-([server deployment](../../crates/omnigraph-server/src/deployment.rs)). The
-claim of its `main` is a prerequisite in both places, before the handle is
-installed and under the same admission.
+Today `AlreadyHeld` compares the current epoch with a process-wide holder
+and skips the put. For a managed graph it may do so only if this admission
+holds that epoch on this branch incarnation and the loaded row records its
+generation. A process reacquiring the lock under a new generation must
+publish a fresh claim even if it still holds the previous epoch in memory.
+Holder lookups, updates and withdrawals use the attempt's captured admission
+and branch incarnation. An old handle cannot borrow the new claim or clear
+it when a delayed request finishes. A managed claim requires its cluster
+admission. A standalone root keeps its operator-directed claim.
+[Holder registry](../../crates/omnigraph-catalog/src/writer_epoch.rs) ·
+[Claim publisher](../../crates/omnigraph-catalog/src/publisher.rs)
+
+**The claim precedes writability.** Boot and online activation claim `main`
+under the serving admission before installing a writable handle. For a new
+graph the claim follows genesis. An online schema apply can already write
+an existing graph that was blocked at boot, before activation installs it.
+For a fresh deployment, authorize the apply, claim each existing schema
+target under the executor's admission, then prepare its exact-version
+schema intent from the claimed head, accept the deployment and execute that
+intent. A claim after preparation would itself take the version the schema
+needs. If the claim's reply is lost, settle it at its attempted version
+before using the graph. Only the deployment ledger establishes acceptance.
+A preview or an exact-ID lookup issues no graph claim.
+[Deployment execution](../../crates/omnigraph-cluster/src/deployment/execution.rs) ·
+[Server activation](../../crates/omnigraph-server/src/deployment.rs)
+
+For an already accepted deployment, exact-ID reconciliation keeps the
+original schema intent and any recorded settlement identity. Before a
+reconciler can publish on the graph it claims under its own admission.
+Settlement examines the original base and candidate version. A verified
+claim occupying that candidate can prove nonpublication of the original
+effectful schema change. Missing evidence leaves the deployment outstanding.
+Recovery never prepares the original change again at the new head.
+[Schema settlement](../../crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs)
 
 **What one claim covers.** A branch's claim covers the publications that
 move its head. The claim on `main` also covers branch create at or above
@@ -258,31 +286,52 @@ of them at an epoch no process holds, where every writer is refused until
 the next claim, and leaves the rest unclaimed and visibly so. The next owner
 claims again. Nothing is resumed.
 
-**Control objects.** The ledger, `__cluster/state.json`, and the operation
-record, `__cluster/operations.json`, are each written by a conditional put
-against the version the writer read
-([ledger](../../crates/omnigraph-cluster/src/store.rs),
-[operation record](../../crates/omnigraph-cluster/src/operations.rs)). After
-admission and before it serves, the successor writes each object once,
-conditionally, recording its lock ID and admission generation. A write the
-earlier owner already sent then fails its precondition. A write it builds
-afterwards reads the successor's version, so the precondition alone would
-pass: deployment acceptance checks admission before it reads the ledger
-([deployment execution](../../crates/omnigraph-cluster/src/deployment/execution.rs)).
-Every write of a control object therefore requires that the version it read
-names the writer's own lock ID, and is refused before its put otherwise. A
-stamp is refused when the object records a higher admission generation, so
-a displaced startup cannot stamp over its successor.
+**Control objects.** The cluster ledger (`__cluster/state.json`) and the
+operation record (`__cluster/operations.json`) each carry the lock ID and
+generation of the admission that stamped them. An ordinary writer compares
+both fields with its own admission and uses that exact object version for
+its conditional put. An earlier owner's pending put loses to the stamp
+even on a store whose version is a digest of the bytes. If it reads the
+successor's version instead, the owner check refuses it before its put.
+[Cluster store](../../crates/omnigraph-cluster/src/store.rs)
 
-The lock ID is in the object because an object's version can be a digest of
-its bytes: a rewrite of identical bytes would leave the earlier owner's
-precondition true. The successor reruns
-admission on what it wrote over. An acceptance of the earlier owner that
-landed before the stamp is part of the recovered ledger and leaves its
-deployment outstanding, as today. A local root's conditional update is a
-read, a compare and a put
-([Storage outcomes per operation and restartable ownership, §7](2026-10-19-storage-outcomes-and-restartable-ownership.md#7-restartable-ownership-the-lock-lease)),
-so local roots keep today's boundary for these two objects.
+Only the holder of the current lock may transfer a stamp. It reads the
+object, verifies the lock and checks admission for its purpose against
+those exact contents. Its conditional put changes only the stamp and
+requires a lower recorded generation. Its own stamp already suffices.
+A higher generation or a different lock ID at the same generation is a
+refusal. A version conflict requires fresh checks on the winner, including
+authorization. An uncertain stamp is a control write in doubt and follows
+the admission's settlement rules.
+
+The server takes over the ledger before serving. With the same lifetime
+lock, online apply uses that stamp. Direct apply and exact-ID reconciliation
+take over the ledger under their own locks before their first effect.
+An outstanding deployment admits only its authorized reconciler, after the
+documented stopped-writers and I/O-settlement checks. If the earlier owner's
+acceptance wins the CAS, ordinary startup reads the outstanding ID and
+refuses serving. Reconciliation preserves the accepted ID, input and
+progress. Looking up a terminal result requires no stamp. Fresh bootstrap
+creates its stamped ledger conditionally. The receipt-based serving handoff
+verifies the exact receipt and stamps against its recorded ledger version.
+[Admission](../../crates/omnigraph-cluster/src/admission.rs) ·
+[Deployment execution](../../crates/omnigraph-cluster/src/deployment/execution.rs) ·
+[Bootstrap handoff](../../crates/omnigraph-cluster/src/deployment/bootstrap.rs)
+
+At startup the server stamps the valid operation record for that ledger.
+A direct writer does the same before settling the record for a graph
+deletion. For a confirmed absence it conditionally creates an empty,
+stamped record. If another create wins, it validates and preserves the
+winning contents. A foreign or unreadable record stays in place. Recorded
+operations report `operation_record_foreign` or the read error. Ordinary
+graphs can serve, and graph deletion logs and skips that record.
+Only bootstrap creates a missing ledger.
+The stopped-writer format upgrade initializes the stamp on a validated
+predecessor and preserves the records belonging to that ledger.
+Local roots retain their existing exclusion requirement because their
+conditional update uses a separate read, compare and put.
+[Operation records](2026-10-29-remote-optimize-through-the-serving-owner.md) ·
+[Storage outcomes and ownership](2026-10-19-storage-outcomes-and-restartable-ownership.md#7-restartable-ownership-the-lock-lease)
 
 **Detached candidates.** A proposal and an unattached snapshot publish a
 detached `__manifest` version that no linear version takes, and §5 of the
@@ -302,14 +351,16 @@ leftover: a staged version by its recorded authority, and a file no
 manifest names by the seven-day floor ([cleanup](../dev/lance-fences.md#cleanup)).
 That floor is the one place age decides, as it is in every system surveyed.
 
-It is also the one delete these rules do not make safe at any delay. A
-writer that uploads a file, stalls for longer than the floor, and then
-commits the version that names it publishes a pin to a file the sweep may
-have removed. Nothing in storage makes an aged file ineligible for
-publication once the sweep has selected it. The guarantee is stated to
-match: rules 1 and 3 hold at any delay, and the orphan sweep holds while no
-write spans seven days between a file's upload and the commit that names
-it, as today.
+The orphan sweep compares the collector's wall clock at inventory with the
+store's `last_modified` for the object. An unreferenced file is eligible
+when `collector_now - last_modified > 7 days`. Equality keeps the file.
+Safety requires that every inventory which can still see an active upload
+as unreferenced observes an age of at most seven days. A writer stall uses
+up that window. So does a collector clock ahead of the store. With a known
+maximum positive clock offset, the writer has at most seven days minus that
+offset before the manifest must protect its file. A freshly uploaded file
+can be selected immediately if the offset alone exceeds seven days.
+[Orphan sweep](../../crates/omnigraph/src/db/omnigraph/collector.rs)
 
 **The graph root** is the exception. Its path is derived from the graph ID
 ([cluster store](../../crates/omnigraph-cluster/src/store.rs)), so removing
@@ -337,76 +388,112 @@ that process. Between its validation and its last delete nothing in storage
 says what was decided, so another process can root a commit the first is
 about to drop.
 
-The decision becomes a publication. A **release** is a control fact on
-`main` that records, for each live branch, its **floor**: the graph commit
-before which that branch's history is released.
+The release on `main` records a floor for each branch incarnation. The
+floor is a graph commit in that branch's publication order. Claims, branch
+registrations and releases leave the graph head in place, so they do not
+consume any of `--keep`'s graph commits. The current head always survives.
+Where `--older-than` keeps a commit whose successor has an earlier timestamp,
+the floor retains both. [Maintenance](../user/operations/maintenance.md)
 
-The unit is the graph commit, as `--keep` counts
-([maintenance](../user/operations/maintenance.md)), not the `__manifest`
-version. A version that publishes no commit (a claim, a branch row, a
-release) carries the commit of the head before it. So the current head is
-never before a floor, however far control facts have advanced the chain,
-and no control fact counts toward `--keep`. A run whose floors equal the
-published ones publishes nothing, so repeated cleanup of an idle graph
-retains the same commits.
+The same release identifies the **exceptions below the floor**. A branch's
+fork point and a selected merge base carry their exact origin incarnation,
+graph commit and published snapshot. A merge-input tag can also retain a
+snapshot solely for its unique nonce and target witness. The release keeps
+the lineage needed to resolve these identities across retirement and name
+reuse. A reader can distinguish a released snapshot from damage to one the
+release protects. Floors only advance. Once a completed release excludes a
+snapshot, a later release cannot add it back, even if its files still open.
 
-- Only the publisher writes it, so it asserts the epoch of `main` like every
-  publication there. On a root whose `main` is claimed, a displaced or
-  never-admitted process is refused before it deletes anything. On a root
-  nobody has claimed the assertion refuses no one, as for every publication
-  at epoch 0; the release then only orders the deletes against the roots
-  below.
-- A floor never moves back for a branch incarnation, and a revert does not
-  remove it ([compatibility](#compatibility-and-reversibility)).
-- A branch create at a released commit is refused. A create is a
-  publication on `main` at or above format 18, so the version CAS orders it
-  against the release: whichever lands second reloads and sees the other.
-- A tag is not a publication. Merge pins its inputs with Lance tags written
-  beside the publisher
-  ([retention](../../crates/omnigraph-catalog/src/retention.rs)), and such a
-  tag can land between the collector's inventory and its delete
-  ([writes](../dev/writes.md)). So each side writes first and reads second.
-  The collector lists tags after its release is published and retains what
-  they name. A tag's creator reads the published floors after its tag
-  exists, and withdraws the tag and refuses when the tagged commit is
-  released. Whichever ran second sees the other.
-- The collector marks from published floors, never from a private plan: the
-  commits at or after each floor, plus what it retains before one today (the
-  selected merge bases, tagged snapshots and a branch's base). It deletes
-  only what is unrooted under floors it read from a published version.
+**Ordering a release with tag creation.** Each merge already creates native
+tags for its exact inputs, including a three-way merge's base. These writes
+can outlive their creator. The collector therefore uses two conditional
+control writes on `main` when changing a release. Only the second authorizes
+new deletes. A merge still makes one graph-content publication on its target.
+[Merge preparation](../../crates/omnigraph/src/exec/merge.rs) ·
+[Tag ownership](../../crates/omnigraph-catalog/src/retention.rs)
 
-A delete may then arrive at any delay, twice, or from a collector that has
-since been displaced. After a release, no publication makes a released
-commit readable state again: a new commit pins a new table version or
-carries its parent's pin, a new branch starts at or after a floor, and a new
-tag before a floor is withdrawn. The DST oracle under tests states the
-consequence: every pin of every retained commit opens.
+1. **Prepare.** Under the current `main` writer epoch, publish a preparation
+   naming the last completed release, the proposed floors and the exact
+   branch and merge bases that will stay independently protected. Compute
+   them from the existing collector's validated capture. An independent
+   exception must already be independently eligible under the predecessor.
+   A nonce-specific exception cannot become a general root. The preparation
+   closes admission of new merge-input pins on snapshots losing protection.
+2. **Inventory and finish.** After the preparation lands, list the native
+   tags. Carry each still-live merge-input nonce and its exact snapshot into
+   the final exceptions if the previous release protected that snapshot for
+   this use and it would otherwise lose protection. Keep the existing
+   protections for other tag kinds and their lifetimes. Check the current
+   writer epoch, preparation identity and validated capture at the final
+   CAS. Only then publish the completed release.
+   A conflict restarts validation. A changed branch inventory or a change
+   to a proposed base requires a fresh preparation. Bound the inventory and
+   encoded exceptions before authorizing deletion. Incomplete lineage,
+   listing or pin evidence for a protected root fails closed. A client that
+   lost the response to either CAS reads back the preparation identity and
+   its outcome before it retries or issues a DELETE.
 
-**A merge can still select a released base.** The collector retains the
-merge base of each pair of live heads. A fork from a retained commit of one
-branch can have, as its base with another branch, a commit that branch
-released before the fork existed. The fork is permitted and opens. A merge
-that selects the released base is refused as reclaimed. This is today's
-behavior, reproduced on 0.17.1: `main` merged into `feature` at two of its
-commits, `cleanup --keep 2`, a fork from the first merge, `merge-base`
-selecting the earlier `main` commit, and the dry-run merge answering that a
-historical published dataset version was reclaimed. So the clause of
-`reclaim:1` that `cleanup` never removes a commit needed as a merge ancestor
-holds for live heads only, and the contract has no gap row for the rest. The
-refusal is loud and reads no deleted file, so a late delete stays safe.
-Whether a release should also retain the base of every retained commit is an
-[unresolved question](#unresolved-questions).
+After **all** its tag PUTs land, the merge reads the authoritative release
+on `main` and revalidates its inputs before using them. Under a completed
+release, a commit in range or an independently protected base can acquire
+a fresh tag. A tag-only exception admits just the recorded nonce, snapshot
+and target witness while that witness is live. During preparation the merge
+may proceed only for inputs independently eligible on both sides. Otherwise
+it releases its own tags and returns a retryable conflict, or the reclaimed
+refusal for an input already released. A fork from history checks its source
+against the completed release at its branch-row CAS. It retries a competing
+preparation. A tag-only exception grants its merge no general right to fork.
 
-A floor is a prefix of a branch's commits. `--keep` already selects one.
-Where `--older-than` would drop a commit after one it keeps, because
-manifest times are not monotonic in the version, the release keeps both. The
-cutoff is still chosen by a clock, as today; what changes is that the choice
-is durable before its first effect, and the collector becomes an idempotent
-reconciler of published state.
+A merge that validated before preparation already left its tags for the
+subsequent inventory. For a newly excluded snapshot, only a nonce recorded
+by that inventory can retain its pin after completion. If
+the creator dies before validation, the next collector applies the same
+decision. It can unlink an ungranted merge-input nonce for a released
+snapshot without opening its missing pins, even if its target head is
+unchanged. A duplicate PUT after unlink remains ineligible. A missing pin
+of a granted tag, a protected base or another retained root still reports
+a table error. The first release inventories and verifies existing roots
+and tags under the upgrade conditions below. A missing legacy pin without
+release evidence is an error.
 
-Two things stay as they are. A retired branch's tree already follows a
-publication, its retired row. A file no manifest names is still swept by
-age, under the assumption rule 2 states.
+**Recovery and repeated cleanup.** Every invocation first reads the current
+`main` head from storage and checks its writer authority against that
+version, including its admission generation on a managed graph. This check
+also applies when the requested retention decision is identical to the
+completed release. A displaced or never-admitted caller on a claimed root
+gets `writer_fenced` before issuing any DELETE. On an unclaimed root the
+epoch-zero check admits a publisher as today.
+
+An authorized successor can finish an interrupted preparation by repeating
+the inventory against the same preparation and checking its authority at
+the final CAS. It can also discard that preparation by CAS, leaving the
+previous completed release in effect. If the entire decision, including
+exceptions, is unchanged, it publishes nothing and resumes the sweep from
+the completed release. Every replay traces current roots and their shared
+files. A completed release keeps its recorded pin exceptions until a
+successor decision safely retires them. Deletion is justified only for
+objects reachable exclusively from released snapshots. A process displaced
+after authorization may finish those deletes. Retired-tree and orphan
+sweeps keep their separate checks, including the clock bound in rule 2.
+
+**Historical forks and future merge bases.** A fork at an eligible commit
+still succeeds. If ancestry later selects a base that a completed release
+already excluded, both a dry run and a real merge return the reclaimed
+refusal before opening or tagging the base. The collector uses the same
+decision before tracing a selected base. It skips that released snapshot
+and continues marking all other roots. A selected base still protected
+below its floor supports a real merge. Missing bytes alone never establish
+that a base was released.
+
+The distinction matters on stock 0.17.1. After two merges from `main` into
+`feature`, `cleanup --keep 2` allowed a fork from the first merge. That
+fork selected the earlier, reclaimed base. After five unrelated writes to
+`Person`, the next cleanup exited 0 but reported a table error and removed
+zero versions. The control without the fork removed four. Removing only the
+fork let cleanup remove five. With a completed release recording the first
+collection, the next cleanup can make progress while the fork remains.
+An affected legacy graph lacks that proof. Restore the missing base or
+remove the affected fork before establishing its first verified release.
 
 ### What the server reports
 
@@ -421,29 +508,29 @@ would be true at a server that no longer owns the branch. The read costs one
 head request per branch the process holds, in a detailed listing only.
 Readiness keeps its meaning.
 
-The epoch only rises, so the statement outlives the owner that made it true.
-A later owner that claims raises the epoch again, and one that does not
-claim cannot publish there. No result is bound to a serving generation and
-none is presented with a request. A caller that recorded an epoch before a
-takeover can also compare numbers: any higher epoch means every owner at or
-below the recorded one is cut off.
+Compare epochs only within the same graph and native branch incarnation.
+A recreated branch starts a new sequence. On a managed graph the fresh
+row and the handle's captured admission must match before reporting
+`held: true`. An old handle in a readmitted process cannot report the new
+admission's claim.
 
 ## Invariants
 
-Contract: keeps E1, E2, E4, E7, `branch:1` and `reclaim:3`, and `reclaim:1`
-as far as it holds today: rule 3 records where a merge ancestor is not
-retained, a difference with no gap row. As a draft it closes no gap.
-Implemented, it changes `G2`: a displaced writer can no longer start a
-`cleanup` on a claimed root, and one whose release it had published finishes
-harmlessly. The server's claim of `main` is the writer-epoch RFC's change to
-that row. `G5`, `G7` and `G15` are untouched
-([the contract](../dev/contract.md#gaps)).
+The proposed contract keeps E1, E2, E4, E7, `branch:1` and `reclaim:3`.
+For `reclaim:1`, cleanup protects the selected bases of its captured live
+heads that remain eligible. A later fork can need an ancestor already
+released. Record that qualification in the contract when rule 3 ships.
+On claimed roots the proposed change to `G2` refuses a new sweep from a
+displaced writer while allowing an authorized sweep of a completed release
+to finish. `G5`, `G7` and `G15` keep their existing scope.
+[Contract](../dev/contract.md#gaps)
 
 Against [the architectural invariants](../dev/invariants.md):
 
-- **2, one publication door.** The claim and the release are control facts
-  published through the publisher. Neither changes a `table` row or the
-  schema contract, and neither is a per-table publication.
+- **2, one publication door.** Preparing and completing a release both use
+  the `main` publisher. Preparation orders input admission. Completion
+  makes one retention decision for the whole graph. Neither changes table
+  pins, graph lineage or the accepted schema contract.
 - **5, crash convergence.** The invariant lets the collector reclaim a
   staged version only when its publication authority is provably gone. This
   RFC gives a retention decision the same footing: a delete follows a
@@ -458,9 +545,10 @@ Against [the architectural invariants](../dev/invariants.md):
   collector, the reclaimed refusal for a branch or a tag at a released
   commit, and a refusal of its own for a claim, a stamp or a control-object
   write under a superseded admission.
-- **12, one source of truth.** The chain's row is the only record of a
-  takeover, and `held` is derived from it. A floor copies nothing: once its
-  versions are deleted it is the only record that they were released.
+- **12, one source of truth.** The branch row records its takeover. The
+  completed release on `main` records eligibility below each floor. A
+  collector can reconstruct the sweep after a crash from that release and
+  the existing graph roots.
 - **13, evidence matches the boundary.** Below.
 
 Deny-list:
@@ -479,8 +567,9 @@ Deny-list:
 - "silent retries, partial results, swallowed errors, or acknowledgement
   before durable graph visibility": untouched.
 
-Support boundaries. Once rule 3 lands, the collector's deletes follow a
-fenced publication and leave the list of writes the epoch does not fence.
+Support boundaries. Rule 3 fences a history sweep through the completed
+release and the invoking collector's authority check. The seven-day
+orphan sweep retains the clock assumption in rule 2.
 Its removal of a retired row's entry, `optimize`'s configuration commit and
 the stamp-only route of `omnigraph upgrade` stay outside the publisher and
 outside this RFC. "Excluding raw and older writers remains an operator
@@ -489,13 +578,21 @@ refuses a raw writer.
 
 ## Compatibility and reversibility
 
-- **Storage.** The release is a new control-fact kind. An older loader
+- **Storage.** The preparation and completed release use a new control-fact
+  kind. Its encoding distinguishes the two states, the predecessor decision
+  and the exact below-floor exceptions. An older loader
   refuses an object type it does not hold, so the row lives under a storage
   stamp raised by the stamp-only route with writers stopped. That stamp is
   at or above the branch-row stamp: below format 18 a branch create is not a
   publication on `main`, and nothing orders it against a release. The
   `writer_epoch` row gains the admission generation of its claim, under the
   same rule.
+- **First release on an existing root.** The in-place upgrade also requires
+  evidence that earlier cleanup deletes have settled. A stopped process
+  and an openable pin cannot prove this. An old DELETE could arrive after
+  the new format promises to retain that pin. An unknown legacy cleanup
+  outcome blocks in-place activation. Recovery onto a fresh, independently
+  verified root isolates its objects from requests addressed to the old one.
 - **Layout.** The ledger records each graph's root. An existing graph keeps
   `<id>.omni`; only a graph created after the change carries an incarnation.
   The ledger change needs its own version, so that an older binary refuses
@@ -510,15 +607,13 @@ refuses a raw writer.
   whose code is settled with the writer-epoch RFC. No default changes.
 - **Mixed binaries.** As for every stamp raise: an older binary's open fails
   the stamp guard.
-- **Revert.** A published floor is permanent. Stopping the writers settles
-  nothing about a delete already sent, so a reverting release keeps the row
-  kind and keeps refusing a branch or a tag at a released commit. It may
-  stop publishing new releases and return to today's collector under the
-  one-process rule. A floor may be removed only after a trace finds no
-  object it releases still present: a late delete then has nothing left to
-  remove, and a fork of a released commit fails its own pin check. The
-  graph-root change does not revert for a graph already created under an
-  incarnation: that root is its recorded identity.
+- **Revert.** A reverting build may stop advancing retention. It must
+  understand the previous completed release and either finish or discard
+  any pending preparation by CAS. Forks, merge-input pins and every sweep
+  continue to honor the completed floors and exact exceptions. An old delete
+  request can still arrive after all writers stop. Release evidence must survive
+  for as long as its origin can be referenced. A graph created under an
+  incarnation keeps its recorded root.
 
 ## Alternatives
 
@@ -600,26 +695,33 @@ one storage request and records its result.
 | 1 | Hold the earlier owner's manifest put across its death. The successor is admitted and claims `main`. Deliver the put before the claim lands, and in a second run after it. | Before: the commit is on the branch at the first read after the claim, with its rows, ID and parent. After: the put is refused, the row is absent, and the successor's next write succeeds. | The external-writer family of [engine failpoints](../../crates/omnigraph/tests/failpoints.rs); `dst_publication_requests_get_a_definite_outcome_issue_1067` in [DST scenarios](../../crates/omnigraph-dst/tests/scenarios.rs) |
 | 1 | The three-owner order: A's put is pending, B is admitted and releases cleanly, C is admitted. | B's claim took the version A's put names, so the put is refused whenever it arrives. | `dst_successor_takes_over_a_dead_owners_lease_issue_1067` |
 | 1 | An owner stalls with its clock stopped, the successor claims, the owner resumes. | A listing on the owner straight after the successor's claim, before any write, reports `held: false`, and the successor's reports `held: true`. The owner's next publish answers `writer_fenced`. | Engine failpoints |
-| 1 | An owner stalls inside its claim. The successor is admitted and claims. The owner resumes. Repeat with a claim made at a first write on a named branch. | The owner's claim is refused for its superseded admission. The successor's next publish succeeds. | Catalog in-source tests; engine failpoints |
-| 1 | A graph blocked at boot recovers through an online deployment while a peer serves. A put of the graph's previous owner is held across the recovery. | The graph's `main` is claimed before its handle is installed, and the held put is refused. The peer stays available. | [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
+| 1 | Process A claims in generation 1 and releases. B starts its generation-2 claim and stalls before reading the branch. A reacquires as generation 3 in the same process and claims, then B resumes. Also try a generation-1 handle's publish and delayed completion. Repeat on a named branch's first write. | A's second admission durably advances both generation and epoch. B's claim and the old handle's publish are refused. The old handle's delayed completion leaves generation 3 able to publish. | Catalog in-source tests and engine failpoints |
+| 1 | Restore a graph blocked at boot while a peer serves. Hold the former owner's put, preview a schema change, then apply it. In separate runs, interrupt after the schema attempt starts and reconcile by exact ID under a new admission. | Preview leaves the manifest version unchanged. The accepted intent uses the post-claim base, the schema lands once, the late put loses and the peer stays available during apply. Reconciliation proves the original commit or a competing occupant at its exact version. Missing evidence keeps the same ID outstanding without replay. | [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) and [deployment failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs) |
 | 1 | A branch delete passes its check on `main` and stalls before the tombstone. The successor claims `main` and the branch. The delete resumes. | Target: the tombstone is refused, and the branch stays readable and writable at the successor. Today the tombstone lands; this is the regression for the delete's new order. | Catalog in-source tests |
-| 1 | The earlier owner's ledger acceptance, and its operation-record write, arrive after the successor's stamp. | The store refuses both, and each object is as the successor wrote it. An acceptance that landed before the stamp leaves its deployment outstanding. | [Cluster failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs); [boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
-| 1 | A deployment acceptance passes its admission check and stalls. The successor stamps the ledger. The acceptance resumes and reads the ledger. Separately, a displaced startup retries its stamp. | The acceptance is refused before its put, because the ledger names another lock ID. The stamp is refused by its generation. The ledger is as the successor wrote it. | Cluster failpoints |
+| 1 | Deliver the earlier owner's ledger acceptance and operation-record write before and after the corresponding stamp. Also resume an acceptance that reads the ledger only after the stamp, and a displaced startup retrying its stamp. | Each late put loses or is refused on the current stamp. Each earlier winning update is preserved. A winning acceptance leaves startup reporting the outstanding ID. | [Cluster failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs) · [Boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
+| 1 | Kill a server after it accepts a deletion. After settling prior I/O and transferring ownership, try serving, direct apply, recovery under a different ID and recovery without the required grant. Then reconcile the exact ID under a fresh lock, transfer ownership and serve again. Separately run direct apply on a settled cluster after shutdown. | None of the first four attempts changes the ledger or deletes data. The authorized reconciler stamps the original outstanding record, completes the deletion and returns its receipt. The successor observes the same result. Direct apply stamps under its own lock and publishes one result. | Cluster failpoints · Boot tests |
+| 1 | Race the first operation-record create with takeover in both orders. Also boot with a foreign or malformed record. | The winning operation survives when its create arrives first. When the successor creates first, the old create loses. Foreign or malformed bytes are preserved, recorded operations refuse and a healthy graph answers a query. | Cluster in-source tests · Boot tests |
+| 1 | Hand off a fresh S3 bootstrap receipt. In a second run change the ledger version between receipt verification and stamping. | The first handoff preserves the original result and serves with the successor's stamp. The changed ledger prevents the second handoff from serving, and replaying the receipt grants no admission. | [Bootstrap tests](../../crates/omnigraph-cluster/src/deployment/bootstrap.rs) |
 | 1 | Deliver a copy of a conditional tag create after the proposal's tag was removed. | The dropped proposal stays unaddressable by its commit ID and cannot be published. | Catalog in-source tests |
 | 2 | Remove a graph and declare it again. Then deliver a file, a `__manifest` version and a delete, each from the old root's lifetime. | The create succeeds under a new root. The new graph's head, rows and objects are unchanged. | Cluster in-source tests |
-| 2 | A writer uploads a file and stalls before the commit that names it. The sweep runs. | Within the floor the file is not selected and the commit's pins open. Past the floor the case is outside the guarantee, and is recorded as the boundary. | Collector tests |
+| 2 | Hold a writer between upload and manifest publication. Vary store modification time and collector time independently, including an observed age of exactly seven days and a fresh upload with the collector more than seven days ahead. | At up to seven days the file survives and the commit opens. Beyond it the unreferenced file is eligible even with a short write. Attribute selection to the two recorded timestamps. | Collector tests |
 | 3 | On a root whose `main` is claimed, a process never admitted, and an owner displaced by that claim, each run `cleanup`. | `writer_fenced` before any delete. Every object is present. | The collector family of engine failpoints |
 | 3 | A collector publishes its release and stalls. A branch create at a released commit is tried. The collector's deletes then land. | The create is refused. After the deletes, every pin of every retained `__manifest` version on every live branch opens. | Collector tests; engine failpoints |
 | 3 | Race a release with a branch create at a commit the release would drop. | One lands first. The other reloads, and is refused or plans again. | Engine failpoints |
 | 3 | Publish only control facts on `main` after the head commit. Run `cleanup --keep 1`, fork the head by its commit ID, then run `cleanup` twice more on the idle graph. | The fork succeeds. The retained commits are the same after each run, and the later runs publish no release. | Engine integration, `merge_cleanup` |
-| 3 | Delay a merge-input tag create across a release, in both orders. | Either the creator reads the floor and withdraws its tag, or the collector lists the tag and retains its snapshot. No retained tag names a deleted version. | Catalog in-source tests; engine failpoints |
-| 3 | Merge `main` into `feature` at two commits. Run `cleanup --keep 2`, fork from the first merge, and merge the fork into `main`. | The fork opens. Its merge is refused as reclaimed and reads no deleted object. If releases come to retain such bases, it succeeds. | DST scenarios |
+| 3 | Validate a tag just before preparation. Separately deliver a tag after the post-preparation inventory, kill its creator before the floor read, and replay its PUT after unlink. Keep the target head fixed. | The first nonce survives completion and all its pins open. The ungranted nonce on the released input never becomes a root. A restarted collector removes it and reclaims unrelated versions in the same table with no error. | Catalog in-source tests and engine failpoints |
+| 3 | Merge `main` into `feature` twice, clean with `--keep 2`, fork from the first merge, then make five unrelated writes to the same table. | The fork opens. Dry-run and real merge report the released base before opening its pins. With the fork still present, the next confirmed cleanup reclaims obsolete versions and reports no table error. A missing pin for a separately retained base still fails closed. | DST scenarios and engine integration, `merge_cleanup` |
+| 3 | Advance both branches around a selected merge base, run `cleanup --keep 1`, reopen, and run the real three-way merge. | The release names the below-floor base as an independent exception. The merge can tag it and publishes both branches' changes. | [Existing repeated-merge regression](../../crates/omnigraph/tests/integration/merge_cleanup.rs) |
+| 3 | Interrupt cleanup after preparation and separately after completion but before the first DELETE. Run the same policy without any graph writes, first from a displaced caller and then from the successor. | The displaced caller deletes nothing. After preparation, the successor repeats the inventory before completing. After completion it rechecks its authority, resumes the sweep and makes no redundant release publication. | Collector failpoints and DST |
 | 3 | Hold a collector's delete across shutdown. Start a build that has reverted rule 3, try a fork at the released commit, then deliver the delete. | The fork is refused by the floor the reverted build still enforces. | Engine failpoints |
+| 3 | Hold a legacy cleanup DELETE across writer shutdown and request the first release with a policy that would retain the still-open pin. | In-place activation refuses while the outcome is unknown. After settlement the initial inventory must discover any missing retained pin before promising protection. | Upgrade tests and collector failpoints |
 
-DST gains the oracle "after any order of releases, late deletes, forks, tags
-and merges, every pin of every retained commit on every live branch opens".
-The storage-cost golden gains a row for the release publication, one for the
-server's claim before a graph becomes writable, and one for the head read
+DST checks that every pin and referenced file of every retained snapshot
+opens after any ordering of preparations, tag PUTs, completions, crashes,
+forks and late deletes. A table with a proved released merge base still
+reclaims other obsolete versions. The storage-cost golden covers both
+control writes and the tag inventory for a changed release, the authority
+read for an unchanged release, the per-graph claim and the fresh read
 behind `held`.
 
 The rules ask two things of a store: put-if-absent, which Lance's commit
@@ -666,7 +768,9 @@ issue; two have one. The startup refusal can land first.
    branch-row stamp. With step 1, a displaced collector is refused on a
    claimed root. Without it, the release still orders the deletes against
    branch create and tags.
-4. **The control-object stamp**, under the ledger change of step 2.
+4. **The control-object stamp**, using step 1's admission generation and
+   step 2's ledger version. Serving, direct apply and exact-ID recovery must
+   all understand the stamp before it becomes a write precondition.
 
 `implementation` moves to `in-progress` when the first of steps 2 to 4
 lands, and to `complete` when all three have. Step 1 moves the writer-epoch
@@ -691,13 +795,11 @@ RFC's field, not this one's. The support boundary in the invariants and
 - **The order of a branch delete.** Whether the deleter claims the branch,
   publishes the retired row on `main` and only then tombstones, so that the
   delete follows a fenced decision. The branch-row RFC's maintainers decide.
-- **The shape of the release.** One row on `main` keyed by branch
-  incarnation, or a field of each branch row.
-- **Merge bases of retained commits.** Whether a release also retains the
-  base each retained commit would select against every live head, which
-  makes the merge-ancestor clause of `reclaim:1` true for a later fork. This
-  RFC's preference is to retain them; the cost per run needs measuring. The
-  alternative is to refuse the fork at create.
+- **Encoding and cost of the release.** Choose a bounded representation on
+  `main` for per-incarnation floors, independently retained snapshots and
+  nonce-specific exceptions. Measure tag inventory and the two control
+  writes under the expected branch and merge workload before accepting the
+  storage format.
 - **The orphan sweep's assumption about time.** Whether to remove it, by a
   check the writer makes before its commit or by a published sweep cutoff.
 - **Late files under a retired root.** Whether to add the scan that reports
@@ -732,3 +834,11 @@ RFC's field, not this one's. The support boundary in the invariants and
   survives a revert. `held` comes from a fresh read of the chain. The orphan
   sweep's assumption about time is stated. The refusal of a never-admitted
   `cleanup` is scoped to a claimed root.
+- 2026-11-29, after replaying cleanup with the historical fork still live.
+  Keep the fork available and use the completed release to identify a
+  reclaimed base before tracing it. Preserve eligible merge bases and
+  in-flight inputs through a preparation followed by a tag inventory and
+  one completed decision. A fresh owner can finish either interrupted
+  step. Bind the claim fast path to the admission, take the graph claim
+  before schema-intent capture, and allow an authorized exact-ID
+  reconciler to take over the control stamp.
