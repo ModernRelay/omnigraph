@@ -4361,9 +4361,8 @@ fn branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder() {
     );
 }
 
-/// The publisher puts a head-moving `__manifest` version at two sites. A
-/// publish records the held version at its two landed returns, under the guard
-/// that withdraws it otherwise; the claim withdraws before its put.
+/// Each manifest put settles the claim captured for that attempt. A late
+/// acknowledgement or a dropped future must leave a later claim's version alone.
 #[test]
 fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let src = engine_src_root();
@@ -4374,34 +4373,40 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let calls = call_inventory(&ast).counts;
     let count = |name: &str| calls.get(name).copied().unwrap_or(0);
     assert_eq!(
-        (count("merge_rows"), count("record_landed")),
-        (2, 2),
-        "{publisher}: the puts that move a head, and the records of a landed publish; a third \
-         put, or a landed return that does not record, moves a held head with no record of it"
+        (
+            count("merge_rows"),
+            count("merge_config"),
+            count("settle"),
+            count("settle_claim_version")
+        ),
+        (2, 1, 4, 4),
+        "{publisher}: every manifest put and held-version settlement needs an owner below"
     );
+
     let within = |function: &str, method: &str| {
         let owners = function_blocks(&ast, function);
         assert_eq!(owners.len(), 1, "{publisher} defines one `{function}`");
         method_call_count(&owners[0], method)
     };
-    assert_eq!(
-        (
-            within("publish_attempts", "merge_rows"),
-            within("publish_attempts", "record_landed"),
-            within("publish_with_precondition", "publish_attempts"),
-        ),
-        (1, 2, 1),
-        "an ordinary publish puts once and records at both landed returns, under the guard \
-         `publish_with_precondition` builds"
-    );
-    assert_eq!(
-        (
-            within("put_claim", "merge_rows"),
-            within("put_claim", "withdraw_version"),
-        ),
-        (1, 1),
-        "a claim withdraws the held version before its put"
-    );
+    for (function, method, expected) in [
+        ("publish_with_precondition", "captured_claim_order", 1),
+        ("publish_with_precondition", "publish_attempts", 1),
+        ("publish_attempts", "merge_rows", 1),
+        ("publish_attempts", "settle", 2), // acknowledgement and confirming read-back
+        ("loaded", "settle", 1),
+        ("drop", "settle", 1),
+        ("settle", "settle_claim_version", 1),
+        ("put_claim", "merge_rows", 1),
+        ("put_claim", "settle_claim_version", 1),
+        ("put_row", "merge_config", 1),
+        ("put_row", "settle_claim_version", 2), // withdrawal and landed return
+    ] {
+        assert_eq!(
+            within(function, method),
+            expected,
+            "{function} owns {method}"
+        );
+    }
 }
 
 /// A branch delete retires the ref in one catalog function, between the
