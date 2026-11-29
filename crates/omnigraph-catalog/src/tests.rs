@@ -17105,6 +17105,10 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
     let first_claim = first.claim_writer_epoch(&main).await.unwrap();
     assert_eq!(first_claim.epoch, 1);
     let before = first_claim.published.dataset.version().version;
+    let key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
+    let first_order = holders
+        .claim_order_for(&key, None, first.admission, Some(1))
+        .unwrap();
     let second_claim = next
         .claim_writer_epoch_interleaved(&main, async {
             // An old publish wins the very version the new claim was about to take.
@@ -17169,14 +17173,53 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
         }
     }
     assert_eq!(next.held_writer_version(None), Some(version));
-    let stale_key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
-    holders.record_claim(&stale_key, None, first.admission, 1, before, 0);
-    holders.record_publication(&stale_key, None, first.admission, version + 20);
-    holders.withdraw_version(&stale_key, None, first.admission);
+    holders.record_claim(&key, None, first.admission, 1, before, first_order);
+    holders.settle_claim_version(&key, first_order, Some(version + 20));
+    holders.settle_claim_version(&key, first_order, None);
     assert_eq!(next.held_writer_version(None), Some(version));
     assert_eq!(first.held_writer_version(None), None);
     let landed = publish_a_commit(&next, None).await.unwrap();
     assert_eq!(landed.dataset.version().version, version + 1);
+
+    // A delayed write from the same admission and native branch still names
+    // the specific claim it used. Neither its success nor its cancellation
+    // can change the version held after this process reclaims the branch.
+    let old_order = holders
+        .claim_order_for(&key, None, next.admission, Some(2))
+        .unwrap();
+    let mut other_process = publisher_in(uri, None, &Arc::default());
+    other_process.admission = next.admission;
+    assert_eq!(
+        other_process.claim_writer_epoch(&main).await.unwrap().epoch,
+        3
+    );
+    let reclaimed = next.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(reclaimed.epoch, 4);
+    let current = reclaimed.published.dataset.version().version;
+    assert_eq!(
+        holders.claim_order_for(&key, None, next.admission, Some(2)),
+        None
+    );
+    let older_load = super::writer_epoch::check_writer_epoch(
+        Some(4),
+        2,
+        super::writer_epoch::EpochAssertion::Publish,
+    )
+    .unwrap_err();
+    assert_eq!(older_load.displaced_holder(), None);
+    holders.settle_claim_version(&key, old_order, Some(current + 1));
+    assert_eq!(next.held_writer_version(None), Some(current));
+    holders.settle_claim_version(&key, old_order, None);
+    assert_eq!(next.held_writer_version(None), Some(current));
+
+    let accepted = publish_a_commit(&next, None)
+        .await
+        .unwrap()
+        .dataset
+        .version()
+        .version;
+    holders.record_claim(&key, None, next.admission, 4, current, old_order);
+    assert_eq!(next.held_writer_version(None), Some(accepted));
 }
 
 /// A fenced owner claims again: it takes the epoch above its successor's, its

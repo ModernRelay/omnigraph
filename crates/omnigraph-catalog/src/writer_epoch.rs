@@ -96,6 +96,35 @@ impl WriterEpochHolders {
             .map(|entry| entry.epoch)
     }
 
+    /// Capture the exact local claim before a publish awaits storage. An
+    /// attempt that loaded an epoch may only settle its matching claim.
+    pub(crate) fn claim_order_for(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+        epoch: Option<u64>,
+    ) -> Option<u64> {
+        self.lock()
+            .get(key)
+            .filter(|entry| {
+                entry.matches(native, admission) && epoch.is_none_or(|epoch| entry.epoch == epoch)
+            })
+            .map(|entry| entry.claim_order)
+    }
+
+    /// A dropped publish withdraws only the claim it captured. Reclaiming the
+    /// same native branch in the same admission also issues a new claim order.
+    pub(crate) fn settle_claim_version(&self, key: &HolderKey, order: u64, version: Option<u64>) {
+        if let Some(entry) = self
+            .lock()
+            .get_mut(key)
+            .filter(|entry| entry.claim_order == order)
+        {
+            entry.landed = version.map(|version| entry.landed.unwrap_or(0).max(version));
+        }
+    }
+
     pub(crate) fn record_claim(
         &self,
         key: &HolderKey,
@@ -108,7 +137,7 @@ impl WriterEpochHolders {
         let mut held = self.lock();
         if held.get(key).is_some_and(|entry| {
             if entry.native.as_deref() == native {
-                (entry.admission, entry.epoch) > (admission, epoch)
+                (entry.admission, entry.epoch) >= (admission, epoch)
             } else {
                 entry.claim_order > claim_order
             }
@@ -125,22 +154,6 @@ impl WriterEpochHolders {
                 landed: Some(version),
             },
         );
-    }
-
-    pub(crate) fn record_publication(
-        &self,
-        key: &HolderKey,
-        native: Option<&str>,
-        admission: Option<u64>,
-        version: u64,
-    ) {
-        if let Some(entry) = self
-            .lock()
-            .get_mut(key)
-            .filter(|entry| entry.matches(native, admission))
-        {
-            entry.landed = Some(entry.landed.map_or(version, |landed| landed.max(version)));
-        }
     }
 
     pub(crate) fn withdraw_version(
@@ -223,6 +236,14 @@ pub(crate) struct Fenced {
     pub(crate) held: Option<u64>,
     pub(crate) read: Option<u64>,
     pub(crate) current: u64,
+}
+
+impl Fenced {
+    /// A read below the held epoch came from an older load. That refusal
+    /// cannot revoke the newer claim now in the registry.
+    pub(crate) fn displaced_holder(self) -> Option<u64> {
+        self.held.filter(|held| *held < self.current)
+    }
 }
 
 /// The check of one attempt: `held` is what the process holds on the chain

@@ -1764,12 +1764,14 @@ impl ManifestCoordinator {
     fn default_batch_publisher(
         root_uri: &str,
         active_branch: Option<&str>,
+        native: Option<&str>,
         control_session: Arc<lance::session::Session>,
         admission: Option<u64>,
     ) -> Arc<dyn ManifestBatchPublisher> {
         let mut publisher =
             GraphNamespacePublisher::new_with_session(root_uri, active_branch, control_session);
         publisher.admission = admission;
+        publisher.captured_native = native.map(str::to_owned);
         Arc::new(publisher)
     }
 
@@ -1783,6 +1785,7 @@ impl ManifestCoordinator {
         self.publisher = Self::default_batch_publisher(
             &self.root_uri,
             self.active_branch.as_deref(),
+            self.native_branch.as_deref(),
             self.dataset.session(),
             Some(generation),
         );
@@ -1803,6 +1806,7 @@ impl ManifestCoordinator {
         let publisher = Self::default_batch_publisher(
             root_uri,
             active_branch.as_deref(),
+            native_branch.as_deref(),
             dataset.session(),
             None,
         );
@@ -3571,6 +3575,7 @@ impl ManifestCoordinator {
                 (false, None) => Self::default_batch_publisher(
                     &self.root_uri,
                     Some(name),
+                    Some(&row.native),
                     self.dataset.session(),
                     self.writer_admission(),
                 ),

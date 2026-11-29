@@ -451,6 +451,8 @@ pub struct GraphNamespacePublisher {
     holders: Arc<WriterEpochHolders>,
     holder_key: OnceLock<HolderKey>,
     pub(crate) admission: Option<u64>,
+    /// The coordinator's native tree before a publish first resolves the logical name.
+    pub(crate) captured_native: Option<String>,
 }
 
 pub(crate) const PUBLISHED_ROWS_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -539,43 +541,48 @@ pub(crate) struct HeldRows<'a> {
 /// or a future dropped after its request landed, may have moved the head.
 struct HeldVersion<'a> {
     publisher: &'a GraphNamespacePublisher,
-    settled: bool,
     native: Option<String>,
+    claim_order: Option<u64>,
 }
 
 impl HeldVersion<'_> {
-    /// Raise what the process holds on `native` to the version this publish
-    /// landed there.
-    fn record_landed(&mut self, native: Option<&str>, version: u64) {
-        if let Some(key) = self.publisher.holder_key.get() {
-            self.publisher.holders.record_publication(
-                key,
-                native,
-                self.publisher.admission,
-                version,
-            );
+    /// Revalidate the holder after loading the live branch. A write can find
+    /// the logical name on a new native tree, leaving the old tree's cached
+    /// version unusable even if the new tree has no claim of its own.
+    fn loaded(&mut self, native: Option<&str>, epoch: u64) -> Option<u64> {
+        let claim = self.publisher.captured_claim_order(native, Some(epoch));
+        if self.native.as_deref() != native {
+            self.settle(None);
+            self.native = native.map(str::to_owned);
+        } else if self.claim_order != claim {
+            // These rows may predate our process's latest claim. Only a
+            // refusal proving that the held epoch is older may release it.
+            self.keep();
         }
-        self.settled = true;
+        claim
     }
 
-    /// The publish answers with no version of its own and none in flight, so
-    /// what the process holds stands.
+    fn settle(&mut self, version: Option<u64>) {
+        if let Some(order) = self.claim_order.take() {
+            let key = self
+                .publisher
+                .holder_key
+                .get()
+                .expect("captured claim has a key");
+            self.publisher
+                .holders
+                .settle_claim_version(key, order, version);
+        }
+    }
+
     fn keep(&mut self) {
-        self.settled = true;
+        self.claim_order = None;
     }
 }
 
 impl Drop for HeldVersion<'_> {
     fn drop(&mut self) {
-        if !self.settled
-            && let Some(key) = self.publisher.holder_key.get()
-        {
-            self.publisher.holders.withdraw_version(
-                key,
-                self.native.as_deref(),
-                self.publisher.admission,
-            );
-        }
+        self.settle(None);
     }
 }
 
@@ -646,6 +653,7 @@ impl GraphNamespacePublisher {
             holders: WriterEpochHolders::of_process(),
             holder_key: OnceLock::new(),
             admission: None,
+            captured_native: None,
         }
     }
 
@@ -775,6 +783,14 @@ impl GraphNamespacePublisher {
         Ok(self.holder_key.get_or_init(|| key))
     }
 
+    fn captured_claim_order(&self, native: Option<&str>, epoch: Option<u64>) -> Option<u64> {
+        if self.holders.holds_nothing() {
+            return None;
+        }
+        self.holders
+            .claim_order_for(self.holder_key().ok()?, native, self.admission, epoch)
+    }
+
     /// The registry key of `branch` on this publisher's root, which may not
     /// be its own branch; `None` while this process holds no branch at all.
     fn held_key_of(&self, branch: &str) -> Option<HolderKey> {
@@ -832,7 +848,7 @@ impl GraphNamespacePublisher {
             assertion,
         )
         .map_err(|fenced| {
-            if let (Some(key), Some(held)) = (self.holder_key.get(), fenced.held) {
+            if let (Some(key), Some(held)) = (self.holder_key.get(), fenced.displaced_holder()) {
                 self.holders
                     .release(key, native, self.admission, Some(held));
             }
@@ -1613,8 +1629,8 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
     ) -> Result<PublishOutcome> {
         let mut held = HeldVersion {
             publisher: self,
-            settled: false,
-            native: None,
+            native: self.captured_native.clone(),
+            claim_order: self.captured_claim_order(self.captured_native.as_deref(), None),
         };
         self.publish_attempts(
             changes,
@@ -2012,7 +2028,11 @@ impl GraphNamespacePublisher {
                 main,
             } = loaded;
             let native_branch = dataset.manifest().branch.clone();
-            held.native.clone_from(&native_branch);
+            let read_epoch =
+                WriterEpochRow::resolved(writer_epoch.as_ref(), native_branch.as_deref());
+            // Carry the claim these rows proved across the precondition read.
+            // Another claim can land before that read returns.
+            let loaded_claim = held.loaded(native_branch.as_deref(), read_epoch);
             self.refuse_tombstoned_chain(&branch_rows)?;
 
             self.assert_writer_epoch(
@@ -2022,6 +2042,8 @@ impl GraphNamespacePublisher {
             )?;
             self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)
                 .await?;
+
+            held.claim_order = loaded_claim;
 
             let tables: TableRows = tables
                 .into_iter()
@@ -2205,7 +2227,7 @@ impl GraphNamespacePublisher {
                         .with_completion_evidence(CompletionEvidence::Uncertain));
                     }
                     known_state.version = new_dataset.version().version;
-                    held.record_landed(native_branch.as_deref(), new_manifest_version);
+                    held.settle(Some(new_manifest_version));
                     return Ok(PublishOutcome {
                         dataset: new_dataset,
                         parent_commit_id,
@@ -2266,10 +2288,7 @@ impl GraphNamespacePublisher {
                                     // the exact success outcome this attempt
                                     // would have produced.
                                     known_state.version = reloaded.version().version;
-                                    held.record_landed(
-                                        native_branch.as_deref(),
-                                        new_manifest_version,
-                                    );
+                                    held.settle(Some(new_manifest_version));
                                     return Ok(PublishOutcome {
                                         dataset: reloaded,
                                         parent_commit_id,
@@ -2456,8 +2475,11 @@ impl GraphNamespacePublisher {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
         let cold = rows.registry.cold_push();
-        self.holders
-            .withdraw_version(key, native.as_deref(), self.admission);
+        if let Some(order) = self.captured_claim_order(native.as_deref(), None)
+            && order < claim.local_order
+        {
+            self.holders.settle_claim_version(key, order, None);
+        }
         let landed = match self.merge_rows(dataset.clone(), &rows, cold.as_ref()).await {
             Ok(landed) => landed,
             Err(failure) => self.read_back_claim(claim, &dataset, read, failure).await?,
@@ -2812,8 +2834,11 @@ impl GraphNamespacePublisher {
     ) -> Result<PublishOutcome> {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
-        self.holders
-            .withdraw_version(key, native.as_deref(), self.admission);
+        let epoch = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
+        let claim = self.captured_claim_order(native.as_deref(), Some(epoch));
+        if let Some(order) = claim {
+            self.holders.settle_claim_version(key, order, None);
+        }
         let upserts = entries.iter().cloned().collect();
         let landed = match self.merge_config(dataset.clone(), &rows, upserts).await {
             Ok(landed) => landed,
@@ -2823,13 +2848,11 @@ impl GraphNamespacePublisher {
             }
         };
         known_state.version = landed.version().version;
-        if intent.assertion() == EpochAssertion::Publish {
-            self.holders.record_publication(
-                key,
-                native.as_deref(),
-                self.admission,
-                known_state.version,
-            );
+        if let Some(order) = claim
+            && intent.assertion() == EpochAssertion::Publish
+        {
+            self.holders
+                .settle_claim_version(key, order, Some(known_state.version));
         }
         rows.branch_rows = Arc::new(crate::BranchRows::decode(landed.manifest())?);
         known_state.branch_rows = Arc::clone(&rows.branch_rows);
