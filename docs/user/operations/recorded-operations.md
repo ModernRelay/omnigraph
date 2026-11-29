@@ -88,7 +88,9 @@ once the operation is terminal. Submitting the same id with the same request
 returns the existing record without starting work again. A lookup answers
 200 with the record, or `"lookup": "unknown"` when the record does not hold
 the id. `unknown` does not prove the operation never ran, and it is never a
-reason to resubmit the same work under the same id.
+reason to resubmit the same work under the same id. If an optimize run observes
+a newer writer admission on main, the server stops. Look up its original operation
+id on the current server, which settles the saved run or publication record.
 
 Earlier edge builds wrote `tables` and `more_tables`. If the cluster's
 operation record contains either field, submit, lookup and cancel return

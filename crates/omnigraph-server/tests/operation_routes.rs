@@ -264,6 +264,23 @@ impl Client {
     }
 }
 
+async fn seed_optimize_fragments(root: &Path) {
+    // Three loads leave three small fragments for the run to compact.
+    let db = session(
+        omnigraph::db::Omnigraph::open(root.join("graphs/knowledge.omni").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    for name in ["Ada", "Grace", "Edsger"] {
+        db.load_jsonl(
+            &json!({"type": "Person", "data": {"name": name}}).to_string(),
+            omnigraph::loader::LoadMode::Merge,
+        )
+        .await
+        .unwrap();
+    }
+}
+
 /// The journey: a served run is accepted, runs under its owner and ends
 /// `succeeded` with its commit; the same request answers the same record,
 /// another request under the id is refused, an unknown id is `unknown`, and
@@ -272,24 +289,7 @@ impl Client {
 async fn recorded_optimize_keeps_a_record_a_caller_reads_by_id() {
     let temp = applied_cluster();
     apply_cluster_fixture(temp.path()).await;
-    {
-        // Three loads leave three small fragments for the run to compact.
-        let db = session(
-            omnigraph::db::Omnigraph::open(
-                temp.path().join("graphs/knowledge.omni").to_str().unwrap(),
-            )
-            .await
-            .unwrap(),
-        );
-        for name in ["Ada", "Grace", "Edsger"] {
-            db.load_jsonl(
-                &json!({"type": "Person", "data": {"name": name}}).to_string(),
-                omnigraph::loader::LoadMode::Merge,
-            )
-            .await
-            .unwrap();
-        }
-    }
+    seed_optimize_fragments(temp.path()).await;
     let (mut child, address) = spawn_server(temp.path(), None);
     let client = Client {
         http: reqwest::Client::new(),
@@ -401,8 +401,20 @@ async fn recorded_optimize_keeps_a_record_a_caller_reads_by_id() {
 /// `succeeded`, never `interrupted`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_known_ending_survives_a_failed_final_write_and_a_repeat_answers_the_running_record() {
+    recorded_ending_fixture(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_displaced_optimize_retires_before_its_terminal_record_write_issue_1528() {
+    recorded_ending_fixture(true).await;
+}
+
+async fn recorded_ending_fixture(displace: bool) {
     let temp = applied_cluster();
     apply_cluster_fixture(temp.path()).await;
+    if displace {
+        seed_optimize_fragments(temp.path()).await;
+    }
     let release = temp.path().join("release-the-run");
     let (mut child, address) = spawn_server(temp.path(), Some(&release));
     let client = Client {
@@ -450,6 +462,56 @@ async fn a_known_ending_survives_a_failed_final_write_and_a_repeat_answers_the_r
             .contains(&format!("operation {OPERATION_ID} is active")),
         "the refusal names the active id: {refused}"
     );
+
+    if displace {
+        // Change the graph fence only. Leaving the control stamps untouched
+        // makes an old process's terminal write visible if it attempts one.
+        let ledger: Value =
+            serde_json::from_slice(&fs::read(temp.path().join("__cluster/state.json")).unwrap())
+                .unwrap();
+        let generation = ledger["admission_stamp"]["generation"].as_u64().unwrap();
+        let successor = omnigraph::db::Omnigraph::open(
+            temp.path().join("graphs/knowledge.omni").to_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .with_writer_admission(generation + 1);
+        successor.claim_branch_writer("main").await.unwrap();
+        fs::write(&release, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = child.0.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the displaced server kept serving"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!exit.success(), "displacement requires containment");
+        let record: omnigraph_cluster::OperationRecord =
+            serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        assert!(
+            record.unresolved.is_empty(),
+            "the displaced process rewrote the operation as unresolved: {:?}",
+            record.unresolved
+        );
+        let op = record
+            .active
+            .values()
+            .find(|op| op.operation_id == OPERATION_ID)
+            .expect("the current owner settles this active operation");
+        assert!(
+            matches!(
+                op.state,
+                omnigraph_cluster::OperationState::Running
+                    | omnigraph_cluster::OperationState::Publishing
+            ),
+            "the successor owns the terminal decision: {op:?}"
+        );
+        return;
+    }
 
     // The final write meets an unreadable record, so it cannot land.
     let intact = fs::read(&record_path).unwrap();
