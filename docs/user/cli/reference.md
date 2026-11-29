@@ -211,19 +211,21 @@ omnigraph upgrade --target ./graph.omni --json
 omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
 ```
 
-`omnigraph upgrade --target ADDRESS`
-converts a standalone v8, v9 (release 0.11.x) or v13 graph to v18, offline and
-in place, keeping branches and commit history, and stamps a v14 to v17 graph
-to v18 with one metadata-only commit per live branch, `main`'s recording every
-branch in the catalog, then removes the branch ref files; stop every process
-using the graph and retain a verified whole-root backup first. `--check` writes
-nothing; `--to-format` accepts 18 only. `check_passed`, `already_current` (a
-v18 graph with no ref file left) and `completed` exit 0; `check_failed` (`unsupported_source` for any
-other format below 14, `newer_than_binary` above 18, `unsupported_target`)
-and `recovery_required` (a pending attempt, finished as `recovery.action` says,
-or leftover recovery files) exit 1. The report names the formats, the route,
-the `work` counts, findings and the recovery action. Server and cluster
-addressing are refused; see [storage upgrade](../operations/upgrade.md#storage-upgrade).
+`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
+0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
+For v14 through v18 it stamps each live branch below v19 in one metadata-only
+commit. When crossing v18, `main` records the branch catalog before the command
+removes the old ref files. Stop every process using the graph and retain a
+verified whole-root backup first. `--check` writes nothing. The only supported
+`--to-format` value is 19.
+
+`check_passed`, `already_current` (a v19 graph with no old branch ref files)
+and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
+(other formats below 14), `newer_than_binary` (above 19) or `unsupported_target`.
+`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
+or leftover recovery files. The report includes the formats, route, `work`
+counts, findings and recovery action. Upgrade requires a standalone graph
+address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 `schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
 
 ## Load modes
