@@ -38,6 +38,29 @@ pub fn bootstrap_cluster_fixture(config: &Path, root: &str) {
     unlock_storage_fixture(root);
 }
 
+/// Change a stopped local cluster's accepted graph contract without updating
+/// the deployment ledger. The direct owner must claim main before publishing.
+pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
+    use omnigraph::db::Omnigraph;
+    use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
+
+    let root = format!("file://{}", root.display());
+    let uri = format!("{root}/graphs/{graph}.omni");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let binding = CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
+        let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
+        let (owner, _) = command.acquire(&binding, &root).await.unwrap();
+        drop(command);
+        let db = owner
+            .bind_graph(Omnigraph::open(&uri).await.unwrap())
+            .unwrap();
+        db.claim_branch_writer("main").await.unwrap();
+        db.apply_schema(schema).await.unwrap();
+        drop(db);
+        owner.release_after_settlement().await.unwrap();
+    });
+}
+
 /// Only call after the fixture's writer has stopped: completed direct writers
 /// other than a converged apply retain admission, and serving restarts need an
 /// explicit exact-ID handoff.

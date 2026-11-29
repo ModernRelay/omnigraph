@@ -306,6 +306,11 @@ pub struct WriterEpochClaim {
 
 #[async_trait]
 pub trait ManifestBatchPublisher: Send + Sync {
+    /// The cluster generation captured by this publisher, when managed.
+    fn writer_admission(&self) -> Option<u64> {
+        None
+    }
+
     fn cached_rows(&self, _dataset: &Dataset) -> Option<RecordBatch> {
         None
     }
@@ -431,7 +436,7 @@ pub trait ManifestBatchPublisher: Send + Sync {
 
     /// This process is about to delete `branch`: the version it holds there
     /// stops standing for the head, so a handle bound to the branch probes.
-    fn withdraw_held_version(&self, _branch: &str) {}
+    fn withdraw_held_version(&self, _branch: &str, _native: &str) {}
 
     /// This process deleted the incarnation `native` of `branch`: it holds
     /// nothing there from here on.
@@ -445,6 +450,9 @@ pub struct GraphNamespacePublisher {
     published_rows: Mutex<Option<PublishedRows>>,
     holders: Arc<WriterEpochHolders>,
     holder_key: OnceLock<HolderKey>,
+    pub(crate) admission: Option<u64>,
+    /// The coordinator's native tree before a publish first resolves the logical name.
+    pub(crate) captured_native: Option<String>,
 }
 
 pub(crate) const PUBLISHED_ROWS_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -533,35 +541,48 @@ pub(crate) struct HeldRows<'a> {
 /// or a future dropped after its request landed, may have moved the head.
 struct HeldVersion<'a> {
     publisher: &'a GraphNamespacePublisher,
-    settled: bool,
+    native: Option<String>,
+    claim_order: Option<u64>,
 }
 
 impl HeldVersion<'_> {
-    /// Raise what the process holds on `native` to the version this publish
-    /// landed there.
-    fn record_landed(&mut self, native: Option<&str>, version: u64) {
-        if let Some(key) = self.publisher.holder_key.get() {
-            self.publisher
-                .holders
-                .record_publication(key, native, version);
+    /// Revalidate the holder after loading the live branch. A write can find
+    /// the logical name on a new native tree, leaving the old tree's cached
+    /// version unusable even if the new tree has no claim of its own.
+    fn loaded(&mut self, native: Option<&str>, epoch: u64) -> Option<u64> {
+        let claim = self.publisher.captured_claim_order(native, Some(epoch));
+        if self.native.as_deref() != native {
+            self.settle(None);
+            self.native = native.map(str::to_owned);
+        } else if self.claim_order != claim {
+            // These rows may predate the current claim. The fencing check
+            // decides whether the holder was displaced before this load.
+            self.keep();
         }
-        self.settled = true;
+        claim
     }
 
-    /// The publish answers with no version of its own and none in flight, so
-    /// what the process holds stands.
+    fn settle(&mut self, version: Option<u64>) {
+        if let Some(order) = self.claim_order.take() {
+            let key = self
+                .publisher
+                .holder_key
+                .get()
+                .expect("captured claim has a key");
+            self.publisher
+                .holders
+                .settle_claim_version(key, order, version);
+        }
+    }
+
     fn keep(&mut self) {
-        self.settled = true;
+        self.claim_order = None;
     }
 }
 
 impl Drop for HeldVersion<'_> {
     fn drop(&mut self) {
-        if !self.settled
-            && let Some(key) = self.publisher.holder_key.get()
-        {
-            self.publisher.holders.withdraw_version(key);
-        }
+        self.settle(None);
     }
 }
 
@@ -631,6 +652,8 @@ impl GraphNamespacePublisher {
             published_rows: Mutex::new(None),
             holders: WriterEpochHolders::of_process(),
             holder_key: OnceLock::new(),
+            admission: None,
+            captured_native: None,
         }
     }
 
@@ -652,6 +675,7 @@ impl GraphNamespacePublisher {
     fn main_sibling(&self, control_session: Arc<lance::session::Session>) -> Self {
         Self {
             holders: Arc::clone(&self.holders),
+            admission: self.admission,
             ..Self::new_with_session(&self.root_uri, None, control_session)
         }
     }
@@ -740,10 +764,15 @@ impl GraphNamespacePublisher {
     /// publication: `writer_fenced` when another process claimed it (RFC
     /// "Branch existence in the catalog" §Delete step 1).
     async fn refuse_if_fenced_inner(&self) -> Result<()> {
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
         let native = dataset.manifest().branch.clone();
-        let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
-        self.assert_writer_epoch(current, native.as_deref(), EpochAssertion::Publish)?;
+        self.assert_writer_epoch(
+            rows.writer_epoch.as_ref(),
+            native.as_deref(),
+            EpochAssertion::Publish,
+            before_load,
+        )?;
         Ok(())
     }
 
@@ -754,6 +783,14 @@ impl GraphNamespacePublisher {
         }
         let key = HolderKey::resolve(&self.root_uri, self.branch.as_deref())?;
         Ok(self.holder_key.get_or_init(|| key))
+    }
+
+    fn captured_claim_order(&self, native: Option<&str>, epoch: Option<u64>) -> Option<u64> {
+        if self.holders.holds_nothing() {
+            return None;
+        }
+        self.holders
+            .claim_order_for(self.holder_key().ok()?, native, self.admission, epoch)
     }
 
     /// The registry key of `branch` on this publisher's root, which may not
@@ -770,17 +807,53 @@ impl GraphNamespacePublisher {
     /// a process holding nothing, or an assertion checking nothing, reads none.
     fn assert_writer_epoch(
         &self,
-        current: u64,
+        row: Option<&WriterEpochRow>,
         native: Option<&str>,
         assertion: EpochAssertion,
+        before_load: Option<u64>,
     ) -> Result<EpochVerdict> {
+        let row = row.filter(|row| row.native.as_deref() == native);
+        let current = row.map_or(0, |row| row.epoch);
+        let recorded_admission = row.and_then(|row| row.admission);
         let held = match self.holders.holds_nothing() || assertion == EpochAssertion::None {
             true => None,
-            false => self.holders.held(self.holder_key()?, native),
+            false => self
+                .holders
+                .held(self.holder_key()?, native, self.admission),
         };
-        check_writer_epoch(held, current, assertion).map_err(|fenced| {
-            if let (Some(key), Some(held)) = (self.holder_key.get(), fenced.held) {
-                self.holders.clear(key, held);
+        // A managed claim can only advance a generation. A raw, unadmitted
+        // publisher cannot claim a chain that a cluster admission owns.
+        if let Some(current_admission) = recorded_admission
+            && assertion != EpochAssertion::None
+            && self.admission < Some(current_admission)
+        {
+            if let (Some(key), Some(held)) = (self.holder_key.get(), held) {
+                self.holders
+                    .release(key, native, self.admission, Some(held));
+            }
+            let branch = self.branch.as_deref().unwrap_or("main");
+            let read = match assertion {
+                EpochAssertion::Claim { read } => Some(read),
+                _ => None,
+            };
+            return Err(OmniError::manifest_writer_admission_superseded(
+                branch,
+                held,
+                read,
+                current,
+                self.admission,
+                current_admission,
+            ));
+        }
+        check_writer_epoch(
+            held.filter(|_| self.admission == recorded_admission),
+            current,
+            assertion,
+        )
+        .map_err(|fenced| {
+            if let Some(key) = self.holder_key.get() {
+                self.holders
+                    .release_fenced(key, native, self.admission, fenced, before_load);
             }
             OmniError::manifest_writer_fenced(
                 self.branch.as_deref().unwrap_or("main"),
@@ -1496,6 +1569,10 @@ enum PublishAttemptFailure {
 
 #[async_trait]
 impl ManifestBatchPublisher for GraphNamespacePublisher {
+    fn writer_admission(&self) -> Option<u64> {
+        self.admission
+    }
+
     fn cached_rows(&self, dataset: &Dataset) -> Option<RecordBatch> {
         self.published_rows
             .lock()
@@ -1555,7 +1632,8 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
     ) -> Result<PublishOutcome> {
         let mut held = HeldVersion {
             publisher: self,
-            settled: false,
+            native: self.captured_native.clone(),
+            claim_order: self.captured_claim_order(self.captured_native.as_deref(), None),
         };
         self.publish_attempts(
             changes,
@@ -1609,18 +1687,21 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
         if self.holders.holds_nothing() {
             return None;
         }
-        self.holders.landed_version(self.holder_key().ok()?, native)
+        self.holders
+            .landed_version(self.holder_key().ok()?, native, self.admission)
     }
 
-    fn withdraw_held_version(&self, branch: &str) {
+    fn withdraw_held_version(&self, branch: &str, native: &str) {
         if let Some(key) = self.held_key_of(branch) {
-            self.holders.withdraw_version(&key);
+            self.holders
+                .withdraw_version(&key, Some(native), self.admission);
         }
     }
 
     fn release_writer_epoch(&self, branch: &str, native: &str) {
         if let Some(key) = self.held_key_of(branch) {
-            self.holders.release(&key, native);
+            self.holders
+                .release(&key, Some(native), self.admission, None);
         }
     }
 
@@ -1925,6 +2006,7 @@ impl GraphNamespacePublisher {
             // Route a retryable `load_publish_state` error through the SAME retry
             // path as a retryable `merge_rows` conflict below, so typed contention
             // composes with the publisher retry instead of aborting the publish.
+            let before_load = held.claim_order;
             let loaded = match self.load_publish_state().await {
                 Ok(loaded) => loaded,
                 Err(err)
@@ -1950,15 +2032,23 @@ impl GraphNamespacePublisher {
                 main,
             } = loaded;
             let native_branch = dataset.manifest().branch.clone();
+            let read_epoch =
+                WriterEpochRow::resolved(writer_epoch.as_ref(), native_branch.as_deref());
+            // Carry the claim these rows proved across the precondition read.
+            // Another claim can land before that read returns.
+            let loaded_claim = held.loaded(native_branch.as_deref(), read_epoch);
             self.refuse_tombstoned_chain(&branch_rows)?;
 
             self.assert_writer_epoch(
-                WriterEpochRow::resolved(writer_epoch.as_ref(), native_branch.as_deref()),
+                writer_epoch.as_ref(),
                 native_branch.as_deref(),
                 EpochAssertion::Publish,
+                before_load,
             )?;
             self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)
                 .await?;
+
+            held.claim_order = loaded_claim;
 
             let tables: TableRows = tables
                 .into_iter()
@@ -2142,7 +2232,7 @@ impl GraphNamespacePublisher {
                         .with_completion_evidence(CompletionEvidence::Uncertain));
                     }
                     known_state.version = new_dataset.version().version;
-                    held.record_landed(native_branch.as_deref(), new_manifest_version);
+                    held.settle(Some(new_manifest_version));
                     return Ok(PublishOutcome {
                         dataset: new_dataset,
                         parent_commit_id,
@@ -2203,10 +2293,7 @@ impl GraphNamespacePublisher {
                                     // the exact success outcome this attempt
                                     // would have produced.
                                     known_state.version = reloaded.version().version;
-                                    held.record_landed(
-                                        native_branch.as_deref(),
-                                        new_manifest_version,
-                                    );
+                                    held.settle(Some(new_manifest_version));
                                     return Ok(PublishOutcome {
                                         dataset: reloaded,
                                         parent_commit_id,
@@ -2272,6 +2359,7 @@ impl GraphNamespacePublisher {
 /// What a claim carries across its attempts: the identity of its control
 /// fact, the epoch its first load read, and the incarnation it claims.
 struct ClaimIntent {
+    local_order: u64,
     attempt_id: String,
     read: Option<u64>,
     identity: PublishPrecondition,
@@ -2296,6 +2384,7 @@ impl GraphNamespacePublisher {
         branch_identifier: &lance::dataset::refs::BranchIdentifier,
     ) -> ClaimIntent {
         ClaimIntent {
+            local_order: self.holders.next_claim_order(),
             attempt_id: crate::dst_ids::new_ulid().to_string(),
             read: None,
             identity: PublishPrecondition::ExactBranchIdentity {
@@ -2330,17 +2419,27 @@ impl GraphNamespacePublisher {
     /// writer epoch against what the claim first read, and the incarnation.
     async fn prepare_claim(&self, claim: &mut ClaimIntent) -> Result<PreparedClaim> {
         self.holder_key()?;
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState {
             dataset,
             mut rows,
             main,
         } = self.load_publish_state().await?;
-        require_control_facts(guard_stamp(&dataset)?)?;
+        let stamp = guard_stamp(&dataset)?;
+        if self.admission.is_some() {
+            super::migrations::require_admission_claim(stamp)?;
+        } else {
+            require_control_facts(stamp)?;
+        }
         let native = dataset.manifest().branch.clone();
         let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
         let read = *claim.read.get_or_insert(current);
-        let verdict =
-            self.assert_writer_epoch(current, native.as_deref(), EpochAssertion::Claim { read })?;
+        let verdict = self.assert_writer_epoch(
+            rows.writer_epoch.as_ref(),
+            native.as_deref(),
+            EpochAssertion::Claim { read },
+            before_load,
+        )?;
         self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)
             .await?;
         let version = dataset.version().version;
@@ -2356,6 +2455,7 @@ impl GraphNamespacePublisher {
             .ok_or_else(|| OmniError::manifest_internal("writer epoch overflows"))?;
         rows.writer_epoch = Some(WriterEpochRow {
             epoch,
+            admission: self.admission,
             native: native.clone(),
             attempt_id: claim.attempt_id.clone(),
         });
@@ -2382,15 +2482,25 @@ impl GraphNamespacePublisher {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
         let cold = rows.registry.cold_push();
-        self.holders.withdraw_version(key);
+        if let Some(order) = self.captured_claim_order(native.as_deref(), None)
+            && order < claim.local_order
+        {
+            self.holders.settle_claim_version(key, order, None);
+        }
         let landed = match self.merge_rows(dataset.clone(), &rows, cold.as_ref()).await {
             Ok(landed) => landed,
             Err(failure) => self.read_back_claim(claim, &dataset, read, failure).await?,
         };
         let epoch = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
         known_state.version = landed.version().version;
-        self.holders
-            .record_claim(key, native.as_deref(), epoch, known_state.version);
+        self.holders.record_claim(
+            key,
+            native.as_deref(),
+            self.admission,
+            epoch,
+            known_state.version,
+            claim.local_order,
+        );
         Ok(WriterEpochClaim {
             epoch,
             published: Self::control_fact_outcome(landed, rows, known_state),
@@ -2440,8 +2550,13 @@ impl GraphNamespacePublisher {
             }
             UnansweredPublication::Lost => {
                 let native = dataset.manifest().branch.as_deref();
-                let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native);
-                self.assert_writer_epoch(current, native, EpochAssertion::Claim { read })?;
+                self.assert_writer_epoch(
+                    rows.writer_epoch.as_ref(),
+                    native,
+                    EpochAssertion::Claim { read },
+                    // This is a historical attempted version, not a fresh root read.
+                    None,
+                )?;
                 Err(err)
             }
         }
@@ -2684,6 +2799,7 @@ impl GraphNamespacePublisher {
     /// writer epoch under the intent's assertion, the intent's own entries.
     async fn prepare_row(&self, intent: &RowIntent) -> Result<PreparedRow> {
         self.holder_key()?;
+        let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
         let stamp = guard_stamp(&dataset)?;
         if intent.chain.is_none() {
@@ -2691,8 +2807,12 @@ impl GraphNamespacePublisher {
         }
         let native = dataset.manifest().branch.clone();
         intent.refuse_replaced_lifetime(native.as_deref())?;
-        let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
-        self.assert_writer_epoch(current, native.as_deref(), intent.assertion())?;
+        self.assert_writer_epoch(
+            rows.writer_epoch.as_ref(),
+            native.as_deref(),
+            intent.assertion(),
+            before_load,
+        )?;
         let version = dataset.version().version;
         let entries = intent.entries_for(&rows, version)?;
         if intent.settled_by(&entries, &dataset.manifest().config) {
@@ -2725,7 +2845,11 @@ impl GraphNamespacePublisher {
     ) -> Result<PublishOutcome> {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
-        self.holders.withdraw_version(key);
+        let epoch = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
+        let claim = self.captured_claim_order(native.as_deref(), Some(epoch));
+        if let Some(order) = claim {
+            self.holders.settle_claim_version(key, order, None);
+        }
         let upserts = entries.iter().cloned().collect();
         let landed = match self.merge_config(dataset.clone(), &rows, upserts).await {
             Ok(landed) => landed,
@@ -2735,9 +2859,11 @@ impl GraphNamespacePublisher {
             }
         };
         known_state.version = landed.version().version;
-        if intent.assertion() == EpochAssertion::Publish {
+        if let Some(order) = claim
+            && intent.assertion() == EpochAssertion::Publish
+        {
             self.holders
-                .record_publication(key, native.as_deref(), known_state.version);
+                .settle_claim_version(key, order, Some(known_state.version));
         }
         rows.branch_rows = Arc::new(crate::BranchRows::decode(landed.manifest())?);
         known_state.branch_rows = Arc::clone(&rows.branch_rows);

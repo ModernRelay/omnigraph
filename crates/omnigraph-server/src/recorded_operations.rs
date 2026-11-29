@@ -1126,6 +1126,13 @@ async fn run(
             ))),
             None,
         ),
+        Err(error) if error.is_writer_admission_superseded() => {
+            // The current owner settles the saved running or publishing record.
+            // Close the process before any terminal record I/O can wait or land.
+            state.operations.contain();
+            state.recorded.clear_live(&id);
+            return Err(ApiError::from_omni(error)).into();
+        }
         Err(error) => {
             let landed = publishing_landed.load(std::sync::atomic::Ordering::SeqCst);
             let in_doubt = publishing_in_doubt.load(std::sync::atomic::Ordering::SeqCst);

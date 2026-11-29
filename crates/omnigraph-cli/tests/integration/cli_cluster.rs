@@ -3268,6 +3268,24 @@ fn applied_knowledge_cluster() -> tempfile::TempDir {
 }
 
 #[test]
+fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
+    let temp = applied_knowledge_cluster();
+    let graph = temp.path().join("graphs/knowledge.omni");
+    let before = manifest_dataset_version(&graph);
+    // The applied policy grants maintain to this actor, but only grants
+    // branch_create among the branch actions.
+    let denied = output_failure(
+        cli()
+            .args(["index", "build", "--claim", "--target"])
+            .arg(temp.path())
+            .args(["--graph", "knowledge", "--as", "act-operator"]),
+    );
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(message.contains("branch_claim"), "{denied:?}");
+    assert_eq!(manifest_dataset_version(&graph), before);
+}
+
+#[test]
 fn optimize_resolves_a_cluster_graph_by_id() {
     let temp = applied_knowledge_cluster();
     // No hand-typed storage path: address the graph by cluster dir + id. The

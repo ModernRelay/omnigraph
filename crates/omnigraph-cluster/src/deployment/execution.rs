@@ -998,23 +998,71 @@ fn source_for<'a>(bundle: &'a DeploymentBundle, address: &str) -> Result<&'a str
         })
 }
 
-async fn open_graph(
+async fn open_graph_read_only(
     store: &ClusterStore,
     graph: &str,
     policies: &AppliedPolicies,
+) -> Result<Omnigraph, Diagnostic> {
+    let db = open_graph_engine(store, graph, true).await?;
+    Ok(match policies.graph(graph) {
+        Some(policy) => db.with_policy(policy),
+        None => db,
+    })
+}
+
+async fn open_graph_engine(
+    store: &ClusterStore,
+    graph: &str,
     read_only: bool,
 ) -> Result<Omnigraph, Diagnostic> {
     let uri = store.graph_root(graph);
-    Omnigraph::ensure_no_pending_recovery_with_storage(&uri, store.graph_storage(&uri)?)
+    let storage = store.graph_storage(&uri)?;
+    Omnigraph::ensure_no_pending_recovery_with_storage(&uri, storage.clone())
         .await
         .map_err(|error| refusal("graph_recovery_required", error.to_string()))?;
-    let db = if read_only {
-        Omnigraph::open_read_only_with_storage(&uri, store.graph_storage(&uri)?).await
+    if read_only {
+        Omnigraph::open_read_only_with_storage(&uri, storage).await
     } else {
-        Omnigraph::open_with_storage(&uri, store.graph_storage(&uri)?).await
+        Omnigraph::open_with_storage(&uri, storage).await
     }
-    .map_err(|error| refusal("graph_unavailable", error.to_string()))?;
-    Ok(match policies.graph(graph) {
+    .map_err(|error| refusal("graph_unavailable", error.to_string()))
+}
+
+/// Claims made by the admitted deployment executor use its cluster authority.
+/// Install graph policy on the returned handle for subsequent actor-owned work.
+async fn claim_schema_graph(
+    store: &ClusterStore,
+    graph: &str,
+    admission: &ClusterAdmission,
+    policy: &AppliedPolicies,
+    achieved: &omnigraph::db::SchemaContractDigest,
+) -> Result<Omnigraph, Diagnostic> {
+    let db = admission.bind_graph(open_graph_engine(store, graph, false).await?)?;
+    if db.schema_contract_digest() != *achieved {
+        return Err(refusal(
+            "applied_schema_drift",
+            format!("graph {graph} differs from its achieved contract before claim"),
+        ));
+    }
+    db.claim_branch_writer("main").await.map_err(|error| {
+        let code = if error.is_writer_admission_superseded() {
+            "cluster_admission_superseded"
+        } else {
+            "graph_claim_failed"
+        };
+        refusal(
+            code,
+            format!("could not claim main of graph {graph}: {error}"),
+        )
+    })?;
+    // A predecessor may have won the manifest version the claim first tried.
+    if db.schema_contract_digest() != *achieved {
+        return Err(refusal(
+            "applied_schema_drift",
+            format!("graph {graph} differs from its achieved contract after claim"),
+        ));
+    }
+    Ok(match policy.graph(graph) {
         Some(policy) => db.with_policy(policy),
         None => db,
     })
@@ -1939,11 +1987,61 @@ async fn execute_prepared_deployment(
         policy,
         ..
     } = prepared;
+    // Read-only preflight authorized every effect and validated the candidate
+    // before any claim. Only an unaccepted schema intent may be prepared again.
+    let mut executors = BTreeMap::new();
+    let pending = state.outstanding.as_mut().expect("prepared deployment");
+    for (graph, entry) in &mut pending.graphs {
+        let Some(intent) = entry.intent.as_ref() else {
+            continue;
+        };
+        let achieved = intent.base_contract();
+        if live_graphs
+            .get(graph)
+            .is_some_and(|db| db.writer_admission() != Some(admission.writer_generation()))
+        {
+            return Err(refusal(
+                "cluster_admission_mismatch",
+                format!("the live schema handle for {graph} belongs to another admission"),
+            ));
+        }
+        let claimed = claim_schema_graph(store, graph, admission, &policy, achieved).await?;
+        let db = live_graphs
+            .get(graph)
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(claimed));
+        let version = db
+            .graph_manifest_version_of(ReadTarget::branch("main"))
+            .await
+            .map_err(|error| refusal("graph_unavailable", error.to_string()))?;
+        if version != intent.base_manifest_version() {
+            let intent = db
+                .prepare_schema_apply_as(
+                    source_for(bundle, &schema_address(graph))?,
+                    caller.actor(),
+                )
+                .await
+                .map_err(|error| refusal("schema_preflight_failed", error.to_string()))?;
+            if intent.base_contract() != achieved {
+                return Err(refusal(
+                    "applied_schema_drift",
+                    format!("graph {graph} changed during schema preparation"),
+                ));
+            }
+            entry.observed_manifest_version = intent.base_manifest_version();
+            entry.intent = Some(intent);
+        }
+        executors.insert(graph.clone(), db);
+    }
+    if !executors.is_empty() {
+        reserve_completion(&mut state, bundle)?;
+        validate_state(&state)?;
+    }
     let pending = state.outstanding.as_ref().expect("prepared deployment");
     let id = pending.id.clone();
     let input_digest = &pending.input_digest;
-    // From here immutable writes and writable graph opens may start. The
-    // caller must retain admission on an unsettled error or cancellation.
+    // Claims may already have landed. The ledger replacement below is the
+    // first durable acceptance of this prepared deployment.
     if store.write_deployment_bundle(bundle).await? != *input_digest {
         return Err(refusal(
             "deployment_input_invalid",
@@ -1995,14 +2093,7 @@ async fn execute_prepared_deployment(
                 contract: db.schema_contract_digest(),
             }
         } else if let Some(intent) = &entry.intent {
-            let db = match live_graphs.get(&graph) {
-                Some(db) => db.clone(),
-                None => std::sync::Arc::new(
-                    open_graph(store, &graph, &policy, false)
-                        .await
-                        .map_err(|error| retained_error(error, admission.lock_id()))?,
-                ),
-            };
+            let db = &executors[&graph];
             state
                 .outstanding
                 .as_mut()
@@ -2329,7 +2420,7 @@ async fn prepare_graphs(
             {
                 let db = match live_graphs.get(&graph) {
                     Some(db) => db.clone(),
-                    None => std::sync::Arc::new(open_graph(store, &graph, policy, true).await?),
+                    None => std::sync::Arc::new(open_graph_read_only(store, &graph, policy).await?),
                 };
                 admission::admitted_graph_id(
                     &bundle.canonical_root,
@@ -2356,7 +2447,7 @@ async fn prepare_graphs(
             != bundle.resources[&schema_address].digest;
         let db = match live_graphs.get(&graph) {
             Some(db) => db.clone(),
-            None => std::sync::Arc::new(open_graph(store, &graph, policy, true).await?),
+            None => std::sync::Arc::new(open_graph_read_only(store, &graph, policy).await?),
         };
         admission::admitted_graph_id(
             &bundle.canonical_root,
@@ -3078,6 +3169,67 @@ fn authorized_recovery_base<'a>(
     Ok(pending)
 }
 
+async fn settle_claimed_schema(
+    graph: &str,
+    admission: &ClusterAdmission,
+    policy: &AppliedPolicies,
+    db: &Omnigraph,
+    original: &PreparedSchemaApply,
+    settlement: &PreparedSchemaSettlement,
+    caller: &DeploymentCaller,
+) -> Result<SchemaApplySettlement, Diagnostic> {
+    let unknown = |error: omnigraph::error::OmniError| {
+        refusal(
+            "deployment_outcome_unknown",
+            format!(
+                "original deployment remains unresolved under admission {}: {error}",
+                admission.lock_id()
+            ),
+        )
+    };
+    let inspect = async |db: &Omnigraph| {
+        db.inspect_prepared_schema_settlement_as(original, settlement, caller.actor())
+            .await
+            .map_err(unknown)
+    };
+    let result = inspect(db).await?;
+    if result != SchemaApplySettlement::Unknown {
+        return Ok(result);
+    }
+    let mut claimed = None;
+    if db
+        .graph_manifest_version_of(ReadTarget::branch("main"))
+        .await
+        .map_err(unknown)?
+        == original.base_manifest_version()
+    {
+        // The original can still consume its candidate. A claim either occupies
+        // that version or follows the earlier winner. A schema drift discovered
+        // during the claim can therefore be the original authorized publication.
+        match claim_schema_graph(
+            &admission.store(),
+            graph,
+            admission,
+            policy,
+            original.base_contract(),
+        )
+        .await
+        {
+            Ok(db) => claimed = Some(db),
+            Err(error) if error.code == "applied_schema_drift" => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let result = inspect(claimed.as_ref().unwrap_or(db)).await?;
+    if result == SchemaApplySettlement::Unknown {
+        return Err(refusal(
+            "deployment_outcome_unknown",
+            "protected publication evidence is unavailable",
+        ));
+    }
+    Ok(result)
+}
+
 async fn reconcile_deployment_in_store(
     store: ClusterStore,
     id: &str,
@@ -3148,7 +3300,7 @@ async fn reconcile_deployment_in_store(
                 .map_err(|error| refusal("deployment_outcome_unknown", error.to_string()))?
             {
                 let opened = if matches!(entry.state, GraphDeploymentState::NotStarted) {
-                    open_graph(&store, &graph, &policy, true).await
+                    open_graph_read_only(&store, &graph, &policy).await
                 } else {
                     // A partial purge need not have a complete recovery catalog.
                     // Still reject a readable foreign manifest before deleting it.
@@ -3210,7 +3362,7 @@ async fn reconcile_deployment_in_store(
                     admission
                         .validate_graph_uri(&store.graph_root(&graph))
                         .await?;
-                    let db = open_graph(&store, &graph, &policy, true).await?;
+                    let db = open_graph_read_only(&store, &graph, &policy).await?;
                     let snapshot = db
                         .snapshot_of(ReadTarget::branch("main"))
                         .await
@@ -3273,7 +3425,7 @@ async fn reconcile_deployment_in_store(
                     admission
                         .validate_graph_uri(&store.graph_root(&graph))
                         .await?;
-                    let db = open_graph(&store, &graph, &policy, false).await?;
+                    let db = open_graph_read_only(&store, &graph, &policy).await?;
                     // Persist one settlement identity before its first invocation.
                     // Later operators adopt it, preserving its authored receipt.
                     let settlement = match entry.settlement {
@@ -3299,21 +3451,16 @@ async fn reconcile_deployment_in_store(
                     current.recovery_executor = Some(caller.authority()?);
                     cas = replace(&store, &mut state, &cas).await?;
                     seams::fail(&DEPLOYMENT_AFTER_SETTLEMENT_INTENT)?;
-                    let result = db
-                    .settle_prepared_schema_as(original, &settlement, caller.actor())
-                    .await
-                    .map_err(|error| {
-                        refusal(
-                            "deployment_outcome_unknown",
-                            format!("original deployment remains unresolved under admission {}: {error}", admission.lock_id()),
-                        )
-                    })?;
-                    if matches!(result, SchemaApplySettlement::Unknown) {
-                        return Err(refusal(
-                            "deployment_outcome_unknown",
-                            "protected publication evidence is unavailable",
-                        ));
-                    }
+                    let result = settle_claimed_schema(
+                        &graph,
+                        &admission,
+                        &policy,
+                        &db,
+                        original,
+                        &settlement,
+                        caller,
+                    )
+                    .await?;
                     GraphDeploymentResult::Schema { result }
                 }
             }

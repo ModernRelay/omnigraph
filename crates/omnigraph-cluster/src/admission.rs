@@ -127,6 +127,31 @@ impl ClusterAdmission {
         self.owner().guard.lock_id()
     }
 
+    /// Generation issued to this lock by the cluster ledger. Bind a managed
+    /// graph handle to it before claiming or publishing on a branch.
+    pub fn writer_generation(&self) -> u64 {
+        self.stamp().generation
+    }
+
+    /// Bind a newly opened managed graph to the generation captured by this
+    /// admission. Online activation may add graphs after the boot inventory.
+    /// The caller supplies the achieved contract for that activation.
+    pub fn bind_graph(
+        &self,
+        db: omnigraph::db::Omnigraph,
+    ) -> Result<omnigraph::db::Omnigraph, Diagnostic> {
+        canonical_graph_id(self.canonical_root(), db.uri())?;
+        match db.writer_admission() {
+            None => Ok(db.with_writer_admission(self.writer_generation())),
+            Some(generation) if generation == self.writer_generation() => Ok(db),
+            Some(_) => Err(Diagnostic::error(
+                "cluster_admission_mismatch",
+                omnigraph_storage::redacted_storage_uri(db.uri()),
+                "open a fresh graph handle under the active writer admission",
+            )),
+        }
+    }
+
     /// A watch on this admission's lease. It holds no reference to the
     /// admission, so a holder can wait on it without delaying release.
     pub fn lease_fence(&self) -> crate::lease::LeaseFence {
@@ -509,28 +534,33 @@ pub(crate) fn admitted_graph_id(
     schema_contracts: &BTreeMap<String, SchemaContractDigest>,
     graph_uri: &str,
 ) -> Result<String, Diagnostic> {
-    let canonical = canonical_graph_uri(graph_uri)?;
-    let expected_prefix = format!("{}/graphs/", canonical_root.trim_end_matches('/'));
-    let canonical = canonical_store_uri(&canonical)?;
-    let graph_id = canonical
-        .strip_prefix(&expected_prefix)
-        .and_then(|tail| tail.strip_suffix(".omni"))
-        .filter(|id| !id.is_empty() && !id.contains('/'))
-        .ok_or_else(|| {
-            Diagnostic::error(
-                "cluster_graph_root_mismatch",
-                omnigraph_storage::redacted_storage_uri(graph_uri),
-                "graph root is outside the admitted cluster's canonical graph layout",
-            )
-        })?;
-    if !schema_contracts.contains_key(graph_id) {
+    let graph_id = canonical_graph_id(canonical_root, graph_uri)?;
+    if !schema_contracts.contains_key(&graph_id) {
         return Err(Diagnostic::error(
             "graph_not_applied",
             format!("graph.{graph_id}"),
             "graph is not in the admitted cluster's applied inventory",
         ));
     }
-    Ok(graph_id.to_string())
+    Ok(graph_id)
+}
+
+fn canonical_graph_id(canonical_root: &str, graph_uri: &str) -> Result<String, Diagnostic> {
+    let canonical = canonical_graph_uri(graph_uri)?;
+    let expected_prefix = format!("{}/graphs/", canonical_root.trim_end_matches('/'));
+    let canonical = canonical_store_uri(&canonical)?;
+    canonical
+        .strip_prefix(&expected_prefix)
+        .and_then(|tail| tail.strip_suffix(".omni"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "cluster_graph_root_mismatch",
+                omnigraph_storage::redacted_storage_uri(graph_uri),
+                "graph root is outside the admitted cluster's canonical graph layout",
+            )
+        })
 }
 
 fn release_failure(refusal: Diagnostic, lock_id: &str, error: Diagnostic) -> Diagnostic {

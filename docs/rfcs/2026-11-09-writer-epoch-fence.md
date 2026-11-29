@@ -206,7 +206,7 @@ Acceptance: every test green; on an unheld branch a write's request delta exactl
 
 `implementation` moves to `in-progress` at phase 1 and to `complete` at phase 3.
 
-Implementation note, 2026-11-13: phase 1 and, from phase 2, the `branch_claim` action and the owner's probe skip shipped in 0.16.0 (#1350). No command or route claims a branch yet, so only a program embedding the engine can claim one, and once it does, `omnigraph-server` and the CLI are refused there with `writer_fenced` until another claim.
+Phase 1, the `branch_claim` policy action and the held owner's probe behavior shipped in 0.16.0 (#1350). The implementation for [#1528](https://github.com/ModernRelay/omnigraph/issues/1528) binds a fresh cluster's serving claim on `main` to its admission generation, exposes the held epoch in the detailed listing, and provides `--claim` for direct publications. The public takeover of an already-held named branch and the native AWS release qualification remain open.
 
 ## Unresolved questions
 

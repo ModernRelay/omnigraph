@@ -1592,14 +1592,18 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 bytes: Vec::new(),
             };
             let mut stderr = Vec::new();
-            let result = crate::admission::scope(rebuild_full_text_indexes(
-                &crate::scope::capture_storage_binding(&direct_test_target(&uri, false)).unwrap(),
-                "search",
-                Some("maintenance-operator"),
-                json,
-                &mut stdout,
-                &mut stderr,
-            ))
+            let result = crate::admission::scope(
+                false,
+                rebuild_full_text_indexes(
+                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))
+                        .unwrap(),
+                    "search",
+                    Some("maintenance-operator"),
+                    json,
+                    &mut stdout,
+                    &mut stderr,
+                ),
+            )
             .await;
             assert_eq!(result.is_ok(), matches!(fault, OutputFault::Flush));
             let error = finish(
@@ -1651,7 +1655,7 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 fault: OutputFault::AfterPrefix,
                 bytes: Vec::new(),
             };
-            let error = crate::admission::scope(async {
+            let error = crate::admission::scope(false, async {
                 crate::scope::report(
                     &crate::operator::InvocationConfig::at(None, None),
                     &direct_test_target(&uri, false),
@@ -1917,15 +1921,18 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 fault,
                 bytes: Vec::new(),
             };
-            let error = crate::admission::scope(graph.mutate(
-                None,
-                "query add() { insert Person { slug: \"never-written\" } }",
-                None,
-                None,
-                None,
-                &[],
-                &mut failing,
-            ))
+            let error = crate::admission::scope(
+                false,
+                graph.mutate(
+                    None,
+                    "query add() { insert Person { slug: \"never-written\" } }",
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &mut failing,
+                ),
+            )
             .await
             .unwrap_err();
             let message = format!("{error:#}");

@@ -2316,15 +2316,9 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         assert_eq!(body["rows"][0]["p.name"], "Ada", "{body}");
     }
     unlock_cluster_fixture(dir);
-    // A raw storage holder deliberately changes the accepted contract. Desired
-    // text alone must not adopt that drift.
+    // Desired text alone must not adopt the stopped writer's contract drift.
     let rogue_pg = "node Person { name: String @key bio: String? rogue: String? }\n";
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let db = Omnigraph::open(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap();
-        db.apply_schema(rogue_pg).await.unwrap();
-    });
+    apply_schema_outside_deployment(dir, "knowledge", rogue_pg);
     // Apply validates only affected graphs. Change this graph's query payload
     // so its exact achieved contract must be checked before catalog publication.
     let query_path = dir.join("people.gq");

@@ -2361,7 +2361,7 @@ async fn offline_deployment_captures_schema_queries_and_retains_original_lookup(
     ));
     assert_eq!(
         identity_manifest_version(dir.path()).await,
-        before_version + 1
+        before_version + 2
     );
     let state = read_state_json(dir.path());
     assert!(state.get("outstanding").is_none());
@@ -2418,7 +2418,7 @@ async fn offline_deployment_captures_schema_queries_and_retains_original_lookup(
     ));
     assert_eq!(
         identity_manifest_version(dir.path()).await,
-        before_version + 1
+        before_version + 2
     );
     let serving = read_serving_snapshot_from_storage(&canonical_root)
         .await

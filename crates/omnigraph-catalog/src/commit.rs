@@ -149,6 +149,14 @@ async fn overwrite_probed(
 ) -> Result<(Dataset, RecordBatch)> {
     let loaded = guard_stamp(&dataset)?;
     let written = stamp_after_publish(loaded);
+    if rows
+        .writer_epoch
+        .as_ref()
+        .and_then(|row| row.admission)
+        .is_some()
+    {
+        crate::migrations::require_admission_claim(written)?;
+    }
     if rows.writer_epoch.is_some() && !supports_control_facts(written) {
         return Err(OmniError::manifest_internal(format!(
             "a `__manifest` version stamped v{written} cannot hold a control fact; control \

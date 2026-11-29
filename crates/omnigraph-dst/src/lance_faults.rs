@@ -438,8 +438,14 @@ pub enum PublicationTarget {
     TransactionFile,
 }
 
+/// The precise put the store received, runnable once after its caller disappears.
+pub type HeldPut = (
+    OsPath,
+    futures::future::BoxFuture<'static, object_store::Result<PutResult>>,
+);
+
 /// What a [`PublicationFault`] does to a request it hits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum PublicationFaultMode {
     /// Fail unapplied with an error the caller cannot tell from a request
     /// that applied: a 5xx, a timeout, a reset.
@@ -451,6 +457,8 @@ pub enum PublicationFaultMode {
     /// Fail at once, and apply the request this long after its caller gave
     /// up on it: an abandoned request that lands late.
     LandsLate(Duration),
+    /// Deliver the complete request to the test and leave the caller awaiting its reply.
+    Hold(tokio::sync::mpsc::Sender<HeldPut>),
 }
 
 impl PublicationFault {
@@ -613,7 +621,7 @@ impl object_store::ObjectStore for FaultInjectingOsStore {
         if let Some(rule) = publication_fault()
             && rule.take(location.as_ref(), &opts)
         {
-            return match rule.mode {
+            return match &rule.mode {
                 PublicationFaultMode::Unanswered => {
                     Err(publication_error("publication request unanswered"))
                 }
@@ -625,6 +633,7 @@ impl object_store::ObjectStore for FaultInjectingOsStore {
                     Err(publication_error("publication acknowledgement lost"))
                 }
                 PublicationFaultMode::LandsLate(delay) => {
+                    let delay = *delay;
                     let inner = Arc::clone(&self.inner);
                     let location = location.clone();
                     tokio::spawn(async move {
@@ -632,6 +641,17 @@ impl object_store::ObjectStore for FaultInjectingOsStore {
                         let _ = inner.put_opts(&location, payload, opts).await;
                     });
                     Err(publication_error("publication request abandoned"))
+                }
+                PublicationFaultMode::Hold(sender) => {
+                    let inner = Arc::clone(&self.inner);
+                    let path = location.clone();
+                    sender
+                        .try_send((
+                            location.clone(),
+                            Box::pin(async move { inner.put_opts(&path, payload, opts).await }),
+                        ))
+                        .expect("the test receives the single in-flight request");
+                    std::future::pending().await
                 }
             };
         }

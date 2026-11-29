@@ -153,7 +153,13 @@ failure also leaves outcome uncertain, so retain the ID, root and lock.
 Create a fresh cluster root for ledger v3. Use the originating release to
 operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
-A direct graph command reuses its admission on subsequent opens of that root.
+Managed claims require graph storage format 19. The serving admission
+claims each graph's `main` before accepting writes.
+To publish directly on a stopped cluster's claimed `main`, pass `--claim`
+to the direct command and supply an actor permitted `branch_claim` when
+policy is installed. A direct command reuses its admission on subsequent
+opens of that root. Use `--claim` with `commit publish` when taking ownership
+to publish a proposal. Creating a proposal with `as commit` refuses the flag.
 After stamp contention inspect the current lock and status before retrying.
 A server that observes a replaced lock or stamp closes admission on every graph.
 Look up prior work by its original ID with the current owner. Finish outstanding

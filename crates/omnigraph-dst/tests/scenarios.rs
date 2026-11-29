@@ -3967,7 +3967,9 @@ fn branch_write_cost_rows(replay: &str) -> String {
 /// The first claim of `main` on a reopened handle: one `__manifest` version
 /// and no data-table call.
 fn writer_claim_cost_rows(replay: &str) -> String {
-    struct WriterClaimCost;
+    struct WriterClaimCost {
+        admission: Option<u64>,
+    }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for WriterClaimCost {
         type Output = ();
@@ -3990,23 +3992,41 @@ fn writer_claim_cost_rows(replay: &str) -> String {
             );
             db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
             let detached = db.detach();
-            let db = detached.attach(Arc::new(
-                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
-                    .await
-                    .unwrap(),
-            ));
-            omnigraph_dst::cost::set_label("WriterClaim");
+            let db = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                .await
+                .unwrap();
+            let (db, label) = match self.admission {
+                Some(generation) => (db.with_writer_admission(generation), "ManagedWriterClaim"),
+                None => (db, "WriterClaim"),
+            };
+            let db = detached.attach(Arc::new(db));
+            omnigraph_dst::cost::set_label(label);
             let epoch = db.claim_branch_writer("main").await;
             omnigraph_dst::cost::set_label("_writer_claim_verify");
             assert_eq!(epoch.unwrap(), 1);
+            if self.admission.is_some() {
+                omnigraph_dst::cost::set_label("ManagedBranchHeld");
+                let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+                assert_eq!(listing.details.len(), 1);
+                let main = &listing.details[0];
+                assert_eq!(main.name, "main");
+                assert_eq!(main.writer_epoch, 1);
+                assert!(main.held);
+            }
         }
     }
 
-    labeled_cost_rows(
+    let mut rows = labeled_cost_rows(
         format!("shared-memory://dst-writer-claim-cost-{replay}"),
-        &WriterClaimCost,
+        &WriterClaimCost { admission: None },
         "WriterClaim",
-    )
+    );
+    rows.push_str(&labeled_cost_rows_of(
+        format!("shared-memory://dst-managed-claim-cost-{replay}"),
+        &WriterClaimCost { admission: Some(1) },
+        &["ManagedWriterClaim", "ManagedBranchHeld"],
+    ));
+    rows
 }
 
 /// A graph diff's first page and its continuation on a reopened handle, for
@@ -8312,7 +8332,7 @@ async fn dst_publication_requests_get_a_definite_outcome_issue_1067() {
             .expect("fixtures");
         let persons = count_rows(&db, "node:Person").await;
         let commits = db.list_commits(None).await.unwrap().len();
-        let fault = PublicationFault::new(target, mode, times);
+        let fault = PublicationFault::new(target, mode.clone(), times);
         set_publication_fault(Some(fault.clone()));
         let result = mutate_main(
             &db,
@@ -8364,6 +8384,199 @@ async fn dst_publication_requests_get_a_definite_outcome_issue_1067() {
         )
         .await
         .unwrap_or_else(|error| panic!("case {n}: the next write publishes: {error:?}"));
+    }
+}
+
+/// Lose the serving owner after its conditional manifest create reached storage.
+/// Keep the request itself alive while the real lease admits the next owner.
+#[tokio::test]
+#[serial]
+async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
+    use omnigraph_cluster::{
+        ClusterAdmissionPurpose, DeploymentCaller, DeploymentLookup, acquire_cluster_admission,
+        apply_deployment, deployment_status, force_unlock_storage_root,
+    };
+    use omnigraph_dst::lance_faults::{
+        PublicationFault, PublicationFaultMode, PublicationTarget, set_publication_fault,
+    };
+    use omnigraph_storage::simulated_bucket::{Provider, SimulatedBucket};
+
+    async fn open_admitted(uri: &str, owner: &omnigraph_cluster::ClusterAdmission) -> Session {
+        let db = Omnigraph::open_with_io_scope(uri, owner.io_scope().unwrap())
+            .await
+            .unwrap();
+        session(owner.bind_graph(db).unwrap())
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Delivery {
+        BeforeClaim,
+        AfterClaim,
+        AfterCleanRelease,
+    }
+
+    omnigraph_dst::lance_faults::install();
+    for (case, delivery) in [
+        Delivery::BeforeClaim,
+        Delivery::AfterClaim,
+        Delivery::AfterCleanRelease,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bucket_name = format!("dst-main-claim-{case}");
+        let bucket = SimulatedBucket::new(Provider::S3);
+        let _registered = bucket.answer_to(&[&bucket_name]).unwrap();
+        let root = format!("s3://{bucket_name}/cluster");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test.pg"), TEST_SCHEMA).unwrap();
+        std::fs::write(
+            dir.path().join("cluster.yaml"),
+            format!("version: 1\nstorage: {root}\ngraphs:\n  test:\n    schema: test.pg\n"),
+        )
+        .unwrap();
+        let caller = DeploymentCaller::storage_owner(None);
+        let applied = apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
+        if let Some(id) = deployment_status(&root, None, &caller)
+            .await
+            .unwrap()
+            .lock_id
+        {
+            force_unlock_storage_root(&root, &id).await.unwrap();
+        }
+
+        let admit = || acquire_cluster_admission(&root, ClusterAdmissionPurpose::Serve);
+        let owner_a = admit().await.unwrap().unwrap();
+        let uri = format!("{root}/graphs/test.omni");
+        let generation = owner_a.writer_generation();
+        let a = open_admitted(&uri, &owner_a).await;
+        assert_eq!(a.claim_branch_writer("main").await.unwrap(), 1);
+        a.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+        a.branch_create("peer").await.unwrap();
+        a.claim_branch_writer("peer").await.unwrap();
+        mutate_on(
+            &a,
+            "peer",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Peer")], &[("$age", 1)]),
+        )
+        .await
+        .unwrap();
+        let main_history = a.list_commits(None).await.unwrap();
+        let main_rows = person_rows(&a).await;
+        let peer_history = a.list_commits(Some("peer")).await.unwrap();
+        let peer_rows = person_rows_on(&a, "peer").await;
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let fault = PublicationFault::new(
+            PublicationTarget::ManifestVersion,
+            PublicationFaultMode::Hold(sender),
+            1,
+        );
+        set_publication_fault(Some(fault.clone()));
+        let params = mixed_params(&[("$name", "Delayed")], &[("$age", 2)]);
+        let (key, put) = tokio::select! {
+            result = mutate_main(&a, MUTATION_QUERIES, "insert_person", &params) => {
+                panic!("A's mutation finished without a pending manifest PUT: {result:?}");
+            }
+            received = receiver.recv() => received.unwrap(),
+        };
+        set_publication_fault(None);
+        assert_eq!(fault.hits(), 1);
+        assert!(
+            key.as_ref()
+                .starts_with("cluster/graphs/test.omni/__manifest/_versions/"),
+            "{key}"
+        );
+        // The selected future has dropped the entire mutation before its reply.
+        // Dropping the lease keeper leaves A's held lock for the ordinary S3 takeover.
+        drop(a);
+        drop(owner_a);
+
+        tokio::time::pause();
+        let owner_b = admit().await.unwrap().unwrap();
+        tokio::time::resume();
+        assert_eq!(owner_b.writer_generation(), generation + 1);
+        let b = open_admitted(&uri, &owner_b).await;
+        let pending = if delivery == Delivery::BeforeClaim {
+            put.await.expect("the original version is still free");
+            None
+        } else {
+            Some(put)
+        };
+        assert_eq!(b.claim_branch_writer("main").await.unwrap(), 2);
+
+        let (owner, successor) = if delivery == Delivery::AfterCleanRelease {
+            drop(b);
+            owner_b.release_after_settlement().await.unwrap();
+            let owner_c = admit().await.unwrap().unwrap();
+            assert_eq!(owner_c.writer_generation(), generation + 2);
+            let c = open_admitted(&uri, &owner_c).await;
+            (owner_c, c)
+        } else {
+            (owner_b, b)
+        };
+        if let Some(put) = pending {
+            let error = put.await.expect_err("B took A's manifest version");
+            match error {
+                object_store::Error::AlreadyExists { path, .. } => assert_eq!(path, key.as_ref()),
+                other => panic!("expected a failed create on {key}, got {other}"),
+            }
+        }
+        if delivery == Delivery::AfterCleanRelease {
+            // A already lost, even though C has yet to claim the graph.
+            assert_eq!(successor.claim_branch_writer("main").await.unwrap(), 3);
+        }
+        let mut expected_rows = main_rows;
+        let history = successor.list_commits(None).await.unwrap();
+        if delivery == Delivery::BeforeClaim {
+            expected_rows.push(("Delayed".into(), 2, -1));
+            expected_rows.sort();
+            assert_eq!(&history[1..], &main_history);
+            assert_eq!(
+                history[0].parent_commit_id.as_ref(),
+                Some(&main_history[0].graph_commit_id)
+            );
+            let exact_commit = omnigraph::db::ReadTarget::snapshot(omnigraph::db::SnapshotId::new(
+                &history[0].graph_commit_id,
+            ));
+            assert_eq!(
+                person_rows_target(&successor, exact_commit).await,
+                expected_rows
+            );
+        } else {
+            assert_eq!(history, main_history);
+        }
+        assert_eq!(person_rows(&successor).await, expected_rows);
+        assert_eq!(
+            successor.list_commits(Some("peer")).await.unwrap(),
+            peer_history
+        );
+        assert_eq!(person_rows_on(&successor, "peer").await, peer_rows);
+
+        mutate_main(
+            &successor,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Successor")], &[("$age", 3)]),
+        )
+        .await
+        .unwrap();
+        let next = successor.list_commits(None).await.unwrap();
+        assert_eq!(&next[1..], &history);
+        assert_eq!(
+            next[0].parent_commit_id.as_ref(),
+            Some(&history[0].graph_commit_id)
+        );
+        expected_rows.push(("Successor".into(), 3, -1));
+        expected_rows.sort();
+        assert_eq!(person_rows(&successor).await, expected_rows);
+        drop(successor);
+        owner.release_after_settlement().await.unwrap();
     }
 }
 

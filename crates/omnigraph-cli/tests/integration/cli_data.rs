@@ -1184,6 +1184,71 @@ fn scan_access(graph: &std::path::Path, query: &std::path::Path, branch: &str) -
     )
 }
 
+/// The claim and the maintenance publication must run in the same CLI
+/// process. A fresh reader can inspect the epoch without adopting it.
+#[test]
+fn direct_writer_claim_ends_with_its_command_issue_1528() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let index = parse_stdout_json(&output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(index["branch"], "main");
+
+    let observe = || {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == "main")
+            .unwrap()
+            .clone()
+    };
+    let first = observe();
+    assert_eq!(first["writer_epoch"], 1);
+    assert_eq!(first["held"], false);
+
+    let stale = output_failure(
+        cli()
+            .args(["branch", "create", "peer", "--json", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(parse_stdout_json(&stale)["code"], "writer_fenced");
+    output_success(
+        cli()
+            .args(["branch", "create", "peer", "--claim", "--target"])
+            .arg(&graph),
+    );
+    let claimed = observe();
+    assert_eq!(claimed["writer_epoch"], 2);
+    for proposal in [
+        ["branch", "merge", "peer", "--as-commit"].as_slice(),
+        ["mutate", "-e", "branch merge peer as commit"].as_slice(),
+    ] {
+        let rejected = output_failure(
+            cli()
+                .args(proposal)
+                .args(["--claim", "--target"])
+                .arg(&graph),
+        );
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("--claim requires a command that publishes"),
+            "{message}"
+        );
+        assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
+    }
+}
+
 /// `index build` builds the declared indexes a branch lacks (a type whose
 /// first rows land on the branch) and refreshes a BTREE whose coverage lags
 /// the branch's new rows, in one publication on that branch only. Full-text

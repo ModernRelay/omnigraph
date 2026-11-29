@@ -15,6 +15,7 @@
 //! without a probe; `docs/dev/writes.md` lists what the fence does not cover.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::error::Result;
@@ -43,8 +44,16 @@ impl HolderKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldEpoch {
     epoch: u64,
+    admission: Option<u64>,
     native: Option<String>,
+    claim_order: u64,
     landed: Option<u64>,
+}
+
+impl HeldEpoch {
+    fn matches(&self, native: Option<&str>, admission: Option<u64>) -> bool {
+        self.admission == admission && self.native.as_deref() == native
+    }
 }
 
 /// The writer epochs one process holds. Every publisher of the process shares
@@ -52,6 +61,7 @@ struct HeldEpoch {
 #[derive(Debug, Default)]
 pub(crate) struct WriterEpochHolders {
     held: Mutex<HashMap<HolderKey, HeldEpoch>>,
+    claim_order: AtomicU64,
 }
 
 impl WriterEpochHolders {
@@ -66,87 +76,147 @@ impl WriterEpochHolders {
         self.lock().is_empty()
     }
 
-    /// The epoch held for `key` on the chain whose native ref is `native`. An
-    /// entry a claim on another native ref set is dropped: a branch recreated
-    /// under its name starts with nothing held.
-    pub(crate) fn held(&self, key: &HolderKey, native: Option<&str>) -> Option<u64> {
-        let mut held = self.lock();
-        let entry = held.get(key)?;
-        if entry.native.as_deref() == native {
-            return Some(entry.epoch);
-        }
-        held.remove(key);
-        None
+    /// Order outstanding local claims across a branch name's distinct native
+    /// incarnations, whose durable epochs cannot be compared. This number
+    /// only protects the in-memory holder from a late acknowledgement.
+    pub(crate) fn next_claim_order(&self) -> u64 {
+        self.claim_order.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Record the claim of `epoch` that landed on `native` as `version`.
+    /// A claim belongs to one captured admission and native branch incarnation.
+    pub(crate) fn held(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+    ) -> Option<u64> {
+        self.lock()
+            .get(key)
+            .filter(|entry| entry.matches(native, admission))
+            .map(|entry| entry.epoch)
+    }
+
+    /// Capture the exact local claim before a publish awaits storage. An
+    /// attempt that loaded an epoch may only settle its matching claim.
+    pub(crate) fn claim_order_for(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+        epoch: Option<u64>,
+    ) -> Option<u64> {
+        self.lock()
+            .get(key)
+            .filter(|entry| {
+                entry.matches(native, admission) && epoch.is_none_or(|epoch| entry.epoch == epoch)
+            })
+            .map(|entry| entry.claim_order)
+    }
+
+    /// A dropped publish withdraws only the claim it captured. Reclaiming the
+    /// same native branch in the same admission also issues a new claim order.
+    pub(crate) fn settle_claim_version(&self, key: &HolderKey, order: u64, version: Option<u64>) {
+        if let Some(entry) = self
+            .lock()
+            .get_mut(key)
+            .filter(|entry| entry.claim_order == order)
+        {
+            entry.landed = version.map(|version| entry.landed.unwrap_or(0).max(version));
+        }
+    }
+
     pub(crate) fn record_claim(
         &self,
         key: &HolderKey,
         native: Option<&str>,
+        admission: Option<u64>,
         epoch: u64,
         version: u64,
+        claim_order: u64,
     ) {
-        self.lock().insert(
+        let mut held = self.lock();
+        if held.get(key).is_some_and(|entry| {
+            if entry.native.as_deref() == native {
+                (entry.admission, entry.epoch) >= (admission, epoch)
+            } else {
+                entry.claim_order > claim_order
+            }
+        }) {
+            return;
+        }
+        held.insert(
             key.clone(),
             HeldEpoch {
                 epoch,
-                native: native.map(str::to_string),
+                admission,
+                native: native.map(str::to_owned),
+                claim_order,
                 landed: Some(version),
             },
         );
     }
 
-    /// Raise the version held on `native` to a publication this process
-    /// landed there; a process holding nothing on `native` records nothing.
-    pub(crate) fn record_publication(&self, key: &HolderKey, native: Option<&str>, version: u64) {
-        let mut held = self.lock();
-        let entry = held
+    pub(crate) fn withdraw_version(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+    ) {
+        if let Some(entry) = self
+            .lock()
             .get_mut(key)
-            .filter(|entry| entry.native.as_deref() == native);
-        if let Some(entry) = entry {
-            entry.landed = Some(entry.landed.map_or(version, |landed| landed.max(version)));
-        }
-    }
-
-    /// Withdraw the version held for `key`: a publish that returned an error
-    /// or was dropped, a claim about to put and this process's delete of the
-    /// branch about to run may each move the head with no record of it.
-    pub(crate) fn withdraw_version(&self, key: &HolderKey) {
-        if let Some(entry) = self.lock().get_mut(key) {
+            .filter(|entry| entry.matches(native, admission))
+        {
             entry.landed = None;
         }
     }
 
-    /// Drop the entry for `key` that a claim on `native` set: this process
-    /// deleted that incarnation of the branch.
-    pub(crate) fn release(&self, key: &HolderKey, native: &str) {
-        let mut held = self.lock();
-        if held
+    pub(crate) fn landed_version(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+    ) -> Option<u64> {
+        self.lock()
             .get(key)
-            .is_some_and(|entry| entry.native.as_deref() == Some(native))
-        {
+            .filter(|entry| entry.matches(native, admission))?
+            .landed
+    }
+
+    /// Withdraw only the matching incarnation and admission. A fencing
+    /// refusal additionally names the epoch it observed in the registry.
+    pub(crate) fn release(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+        epoch: Option<u64>,
+    ) {
+        let mut held = self.lock();
+        if held.get(key).is_some_and(|entry| {
+            entry.matches(native, admission) && epoch.is_none_or(|epoch| epoch == entry.epoch)
+        }) {
             held.remove(key);
         }
     }
 
-    /// The version of this process's last publication on `native` while no
-    /// attempt since was withdrawn. The entry of another native ref is left
-    /// alone.
-    pub(crate) fn landed_version(&self, key: &HolderKey, native: Option<&str>) -> Option<u64> {
-        let held = self.lock();
-        let entry = held.get(key)?;
-        (entry.native.as_deref() == native)
-            .then_some(entry.landed)
-            .flatten()
-    }
-
-    /// Drop the entry for `key` while it still holds `epoch`, as the
-    /// `WriterFenced` refusal that read `epoch` does; a claim that landed
-    /// since keeps its entry.
-    pub(crate) fn clear(&self, key: &HolderKey, epoch: u64) {
+    /// A lower epoch read from storage can mean the root was recreated, or
+    /// the storage read preceded a new local claim. Clear only a holder the
+    /// read proved older or the exact one already held before that read.
+    pub(crate) fn release_fenced(
+        &self,
+        key: &HolderKey,
+        native: Option<&str>,
+        admission: Option<u64>,
+        fenced: Fenced,
+        before_load: Option<u64>,
+    ) {
         let mut held = self.lock();
-        if held.get(key).is_some_and(|entry| entry.epoch == epoch) {
+        if held.get(key).is_some_and(|entry| {
+            entry.matches(native, admission)
+                && Some(entry.epoch) == fenced.held
+                && (entry.epoch < fenced.current || Some(entry.claim_order) == before_load)
+        }) {
             held.remove(key);
         }
     }
