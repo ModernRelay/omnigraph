@@ -15,7 +15,6 @@ blocked_on:
   - "A command or route that claims a branch, and the server's claim of `main` after admission: phases 2 and 3 of 2026-11-09-writer-epoch-fence (issue 1528)."
   - "The decision, with the maintainers of 2026-11-09-writer-epoch-fence, on who claims a branch other than `main` after a restart."
   - "A storage stamp and upgrade route for the release row, and a ledger change that records each graph's root, each with its own compatibility design."
-  - "The admission generation: where the cluster lock keeps a number that rises with each admission and survives release, on leased and unleased roots."
   - "The order of a branch delete's publications, decided with the maintainers of 2026-11-19-branch-row-in-the-catalog."
 ---
 
@@ -25,7 +24,7 @@ blocked_on:
 
 An object store checks no owner on a request. A server that replaces another
 cannot prove that the earlier owner has stopped, or that every request it
-sent has arrived. This RFC proposes that Omnigraph never needs that proof.
+sent has arrived. This RFC proposes that a takeover never needs that proof.
 Three rules make the effects an earlier owner can still cause either lose,
 land where nothing reads them, or stay harmless at any delay:
 
@@ -48,11 +47,14 @@ incarnation, and `cleanup` prepares a release, inventories merge-input
 tags and publishes the completed decision before it deletes history.
 
 Unchanged: ordinary readiness, the version CAS and the writer epoch's check.
-The lock lease still decides who is admitted, and gains one number. Nothing
-waits for an earlier owner. Two cases stay outside the rules and are stated
-where they arise: the sweep of files no manifest names still rests on an
-assumption about time, and a branch delete an earlier owner had begun can
-still finish.
+The lock lease still decides who is admitted, and the ledger records which
+admission was. Nothing waits for an earlier owner. Two cases stay outside
+the rules and are stated where they arise: the sweep of files no manifest
+names still rests on an assumption about time, and a branch delete an
+earlier owner had begun can still finish. Every object here is Omnigraph's.
+What an orchestrator decides, and where an outside attestation is still
+required, is listed once under
+[the boundary with an orchestrator](#the-boundary-with-an-orchestrator).
 
 ## Motivation
 
@@ -129,10 +131,58 @@ at boot, or when an online deployment opens it later. Who claims any other
 branch after a restart is [unresolved](#unresolved-questions); until that
 branch is claimed its takeover is not complete and `held` is false there.
 
-Operator obligations do not change. One mutation-capable writer process per
-cluster stays the supported topology (`G2`), and excluding raw and older
-writers stays the operator's job. Deployment recovery is as documented in
-[Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment).
+### The boundary with an orchestrator
+
+Three names are kept apart.
+
+- The **cluster control plane** is Omnigraph's own layer: the cluster lock
+  and its lease, the ledger, the operation record and deployments, in
+  `omnigraph-cluster` and the server
+  ([control plane](../dev/control-plane.md)). Every object this RFC changes
+  is Omnigraph's, and only the Omnigraph server and CLI write it.
+- An **orchestrator** is whatever starts and stops Omnigraph processes: a
+  person, a supervisor or a hosted service's operator. It is outside this
+  repository, and this RFC gives it no object to write.
+- A **managed graph** is a graph a cluster declares, with its root under the
+  cluster's `graphs/`. A standalone root is opened directly and has no
+  cluster admission.
+
+Omnigraph decides the following from storage alone:
+
+| Question | Decided by |
+|---|---|
+| May this process be admitted? | The cluster lock and its lease |
+| May the admitted server serve? | The ledger: an outstanding deployment refuses |
+| May this process write a branch or a control object? | The claim and the stamp (rule 1) |
+| May this object be deleted? | The release (rule 3) |
+
+An orchestrator decides when and where to start or stop a process. For a
+takeover it supplies no evidence. It need not show that the earlier process
+stopped, and no rule here reads a Pod state, an exit code or a timer of
+its. What it reads from Omnigraph is the typed refusal a start ends with,
+`/readyz`, the deployment status and `held` in the branch listing. How a
+supervisor reads a refusal's code is an
+[unresolved question](#unresolved-questions).
+
+An outside attestation is still required in these places. This RFC removes
+none of them.
+
+- **Recovering an outstanding deployment.** Reconciliation by exact ID
+  keeps its documented stopped-writers and I/O-settlement checks
+  ([Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment)).
+- **The first release on an existing root**, which needs evidence that
+  earlier `cleanup` deletes have settled
+  ([compatibility](#compatibility-and-reversibility)).
+- **The stamp-only upgrade route and the ledger upgrade**, run with writers
+  stopped.
+- **Raw and older writers.** Keeping them out stays the operator's job.
+- **Local roots**, which keep their exclusion requirement for the control
+  objects.
+- **Clocks.** The orphan sweep assumes a bound on the collector's clock
+  offset (rule 2).
+
+One mutation-capable writer process per cluster stays the supported
+topology (`G2`).
 
 ## Design
 
@@ -207,10 +257,12 @@ the epoch above its successor's and fence it. A catalog test shows the
 sequence: `v17_a_fenced_owner_that_claims_again_publishes_and_fences_its_successor`
 ([catalog tests](../../crates/omnigraph-catalog/src/tests.rs)). The lease
 decides who may claim and cannot stop that: a server that stalls inside its
-claim wakes after its successor has claimed. The cluster lock therefore
-gains an **admission generation**, a number that rises with every admission
-and survives release. Each managed graph handle captures the admission that
-opened it. Its claims, publishes, retries and delayed completions keep that
+claim wakes after its successor has claimed. Each admission therefore takes
+an **admission generation**, a number kept in the ledger's stamp. Taking
+over the stamp raises it by one, so it rises with every admission and
+survives release of the lock. The lock decides who may be admitted; the
+ledger records which admission was. Each managed graph handle captures the
+admission that opened it. Its claims, publishes, retries and delayed completions keep that
 identity for their lifetime. A claim writes its generation into the epoch
 row. Every attempt compares against the row on the chain it will swap and
 returns a typed refusal for a higher generation. Until the successor claims
@@ -223,8 +275,8 @@ generation. A process reacquiring the lock under a new generation must
 publish a fresh claim even if it still holds the previous epoch in memory.
 Holder lookups, updates and withdrawals use the attempt's captured admission
 and branch incarnation. An old handle cannot borrow the new claim or clear
-it when a delayed request finishes. A managed claim requires its cluster
-admission. A standalone root keeps its operator-directed claim.
+it when a delayed request finishes. A claim on a managed graph requires its
+cluster admission. A standalone root keeps its operator-directed claim.
 [Holder registry](../../crates/omnigraph-catalog/src/writer_epoch.rs) ·
 [Claim publisher](../../crates/omnigraph-catalog/src/publisher.rs)
 
@@ -297,11 +349,15 @@ successor's version instead, the owner check refuses it before its put.
 
 Only the holder of the current lock may transfer a stamp. It reads the
 object, verifies the lock and checks admission for its purpose against
-those exact contents. Its conditional put changes only the stamp and
-requires a lower recorded generation. Its own stamp already suffices.
-A higher generation or a different lock ID at the same generation is a
-refusal. Stamping the ledger preserves `state_revision`, deployment IDs,
-inputs, progress and results.
+those exact contents. Its conditional put changes only the stamp: it writes
+its lock ID and the recorded generation raised by one. That write on the
+ledger is where the admission generation is issued, and the operation
+record is stamped with the same pair. An admission that finds its own stamp
+writes nothing. One that has stamped and later finds a higher generation, or
+another lock ID at its own, is superseded and refused. Stamping the ledger
+preserves `state_revision`, deployment IDs, inputs, progress and results.
+`state_revision` counts changes to the ledger's deployment content, and a
+stamp is not one.
 
 Each admission may submit one stamp and up to five retries per object,
 including a conditional create in that budget. This counts logical stamp
@@ -588,8 +644,8 @@ Deny-list:
   put-if-absent, which local roots have, and the graph root's incarnation is
   a path. One part is narrower: the control-object stamp needs a conditional
   update, which a local root emulates, so local roots keep today's boundary
-  there, as they do for the lock lease. The admission generation must exist
-  on every root, leased or not; where it lives is a gate on acceptance.
+  there, as they do for the lock lease. The admission generation lives in
+  the ledger, which every cluster root has, leased or not.
 - "silent retries, partial results, swallowed errors, or acknowledgement
   before durable graph visibility": untouched.
 
@@ -624,8 +680,12 @@ refuses a raw writer.
   The ledger change needs its own version, so that an older binary refuses
   it instead of deriving a root that is not the graph's.
 - **Control objects.** Two fields, the owner's lock ID and admission
-  generation, in the ledger and in the operation record, and the generation
-  in the lock record, under the same ledger change.
+  generation, in the ledger and in the operation record, under the same
+  ledger change. The lock record does not change. `state_revision` keeps its
+  one meaning, and a stamp does not advance it. An older binary refuses the
+  new ledger version. That drops, deliberately, the constraint that an older
+  binary keeps reading `state.json`
+  ([operation record](../../crates/omnigraph-cluster/src/operations.rs)).
 - **Wire.** One boolean, `held`, in `branch list --detailed`. `cleanup` can
   answer `writer_fenced`. A branch create, and a merge that would tag a
   released commit, can answer the reclaimed refusal. A claim, a stamp or a
@@ -827,27 +887,29 @@ issue; two have one. The startup refusal can land first.
 
 ## Rollout
 
-1. **The claim reaches the server.** Phases 2 and 3 of the writer-epoch RFC
+1. **The control-object stamp**, under a new ledger version. It comes first
+   because it issues the admission generation that step 2 records. Serving,
+   direct apply and exact-ID recovery must all understand the stamp before
+   it becomes a write precondition.
+2. **The claim reaches the server.** Phases 2 and 3 of the writer-epoch RFC
    ([rollout](2026-11-09-writer-epoch-fence.md#rollout),
    [issue 1528](https://github.com/ModernRelay/omnigraph/issues/1528)). This
-   RFC adds the admission generation and `held` in the same step. From here
-   a takeover of `main` is complete before its graph becomes writable.
-2. **The graph root's incarnation.** Independent of step 1. From here a
-   graph declared again cannot be reached by its predecessor.
-3. **The release and the collector as its reconciler**, at or above the
-   branch-row stamp. With step 1, a displaced collector is refused on a
+   RFC adds the claim's admission generation and `held` in the same step.
+   From here a takeover of `main` is complete before its graph becomes
+   writable. Qualifying takeover on AWS S3 requires all
+   [native S3 cases](#native-s3-qualification) to pass there.
+3. **The graph root's incarnation**, under the ledger version of step 1 or a
+   later one. Independent of step 2. From here a graph declared again
+   cannot be reached by its predecessor.
+4. **The release and the collector as its reconciler**, at or above the
+   branch-row stamp. With step 2, a displaced collector is refused on a
    claimed root. Without it, the release still orders the deletes against
    branch create and tags.
-4. **The control-object stamp**, using step 1's admission generation and
-   step 2's ledger version. Serving, direct apply and exact-ID recovery must
-   all understand the stamp before it becomes a write precondition. Qualifying
-   takeover on AWS S3 requires all [native S3 cases](#native-s3-qualification)
-   to pass there.
 
-`implementation` moves to `in-progress` when the first of steps 2 to 4
-lands, and to `complete` when all three have. Step 1 moves the writer-epoch
+`implementation` moves to `in-progress` when the first of steps 1, 3 and 4
+lands, and to `complete` when all three have. Step 2 moves the writer-epoch
 RFC's field, not this one's. The support boundary in the invariants and
-`G2` change with step 3.
+`G2` change with step 4.
 
 ## Unresolved questions
 
@@ -860,10 +922,9 @@ RFC's field, not this one's. The support boundary in the invariants and
   the lease already decides which server owns the cluster, and an
   orchestrator then has nothing to remember per branch. That RFC's
   maintainers decide.
-- **Where the admission generation lives.** A leased lock is replaced by a
-  conditional update, which can carry the number. A lock that is created and
-  deleted needs the number to survive the delete; the ledger is the
-  candidate.
+- **How a refusal reaches a supervisor.** This RFC adds refusals at startup.
+  Whether a supervisor reads their code from an exit status, a termination
+  message or structured output is not defined here.
 - **The order of a branch delete.** Whether the deleter claims the branch,
   publishes the retired row on `main` and only then tombstones, so that the
   delete follows a fenced decision. The branch-row RFC's maintainers decide.
@@ -914,3 +975,10 @@ RFC's field, not this one's. The support boundary in the invariants and
   step. Bind the claim fast path to the admission, take the graph claim
   before schema-intent capture, and allow an authorized exact-ID
   reconciler to take over the control stamp.
+- 2026-11-29: The admission generation lives in the ledger's stamp and is
+  issued by taking it over. `state_revision` stays a count of changes to the
+  ledger's deployment content, and the constraint that an older binary
+  keeps reading `state.json` is dropped. The stamp therefore ships first.
+  Added the boundary with an orchestrator: every object here is Omnigraph's,
+  an orchestrator supplies no evidence for a takeover, and the places that
+  still need an outside attestation are listed once.
