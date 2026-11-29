@@ -52,18 +52,62 @@ pub(crate) async fn claim_for_write(
     branch: &str,
     actor: Option<&str>,
 ) -> Result<()> {
-    if explicit_claim() {
-        if db.writer_admission().is_some() && branch != "main" {
+    claim_for_writes(db, &[branch], actor).await
+}
+
+/// Under `--claim`, claim each branch a publication of the command moves, in
+/// the order given. A cluster graph takes a claim on `main` only, since no
+/// command or route takes over one of its named branches: a named branch
+/// beside `main` is left as it is, and a command that publishes on named
+/// branches alone has nothing to claim and is refused.
+pub(crate) async fn claim_for_writes(
+    db: &omnigraph::db::Omnigraph,
+    branches: &[&str],
+    actor: Option<&str>,
+) -> Result<()> {
+    if !explicit_claim() {
+        return Ok(());
+    }
+    let mut targets = Vec::with_capacity(branches.len());
+    for branch in branches {
+        if !targets.contains(branch) {
+            targets.push(*branch);
+        }
+    }
+    if db.writer_admission().is_some() {
+        if let Some(branch) = targets.first().filter(|_| !targets.contains(&"main")) {
             return Err(eyre!(
                 "explicit takeover of managed branch '{branch}' is unavailable; --claim on a cluster graph currently supports main"
             ));
         }
+        targets.retain(|branch| *branch == "main");
+    }
+    for branch in targets {
         db.claim_branch_writer_as(branch, actor)
             .await
             .engine_write()?;
         crate::command_outcome::storage_wrote();
     }
     Ok(())
+}
+
+/// Under `--claim`, claim the branch a direct load publishes on first: `main`
+/// when the load forks its destination, whose branch row is a publication on
+/// `main`, and the destination otherwise. The forked branch starts at epoch 0
+/// and takes no claim.
+pub(crate) async fn claim_for_load(
+    db: &omnigraph::db::Omnigraph,
+    branch: &str,
+    from: Option<&str>,
+    actor: Option<&str>,
+) -> Result<()> {
+    if !explicit_claim() {
+        return Ok(());
+    }
+    let forks = from.is_some()
+        && branch != "main"
+        && !db.branch_list().await?.iter().any(|name| name == branch);
+    claim_for_write(db, if forks { "main" } else { branch }, actor).await
 }
 
 /// The storage an embedded command opens its graph with: the captured

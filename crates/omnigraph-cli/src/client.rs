@@ -1357,7 +1357,7 @@ impl GraphClient {
                 let data = std::fs::read_to_string(data)?;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
-                crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
+                crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.
                 let receipt = session
@@ -2511,7 +2511,13 @@ impl GraphClient {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
-                crate::admission::claim_for_write(&session, into, actor).await?;
+                // Deleting the source publishes its retired row on `main`.
+                let claims: &[&str] = if delete_branch {
+                    &[into, "main"]
+                } else {
+                    &[into]
+                };
+                crate::admission::claim_for_writes(&session, claims, actor).await?;
                 let result = session
                     .branch_merge_as_with_options(source, into, actor, as_commit)
                     .await

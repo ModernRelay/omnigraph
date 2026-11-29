@@ -3285,6 +3285,89 @@ fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
     assert_eq!(manifest_dataset_version(&graph), before);
 }
 
+/// On a cluster graph `--claim` is a claim of `main`. A direct load that
+/// forks its destination takes it for the fork, whose branch row is a
+/// publication on `main`, and the branch it creates starts at epoch 0. A
+/// load onto a named branch that exists publishes nothing on `main`, so it
+/// has nothing to claim and is refused before it claims.
+#[test]
+fn direct_load_that_forks_its_branch_claims_main_on_a_cluster_graph() {
+    let temp = tempdir().unwrap();
+    write_cluster_config_fixture(temp.path());
+    let policy = temp.path().join("base.policy.yaml");
+    let granted = fs::read_to_string(&policy).unwrap().replace(
+        "actions: [branch_create]",
+        "actions: [branch_create, branch_claim]",
+    );
+    assert!(granted.contains("branch_claim"));
+    fs::write(&policy, granted).unwrap();
+    apply_cluster_fixture(temp.path());
+    let rows = tempdir().unwrap();
+    let data = rows.path().join("row.jsonl");
+    fs::write(
+        &data,
+        "{\"type\": \"Person\", \"data\": {\"name\": \"Eve\"}}\n",
+    )
+    .unwrap();
+    let on_graph = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(args)
+            .arg("--target")
+            .arg(temp.path())
+            .args(["--graph", "knowledge"]);
+        command
+    };
+    let direct = |args: &[&str]| {
+        let mut command = on_graph(args);
+        command.args(["--as", "act-operator"]);
+        command
+    };
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(&mut on_graph(&[
+            "branch",
+            "list",
+            "--detailed",
+            "--json",
+        ])));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    let data = data.to_str().unwrap();
+    let load = ["load", "--mode", "append", "--branch", "scratch", "--json"];
+    let fork = [load.as_slice(), &["--from", "main", "--data", data]].concat();
+
+    // An earlier direct owner leaves `main` claimed, as a server does.
+    output_success(&mut direct(&["index", "build", "--claim"]));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!(epoch_of("main"), Some(1));
+
+    let fenced = output_failure(&mut direct(&fork));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("scratch"), None);
+
+    output_success(direct(&fork).arg("--claim"));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+
+    let refused = output_failure(direct(&load).args(["--data", data]).arg("--claim"));
+    unlock_cluster_fixture(temp.path());
+    let refusal = parse_stdout_json(&refused);
+    assert!(
+        refusal["error"]
+            .as_str()
+            .is_some_and(|error| error
+                .contains("explicit takeover of managed branch 'scratch' is unavailable")),
+        "{refusal}"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+}
+
 #[test]
 fn optimize_resolves_a_cluster_graph_by_id() {
     let temp = applied_knowledge_cluster();
