@@ -1972,10 +1972,8 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
     let applied = cluster_cli(temp.path(), &["apply"]);
     assert_eq!(applied["result"]["converged"], true, "{applied}");
     let state_path = temp.path().join("__cluster/state.json");
-    let bytes = fs::read(&state_path).unwrap();
-    let ledger: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(ledger["state_revision"].as_u64().unwrap() > 0);
-    let state_cas = format!("sha256:{:x}", Sha256::digest(&bytes));
     let storage_root = std::path::PathBuf::from(format!(
         "file://{}",
         fs::canonicalize(temp.path()).unwrap().display()
@@ -1997,6 +1995,23 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
                 ("OMNIGRAPH_REQUIRE_ALL_GRAPHS", "true"),
             ],
         );
+        let lock: Value = serde_json::from_slice(
+            &fs::read(temp.path().join(omnigraph_cluster::CLUSTER_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        let lock_id = lock["lock_id"].as_str().unwrap();
+        let previous = &ledger["admission_stamp"];
+        assert_ne!(previous["lock_id"], lock_id);
+        let generation = previous["generation"].as_u64().unwrap() + 1;
+        ledger["admission_stamp"] =
+            serde_json::json!({"lock_id": lock_id, "generation": generation});
+        let served_bytes = fs::read(&state_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&served_bytes).unwrap(),
+            ledger
+        );
+        let state_cas = format!("sha256:{:x}", Sha256::digest(&served_bytes));
+
         let client = graph_http_client();
         let ready: Value = client
             .get(format!("{}/readyz", server.base_url))
@@ -2052,7 +2067,7 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
             .unwrap();
         assert_eq!(absent.status().as_u16(), 404);
         assert!(!temp.path().join("graphs").exists());
-        assert_eq!(fs::read(&state_path).unwrap(), bytes);
+        assert_eq!(fs::read(&state_path).unwrap(), served_bytes);
         drop(server);
         unlock_cluster_fixture(temp.path());
     }

@@ -95,10 +95,16 @@ operation record contains either field, submit, lookup and cancel return
 HTTP 409 with `operation_record_invalid` after upgrading. No copy of that
 record is valid for this build, so restoring one does not help. To recover,
 stop the server, move `__cluster/operations.json` out of the cluster root and
-start the server again. The next submission creates a new record. The old
+start the server again. Startup creates and stamps an empty record. The old
 record's results, resume position and eviction mark are lost: an earlier
 operation id answers `unknown` and is accepted as a new operation if it is
 submitted again, and the next full-catalog run starts at the first table.
+
+When restoring a valid copy of the operation record, stop the writer, confirm
+its I/O has settled and restart after restoration. Startup verifies the ledger ID
+and the previous admission stamp before transferring ownership. An existing
+record without a stamp stays in place. Recorded operations refuse with
+`operation_record_invalid`, and healthy graphs can still answer queries.
 
 | Refusal | Status |
 |---|---|

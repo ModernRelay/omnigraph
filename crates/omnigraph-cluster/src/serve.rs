@@ -114,8 +114,8 @@ impl RootBoundServingSnapshot {
     }
 }
 
-/// Serving input captured while holding the v2 cluster's lifetime admission.
-/// Legacy ledgers must be explicitly converted before ordinary serving.
+/// Serving input captured while holding the cluster's lifetime admission.
+/// Serving requires a cluster bootstrapped with a stamped v3 ledger.
 #[derive(Debug, Clone)]
 pub struct AdmittedServingSnapshot {
     snapshot: ServingSnapshot,
@@ -151,7 +151,7 @@ impl AdmittedServingSnapshot {
     }
 }
 
-/// Acquire v2 admission before capturing the applied serving input. The caller
+/// Acquire stamped admission before capturing the applied serving input. The caller
 /// must retain the admission through graph opening and the server's lifetime.
 /// A bare path resolves `cluster.yaml`'s storage root; a URI is config-free.
 pub async fn admit_serving_snapshot(
@@ -171,8 +171,8 @@ pub async fn admit_serving_snapshot(
     )
     .await
     .map_err(|diagnostic| vec![diagnostic])?;
-    // Snapshot capture only reads verified control payloads; no graph engine
-    // or write-capable owner exists yet. Completed refusal can release safely.
+    // Snapshot capture follows the control stamps. A later failure retains the
+    // admission so startup cannot report a read-only preflight release.
     let captured = async {
         let snapshot = read_snapshot_with_store(&store).await?;
         let canonical_root = store
@@ -186,7 +186,7 @@ pub async fn admit_serving_snapshot(
         Err(mut diagnostics) => {
             if let Some(owner) = admission {
                 let error = diagnostics.remove(0);
-                diagnostics.insert(0, owner.release_refused_preflight(error).await);
+                diagnostics.insert(0, owner.retain_after_stamp(error));
             }
             return Err(diagnostics);
         }
@@ -377,7 +377,7 @@ async fn cluster_graph_impl(
     // A captured destination is already canonical: resolving its original
     // alias again could probe a different graph than execution will open.
     // Unbound callers resolve aliases here. Also inspect the lexical layout so
-    // a managed graph symlink escaping the root is refused by v2 admission.
+    // a managed graph symlink escaping the root is refused by admission.
     let canonical = match binding {
         Some(binding) => binding.uri().to_owned(),
         None => crate::admission::canonical_graph_uri(graph_uri)?,
@@ -459,11 +459,11 @@ async fn resolve_graph_storage_uri_with_store(
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    if state.version != 2 {
+    if state.version < 2 {
         return Err(Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before using its graphs",
+            "graph resolution requires a v2 or v3 ledger; use a compatible build for this root",
         ));
     }
     let address = format!("graph.{graph_id}");
@@ -506,11 +506,11 @@ async fn cluster_graph_ids_with_store(backend: &ClusterStore) -> Result<Vec<Stri
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    if state.version != 2 {
+    if state.version < 2 {
         return Err(Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before using its graphs",
+            "graph resolution requires a v2 or v3 ledger; use a compatible build for this root",
         ));
     }
     Ok(applied_graph_ids(&state))
@@ -684,11 +684,11 @@ async fn read_snapshot_impl(
         diagnostics.extend(startup_diagnostics);
         return Err(diagnostics);
     };
-    if state.version != 2 && !legacy_conversion {
+    if state.version < 2 && !legacy_conversion {
         return Err(vec![Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before serving",
+            "convert the stopped v1 ledger to v2 to read its applied snapshot",
         )]);
     }
     if let Some(candidate) = candidate {

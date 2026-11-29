@@ -4717,6 +4717,98 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+fn direct_graph_admission_cost_rows(replay: &str) -> String {
+    use omnigraph_cluster::{
+        DeploymentCaller, DeploymentLookup, DirectGraphAdmissions, apply_deployment,
+    };
+    use omnigraph_storage::simulated_bucket::{Provider, SimulatedBucket};
+    use omnigraph_storage::{CapturedStorageBinding, StorageDestination};
+
+    let bucket_name = format!("dst-direct-graph-admission-{replay}");
+    let bucket = SimulatedBucket::with_request_observer(
+        Provider::S3,
+        Some(omnigraph_dst::cost::cluster_request),
+    );
+    let _name = bucket.answer_to(&[&bucket_name]).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Install an actual applied ledger. Admission opens no graph datasets.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("people.pg"),
+            "node Person {\n  name: String @key\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cluster.yaml"),
+            "version: 1\ngraphs:\n  people:\n    schema: people.pg\n",
+        )
+        .unwrap();
+        let applied = apply_deployment(
+            dir.path(),
+            None,
+            &DeploymentCaller::storage_owner(None),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
+        let state = std::fs::read_to_string(dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE))
+            .unwrap();
+        let root = format!("s3://{bucket_name}/cluster");
+        let binding = CapturedStorageBinding::capture(
+            &format!("{root}/graphs/people.omni"),
+            &StorageDestination::S3 {
+                region: "us-east-1".into(),
+                endpoint: None,
+                virtual_hosted_style: false,
+            },
+        )
+        .unwrap();
+        let storage = omnigraph_storage::storage_handle_for_binding(&binding, None)
+            .unwrap()
+            .adapter();
+        storage
+            .write_text(
+                &format!("{root}/{}", omnigraph_cluster::CLUSTER_STATE_FILE),
+                &state,
+            )
+            .await
+            .unwrap();
+        let mut command = DirectGraphAdmissions::default();
+        let ledger = omnigraph_dst::cost::arm_with_paths();
+        for (label, fresh) in [
+            ("DirectGraphAdmission", true),
+            ("DirectGraphAdmissionReuse", false),
+        ] {
+            omnigraph_dst::cost::set_label(label);
+            let root = omnigraph_cluster::cluster_root_for_graph_binding(&binding)
+                .await
+                .unwrap()
+                .unwrap();
+            let (owner, acquired) = command.acquire(&binding, &root).await.unwrap();
+            assert_eq!(acquired, fresh);
+            assert!(owner.graph_policy(binding.uri()).await.unwrap().is_none());
+            let stamps = ledger
+                .path_log()
+                .into_iter()
+                .filter(|(call_label, verb, path)| {
+                    call_label == label
+                        && *verb == "a.cas"
+                        && path == "cluster/__cluster/state.json"
+                })
+                .count();
+            assert_eq!(stamps, usize::from(fresh), "{label} ledger stamp PUTs");
+        }
+        let rows = ledger.render_calls();
+        omnigraph_dst::cost::disarm();
+        rows
+    })
+}
+
 /// Storage calls per op kind plus reopened merge-history, branch-write, diff,
 /// commit-list and overwrite scenarios, replayed identically and compared with
 /// `cost_table.txt` (DST_REGEN_COSTS=1 to regen).
@@ -4750,6 +4842,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&vector_index_recovery_cost_rows("a"));
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
+    table.push_str(&direct_graph_admission_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -4770,6 +4863,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&vector_index_recovery_cost_rows("b"));
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));
+    table2.push_str(&direct_graph_admission_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

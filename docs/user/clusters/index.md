@@ -193,36 +193,27 @@ the server owns preparation, completion and activation through the existing
 shutdown boundary. There is one deployment protocol and no legacy execution fallback.
 
 Upgrade the CLI, server and cluster tools together. Finish outstanding deployments
-with the build that accepted them before upgrading: captured inputs are exact
-and are not translated into a different request. Use the stopped-ledger upgrade
-command to remove obsolete completed-result runtime fields; graph data and exact
-achieved receipts are preserved. The graph storage format is unchanged.
+with the build that accepted their exact inputs before upgrading.
 
 ## Direct deployments and conversion
 
-With a direct root target, apply executes under its own exclusive admission and requires
-the serving owner to have stopped and handed off the lock. Start the server after
-settlement to activate the applied revision. Direct apply never takes over a live
-server or writes around its lock.
+Direct apply requires the serving owner to stop and hand off its lock. Start the
+server after apply settles to activate the applied revision.
 
-Use explicit stopped-ledger conversion for a v1 ledger or a v2 ledger whose
-completed receipts still contain obsolete runtime activation fields:
+Bootstrap a fresh storage root with ledger v3. Existing v1 and v2 roots
+remain usable with their original toolchain. The historical
+`cluster upgrade-ledger` command produces ledger v2.
 
-```bash
-omnigraph --target file:///srv/company-brain \
-  cluster upgrade-ledger --writers-stopped --json
-```
+Serving stamps `state.json` and then `operations.json`, even with recorded operations
+disabled. A successor preserves an operation update that landed between stamps.
+Direct graph commands stamp the ledger once per cluster root. Stamping preserves
+`state_revision`.
 
-Stop serving, writers and maintenance and establish prior graph/control I/O
-quiescence first. Conversion preserves rows, graph identities, branches, history
-and applied resources. It does not reset graphs, replay old work or convert graph
-storage formats. There is no automatic migration or v1 execution fallback.
-For v2, conversion removes only those obsolete runtime fields, preserving the
-ledger identity, next deployment sequence and exact achieved receipts. Outstanding
-deployments and unsupported receipt shapes refuse; finish accepted work with
-its originating build before upgrading.
-Normal reads report `ledger_upgrade_required` with the stopped-upgrade command
-for a recognized prior receipt; malformed or unknown state remains an error.
+On `cluster_stamp_contention` or `cluster_stamp_outcome_unknown`, inspect cluster
+status and the retained lock. Settle outstanding I/O before transferring an unleased
+lock by exact ID. A serving process that observes its lock or stamp has been replaced
+closes admission for all graphs, including when a preview or operation lookup detects
+the change. Look up prior work by its original ID with the current owner.
 
 A completed read-only preflight refusal releases a newly acquired direct lock.
 Accepted work, cancellation and uncertain effects retain it for reconciliation.

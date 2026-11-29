@@ -447,6 +447,19 @@ fn request_mismatch(operation_id: &str) -> ApiError {
     ))
 }
 
+/// An unlocked read can fall back to the gated record path. A definitive loss
+/// of this process's admission ends the request even on these observation paths.
+async fn peek_record(
+    state: &AppState,
+    owner: &ClusterAdmission,
+) -> Result<Option<OperationRecord>, ApiError> {
+    match owner.peek_operations().await {
+        Ok(entry) => Ok(entry.map(|(record, _)| record)),
+        Err(error) if state.operations.retire_if_displaced(&error) => Err(refusal(error)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// One page of the settlement branch's history for each unresolved
 /// publication, read outside the record gate from the record as it stands.
 /// Each answer carries the resolution progress it started from, so the gate
@@ -454,9 +467,9 @@ fn request_mismatch(operation_id: &str) -> ApiError {
 async fn walk_unresolved(
     state: &AppState,
     owner: &ClusterAdmission,
-) -> Vec<(String, Option<ResolutionProgress>, Resolution)> {
-    let Ok(Some((record, _))) = owner.peek_operations().await else {
-        return Vec::new();
+) -> Result<Vec<(String, Option<ResolutionProgress>, Resolution)>, ApiError> {
+    let Some(record) = peek_record(state, owner).await? else {
+        return Ok(Vec::new());
     };
     let limit = state.recorded.settings.resolution_walk_limit;
     let mut walks = Vec::new();
@@ -525,7 +538,7 @@ async fn walk_unresolved(
             resolution,
         ));
     }
-    walks
+    Ok(walks)
 }
 
 fn record_refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
@@ -610,6 +623,7 @@ async fn update<T>(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(pending);
+            state.operations.retire_if_displaced(&error);
             Err(record_refusal(error))
         }
     }
@@ -706,7 +720,7 @@ pub(crate) async fn start_optimize(
         .schema_contract_digest()
         .schema_identity_domain;
 
-    let walks = walk_unresolved(&state, &owner).await;
+    let walks = walk_unresolved(&state, &owner).await?;
     let lock = owner.lock_operations().await;
     let loaded = update(&state, &owner, &lock, &walks, |_| (false, ())).await?;
     let OperationsUpdate {
@@ -878,7 +892,10 @@ pub(crate) async fn start_optimize(
                 }
                 // The lock check and the record's encoding: both come before
                 // the put, so nothing was accepted.
-                Err(error) => Err(refusal(error).applied_nothing()),
+                Err(error) => {
+                    run_state.operations.retire_if_displaced(&error);
+                    Err(refusal(error).applied_nothing())
+                }
             };
             let cancellation = OptimizeCancellation::new();
             let landed = answer.is_ok();
@@ -918,24 +935,29 @@ pub(crate) async fn start_optimize(
             Err(_) => {
                 result.await?;
                 let owner = admission(&state)?;
-                Ok(output(&state, owner_record(&owner, &input.operation_id).await))
+                Ok(output(&state, owner_record(&state, &owner, &input.operation_id).await?))
             }
         },
         result = &mut result => {
             result?;
             let owner = admission(&state)?;
-            Ok(output(&state, owner_record(&owner, &input.operation_id).await))
+            Ok(output(&state, owner_record(&state, &owner, &input.operation_id).await?))
         }
     }
 }
 
 /// The operation as the record holds it, read for a response.
-async fn owner_record(owner: &ClusterAdmission, operation_id: &str) -> Option<Operation> {
-    let (record, _) = owner.peek_operations().await.ok()??;
-    record
-        .operations()
-        .find(|op| op.operation_id == operation_id)
-        .cloned()
+async fn owner_record(
+    state: &AppState,
+    owner: &ClusterAdmission,
+    operation_id: &str,
+) -> Result<Option<Operation>, ApiError> {
+    Ok(peek_record(state, owner).await?.and_then(|record| {
+        record
+            .operations()
+            .find(|op| op.operation_id == operation_id)
+            .cloned()
+    }))
 }
 
 /// Apply `change` to the active operation and write the record once.
@@ -1299,7 +1321,7 @@ async fn unlocked_answer(
     owner: &ClusterAdmission,
     graph: &str,
     operation_id: &str,
-) -> Option<Operation> {
+) -> Result<Option<Operation>, ApiError> {
     let owes_an_ending = state
         .recorded
         .pending
@@ -1307,13 +1329,15 @@ async fn unlocked_answer(
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(operation_id);
     if owes_an_ending {
-        return None;
+        return Ok(None);
     }
-    let Ok(Some((record, _))) = owner.peek_operations().await else {
-        return None;
+    let Some(record) = peek_record(state, owner).await? else {
+        return Ok(None);
     };
-    let found = record.find(graph, operation_id)?;
-    answers_without_the_gate(found, &state.recorded.live_ids(), false).then(|| found.clone())
+    Ok(record
+        .find(graph, operation_id)
+        .filter(|found| answers_without_the_gate(found, &state.recorded.live_ids(), false))
+        .cloned())
 }
 
 /// Find the record under the gate and authorize the actor for its kind's
@@ -1329,12 +1353,12 @@ async fn find_authorized(
     let owner = admission(state)?;
     let graph = handle.key.graph_id.to_string();
     if cancel_by.is_none()
-        && let Some(found) = unlocked_answer(state, &owner, &graph, operation_id).await
+        && let Some(found) = unlocked_answer(state, &owner, &graph, operation_id).await?
     {
         authorize(handle, actor, found.kind())?;
         return Ok(Some(found));
     }
-    let walks = walk_unresolved(state, &owner).await;
+    let walks = walk_unresolved(state, &owner).await?;
     let lock = owner.lock_operations().await;
     let updated = update(state, &owner, &lock, &walks, |record| {
         (false, record.find(&graph, operation_id).cloned())

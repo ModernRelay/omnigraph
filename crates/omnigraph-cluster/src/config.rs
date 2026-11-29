@@ -490,6 +490,7 @@ pub(crate) fn state_resource_digests(state: &ClusterState) -> BTreeMap<String, S
 pub(crate) fn initial_import_state(desired: &DesiredCluster) -> ClusterState {
     ClusterState {
         version: 1,
+        admission_stamp: None,
         ledger_id: None,
         next_sequence: None,
         outstanding: None,

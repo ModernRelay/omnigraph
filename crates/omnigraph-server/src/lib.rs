@@ -251,7 +251,7 @@ pub struct ServerConfig {
     /// in-flight requests drain, and at this deadline the process exits 2
     /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
-    /// Root-wide v2 admission captured before the serving snapshot. It is
+    /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
     /// dropping settings never removes the persisted lock.
     pub cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,

@@ -17,9 +17,9 @@ blocked_on:
 
 # RFC: Remote optimize through the serving owner
 
-> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the upgraded ledger and operation record.
+> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the v3 ledger and operation record.
 > Historical: §2.1 and Compatibility describe how the operation record was introduced on ledger v2.
-> Current: this RFC owns operation identity, acceptance, settlement and retention. On an upgraded root, the recovery RFC governs transfer of write authority over the record.
+> Current: this RFC owns operation identity, acceptance, settlement and retention. On a v3 root, the recovery RFC governs transfer of write authority over the record.
 
 ## Summary
 
@@ -651,8 +651,7 @@ conditional put.
 - **Why not the graph commit.** A run that published nothing, failed or was
   cancelled has no commit, but its outcome must still be answerable.
 
-The record names the cluster's canonical ledger id, required on ledger v2
-and preserved by the upgrade. At startup on an upgraded root, the server
+The record names the cluster's canonical ledger id. At startup on a v3 root, the server
 stamps the ledger first and copies its lock ID and admission generation to
 the matching operation record. On confirmed absence it conditionally creates
 an empty stamped record. A direct writer also stamps before settling the
@@ -1227,7 +1226,7 @@ Each of these needs its own requirements and evidence:
 - **Control objects.** The original operation record added
   `__cluster/operations.json` alongside ledger v2. Older binaries could
   ignore it and continue to read `state.json`.
-  On an upgraded root, admission stamps in both objects require the new
+  On a v3 root, admission stamps in both objects require the new
   ledger version. Older binaries refuse that version. A stamp preserves
   `state_revision`, deployment history and operation contents.
 - **API.** The routes and schemas are additive. Moving `optimize` into the
@@ -1248,7 +1247,7 @@ Each of these needs its own requirements and evidence:
   error. The served path rewrites one table at a time and ignores
   `OMNIGRAPH_MAINTENANCE_CONCURRENCY`.
 - **Reversibility.** Removing the routes leaves graphs unchanged. On ledger
-  v2 a binary without the routes can ignore the record. On an upgraded root
+  v2 a binary without the routes can ignore the record. On a v3 root
   the server stamps the valid record at boot even with the routes disabled.
 
 ## Alternatives
@@ -1671,5 +1670,5 @@ dated pending entry in its decision log:
 - 2026-11-29. [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first)
   supersedes §2.1's v2-only serving rule, §3.6's unconditional refusal of a
   late record PUT, and Compatibility's unchanged-ledger and ignored-record
-  guarantees on upgraded roots. The stamp in §2.1 transfers write authority
+  guarantees on v3 roots. The stamp in §2.1 transfers write authority
   independently of the four operation transitions in §2.3.

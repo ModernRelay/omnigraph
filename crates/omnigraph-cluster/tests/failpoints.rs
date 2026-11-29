@@ -558,8 +558,6 @@ async fn offline_partial_result_allows_corrective_successor_without_replay() {
         config.split("policies:").next().unwrap()
     );
     fs::write(dir.path().join("cluster.yaml"), &config).unwrap();
-    // Reuse the existing v1 bootstrap/apply fixture; conversion starts only
-    // after both graphs and their serving resources actually exist.
     let applied = apply_deployment(dir.path(), None, &deployment_owner(), |_, _, _| {})
         .await
         .unwrap();
@@ -569,9 +567,6 @@ async fn offline_partial_result_allows_corrective_successor_without_replay() {
     );
     assert_released(dir.path()).await;
     let root = dir.path().to_str().unwrap();
-    omnigraph_cluster::upgrade_deployment_ledger(root, true, &deployment_owner())
-        .await
-        .unwrap();
     fs::write(dir.path().join("people.pg"), SCHEMA_V2).unwrap();
     let new_query = QUERY.replace("$p.name, $p.age", "$p.name, $p.age, $p.bio");
     fs::write(dir.path().join("people.gq"), new_query).unwrap();
