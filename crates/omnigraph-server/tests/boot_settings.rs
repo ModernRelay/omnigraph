@@ -201,15 +201,67 @@ async fn settings_capture_holds_admission_across_drop_and_refuses_another_server
 async fn direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
     let temp = converged_cluster_dir("").await;
     let graph = temp.path().join("graphs/knowledge.omni");
+    let observe = || async {
+        let db = Omnigraph::open_read_only(graph.to_str().unwrap())
+            .await
+            .unwrap();
+        let snapshot = db
+            .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+            .await
+            .unwrap();
+        (
+            snapshot.graph_manifest_version(),
+            db.list_commits(None).await.unwrap(),
+        )
+    };
+    let (version, history) = observe().await;
     let state = AppState::open_with_bearer_tokens(graph.to_string_lossy(), Vec::new())
         .await
         .unwrap();
+    let (claimed, after) = observe().await;
+    assert_eq!(claimed, version + 1);
+    assert_eq!(after, history);
     let app = build_app(state.clone());
     drop(state);
     let blocked = cluster_settings(temp.path()).await.unwrap_err();
     assert!(blocked.to_string().contains("state_lock_held"), "{blocked}");
     drop(app);
     assert!(temp.path().join("__cluster/lock.json").exists());
+}
+
+#[tokio::test]
+async fn newer_main_claim_stops_the_whole_admission_during_startup_issue_1528() {
+    use omnigraph_server::ServerConfigMode;
+    let temp = converged_cluster_dir("  healthy:\n    schema: ./people.pg\n").await;
+    let mut settings = cluster_settings(temp.path()).await.unwrap();
+    let owner = settings.cluster_admission.take().unwrap();
+    let next_generation = owner.writer_generation() + 1;
+    owner.release_after_settlement().await.unwrap();
+    let graph = temp.path().join("graphs/knowledge.omni");
+    // Model a delayed startup seeing the claim of an already admitted successor.
+    let successor = Omnigraph::open(graph.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_writer_admission(next_generation + 1);
+    successor.claim_branch_writer("main").await.unwrap();
+    let ServerConfigMode::Multi {
+        graphs,
+        server_policy,
+        config_path,
+        ..
+    } = settings.mode;
+    let error = omnigraph_server::open_multi_graph_state(
+        graphs,
+        Vec::new(),
+        server_policy.as_ref(),
+        config_path,
+        false,
+    )
+    .await
+    .err()
+    .expect("a superseded admission cannot keep serving its healthy peer");
+    let cause = error.downcast_ref::<omnigraph::error::OmniError>().unwrap();
+    assert!(cause.is_writer_admission_superseded(), "{cause}");
 }
 
 #[tokio::test]
@@ -2699,7 +2751,11 @@ async fn live_deployment_fixture(mode: &str) {
         ..
     } = settings.mode;
     if mode == "blocked_peer" {
-        fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
+        fs::rename(
+            temp.path().join("graphs/peer.omni"),
+            temp.path().join("peer-backup"),
+        )
+        .unwrap();
     } else if mode == "missing_peer" {
         // An embedding supplied an incomplete registry: refuse deletion before
         // touching the managed root rather than fail activation after purge.
@@ -3305,6 +3361,61 @@ async fn live_deployment_fixture(mode: &str) {
             "unrelated availability is not activation"
         );
         assert!(status(&app, Some(&id)).await.1);
+
+        // Restore the graph at its achieved identity, still unavailable in the
+        // registry. Preview must leave it untouched. The apply must claim main
+        // before preparing its exact schema version and putting it into service.
+        let peer = temp.path().join("graphs/peer.omni");
+        fs::rename(temp.path().join("peer-backup"), &peer).unwrap();
+        let reader = Omnigraph::open_read_only(peer.to_str().unwrap())
+            .await
+            .unwrap();
+        let main = || omnigraph::db::ReadTarget::branch("main");
+        let version = reader.graph_manifest_version_of(main()).await.unwrap();
+        let schema = "node Peer { name: String @key\n age: I32? }";
+        fs::write(temp.path().join("peer.pg"), schema).unwrap();
+        let restored = omnigraph_cluster::capture_deployment(temp.path()).unwrap();
+        let plan_request = Request::post("/cluster/plan")
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("authorization", "Bearer operator-token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({"deployment": restored})).unwrap(),
+            ))
+            .unwrap();
+        let (code, plan) = json_response(&app, plan_request).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{plan}");
+        assert!(
+            plan["error"]
+                .as_str()
+                .unwrap()
+                .contains("graph_unavailable")
+        );
+        assert_eq!(
+            reader.graph_manifest_version_of(main()).await.unwrap(),
+            version
+        );
+        let next_id = status(&app, None).await.0.next_deployment_id();
+        let (code, result) =
+            json_response(&app, submit(&next_id, &restored, "operator-token")).await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(result["active"], true, "{result}");
+        let RegistryLookup::Ready(view) = state
+            .routing()
+            .registry
+            .get(&GraphKey::cluster(GraphId::try_from("peer").unwrap()))
+        else {
+            panic!("restored graph was not activated")
+        };
+        assert_eq!(view.engine.schema_source().as_str(), schema);
+        assert_eq!(
+            view.engine.graph_manifest_version_of(main()).await.unwrap(),
+            version + 2
+        );
+        assert_eq!(
+            view.engine.writer_admission(),
+            boot_ledger["admission_stamp"]["generation"].as_u64()
+        );
         return;
     }
     if mode == "missing_peer" {

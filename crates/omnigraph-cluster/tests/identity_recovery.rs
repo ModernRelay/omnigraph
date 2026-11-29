@@ -258,7 +258,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         "node Person { name: String @key\n email: String? }",
     )
     .unwrap();
-    let graph_bytes = file_bytes(&graph);
     let mut id = String::new();
     {
         let _fail = cluster_seams::DEPLOYMENT_AFTER_STARTED.fire_always();
@@ -274,6 +273,7 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     }
     let started: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let graph_bytes = file_bytes(&graph);
     let original_commit =
         started["outstanding"]["graphs"]["knowledge"]["intent"]["lineage"]["graph_commit_id"]
             .as_str()
@@ -391,24 +391,25 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         result:
             SchemaApplySettlement::NotPublished {
                 proof:
-                    SchemaNonPublicationProof::Fence {
-                        commit,
+                    SchemaNonPublicationProof::Occupied {
+                        graph_manifest_version,
+                        head_commit_id,
                         contract: fenced_contract,
                     },
             },
     } = &result.graphs["knowledge"]
     else {
-        panic!("expected neutral-fence proof: {:?}", result.graphs);
+        panic!(
+            "expected the admission claim at the original candidate: {:?}",
+            result.graphs
+        );
     };
+    assert_eq!(*graph_manifest_version, version + 2);
     assert_eq!(
-        intent_nonce(&commit.graph_commit_id).unwrap(),
-        fence["lineage"]["graph_commit_id"].as_str().unwrap()
+        head_commit_id.as_deref(),
+        started["outstanding"]["graphs"]["knowledge"]["intent"]["authority"]["head_commit_id"]
+            .as_str()
     );
-    assert_ne!(
-        intent_nonce(&commit.graph_commit_id).unwrap(),
-        original_commit
-    );
-    assert_eq!(commit.actor_id.as_deref(), Some("principal:recovery"));
     assert_eq!(*fenced_contract, contract);
     let db = Box::pin(Omnigraph::open_read_only(uri)).await.unwrap();
     assert_eq!(db.schema_source().as_str(), SCHEMA);
@@ -419,10 +420,10 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
             .await
             .unwrap()
             .graph_manifest_version(),
-        version + 1
+        version + 2
     );
     let history = db.list_commits(None).await.unwrap();
-    assert_eq!(history.len(), history_len + 1);
+    assert_eq!(history.len(), history_len);
     assert!(
         history
             .iter()

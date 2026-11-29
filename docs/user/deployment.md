@@ -5,7 +5,7 @@ storage, or Azure Blob Storage. The server always boots from one cluster root
 and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
-Servers use the v0.14 HTTP contract and open graph storage formats v14 to v18. The
+Servers use the v0.14 HTTP contract and open graph storage formats v14 to v19. The
 cluster ledger has a separate version. Fresh bootstrap creates ledger v3.
 Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
@@ -40,7 +40,7 @@ contribute to `blocked_graph_count`. Readiness stays 503 while any graph is
 loading. Once startup finishes, it returns 200 when at least one graph is ready
 or the applied inventory is empty, and 503 when all graphs are unavailable or
 shutdown has begun. The listener opens after configuration and
-authorization validation, before graphs open. Healthy graphs become available
+authorization validation. A serving admission claims each graph's `main` before making it writable. Healthy graphs become available
 as they finish loading, while readiness holds aggregate traffic until loading
 finishes. A nonempty cluster with no healthy graph exits with a
 startup error after its opening attempts finish. With `--require-all-graphs`,

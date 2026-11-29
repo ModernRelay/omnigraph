@@ -645,6 +645,10 @@ async fn execute(
     .await;
     let applied = match applied {
         Ok(applied) => applied,
+        Err(error) if error.code == "cluster_admission_superseded" => {
+            state.operations.contain();
+            return Err(refusal(error));
+        }
         Err(error) if !effects_started => {
             return Err(abort_before_effects(&state, transition, refusal(error)));
         }
@@ -728,10 +732,7 @@ async fn execute(
                 )));
             }
         };
-        prepared.io_scope = state
-            .cluster_admission
-            .as_ref()
-            .and_then(omnigraph_cluster::ClusterAdmission::io_scope);
+        prepared.admission = Some(owner.clone());
         if let Some(engine) = live.get(&id) {
             let policy = prepared
                 .pending
@@ -768,6 +769,12 @@ async fn execute(
         } else {
             match crate::open_prepared_graph(prepared).await {
                 Ok(opened) => handles.push((opened.handle, contract)),
+                Err(error) if error.admission_superseded() => {
+                    state.operations.contain();
+                    return Err(uncertain(format!(
+                        "deployment activation lost admission: {error}"
+                    )));
+                }
                 Err(error) => unavailable.push(Arc::new(crate::BlockedGraph {
                     key,
                     uri,

@@ -308,11 +308,19 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         .unwrap()
         .unwrap();
     let serving_stamp = serde_json::to_value(admission.stamp()).unwrap();
-    let db = Arc::new(
-        Omnigraph::open(dir.path().join("graphs/knowledge.omni").to_str().unwrap())
-            .await
-            .unwrap(),
+    let db = Omnigraph::open(dir.path().join("graphs/knowledge.omni").to_str().unwrap())
+        .await
+        .unwrap();
+    let stale = Omnigraph::open(db.uri())
+        .await
+        .unwrap()
+        .with_writer_admission(admission.writer_generation() - 1);
+    assert_eq!(
+        admission.bind_graph(stale).err().unwrap().code,
+        "cluster_admission_mismatch",
     );
+    let db = Arc::new(admission.bind_graph(db).unwrap());
+    db.claim_branch_writer("main").await.unwrap();
     let handles = BTreeMap::from([("knowledge".into(), db.clone())]);
     let base = db.schema_contract_digest();
     for field in ["email", "phone"] {

@@ -314,6 +314,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "prepare_schema_apply_as"),
     ("db/omnigraph.rs", "prepare_schema_apply_with_plan_as"),
     ("db/omnigraph.rs", "prepare_schema_settlement_as"),
+    ("db/omnigraph.rs", "inspect_prepared_schema_settlement_as"),
     ("db/omnigraph.rs", "reconcile_schema_apply_as"),
     ("db/omnigraph.rs", "snapshot_of"),
     ("db/omnigraph.rs", "graph_manifest_version_of"),

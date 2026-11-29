@@ -1438,9 +1438,9 @@ fn storage_upgrade_refuses_cluster_path_aliases() {
     }
 }
 
-const V13_HANDLER: &str = "history-lance-files-v13-to-v18";
-const V9_HANDLER: &str = "history-lance-files-v9-to-v18";
-const V8_HANDLER: &str = "history-lance-files-v8-to-v18";
+const V13_HANDLER: &str = "history-lance-files-v13-to-v19";
+const V9_HANDLER: &str = "history-lance-files-v9-to-v19";
+const V8_HANDLER: &str = "history-lance-files-v8-to-v19";
 
 /// The schema contract a root below stamp 13 keeps as three root objects.
 const ROOT_SCHEMA_OBJECTS: [&str; 3] = ["_schema.pg", "_schema.ir.json", "__schema_state.json"];

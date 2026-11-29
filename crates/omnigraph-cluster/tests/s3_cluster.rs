@@ -347,7 +347,7 @@ async fn object_storage_offline_deployment(root: &str) {
         .await
         .unwrap()
         .graph_manifest_version();
-    let history = serde_json::to_value(db.list_commits(None).await.unwrap()).unwrap();
+    let history = db.list_commits(None).await.unwrap();
     drop(db);
     let caller = DeploymentCaller::storage_owner(Some("act-admin".to_string()));
     let converted = deployment_status(root, None, &caller).await.unwrap();
@@ -362,10 +362,7 @@ async fn object_storage_offline_deployment(root: &str) {
             .graph_manifest_version(),
         before
     );
-    assert_eq!(
-        serde_json::to_value(db.list_commits(None).await.unwrap()).unwrap(),
-        history
-    );
+    assert_eq!(db.list_commits(None).await.unwrap(), history);
     drop(db);
 
     write_cluster_fixture(dir.path(), root, SCHEMA_V2);
@@ -455,9 +452,27 @@ async fn object_storage_offline_deployment(root: &str) {
             .await
             .unwrap()
             .graph_manifest_version(),
-        before + 1
+        before + 2 // one admission claim and one schema commit
     );
     assert_eq!(db.schema_source().as_str(), SCHEMA_V2);
+    let omnigraph_cluster::GraphDeploymentResult::Schema {
+        result: omnigraph::db::SchemaApplySettlement::Committed { commit, .. },
+    } = &result.graphs["knowledge"]
+    else {
+        panic!("expected durable schema commit")
+    };
+    let previous_head = history
+        .iter()
+        .max_by_key(|commit| commit.graph_manifest_version)
+        .unwrap();
+    assert_eq!(
+        commit.parent_commit_id.as_deref(),
+        Some(previous_head.graph_commit_id.as_str())
+    );
+    assert_eq!(commit.graph_manifest_version, before + 2);
+    let after = db.list_commits(None).await.unwrap();
+    assert_eq!(after.len(), history.len() + 1);
+    assert!(after.contains(commit) && history.iter().all(|entry| after.contains(entry)));
     drop(db);
     let serving_lock = owner.lock_id().to_string();
     drop(owner);
@@ -494,7 +509,7 @@ async fn object_storage_offline_deployment(root: &str) {
             .await
             .unwrap()
             .graph_manifest_version(),
-        before + 1
+        before + 2 // one admission claim and one schema commit
     );
     drop(db);
     let lock = deployment_status(root, None, &caller)

@@ -1629,7 +1629,7 @@ mod tests {
     /// A graph whose applied server-safe external Blob base overlaps the
     /// cluster storage root is quarantined at boot: an ordinary boot serves
     /// the healthy sibling and reports the quarantine, a strict boot refuses,
-    /// and the serving stamps are the only durable changes. Server-safe bases are
+    /// and only the serving stamps and healthy graph claim advance. Server-safe bases are
     /// `s3://` only, so the cluster is applied in a local directory (where
     /// the base is disjoint and apply accepts it) and the production snapshot
     /// reader then reads it with the storage root spelled as the overlapping
@@ -1638,6 +1638,8 @@ mod tests {
     /// admission probes cluster membership; only the served sibling is opened.
     #[tokio::test]
     async fn boot_quarantines_overlapping_external_blob_base_and_strict_boot_refuses() {
+        use omnigraph::db::{Omnigraph, ReadTarget};
+
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("people.pg"),
@@ -1677,6 +1679,15 @@ graphs:
                 .await
                 .unwrap();
         }
+        let archive = dir.path().join("graphs/archive.omni");
+        let reader = Omnigraph::open_read_only(archive.to_str().unwrap())
+            .await
+            .unwrap();
+        let original_version = reader
+            .graph_manifest_version_of(ReadTarget::branch("main"))
+            .await
+            .unwrap();
+        let original_history = reader.list_commits(None).await.unwrap();
         let mut before = tree_bytes(dir.path());
         let state_path = dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE);
         let record_path = dir.path().join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
@@ -1853,8 +1864,9 @@ graphs:
         }
 
         std::fs::rename(&saved_root, &rejected_root).unwrap();
-        // Each serving lifetime may stamp the ledger and the empty operation
-        // record. The rest of the deployed state and every graph byte survive.
+        // Each serving lifetime stamps both control objects and claims only the
+        // healthy graph. Its claim consumes a manifest version with no graph commit.
+        let claims = serving_owners.len() as u64;
         for lock_id in serving_owners {
             let stamp = &expected_state["admission_stamp"];
             assert_ne!(stamp["lock_id"], lock_id);
@@ -1874,6 +1886,19 @@ graphs:
         let record: serde_json::Value =
             serde_json::from_slice(&after.remove(&record_path).unwrap()).unwrap();
         assert_eq!(record, expected_record);
+        assert_eq!(
+            reader
+                .graph_manifest_version_of(ReadTarget::branch("main"))
+                .await
+                .unwrap(),
+            original_version + claims
+        );
+        assert_eq!(reader.list_commits(None).await.unwrap(), original_history);
+        // The healthy graph's manifest dataset contains its claim publications.
+        // Everything else, including every byte of the quarantined graph, stays intact.
+        let manifest = archive.join("__manifest");
+        before.retain(|path, _| !path.starts_with(&manifest));
+        after.retain(|path, _| !path.starts_with(&manifest));
         assert_eq!(after, before);
     }
 }

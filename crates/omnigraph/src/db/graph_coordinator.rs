@@ -327,7 +327,20 @@ impl GraphCoordinator {
             }
             None => Self::open_with_session(self.root_uri(), storage, &session).await?,
         };
-        Ok(sibling.sharing_history(self.history().clone()))
+        Ok(sibling
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history().clone()))
+    }
+
+    pub(crate) fn writer_admission(&self) -> Option<u64> {
+        self.manifest.writer_admission()
+    }
+
+    pub(crate) fn with_writer_admission(mut self, generation: Option<u64>) -> Self {
+        if let Some(generation) = generation {
+            self.manifest.bind_writer_admission(generation);
+        }
+        self
     }
 
     /// This coordinator reading settled commits through `history`.
@@ -650,25 +663,7 @@ impl GraphCoordinator {
             if normalized.as_deref() == self.current_branch() && self.head_is_current().await? {
                 self
             } else {
-                opened = match normalized.as_deref() {
-                    Some(branch) => {
-                        GraphCoordinator::open_branch_with_session(
-                            self.root_uri(),
-                            branch,
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                    None => {
-                        GraphCoordinator::open_with_session(
-                            self.root_uri(),
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                };
+                opened = self.open_sibling(normalized.as_deref()).await?;
                 &opened
             };
 

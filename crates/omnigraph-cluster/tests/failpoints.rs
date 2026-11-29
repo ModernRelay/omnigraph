@@ -234,7 +234,7 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
             GraphDeploymentResult::Schema {
                 result:
                     SchemaApplySettlement::NotPublished {
-                        proof: SchemaNonPublicationProof::Fence { .. },
+                        proof: SchemaNonPublicationProof::Occupied { .. },
                     },
             } => assert!(attempted && !published),
             GraphDeploymentResult::NotAttempted => assert!(!attempted),
@@ -855,31 +855,26 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
                 assert_eq!(status.outstanding_id.as_deref(), Some(id.as_str()));
                 unlock_offline(dir.path()).await;
             }
-            // The engine seam is armed only in the recovery child: its durable
-            // publication is the already-persisted neutral fence, not an apply.
             let graph_uri = dir.path().join("graphs/knowledge.omni");
+            // The recovery child's claim consumed the accepted schema's candidate
+            // before the child died. The next reconciler can inspect that version.
             let published_fence_version = if window == "publish.post_merge_pre_ack" {
                 let db = Omnigraph::open_read_only(graph_uri.to_str().unwrap())
                     .await
                     .unwrap();
                 assert_eq!(db.schema_source().as_str(), SCHEMA);
-                let commits = db.list_commits(Some("main")).await.unwrap();
+                let version = db
+                    .graph_manifest_version_of(omnigraph::db::ReadTarget::branch("main"))
+                    .await
+                    .unwrap();
                 assert_eq!(
-                    commits
-                        .iter()
-                        .filter(|commit| {
-                            intent_nonce(&commit.graph_commit_id).unwrap()
-                                == fence["lineage"]["graph_commit_id"].as_str().unwrap()
-                        })
-                        .count(),
-                    1,
-                    "the child must reach a durable fence before it is killed"
+                    version,
+                    state["outstanding"]["graphs"]["knowledge"]["observed_manifest_version"]
+                        .as_u64()
+                        .unwrap()
+                        + 1
                 );
-                Some(
-                    db.graph_manifest_version_of(omnigraph::db::ReadTarget::branch("main"))
-                        .await
-                        .unwrap(),
-                )
+                Some(version)
             } else {
                 None
             };
@@ -930,15 +925,16 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
             );
             if !fence.is_null() {
                 let result = serde_json::to_value(&result).unwrap();
+                let occupied =
+                    &result["graphs"]["knowledge"]["result"]["NotPublished"]["proof"]["Occupied"];
+                let entry = &state["outstanding"]["graphs"]["knowledge"];
                 assert_eq!(
-                    intent_nonce(
-                        result["graphs"]["knowledge"]["result"]["NotPublished"]["proof"]["Fence"]
-                            ["commit"]["graph_commit_id"]
-                            .as_str()
-                            .unwrap()
-                    )
-                    .unwrap(),
-                    fence["lineage"]["graph_commit_id"].as_str().unwrap()
+                    occupied["graph_manifest_version"].as_u64().unwrap(),
+                    entry["observed_manifest_version"].as_u64().unwrap() + 1
+                );
+                assert_eq!(
+                    occupied["head_commit_id"],
+                    entry["intent"]["authority"]["head_commit_id"]
                 );
             }
             if let Some(version) = published_fence_version {

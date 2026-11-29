@@ -26,7 +26,7 @@ omnigraph branch delete review/abandoned --target ./graph.omni
 ```
 
 `branch list --detailed` (served: `GET /branches?detailed=true`; MCP:
-`branches_list` with `detailed`) adds a `details` array. Per branch it reports
+`branches_list` with `detailed`) adds a `details` array with the current epoch (`writer_epoch`), whether the answering process holds it (`held`),
 `head`, the commit a read sees; `from` and `from_commit_id`, the branch and
 commit it started from, as its create receipt named them (a later merge moves
 the merge base, not these); `created_at`, recorded to the second; and
