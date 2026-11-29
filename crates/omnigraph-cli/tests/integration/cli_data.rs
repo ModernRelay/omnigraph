@@ -1297,6 +1297,21 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         (Some(4), Some(1), None)
     );
 
+    // Merging main into a named target still reports the source deletion
+    // failure separately. Only the target has a publication to claim.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "main", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], false, "{merged}");
+    assert_eq!(
+        merged["branch_delete_error_details"]["error"],
+        "cannot delete branch 'main'"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
+
     // The system-column upgrade publishes on `main`: it takes the claim, and
     // its check, which publishes nothing, refuses the flag.
     let checked = output_failure(

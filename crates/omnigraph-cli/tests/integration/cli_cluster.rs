@@ -3294,13 +3294,29 @@ fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
 fn direct_load_that_forks_its_branch_claims_main_on_a_cluster_graph() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
-    let policy = temp.path().join("base.policy.yaml");
-    let granted = fs::read_to_string(&policy).unwrap().replace(
-        "actions: [branch_create]",
-        "actions: [branch_create, branch_claim]",
-    );
-    assert!(granted.contains("branch_claim"));
-    fs::write(&policy, granted).unwrap();
+    fs::write(
+        temp.path().join("base.policy.yaml"),
+        r#"version: 1
+groups:
+  operators: [act-cluster-test, act-operator]
+  claimers: [act-operator, act-claim-only, act-loader]
+  loaders: [act-operator, act-loader]
+rules:
+  - id: operators
+    allow:
+      actors: { group: operators }
+      actions: [schema_apply, maintain, branch_create, branch_merge, branch_delete]
+  - id: claimers
+    allow:
+      actors: { group: claimers }
+      actions: [branch_claim]
+  - id: loaders
+    allow:
+      actors: { group: loaders }
+      actions: [change]
+"#,
+    )
+    .unwrap();
     apply_cluster_fixture(temp.path());
     let rows = tempdir().unwrap();
     let data = rows.path().join("row.jsonl");
@@ -3346,6 +3362,25 @@ fn direct_load_that_forks_its_branch_claims_main_on_a_cluster_graph() {
     unlock_cluster_fixture(temp.path());
     assert_eq!(epoch_of("main"), Some(1));
 
+    for (actor, action) in [
+        ("act-claim-only", "change"),
+        ("act-loader", "branch_create"),
+    ] {
+        let denied = output_failure(on_graph(&fork).args(["--claim", "--as", actor]));
+        unlock_cluster_fixture(temp.path());
+        let refusal = parse_stdout_json(&denied);
+        assert_eq!(refusal["code"], "forbidden", "{refusal}");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("'{action}'")),
+            "{refusal}"
+        );
+        assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+        assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(1), None));
+    }
+
     let fenced = output_failure(&mut direct(&fork));
     unlock_cluster_fixture(temp.path());
     assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
@@ -3355,17 +3390,30 @@ fn direct_load_that_forks_its_branch_claims_main_on_a_cluster_graph() {
     unlock_cluster_fixture(temp.path());
     assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
 
-    let refused = output_failure(direct(&load).args(["--data", data]).arg("--claim"));
-    unlock_cluster_fixture(temp.path());
-    let refusal = parse_stdout_json(&refused);
-    assert!(
-        refusal["error"]
-            .as_str()
-            .is_some_and(|error| error
+    // Neither loading an existing named branch nor merging main into it
+    // can publish a row on main, even with best-effort source deletion.
+    for args in [
+        [load.as_slice(), &["--data", data]].concat(),
+        vec![
+            "branch",
+            "merge",
+            "main",
+            "--into",
+            "scratch",
+            "--delete-branch",
+            "--json",
+        ],
+    ] {
+        let refused = output_failure(direct(&args).arg("--claim"));
+        unlock_cluster_fixture(temp.path());
+        let refusal = parse_stdout_json(&refused);
+        assert!(
+            refusal["error"].as_str().is_some_and(|error| error
                 .contains("explicit takeover of managed branch 'scratch' is unavailable")),
-        "{refusal}"
-    );
-    assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+            "{refusal}"
+        );
+        assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+    }
 }
 
 #[test]

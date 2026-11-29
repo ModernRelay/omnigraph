@@ -327,6 +327,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "merge_base"),
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
+    ("loader/mod.rs", "load_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
     ("db/omnigraph.rs", "poll_change_feed"),

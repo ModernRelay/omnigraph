@@ -33,7 +33,7 @@ the trust boundary.
 
 To publish on a claimed `main`, stop the cluster server and pass `--claim` to the direct command, for example `omnigraph index build --claim --target ./cluster-root --graph knowledge`.
 The actor needs both `branch_claim` and the permission for the work. A successful claim remains effective if maintenance fails. Inspect `branch list --detailed` before retrying.
-On a cluster graph the flag claims `main` only. A `load` that creates its branch with `--from` and a merge with `--delete-branch` also publish on `main`, so they take the claim there; a write to a named branch alone refuses the flag.
+On a cluster graph the flag claims `main` only. Before a `load --from` can claim `main` to create a branch, the actor needs `change` on the destination and `branch_create` from the source to that destination. A merge with `--delete-branch` claims `main` to retire a named source. A merge from `main` into a named branch refuses `--claim` even with `--delete-branch`, because `main` cannot be retired.
 Follow the [cluster lock release procedure](../clusters/index.md) after the command. The next serving admission claims `main` before accepting writes.
 
 ## Optimize

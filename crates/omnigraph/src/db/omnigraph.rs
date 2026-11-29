@@ -4278,6 +4278,22 @@ impl Omnigraph {
         self.branch_create_from_as(from, name, None).await
     }
 
+    pub(crate) fn enforce_branch_create_from(
+        &self,
+        source: &str,
+        target: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::BranchCreate,
+            &omnigraph_policy::ResourceScope::BranchTransition {
+                source: source.to_string(),
+                target: target.to_string(),
+            },
+            actor,
+        )
+    }
+
     /// Create `name` from `from` with an explicit actor for engine-layer
     /// policy enforcement (MR-722 fan-out): a branch, whose head the new
     /// branch starts at, or a published graph commit
@@ -4302,23 +4318,13 @@ impl Omnigraph {
     ) -> Result<BranchCreated> {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
-                self.enforce(
-                    omnigraph_policy::PolicyAction::BranchCreate,
-                    &omnigraph_policy::ResourceScope::BranchTransition {
-                        source: branch.clone(),
-                        target: name.to_string(),
-                    },
-                    actor,
-                )?;
+                self.enforce_branch_create_from(&branch, name, actor)?;
                 CreateStart::Head(branch)
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
-                let scope = omnigraph_policy::ResourceScope::BranchTransition {
-                    source: addressed.target_branch().unwrap_or("main").to_string(),
-                    target: name.to_string(),
-                };
-                match self.enforce(omnigraph_policy::PolicyAction::BranchCreate, &scope, actor) {
+                let source = addressed.target_branch().unwrap_or("main");
+                match self.enforce_branch_create_from(source, name, actor) {
                     Err(OmniError::Policy(_)) if actor.is_some() => {
                         return Err(commit_not_found(&id));
                     }

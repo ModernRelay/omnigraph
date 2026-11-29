@@ -104,10 +104,11 @@ pub(crate) async fn claim_for_load(
     if !explicit_claim() {
         return Ok(());
     }
-    let forks = from.is_some()
-        && branch != "main"
-        && !db.branch_list().await?.iter().any(|name| name == branch);
-    claim_for_write(db, if forks { "main" } else { branch }, actor).await
+    let target = db
+        .load_claim_branch(branch, from, actor)
+        .await
+        .engine_write()?;
+    claim_for_write(db, target, actor).await
 }
 
 /// The storage an embedded command opens its graph with: the captured

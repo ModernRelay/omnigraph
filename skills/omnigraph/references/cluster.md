@@ -160,10 +160,12 @@ to the direct command and supply an actor permitted `branch_claim` when
 policy is installed. A direct command reuses its admission on subsequent
 opens of that root. Use `--claim` with `commit publish` when taking ownership
 to publish a proposal. Creating a proposal with `as commit` refuses the flag.
-On a cluster graph the flag claims `main` only. A `load` that creates its
-branch with `--from` and a merge with `--delete-branch` also publish on
-`main`, so they take the claim there; a write to a named branch alone
-refuses the flag.
+On a cluster graph the flag claims `main` only. For a `load --from` that
+creates a branch, the actor needs `change` on the destination and
+`branch_create` from the source to the destination before the claim.
+A merge that retires a named source with `--delete-branch` also publishes on
+`main`. A command that writes only to a named branch refuses `--claim`,
+including a merge from `main`, which cannot be retired.
 After stamp contention inspect the current lock and status before retrying.
 A server that observes a replaced lock or stamp closes admission on every graph.
 Look up prior work by its original ID with the current owner. Finish outstanding

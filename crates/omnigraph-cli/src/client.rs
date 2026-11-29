@@ -2511,8 +2511,8 @@ impl GraphClient {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
-                // Deleting the source publishes its retired row on `main`.
-                let claims: &[&str] = if delete_branch {
+                // Only a named source can publish a retired row on `main`.
+                let claims: &[&str] = if delete_branch && source != "main" {
                     &[into, "main"]
                 } else {
                     &[into]
