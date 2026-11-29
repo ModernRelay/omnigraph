@@ -12,25 +12,39 @@ discussion: https://github.com/ModernRelay/omnigraph/issues/1589
 supersedes: []
 superseded_by: []
 blocked_on:
-  - "Name the first supported scope, backend, format and writers. Prove settlement or exclusion for every earlier owner and every effect visible in that scope."
-  - "Pass the applicable cutoff and interrupted-handoff cases on that backend, with a successful handoff, generation-bound admission and independent observation."
+  - "A command or route that claims a branch, and the server's claim of `main` after admission: phases 2 and 3 of 2026-11-09-writer-epoch-fence (issue 1528)."
+  - "The decision, with the maintainers of 2026-11-09-writer-epoch-fence, on who claims a branch other than `main` after a restart."
+  - "A storage stamp and upgrade route for the release row, and a ledger change that records each graph's root, each with its own compatibility design."
 ---
 
 # RFC: Server state transitions and recovery
 
 ## Summary
 
-When a replacement server answers its first query, an earlier writer's
-request can still change the answer. This RFC proposes a separate handoff
-guarantee for a named scope and successor. At completion, the successor has
-recovered the effects that took place before the cutoff. Every earlier owner
-has lost the ability to change what a caller can read, write or recover in
-that scope. A caller relying on the result requires that successor's
-generation when submitting work.
+An object store checks no owner on a request. A server that replaces another
+cannot prove that the earlier owner has stopped, or that every request it
+sent has arrived. This RFC proposes that Omnigraph never needs that proof.
+Three rules make every effect an earlier owner can still cause either lose,
+land where nothing reads it, or stay harmless at any delay:
 
-Reserve a server-wide claim for a qualified cluster root, including its
-graphs and control records. A mechanism that covers only head publications
-on one branch must name that narrower operation and branch lifetime.
+1. **The new owner writes first.** Its claim takes the next version of the
+   chain the earlier owner could still win, and raises the writer epoch.
+2. **A name is never used twice.** A file counts only when a publication
+   names it, so a late file under a name nothing reuses is an orphan.
+3. **A delete follows a published release.** The decision to drop history
+   is a publication that cannot become false, and the deletes only carry it
+   out.
+
+Rule 1 is [Writer epoch fence on the branch manifest](2026-11-09-writer-epoch-fence.md).
+This RFC adopts it as the definition of a completed takeover: a takeover of
+a branch is complete once the successor's claim exists on that branch's
+chain. It applies the same rule to the two cluster control objects, and adds
+rules 2 and 3 where they are missing today: a graph root carries its
+incarnation, and `cleanup` publishes its release before it deletes.
+
+Unchanged: ordinary readiness, the lock lease, the version CAS and the
+writer epoch's own design. No promise here depends on a clock, and nothing
+waits for an earlier owner.
 
 ## Motivation
 
@@ -50,41 +64,66 @@ PUT with HTTP 200. C's next authenticated query returned A's additional row.
 The peer branch and all four earlier snapshots and their ancestry survived.
 Neither B nor C wrote to the branch before delivery.
 
-These outcomes follow the existing S3 lease contract. An application that
-resumes writes on the strength of a health probe cannot tell whether a
-request from an earlier owner can still win its numbered version.
-[Storage outcomes per operation and restartable ownership, §7](2026-10-19-storage-outcomes-and-restartable-ownership.md#7-restartable-ownership-the-lock-lease)
+Both orders are specified behavior. [Storage outcomes per operation and restartable ownership, §5](2026-10-19-storage-outcomes-and-restartable-ownership.md#5-unknown-publications-are-fenced-by-their-version-key)
+states them for an abandoned publication, and the writer-epoch RFC states
+them for a takeover under
+[the race with a late write](2026-11-09-writer-epoch-fence.md#the-race-with-a-late-write).
+The trials show why a caller cannot rely on them yet: the request loses only
+once somebody has written the version it names, and nothing on the server
+claims a branch today ([issue 1528](https://github.com/ModernRelay/omnigraph/issues/1528)).
+In the third trial two successive owners wrote nothing, so the version stayed
+free.
+
+An earlier draft of this RFC asked the successor to prove, for every effect,
+that earlier producers had stopped and their requests had settled. No store
+offers that proof, and none of the systems surveyed under
+[Alternatives](#precedent-audit) attempts it. Those that are safe on an
+object store make the earlier owner's requests lose or land unread. The same
+survey shows what a late commit is not: it is the one effect the version CAS
+already orders. Three others are open today.
+
+- **A delete.** `cleanup` decides privately what to drop, validates its
+  view, then deletes. A run that validated and then stalled can still remove
+  table versions that a branch created since then pins. The
+  [support boundary](../dev/invariants.md#current-support-boundaries) says
+  the collector's deletes are not fenced.
+- **A reused graph root.** A graph root is `<storage>/graphs/<id>.omni`,
+  derived from the graph ID alone, so a graph removed and declared again
+  reuses every object name of the old one. A late file there blocks the
+  create ([reproduced](#observations-on-0171)). Reasoned from Lance's
+  version discovery and not reproduced: a late `__manifest` version numbered
+  above the new graph's head would be read as its latest, and a late delete
+  from the old root's removal would remove a same-named object of the new
+  graph.
+- **A control object.** The cluster ledger and the operation record are
+  each one object updated by a conditional put. A late update from the
+  earlier owner lands when the object has not changed since that owner read
+  it.
+
+An issue cannot hold this: the release row is a storage format change, the
+graph root is a layout change, and the definition of a completed takeover is
+a boundary several RFCs lean on.
 
 ## User and operational behavior
 
-| What a caller observes | What the caller can do |
+| Situation | What a caller or operator sees |
 |---|---|
-| Ordinary boot returns 200 from `/readyz`. | Inspect the intended graph. An empty valid inventory can be ready. A healthy graph beside a blocked one can yield 200 `degraded`. This establishes no writer handoff. |
-| The original process exits after a clean drain. | Follow the backend's ordinary admission procedure. S3 can release the lock while a numbered-manifest PUT reported as `outcome_unknown` can still publish. The native Azure server retains its lock on clean exit. |
-| The old writer dies with a publication in flight. | With today's S3 lease, takeover retains the documented late-write behavior. Under the proposed stronger contract, callers requiring a completed handoff can resume only when native storage can prove the cutoff. Elapsed time, PID exit and a successful query supply no such proof. |
-| The server stopped during deployment. | Inspect the original deployment ID on the storage root. An outstanding deployment requires exact-ID reconciliation. A complete result allows a restart to verify and install the achieved bindings. |
-| A recorded optimize operation lost its response. | Look up its ID under the graph's existing permissions. A lookup may resolve an orphan and persist its outcome. |
-| An ordinary write loses its response. | Reconcile against a known precondition or application identity where available. Repeating an unkeyed insert can add another row. A 412 on a guarded retry alone cannot identify the original commit. |
+| A replacement server reports ready. | As today. `/readyz` says the process can serve. It says nothing about an earlier owner. |
+| A caller needs an earlier owner cut off from a branch. | It reads the branch's `writer_epoch` and `held` in `branch list --detailed`. `held: true` means a claim this process published is the chain's current epoch. From that version on, no publication by an earlier owner lands on the branch, under this owner or any later one. |
+| The earlier owner's commit arrives late. | Before the claim lands it is a commit of the earlier generation, and the first read after the claim shows it. After the claim it is refused, and the earlier owner's next publish answers `writer_fenced`. |
+| A displaced process runs `cleanup`. | Its release is refused `writer_fenced` and it deletes nothing. A run that had already published its release may finish at any delay: what it deletes, nothing can need again. |
+| A branch is created at a commit a release dropped. | Refused, as a read of a reclaimed commit is today. |
+| A graph is removed from a deployment and declared again. | It gets a new root. A file that arrives late under the old root neither blocks the create nor appears in the new graph. |
+| The earlier owner's deployment acceptance or operation-record write arrives late. | On an object-store root the store refuses it once the successor has stamped the object. |
 
-An **outstanding deployment** blocks ordinary startup for the whole cluster,
-including healthy peers. Establish that the prior writers stopped and their
-accepted graph and control I/O settled. Exclude competing admissions and
-unlocks, transfer any retained lock by its exact ID, then reconcile the
-original deployment on the explicit storage target with `--writers-stopped`.
-Under an installed graph policy, settling a started schema change requires
-`schema_apply` and deletion requires `read` and `schema_apply`. A handoff
-that excludes old publications alone cannot attest to all accepted I/O
-having settled. Successful reconciliation retains its own lock. Transfer
-ownership again before serving.
-[Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment)
+The server holds `main` once admitted. Who claims any other branch after a
+restart is [unresolved](#unresolved-questions); until that branch is claimed
+its takeover is not complete and `held` is false there.
 
-A **complete deployment** can have `active: false`. A failure to read the
-achieved state during activation contains the process and can leave the lock
-held. A file-root restart then requires quiescence and exact-ID unlock. Once
-the backend admits a successor, it verifies the achieved bindings on restart.
-With one blocked graph and a healthy peer, default boot can serve the peer
-and report `degraded` while activation remains false. `--require-all-graphs`
-refuses that startup. [Deployment activation](../../crates/omnigraph-server/src/deployment.rs)
+Operator obligations do not change. One mutation-capable writer process per
+cluster stays the supported topology (`G2`), and excluding raw and older
+writers stays the operator's job. Deployment recovery is as documented in
+[Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment).
 
 ## Design
 
@@ -121,117 +160,294 @@ The existing owners are [Server runtime and online deployment](2026-09-29-server
 and [Remote optimize through the serving owner](2026-10-29-remote-optimize-through-the-serving-owner.md).
 Their ledgers and results retain their present meanings.
 
-### What completes a writer handoff
+### What an earlier owner can still cause
 
-A cutoff orders effects by when storage applies them. The recovered view
-includes an unacknowledged commit that won its version before the cutoff,
-subject to the retention and deletion decisions that followed it.
-A pre-cutoff deletion of an entire managed graph requires recovering its
-absence. After the cutoff, even a request sent long before it must be unable
-to change the promised outcome. A server-wide guarantee covers the ability
-to create a graph at a vacated root. A late immutable file there can prevent
-creation even though no manifest references it.
+| Effect | Where | What a late request does today | Rule |
+|---|---|---|---|
+| A publication on a numbered chain | A branch's next `__manifest` version; a branch row or a retired row on `main` | Wins its version if that version is still free | 1 |
+| A conditional update of one object | `__cluster/state.json`, `__cluster/operations.json` | Lands if the object is unchanged since the sender read it | 1 |
+| A create of a new immutable object | A data file, or any file under a graph root | Nothing, unless a publication names it or its name is in use again | 2 |
+| A delete | The collector's sweep; the removal of a graph root | Removes an object a retained snapshot or a new graph needs | 3, 2 |
 
-The server owns admission and reporting. Native cluster and storage code
-must establish the following in order.
+The store orders the first two: exactly one request wins a version, or an
+object state. It orders neither of the others. A create of a fresh name and
+a delete of an immutable file carry nothing the store can refuse on, so the
+rules remove what they could damage.
 
-1. **Exclude every earlier owner.** For each effect in scope, prove either
-   that its earlier producers have permanently stopped and all their relevant
-   requests have settled, or that storage rejects any effective write they
-   can still issue or have already sent. This includes a suspended writer
-   that tries to acquire authority again when it resumes. A proof may cover
-   generations together, or extend an already proven cutoff. An intervening
-   ordinary lease and a clean release provide no such starting point.
-2. **Recheck serving admission.** Under its own current lock, the successor
-   rereads the ledger and reruns admission against the state after exclusion.
-   If an earlier acceptance took effect just before the cutoff and left a
-   deployment outstanding, only reconciliation of its exact ID is admissible.
-   Otherwise the server rebuilds and verifies the applicable graph and policy
-   bindings from the achieved revision. It must establish this view before
-   admitting competing work. If it already serves ordinary traffic, it must
-   serialize installation with deployment and revalidate the revision there.
-   [Cluster admission](../../crates/omnigraph-cluster/src/admission.rs)
-3. **Bind the caller to that successor.** The result identifies the canonical
-   root, qualified scope and successor's lock ID. Admission of work that
-   requires this result must verify the same serving generation. A delayed
-   reply received after another owner takes the endpoint grants no admission
-   to that owner. It must establish a cutoff of its own.
+### Rule 1: the new owner writes first
 
-Ordinary readiness keeps its existing meaning. If evidence is missing for
-any effect within the requested scope, the stronger handoff is unavailable.
+**Commits.** A claim is one publication: the chain's next `__manifest`
+version, carrying the epoch raised by one ([writes](../dev/writes.md#writer-epoch)).
+Once it exists:
 
-Lance 13.0.0's `ConditionalPutCommitHandler` uses `PutMode::Create` for a
-numbered manifest. Omnigraph selects the graph state that manifest publishes.
-The existing engine writer epoch applies to claimed branches. At format 18,
-branch row creation and retirement go through `main`. The branch-chain
-tombstone asserts no epoch.
-Coverage also differs for older ref metadata, collector deletes and optimize's
-configuration commit. A claim on `main` cannot establish exclusion across all
-served branches, the cluster deployment and operation records or destructive
-cleanup. The first implementation must identify every reachable effect for its
-backend and format and either cover it or refuse the handoff. [Catalog publication](../dev/lance-fences.md#catalog-publication),
-[manifest request resolution](../dev/lance-fences.md#manifest-request-resolution),
-[writer epoch support boundary](../dev/invariants.md#current-support-boundaries)
-and [the narrower server claim proposal](https://github.com/ModernRelay/omnigraph/issues/1528).
+- a request the earlier owner built before the claim names a version at or
+  below the claim's, every one of which is taken, so the store refuses it
+  whenever it arrives;
+- a publish the earlier owner builds afterwards loads the raised epoch and
+  is refused `writer_fenced` before its put.
 
-### Interrupted handoff
+The claim's version is therefore the cutoff for that chain. A commit of the
+earlier owner that took its version before the claim is part of the
+recovered history, acknowledged or not. Nothing of that owner lands later.
+This is the writer-epoch RFC's promise, unchanged; this RFC names it the
+completed takeover.
 
-A successor can die after a durable fencing step or after completing the
-handoff but before its reply arrives. For example, a claim on `main` can
-survive the loss of its process-local holder while a second branch remains
-unclaimed. Today's ordinary server can reopen that graph and later receive
-`writer_fenced` on a write. An implementation using such claims must give a
-newly admitted owner a way to inspect the durable claims, take any authority
-it needs and finish the proof across the full scope. Until then the handoff
-stays incomplete. If that build cannot resume it, it must identify the
-supported recovery procedure. A caller with a missing reply can rely on a
-new observation only after verifying the current generation and scope.
+**What one claim covers.** A branch's claim covers the publications that
+move its head. The claim on `main` also covers branch create and delete at
+or above storage format 18, whose branch row and retired row are
+publications on `main`
+([Branch existence in the catalog](2026-11-19-branch-row-in-the-catalog.md)).
+A statement about the whole server is the conjunction: `main` and every
+branch the server writes. No separate server-wide record exists to keep in
+step with the chains.
+
+**The version must stay taken.** The store remembers a version only while
+its object exists. Nothing prunes the `__manifest` versions of a live branch
+today ([catalog commit](../../crates/omnigraph-catalog/src/commit.rs)), so a
+taken version stays taken, and a deleted branch's chain lives under a native
+name nothing reuses (rule 2). Version retention, when it is built, must keep
+this true: before it deletes a version it leaves a durable floor that a
+writer checks after its own create succeeds, as SlateDB's boundary files do.
+
+**An interrupted takeover** has no state of its own. Each claim is one
+publication. A successor that dies after claiming some branches leaves each
+of them at an epoch no process holds, where every writer is refused until
+the next claim, and leaves the rest unclaimed and visibly so. The next owner
+claims again. Nothing is resumed.
+
+**Control objects.** The ledger, `__cluster/state.json`, and the operation
+record, `__cluster/operations.json`, are each written by a conditional put
+against the version the writer read
+([ledger](../../crates/omnigraph-cluster/src/store.rs),
+[operation record](../../crates/omnigraph-cluster/src/operations.rs)). After
+admission and before it serves, the successor writes each object once,
+conditionally, recording its lock ID. A write the earlier owner already sent
+then fails its precondition. The lock ID is in the object because an
+object's version can be a digest of its bytes: a rewrite of identical bytes
+would leave the earlier owner's precondition true. The successor reruns
+admission on what it wrote over. An acceptance of the earlier owner that
+landed before the stamp is part of the recovered ledger and leaves its
+deployment outstanding, as today. A local root's conditional update is a
+read, a compare and a put
+([Storage outcomes per operation and restartable ownership, §7](2026-10-19-storage-outcomes-and-restartable-ownership.md#7-restartable-ownership-the-lock-lease)),
+so local roots keep today's boundary for these two objects.
+
+**Detached candidates.** A proposal and an unattached snapshot publish a
+detached `__manifest` version that no linear version takes, and §5 of the
+storage RFC says not to fence one with the next linear version. They are
+reachable only through a tag. Whether a late create of a dropped
+candidate's tag can make it addressable again is decided by the drop record
+of [Graph access and cross-process writes](2026-10-16-graph-access-serving-and-cross-process-writes.md).
+This RFC changes nothing there and lists the case under tests.
+
+### Rule 2: a name is never used twice
+
+Inside a graph the rule already holds. Lance names data files by UUID, and
+a branch's chain lives under a native name minted per incarnation, so a
+branch created again under its name starts a new chain. A late file under
+such a name is unreferenced. The collector treats it as it treats any
+leftover: a staged version by its recorded authority, and a file no
+manifest names by the seven-day floor ([cleanup](../dev/lance-fences.md#cleanup)).
+That floor is the one place age decides, as it is in every system surveyed.
+
+**The graph root** is the exception. Its path is derived from the graph ID
+([cluster store](../../crates/omnigraph-cluster/src/store.rs)), so removing
+a graph and declaring it again reuses every name under it. This RFC makes
+the root a recorded identity. A graph created after the change gets
+`<storage>/graphs/<id>.<incarnation>.omni`, with the incarnation minted at
+creation and recorded in the cluster ledger beside the graph. An existing
+graph keeps the root it has, recorded as it is. Removal deletes the recorded
+root, as it deletes the derived one today, and a later declaration mints a
+new incarnation.
+
+A late file from the removed graph then lands under a root nothing opens.
+It cannot block the create, become the new catalog's latest version, or be
+the target of a delete aimed at the new graph. It is a leak: the ledger's
+removal record may be gone when the file arrives, so nothing owns deleting
+it. A scan of `graphs/` for roots the ledger does not name could report such
+files. This RFC does not add one.
+
+### Rule 3: a delete follows a published release
+
+Today `cleanup` captures its view under process-local gates, plans,
+validates that branches, heads and tags are unchanged, and deletes
+([cleanup](../dev/lance-fences.md#cleanup)). The decision exists only in
+that process. Between its validation and its last delete nothing in storage
+says what was decided, so another process can root a commit the first is
+about to drop.
+
+The decision becomes a publication. A **release** is a control fact on
+`main` that records, for each live branch, the `__manifest` version below
+which that branch's commits are released.
+
+- Only the publisher writes it, so it asserts the epoch of `main` like every
+  publication there. A displaced or never-admitted process is refused before
+  it deletes anything.
+- A floor never decreases for a branch incarnation.
+- A branch create at a commit below its source's floor is refused. A create
+  is a publication on `main` at or above format 18, so the version CAS
+  orders it against the release: whichever lands second reloads and sees the
+  other.
+- The collector marks from published floors, never from a private plan: the
+  versions at or above each floor, plus what it retains below one today (the
+  selected merge bases, tagged snapshots and a branch's base). It deletes
+  only what is unrooted under floors it read from a published version.
+
+A delete may then arrive at any delay, twice, or from a collector that has
+since been displaced. Nothing roots a released version again: a new commit
+pins a new table version or carries its parent's pin, a new branch starts at
+or above a floor, and a merge base is retained while it is one. That
+sentence is the obligation the design rests on; the DST oracle under tests
+states it.
+
+A floor is a prefix. `--keep` already selects one. Where `--older-than`
+would drop a version above one it keeps, because manifest times are not
+monotonic in the version, the release keeps both. The cutoff is still chosen
+by a clock, as today; what changes is that the choice is durable before its
+first effect, and the collector becomes an idempotent reconciler of
+published state.
+
+Two things stay as they are. A retired branch's tree already follows a
+publication, its retired row. A file no manifest names is still swept by
+age.
+
+### What the server reports
+
+The chain's `writer_epoch` row is the record of a takeover. There is no
+second record. `branch list --detailed` reports `writer_epoch`, which the
+writer-epoch RFC adds, and one more boolean, `held`: whether this process
+holds the rows' epoch, which only a claim it published and saw land can set.
+Readiness keeps its meaning.
+
+The epoch only rises, so the statement outlives the owner that made it true.
+A later owner that claims raises the epoch again, and one that does not
+claim cannot publish there. No result is bound to a serving generation and
+none is presented with a request. A caller that recorded an epoch before a
+takeover can also compare numbers: any higher epoch means every owner at or
+below the recorded one is cut off.
 
 ## Invariants
 
-Contract: keeps E1, E2, E4, E5, E6 and E7. This draft closes no gap. The
-single-writer support boundary (G2), ordinary-write identity (G7) and
-traversal memory (G15) remain as recorded in [the contract](../dev/contract.md#gaps).
+Contract: keeps E1, E2, E4, E7, `branch:1`, `reclaim:1` and `reclaim:3`. As
+a draft it closes no gap. Implemented, it changes `G2`: a displaced writer
+can no longer finish a `cleanup`. The server's claim of `main` is the
+writer-epoch RFC's change to that row. `G5`, `G7` and `G15` are untouched
+([the contract](../dev/contract.md#gaps)).
 
-Architectural invariants 2–5 preserve the single manifest publication,
-coherent view, one publication per mutation and crash convergence. Invariants
-10–12 preserve authorization, bounded and observable failures, and a single
-source of truth. Status must observe the existing authority. A process-local
-lock cannot fence another writer, and elapsed time cannot authorize cleanup.
-The design requires neither a parallel WAL nor a queue for state already
-derivable from the manifest. [Invariants and deny-list](../dev/invariants.md)
+Against [the architectural invariants](../dev/invariants.md):
+
+- **2, one publication door.** The claim and the release are control facts
+  published through the publisher. Neither changes a `table` row or the
+  schema contract, and neither is a per-table publication.
+- **5, crash convergence.** The invariant lets the collector reclaim a
+  staged version only when its publication authority is provably gone. This
+  RFC gives a retention decision the same footing: a delete follows a
+  published fact. The collector's safety property then holds for a delete
+  that arrives late, not only for a run that finishes. The seven-day floor
+  for a file no manifest names is unchanged.
+- **6, identity is not inferred from a path.** A graph root stops being
+  derived from a name and becomes a recorded identity.
+- **11, bounded and observable.** Nothing waits and no timer bounds an
+  earlier owner. Each refusal is typed: `writer_fenced` for a displaced
+  collector, the reclaimed refusal for a create below a floor.
+- **12, one source of truth.** The chain's row is the only record of a
+  takeover, and `held` is derived from it. A floor copies nothing: once its
+  versions are deleted it is the only record that they were released.
+- **13, evidence matches the boundary.** Below.
+
+Deny-list:
+
+- "a job queue for state derivable from accepted manifest state, where an
+  idempotent reconciler suffices": the collector becomes that reconciler. No
+  queue is added.
+- "process-local locks presented as distributed writer fencing": `cleanup`
+  stops resting on its gates for safety. They remain contention control.
+- "a cloud-only correctness fix": the claim and the release use the manifest
+  put-if-absent, which local roots have, and the graph root's incarnation is
+  a path. One part is narrower: the control-object stamp needs a conditional
+  update, which a local root emulates, so local roots keep today's boundary
+  there, as they do for the lock lease.
+- "silent retries, partial results, swallowed errors, or acknowledgement
+  before durable graph visibility": untouched.
+
+Support boundaries. Once rule 3 lands, the collector's deletes follow a
+fenced publication and leave the list of writes the epoch does not fence.
+Its removal of a retired row's entry, `optimize`'s configuration commit and
+the stamp-only route of `omnigraph upgrade` stay outside the publisher and
+outside this RFC. "Excluding raw and older writers remains an operator
+obligation" is unchanged: the stamp refuses an older binary, and nothing
+refuses a raw writer.
 
 ## Compatibility and reversibility
 
-The proposal adds a distinct guarantee a caller can require. The existing S3
-takeover semantics, ordinary probes and current client behavior remain valid.
-No format, endpoint or default changes in this RFC. A stronger guarantee may
-be advertised only for an explicitly qualified combination of backend, format
-and writers. If an older writer or a direct writer can still alter the state,
-that combination cannot advertise it. Falling back to the existing lease during
-a handoff requested under the stronger contract would break that request.
-Disabling the capability refuses future requests for it. Before rollout,
-qualify a recovery path for durable fences already installed when handoff
-stopped partway. Finish recovery with a capable owner before downgrading to
-a build that cannot resume it. Any on-disk change needs its own compatibility design.
+- **Storage.** The release is a new control-fact kind. An older loader
+  refuses an object type it does not hold, so the row lives under a storage
+  stamp raised by the stamp-only route with writers stopped. That stamp is
+  at or above the branch-row stamp: below format 18 a branch create is not a
+  publication on `main`, and nothing orders it against a release.
+- **Layout.** The ledger records each graph's root. An existing graph keeps
+  `<id>.omni`; only a graph created after the change carries an incarnation.
+  The ledger change needs its own version, so that an older binary refuses
+  it instead of deriving a root that is not the graph's.
+- **Control objects.** One field, the owner's lock ID, in the ledger and in
+  the operation record, under the same ledger change.
+- **Wire.** One boolean, `held`, in `branch list --detailed`. `cleanup` can
+  answer `writer_fenced`. A branch create can answer the reclaimed refusal
+  for a commit below a floor. No default changes.
+- **Mixed binaries.** As for every stamp raise: an older binary's open fails
+  the stamp guard.
+- **Revert.** Rule 3 reverts to today's collector under the one-process
+  rule. Published floors stay true, and a later route may drop the rows with
+  writers stopped. The graph-root change does not revert for a graph already
+  created under an incarnation: that root is its recorded identity.
 
 ## Alternatives
 
-- **Keep the current lease contract.** It gives a usable restart path where a
-  late predecessor write is acceptable. Callers needing a cutoff would still
-  have to keep the endpoint unavailable or establish a cutoff independently.
-- **Qualify branch-head publication first.** Name the graph lifetime, branch
-  incarnation and the publications that assert its epoch. Deletion ends
-  that scope, and recreation requires a new handoff. This promise covers
-  head publication only. Snapshot retention, branch availability, root reuse
-  and cluster control records each need their own evidence.
-- **Re-read the head twice or wait one more lease interval.** Both reads can
-  finish before a previously sent request lands. Extending the wait changes
-  availability without establishing a storage precondition.
-- **Record every request in a new server journal.** A journal could identify
-  a caller's request, but cannot itself settle a request already at the
-  backend. Deployment and maintenance already own durable records. Ordinary
-  write identity has its own proposal. [Issue #513](https://github.com/ModernRelay/omnigraph/issues/513)
+| Alternative | Reason not selected |
+|---|---|
+| Prove that earlier owners stopped and their requests settled, this RFC's first draft | No store reports that a dead client's request will never arrive, and a stalled process can resume. None of the systems below attempts it |
+| Keep the lease alone, or wait one more interval | A paused holder wakes after any interval. A store's signature window bounds a request already signed, not a writer that resumes and signs again, and it would be a promise that depends on a clock ([contract, Time](../dev/contract.md#boundary)) |
+| A server-wide handoff record, or a result bound to the serving generation that a caller presents | A second authority to keep in step with the chains. The epoch only rises, so a per-branch fact already outlives the owner that made it true |
+| Validate before each delete, without publishing | Today's collector. The validation is stale by the time the delete is sent. Neon closes that with a database outside the store that every owner consults, which Omnigraph does not have |
+| Rely on the store to refuse or undo a delete: versioning, Object Lock, a Blob lease, a conditional delete | It differs per backend and is absent on local roots; `object_store` exposes no conditional delete and no lease ID; a delete marker still hides the object. An operator may add versioning as defense in depth |
+| Put the generation in every object key, as Neon does | Lance names its files |
+| Refuse to declare a removed graph ID again, or mark the old root | The marker is one more object a late delete of the old root can remove, and the refusal makes a name permanent. A new root per incarnation needs neither |
+| Do nothing | The server stays unfenced, `cleanup` stays safe from one process only, and a reused root stays exposed to its predecessor |
+
+### Precedent audit
+
+Read at the commits linked, with the storage documentation of S3, Azure
+Blob, Google Cloud Storage and MinIO.
+
+- **SlateDB.** A new writer raises `writer_epoch` in the manifest by a
+  conditional create, then writes an empty object in the next WAL slot so
+  the old writer's next write collides
+  ([manifest RFC](https://github.com/slatedb/slatedb/blob/871b7396e87fde096ff9912ff595abef837205aa/rfcs/0001-manifest.md)).
+  Its [boundary-file RFC](https://github.com/slatedb/slatedb/blob/871b7396e87fde096ff9912ff595abef837205aa/rfcs/0026-garbage-collector-boundary.md)
+  states the limit: "Once GC deletes a sequenced metadata object,
+  create-if-absent no longer remembers that the ID was already used." Rule 1
+  and its requirement that a version stay taken.
+- **Neon.** Its requirement is to "work within S3's limitation that there
+  are no atomics and clients can't be fenced". It puts a generation in every
+  key and sends a delete only after the index that unlinks the key is
+  durable
+  ([generation numbers RFC](https://github.com/neondatabase/neon/blob/fa504217c61bbcaf5c512d75830564541f917f8f/docs/rfcs/025-generation-numbers.md)).
+  It relies on a database outside the store and on IDs that are never
+  reused. Rules 2 and 3.
+- **Chroma wal3.** A deletion plan installed by compare-and-swap and read
+  again before any delete
+  ([README](https://github.com/chroma-core/chroma/blob/de23e66316caa9edbc571427c9d9e617a8abf458/rust/wal3/README.md)).
+  Rule 3.
+- **delta-rs.** Its default vacuum removes only files a committed `remove`
+  names; a file no commit names goes by age
+  ([vacuum](https://github.com/delta-io/delta-rs/blob/2ff032f1090e81af4939dc67b49c325fcc2d1b20/crates/core/src/operations/vacuum.rs)).
+  Rule 3 and the age floor.
+- **FoundationDB, Raft, Temporal and BookKeeper** cut an old owner off by
+  having the storage tier itself refuse that owner's writes. An object store
+  can hold the generation. It cannot play that part for any other key.
+- **The stores.** None can refuse a late conditional create while the name
+  is free: the condition only picks one winner. A conditional delete does
+  not help for an immutable file, whose version never changes.
 
 ## Evidence and tests
 
@@ -255,32 +471,47 @@ The experiments used the official [0.17.1 release](https://github.com/ModernRela
   freed the active slot. Thus even an admitted lookup can issue a control
   write during recovery. [Operation lookup](../../crates/omnigraph-server/src/recorded_operations.rs)
 
-### Qualifying a handoff
+### Tests for each rule
 
-Use a nonempty, branched root and an independent read-only observer as well
-as the successor's authenticated serving path. Inspect control objects
-without using a lookup that can itself settle them. Delay a specific storage
-request and record its result. A passing configuration must both complete a
-supported handoff and refuse one whose evidence is incomplete.
+Extend the existing owners ([testing](../dev/testing.md)). Each case delays
+one storage request and records its result.
 
-| Interrupt or release the request here | Required observation |
-|---|---|
-| Hold a numbered manifest PUT across process death. Deliver it immediately before the cutoff, then in a separate run after completion and before any successor write. Also run the successor-first order on the same version. | An old PUT that wins before the cutoff appears with its rows, commit ID and parent on the first read admitted under the handoff. After completion it cannot add a row. Retained snapshots on both branches still open, and a subsequent authorized successor write succeeds. |
-| Hold A's PUT through B's ordinary admission and clean release, then let C request a handoff. Separately, let a writer get `outcome_unknown` for its PUT and exit by graceful shutdown. | C or the direct successor must withhold completion until the outstanding publication has settled or been excluded. After a reported cutoff, releasing the request cannot change the view. [Storage scope](../../crates/omnigraph-storage/src/scoped.rs) |
-| Pause an owner with its monotonic clock stopped. Advance the successor's clock, attempt handoff, and resume the owner before its next heartbeat. | If the handoff completed, the old owner cannot publish a fresh mutation or regain the claimed authority. A process pause in which the old lease deadline already elapsed exercises only the existing local refusal. [Stopped-clock lease test](../../crates/omnigraph-cluster/src/state_lock.rs) |
-| Let an earlier deployment acceptance land between the initial boot read and the cutoff. In another run park the control write issued by an operation GET. | The outstanding deployment prevents serving, including on healthy peers. For the lookup, a pre-cutoff transition is present in the recovered record. A lookup write delivered after completion leaves that record intact. |
-| Publish a format-18 branch registration, then hold creation of its tree. | The branch lists by name with no head, and a read returns 409 `branch_not_ready`. A tree that became visible before the cutoff is readable. If completion is reported while the tree is absent, the old request cannot make the branch readable afterward. [Branch recovery](../dev/recovery.md#graph-branch-controls) |
-| Hold a copy of an earlier conditional tag create across successful removal of a proposal's tag. Deliver it after the cutoff. | The removed proposal stays unaddressable by its commit ID and cannot become publishable again, even if the live branch head never moves. [Catalog tag recovery test](../../crates/omnigraph-catalog/src/tests.rs) |
-| Hold a collector delete of an object needed by a retained snapshot, or a write under a graph root being removed and reused. | A delayed delete cannot damage retained data after completion. A whole-graph deletion completed before the cutoff yields the expected absence and permits legitimate recreation. A late file from the old lifetime cannot block that create or change the replacement graph. Verify the peer graph in both orders. |
-| Kill the successor after its first durable fence, then restart with an authorized recovery owner. In a second run, delay a successful reply until a different owner has taken the same endpoint. | Partial progress yields no completion. Recovery can finish using durable evidence. Work requiring the first successor's result refuses admission on the replacement, which must obtain its own proof. |
+| Rule | Case | Required observation | Owner |
+|---|---|---|---|
+| 1 | Hold the earlier owner's manifest put across its death. The successor is admitted and claims `main`. Deliver the put before the claim lands, and in a second run after it. | Before: the commit is on the branch at the first read after the claim, with its rows, ID and parent. After: the put is refused, the row is absent, and the successor's next write succeeds. | The external-writer family of [engine failpoints](../../crates/omnigraph/tests/failpoints.rs); `dst_publication_requests_get_a_definite_outcome_issue_1067` in [DST scenarios](../../crates/omnigraph-dst/tests/scenarios.rs) |
+| 1 | The three-owner order: A's put is pending, B is admitted and releases cleanly, C is admitted. | B's claim took the version A's put names, so the put is refused whenever it arrives. | `dst_successor_takes_over_a_dead_owners_lease_issue_1067` |
+| 1 | An owner stalls with its clock stopped, the successor claims, the owner resumes. | Its next publish answers `writer_fenced`. `held` is true at the successor, and false at the owner after that refusal. | Engine failpoints |
+| 1 | The earlier owner's ledger acceptance, and its operation-record write, arrive after the successor's stamp. | The store refuses both, and each object is as the successor wrote it. An acceptance that landed before the stamp leaves its deployment outstanding. | [Cluster failpoints](../../crates/omnigraph-cluster/tests/failpoints.rs); [boot tests](../../crates/omnigraph-server/tests/boot_settings.rs) |
+| 1 | Deliver a copy of a conditional tag create after the proposal's tag was removed. | The dropped proposal stays unaddressable by its commit ID and cannot be published. | Catalog in-source tests |
+| 2 | Remove a graph and declare it again. Then deliver a file, a `__manifest` version and a delete, each from the old root's lifetime. | The create succeeds under a new root. The new graph's head, rows and objects are unchanged. | Cluster in-source tests |
+| 3 | A process never admitted, and an owner displaced by a claim on `main`, each run `cleanup`. | `writer_fenced` before any delete. Every object is present. | The collector family of engine failpoints |
+| 3 | A collector publishes its release and stalls. A branch create at a released commit is tried. The collector's deletes then land. | The create is refused. After the deletes, every pin of every retained `__manifest` version on every live branch opens. | Collector tests; engine failpoints |
+| 3 | Race a release with a branch create at a commit the release would drop. | One lands first. The other reloads, and is refused or plans again. | Engine failpoints |
 
-Extend the existing [test owners](../dev/testing.md) for deterministic
-ordering, process death and storage faults. Run the applicable cases on the
-service being qualified, including a writer without the proposed fence.
-The local MinIO trials establish ordinary lease behavior. AWS S3
-qualification remains open.
+DST gains the oracle "no version below a published floor is rooted by a
+later publication". The storage-cost golden gains a row for the release
+publication and one for the server's claim at admission.
 
-### Other recovery findings
+The rules ask two things of a store: put-if-absent, which Lance's commit
+path already requires for concurrent writers
+([object stores](https://lance.org/guide/object_store/)), and, for the
+control objects, a conditional update. The MinIO trials above stay as
+recorded observations of a branch nobody claimed.
+
+Lance surfaces reviewed: the published transaction specification's commit
+protocol with its Overwrite and UpdateConfig compatibility rules, the branch
+and tag format, file naming in the storage layout, and, for the pinned
+13.0.0, the fences under
+[catalog publication](../dev/lance-fences.md#catalog-publication),
+[manifest request resolution](../dev/lance-fences.md#manifest-request-resolution)
+and [cleanup](../dev/lance-fences.md#cleanup). This RFC relies on no Lance
+behavior those fences do not already pin.
+
+### Findings outside this decision
+
+The survey behind the inventory also found the following. None follows from
+the three rules, and none is a prerequisite for them. Each needs its own
+issue; two have one. The startup refusal can land first.
 
 | Finding | Evidence and acceptance test |
 |---|---|
@@ -294,26 +525,41 @@ qualification remains open.
 
 ## Rollout
 
-1. Land the startup-order regression and fix independently. It can improve
-   file-root startup without changing any writer-transfer semantics.
-2. Record the ordinary two- and three-owner outcomes as fixtures. Inventory
-   effect paths for one scope, backend and format, including recovery writes.
-   Keep the handoff unavailable there while even one path lacks proof.
-3. Implement and qualify the smallest native fence or settlement procedure
-   covering that matrix. Only then expose the guarantee for that combination.
-   At acceptance, record its relationship to §7 of the storage RFC. Update
-   the contract and support boundaries when their stated guarantees change.
-4. Track the remaining findings with their existing owners. Request IDs,
-   process memory accounting and recorded merge each need their own design
-   decisions. None is a prerequisite for fixing preflight or measuring the
-   handoff.
+1. **The claim reaches the server.** Phases 2 and 3 of the writer-epoch RFC
+   ([rollout](2026-11-09-writer-epoch-fence.md#rollout),
+   [issue 1528](https://github.com/ModernRelay/omnigraph/issues/1528)). This
+   RFC adds `held` to the listing in the same step. From here a takeover of
+   `main` is complete at admission.
+2. **The graph root's incarnation.** Independent of step 1. From here a
+   graph declared again cannot be reached by its predecessor.
+3. **The release and the collector as its reconciler**, at or above the
+   branch-row stamp. With step 1, a displaced collector is refused. Without
+   it, the release still orders the deletes against branch create.
+4. **The control-object stamp**, under the ledger change of step 2.
+
+`implementation` moves to `in-progress` when the first of steps 2 to 4
+lands, and to `complete` when all three have. Step 1 moves the writer-epoch
+RFC's field, not this one's. The support boundary in the invariants and
+`G2` change with step 3.
 
 ## Unresolved questions
 
-- Should the caller obtain the generation-bound result at admission or via
-  a separate status capability, and how will routing enforce it?
-- Which scope can native S3 qualify first, and which native evidence can a
-  new owner use to resume a partially completed fence there?
+- **Who claims a branch other than `main` after a restart.** The
+  writer-epoch RFC leaves this open
+  ([unresolved questions](2026-11-09-writer-epoch-fence.md#unresolved-questions))
+  and requires every claim to be explicit. Until it is settled, a restarted
+  server's takeover is complete on `main` only. This RFC's preference is
+  that the admitted lock holder claims a branch at its first write there:
+  the lease already decides which server owns the cluster, and an
+  orchestrator then has nothing to remember per branch. That RFC's
+  maintainers decide.
+- **The shape of the release.** One row on `main` keyed by branch
+  incarnation, or a field of each branch row.
+- **Whether a floor is enough.** The design asserts that nothing roots a
+  version below a published floor again. If the DST oracle finds a path that
+  does, the release must name what it drops instead of a floor.
+- **Late files under a retired root.** Whether to add the scan that reports
+  them.
 
 ## Decision log
 
@@ -325,3 +571,11 @@ qualification remains open.
   admission after exclusion, and bind completion to the serving generation.
   Include interrupted fencing, deployment recovery and managed-root reuse
   in qualification. A branch-head guarantee must name its exact scope.
+- 2026-11-29: Replaced the proof-based handoff with three rules, after reading
+  how SlateDB, Neon, Chroma wal3, Delta Lake, Iceberg, FoundationDB, Raft,
+  Temporal, BookKeeper and the object stores treat an earlier owner. This
+  supersedes the two entries above where they require proof across prior
+  owners, completion bound to the serving generation, and a fence a new owner
+  resumes. A completed takeover is the writer epoch's claim. `cleanup`
+  publishes a release before it deletes. A graph root carries its
+  incarnation. The successor stamps the two control objects.
