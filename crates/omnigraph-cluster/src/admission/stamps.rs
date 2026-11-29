@@ -93,11 +93,14 @@ impl StampBudget {
     }
 }
 
-pub(super) fn require_current_version(state: &ClusterState) -> Result<(), Diagnostic> {
+pub(crate) fn require_current_version(state: &ClusterState) -> Result<(), Diagnostic> {
     if state.version != STAMPED_LEDGER_VERSION {
         return Err(crate::deployment::refusal(
-            "ledger_upgrade_required",
-            "stop cluster writers and run cluster upgrade-ledger before serving or writing",
+            "unsupported_state_version",
+            format!(
+                "serving and writing require a stamped v3 ledger; this root has v{}; use a compatible build for this root or initialize a new cluster root",
+                state.version
+            ),
         ));
     }
     Ok(())
@@ -274,25 +277,39 @@ fn foreign(record: &OperationRecord, ledger_id: &str) -> Diagnostic {
     )
 }
 
+fn existing_stamp<'a>(
+    record: &'a OperationRecord,
+    ledger_id: &str,
+) -> Result<&'a AdmissionStamp, Diagnostic> {
+    if record.ledger_id != ledger_id {
+        return Err(foreign(record, ledger_id));
+    }
+    record.admission_stamp.as_ref().ok_or_else(|| {
+        Diagnostic::error(
+            "operation_record_invalid",
+            CLUSTER_OPERATIONS_FILE,
+            "the existing operation record has no admission stamp; inspect it with the build that wrote it",
+        )
+    })
+}
+
 pub(super) fn check_record(
     record: &OperationRecord,
     ledger_id: &str,
     stamp: &AdmissionStamp,
 ) -> Result<(), Diagnostic> {
-    if record.ledger_id != ledger_id {
-        return Err(foreign(record, ledger_id));
+    let current = existing_stamp(record, ledger_id)?;
+    if current == stamp {
+        return Ok(());
     }
-    match &record.admission_stamp {
-        Some(current) if current == stamp => Ok(()),
-        Some(current) if current.generation >= stamp.generation => {
-            Err(superseded(CLUSTER_OPERATIONS_FILE, &stamp.lock_id))
-        }
-        _ => Err(Diagnostic::error(
-            "operation_record_unstamped",
-            CLUSTER_OPERATIONS_FILE,
-            "this admission has not stamped the restored operation record; verify it and restart the serving owner",
-        )),
+    if current.generation >= stamp.generation {
+        return Err(superseded(CLUSTER_OPERATIONS_FILE, &stamp.lock_id));
     }
+    Err(Diagnostic::error(
+        "operation_record_unstamped",
+        CLUSTER_OPERATIONS_FILE,
+        "this admission has not stamped the restored operation record; verify it and restart the serving owner",
+    ))
 }
 
 impl ClusterAdmission {
@@ -317,16 +334,12 @@ impl ClusterAdmission {
         let owner = self.owner();
         debug_assert!(Arc::ptr_eq(&gate.gate, &owner.operations));
         loop {
-            let original = owner
-                .store
-                .read_operations()
-                .await
-                .and_then(|entry| match entry {
-                    Some((record, _)) if record.ledger_id != owner.ledger_id => {
-                        Err(foreign(&record, &owner.ledger_id))
-                    }
-                    entry => Ok(entry),
-                });
+            let original = owner.store.read_operations().await.and_then(|entry| {
+                if let Some((record, _)) = &entry {
+                    existing_stamp(record, &owner.ledger_id)?;
+                }
+                Ok(entry)
+            });
             let snapshot = owner
                 .store
                 .read_state(&mut owner.store.observations())

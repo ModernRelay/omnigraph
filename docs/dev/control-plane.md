@@ -105,9 +105,9 @@ lock ID and generation into the valid operation record before serving. It
 conditionally creates an empty record on confirmed absence. Every ordinary
 record update checks the stamp and writes against the version it read. A
 late write that wins before transfer survives in the successor's record.
-A foreign or unreadable record stays in place. Graph queries can still serve.
-Recorded operations return the read error or `operation_record_foreign`, and
-graph deletion skips that record. Under the lock, `ClusterAdmission::lock_operations`
+A foreign, unreadable or unstamped record stays in place. Graph queries can
+still serve. Recorded operations report the reason, and graph deletion skips
+that record. Under the lock, `ClusterAdmission::lock_operations`
 serializes the server routes, run updates and deletion settlement. Each caller
 holds the gate from the initial read through the conditional write. The server
 updates its live-run set under the same gate so a lookup sees a consistent
@@ -145,20 +145,11 @@ admission records its lock ID and advances the admission generation by a
 conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
 stamp attempt, up to six submissions per object per admission. An unresolved
-response requires read-back or recovery. Explicit stopped-writer conversion
-preserves existing resources, identities and history. Conversion neither
-resets graphs nor migrates their storage format. Unknown versions and
-`state.lock: false` refuse. There is no offline/online mode field and no legacy
-apply, import, refresh or approval executor.
-
-The same explicit `cluster upgrade-ledger --writers-stopped` path removes
-obsolete runtime fields from completed v2 receipts after validating their prior
-shape and consistency. It preserves ledger identity, deployment sequence, exact
-outcomes and applied resources. It stamps a valid matching operation record
-after converting the ledger, so a stopped upgrade can resume between writes. Normal decoding
-uses that same validation to report `ledger_upgrade_required` for a recognized
-prior receipt, never to accept converted state. Malformed or unknown state stays
-invalid; outstanding work must finish under its originating build.
+response requires read-back or recovery. Only fresh bootstrap initializes
+ledger v3. Ordinary serving and writes refuse earlier ledger versions.
+The historical stopped-writer converter handles v1 and v2 and writes v2.
+Unknown versions and `state.lock: false` refuse. There is no offline/online
+mode field or legacy apply, import, refresh or approval executor.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
 Runtime changes are validated before effects and activated with the achieved

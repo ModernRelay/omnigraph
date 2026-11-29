@@ -1,3 +1,3 @@
-- Cluster servers and direct writers require ledger v3 to fence late writes to deployment and operation records. Stop writers, settle outstanding I/O and run [`cluster upgrade-ledger --writers-stopped`][cluster-admission-stamp-upgrade] before upgrading an existing cluster.
+- Fresh clusters use ledger v3 to fence late writes to deployment and operation records. Serving and writing require a v3 root created by fresh bootstrap. Existing v1 and v2 clusters require their original toolchain. See [cluster deployments][cluster-admission-stamps].
 
-[cluster-admission-stamp-upgrade]: ../docs/user/clusters/index.md#direct-deployments-and-conversion
+[cluster-admission-stamps]: ../docs/user/clusters/index.md#direct-deployments-and-conversion

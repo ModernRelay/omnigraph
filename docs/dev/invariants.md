@@ -173,8 +173,8 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.
-  Direct apply bootstraps or deploys while serving is stopped. Legacy ledger
-  conversion is explicit and preserves data; no v1 executor remains. Removing
+  Direct apply bootstraps ledger v3 on a fresh root or deploys to an existing
+  v3 cluster while serving is stopped. Removing
   a graph declaration authorizes deletion of its exact managed root and all
   retained history, after affected admission closes and admitted work drains.
   The existing ledger records deletion intent before effects and owns resumption

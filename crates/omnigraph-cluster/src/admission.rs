@@ -9,7 +9,7 @@ mod stamps;
 pub use command::DirectGraphAdmissions;
 
 use stamps::{StampBudget, check_lock, check_record};
-pub(crate) use stamps::{claim_bootstrap_stamp, superseded};
+pub(crate) use stamps::{claim_bootstrap_stamp, require_current_version, superseded};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -557,7 +557,7 @@ pub(crate) async fn release_refused_preflight(
 }
 
 /// Admit a storage-owner operation addressed directly to its storage root.
-/// Legacy ledgers must be explicitly converted under stopped-writer exclusion.
+/// Serving and writing require a cluster bootstrapped with admission stamps.
 pub async fn acquire_cluster_admission(
     storage_root: &str,
     purpose: ClusterAdmissionPurpose,
@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unstamped_ledgers_require_migration_and_standalone_keeps_existing_admission() {
+    async fn unstamped_ledgers_refuse_writers_and_standalone_keeps_existing_admission() {
         for version in [1, 2] {
             let dir = state_fixture(version, false);
             let graph = dir.path().join("graphs/knowledge.omni");
@@ -862,7 +862,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                "ledger_upgrade_required"
+                "unsupported_state_version"
             );
             assert!(!dir.path().join("__cluster/lock.json").exists());
             assert!(

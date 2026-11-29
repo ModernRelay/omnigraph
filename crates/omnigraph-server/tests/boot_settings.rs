@@ -164,16 +164,8 @@ async fn deployment_routes_refuse_with_the_error_body() {
 }
 
 #[tokio::test]
-async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_server() {
+async fn settings_capture_holds_admission_across_drop_and_refuses_another_server() {
     let temp = converged_cluster_dir("").await;
-    let root = format!("file://{}", temp.path().display());
-    omnigraph_cluster::upgrade_deployment_ledger(
-        &root,
-        true,
-        &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-    )
-    .await
-    .unwrap();
     let state_before = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     let settings = cluster_settings(temp.path()).await.unwrap();
     let owner = settings.cluster_admission.as_ref().unwrap();
@@ -206,16 +198,8 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
 }
 
 #[tokio::test]
-async fn v2_direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
+async fn direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
     let temp = converged_cluster_dir("").await;
-    let root = format!("file://{}", temp.path().display());
-    omnigraph_cluster::upgrade_deployment_ledger(
-        &root,
-        true,
-        &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-    )
-    .await
-    .unwrap();
     let graph = temp.path().join("graphs/knowledge.omni");
     let state = AppState::open_with_bearer_tokens(graph.to_string_lossy(), Vec::new())
         .await
@@ -229,16 +213,13 @@ async fn v2_direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
 }
 
 #[tokio::test]
-async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_contracts() {
+async fn startup_blocks_only_graphs_with_unavailable_or_changed_accepted_contracts() {
     use omnigraph_server::{GraphId, GraphKey, RegistryLookup, ServerConfigMode};
 
     for fault in ["missing", "replacement", "source_change"] {
         let temp = converged_cluster_dir("  healthy:\n    schema: ./people.pg\n").await;
         let root = format!("file://{}", temp.path().display());
         let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
-        omnigraph_cluster::upgrade_deployment_ledger(&root, true, &caller)
-            .await
-            .unwrap();
         // Model a storage holder outside supported admission. Only knowledge
         // is damaged; the achieved healthy graph must remain serviceable.
         let graph = temp.path().join("graphs/knowledge.omni");
@@ -449,56 +430,44 @@ fn legacy_public_struct_literals_and_destructuring_compile() {
 
 #[tokio::test]
 async fn data_trust_root_mismatch_refuses_before_recovery_open() {
-    for v2 in [false, true] {
-        let tokens = data_tokens::DataTokens::new();
-        let temp = converged_cluster_dir("").await;
-        if v2 {
-            omnigraph_cluster::upgrade_deployment_ledger(
-                &format!("file://{}", temp.path().display()),
-                true,
-                &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-            )
-            .await
+    let tokens = data_tokens::DataTokens::new();
+    let temp = converged_cluster_dir("").await;
+    let graph = temp.path().join("graphs/knowledge.omni");
+    let recovery = graph.join("__recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    fs::write(recovery.join("unresolved.json"), "malformed sidecar").unwrap();
+    assert!(matches!(
+        Omnigraph::open(graph.to_str().unwrap()).await,
+        Err(omnigraph::error::OmniError::RecoveryRequired { .. })
+    ));
+    let trust_path = temp.path().join("trust.json");
+    fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
+    let ledger = fs::read(temp.path().join("__cluster/state.json")).unwrap();
+    let result = omnigraph_server::load_server_settings_with_data_token_trust(
+        Some(&temp.path().to_path_buf()),
+        Some("127.0.0.1:0".into()),
+        true,
+        true,
+        &trust_path,
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("serving-root binding")
+    );
+    // The settings check runs after the transfer but before engine open.
+    assert!(!temp.path().join("__cluster/lock.json").exists());
+    let operations: Value =
+        serde_json::from_slice(&fs::read(temp.path().join("__cluster/operations.json")).unwrap())
             .unwrap();
-        }
-        let graph = temp.path().join("graphs/knowledge.omni");
-        let recovery = graph.join("__recovery");
-        fs::create_dir_all(&recovery).unwrap();
-        fs::write(recovery.join("unresolved.json"), "malformed sidecar").unwrap();
-        assert!(matches!(
-            Omnigraph::open(graph.to_str().unwrap()).await,
-            Err(omnigraph::error::OmniError::RecoveryRequired { .. })
-        ));
-        let trust_path = temp.path().join("trust.json");
-        fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
-        let ledger = fs::read(temp.path().join("__cluster/state.json")).unwrap();
-        let result = omnigraph_server::load_server_settings_with_data_token_trust(
-            Some(&temp.path().to_path_buf()),
-            Some("127.0.0.1:0".into()),
-            true,
-            true,
-            &trust_path,
-        )
-        .await;
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("serving-root binding")
-        );
-        // The settings check runs after the transfer but before engine open.
-        assert!(!temp.path().join("__cluster/lock.json").exists());
-        let operations: Value = serde_json::from_slice(
-            &fs::read(temp.path().join("__cluster/operations.json")).unwrap(),
-        )
-        .unwrap();
-        let lock_id = operations["admission_stamp"]["lock_id"].as_str().unwrap();
-        assert_serving_stamp(temp.path(), &ledger, lock_id);
-        assert_eq!(
-            fs::read(recovery.join("unresolved.json")).unwrap(),
-            b"malformed sidecar"
-        );
-    }
+    let lock_id = operations["admission_stamp"]["lock_id"].as_str().unwrap();
+    assert_serving_stamp(temp.path(), &ledger, lock_id);
+    assert_eq!(
+        fs::read(recovery.join("unresolved.json")).unwrap(),
+        b"malformed sidecar"
+    );
 }
 
 #[tokio::test]
@@ -1599,7 +1568,7 @@ mod owned_shutdown {
                     "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
                     if mode.starts_with("startup-") {
                         r#"{"startup-operator":"startup-secret"}"#
-                    } else if mode == "v2-finish" {
+                    } else if mode == "cluster-finish" {
                         r#"{"restart-operator":"restart-secret"}"#
                     } else {
                         "{}"
@@ -1822,7 +1791,7 @@ mod owned_shutdown {
             drop(guard);
             std::process::exit(i32::from(result.is_err()));
         }
-        if mode.starts_with("v2-") {
+        if mode.starts_with("cluster-") {
             let mut config = omnigraph_server::load_server_settings(
                 Some(&root),
                 Some("127.0.0.1:0".into()),
@@ -1832,7 +1801,7 @@ mod owned_shutdown {
             .await
             .unwrap();
             config.shutdown_grace = Duration::from_secs(5);
-            if mode == "v2-swallowed-error" {
+            if mode == "cluster-swallowed-error" {
                 let scope = config
                     .cluster_admission
                     .as_ref()
@@ -2185,27 +2154,19 @@ mod owned_shutdown {
     async fn disconnected_write_and_shutdown_share_ownership(mode: &str) {
         let cutoff = mode == "cutoff";
         let panic = mode.starts_with("panic-");
-        let v2 = mode.starts_with("v2-");
-        let temp = if v2 {
-            let temp = converged_cluster_dir("").await;
-            omnigraph_cluster::upgrade_deployment_ledger(
-                &format!("file://{}", temp.path().display()),
-                true,
-                &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-            )
-            .await
-            .unwrap();
-            temp
+        let cluster = mode.starts_with("cluster-");
+        let temp = if cluster {
+            converged_cluster_dir("").await
         } else {
             init_loaded_graph().await
         };
         let root = temp.path();
-        let graph = if v2 {
+        let graph = if cluster {
             root.join("graphs/knowledge.omni")
         } else {
             graph_path(root)
         };
-        let ledger_before = v2.then(|| fs::read(root.join("__cluster/state.json")).unwrap());
+        let ledger_before = cluster.then(|| fs::read(root.join("__cluster/state.json")).unwrap());
         let before = Omnigraph::open_read_only(graph.to_str().unwrap())
             .await
             .unwrap()
@@ -2221,19 +2182,19 @@ mod owned_shutdown {
         // Keep the authenticated MCP connection pool alive across shutdown;
         // its server-side owners must drain before the native lock is released.
         let mcp_client = reqwest::Client::new();
-        let schema_before = if mode == "v2-finish" {
+        let schema_before = if mode == "cluster-finish" {
             Some(mcp_schema(&mcp_client, &address).await)
         } else {
             None
         };
         let fault_started = Instant::now();
-        let retained_lock = v2.then(|| fs::read(root.join("__cluster/lock.json")).unwrap());
-        if v2 {
-            if mode == "v2-swallowed-error" {
+        let retained_lock = cluster.then(|| fs::read(root.join("__cluster/lock.json")).unwrap());
+        if cluster {
+            if mode == "cluster-swallowed-error" {
                 fs::write(root.join("inject-error"), b"inject").unwrap();
                 wait_marker(&root.join("fault-reached"), &mut child.0);
             }
-            let signal = if mode == "v2-crash" {
+            let signal = if mode == "cluster-crash" {
                 libc::SIGKILL
             } else {
                 libc::SIGTERM
@@ -2289,11 +2250,11 @@ mod owned_shutdown {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        if v2 {
-            if mode == "v2-finish" {
+        if cluster {
+            if mode == "cluster-finish" {
                 assert_eq!(status.code(), Some(0));
                 assert!(root.join("serve-returned").exists());
-            } else if mode == "v2-crash" {
+            } else if mode == "cluster-crash" {
                 use std::os::unix::process::ExitStatusExt;
                 assert_eq!(status.signal(), Some(libc::SIGKILL));
             } else {
@@ -2305,7 +2266,7 @@ mod owned_shutdown {
                 fs::read(root.join("__cluster/state.json")).unwrap(),
                 admitted_ledger
             );
-            if mode == "v2-finish" {
+            if mode == "cluster-finish" {
                 assert!(!root.join("__cluster/lock.json").exists());
                 // Ordinary boot, without a repair command, must reopen the
                 // same populated graph under a newly acquired lifetime.
@@ -2427,18 +2388,18 @@ mod owned_shutdown {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_finish() {
-        disconnected_write_and_shutdown_share_ownership("v2-finish").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_finish() {
+        disconnected_write_and_shutdown_share_ownership("cluster-finish").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_crash() {
-        disconnected_write_and_shutdown_share_ownership("v2-crash").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_crash() {
+        disconnected_write_and_shutdown_share_ownership("cluster-crash").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_swallowed_error() {
-        disconnected_write_and_shutdown_share_ownership("v2-swallowed-error").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_swallowed_error() {
+        disconnected_write_and_shutdown_share_ownership("cluster-swallowed-error").await;
     }
 
     /// A raw request to the cluster fixture's `knowledge` graph, whose
@@ -2482,13 +2443,6 @@ mod owned_shutdown {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn definite_write_failure_keeps_serving_and_releases_the_lock_issue_1067() {
         let temp = converged_cluster_dir("").await;
-        omnigraph_cluster::upgrade_deployment_ledger(
-            &format!("file://{}", temp.path().display()),
-            true,
-            &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-        )
-        .await
-        .unwrap();
         let root = temp.path();
         let graph = root.join("graphs/knowledge.omni");
         let (commits_before, person_table) = {
@@ -2513,7 +2467,8 @@ mod owned_shutdown {
             "the empty Person table has no data directory yet: {}",
             data_blocker.display()
         );
-        let (mut child, address, output_thread) = spawn_owned_child(root, "v2-definite-failure");
+        let (mut child, address, output_thread) =
+            spawn_owned_child(root, "cluster-definite-failure");
         wait_ready(&address, &mut child.0, "serving").await;
         let held_lock = fs::read(root.join("__cluster/lock.json")).unwrap();
 

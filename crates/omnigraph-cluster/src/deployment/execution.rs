@@ -21,7 +21,7 @@ fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
     if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
         return Err(refusal(
             "ledger_upgrade_required",
-            "explicitly upgrade the stopped cluster ledger before deploying",
+            "deployment inspection requires ledger v2 or v3; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
         ));
     }
     validate_state(state)
@@ -366,7 +366,7 @@ async fn capture_applied_graph_contracts(
     Ok(contracts)
 }
 
-/// Data-preserving ledger conversion, independent of mutable configuration.
+/// Convert v1 to v2 or normalize historical v2 receipts, independent of mutable configuration.
 /// `writers_stopped` attests external exclusion and settled prior control I/O.
 pub async fn upgrade_deployment_ledger(
     root: &str,
@@ -406,7 +406,7 @@ async fn upgrade_deployment_ledger_in_store(
             "conversion requires --writers-stopped",
         ));
     }
-    let (before, _) = store.read_state_for_ledger_upgrade().await?;
+    let (before, conversion) = store.read_state_for_ledger_upgrade().await?;
     let before = before
         .state
         .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
@@ -416,19 +416,17 @@ async fn upgrade_deployment_ledger_in_store(
             "complete the outstanding deployment with its originating build before ledger conversion",
         ));
     }
-    // Refuse unauthorized conversion before acquiring durable admission, then
-    // recheck current policy under the lock.
-    policies(&store, &before, caller).await?;
-    if before.version == crate::types::STAMPED_LEDGER_VERSION
-        && operation_to_convert(&store, &before).await?.is_none()
-    {
+    if before.version >= 2 && !conversion {
         return deployment_status_in_store(store, None, caller).await;
     }
+    // Refuse unauthorized conversion before acquiring durable admission; a
+    // denied caller must not strand a lock. Recheck current policy under it.
+    policies(&store, &before, caller).await?;
     let mut observations = store.observations();
     let mut guard = store
         .acquire_lock("upgrade_ledger", &mut observations)
         .await?;
-    // A lost conversion acknowledgement must retain this exact lock.
+    // Lost conversion acknowledgement must not silently release v2 admission.
     guard.hold_on_drop();
     // All work in this phase is awaited control reads and read-only graph
     // validation. Only the later replacement may write converted state.
@@ -440,21 +438,16 @@ async fn upgrade_deployment_ledger_in_store(
         let cas = snapshot
             .state_cas
             .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
-        if state.version != before.version || state.outstanding.is_some() {
+        if state.version != before.version
+            || state.outstanding.is_some()
+            || (state.version == 2 && !conversion)
+        {
             return Err(refusal(
                 "ledger_changed",
                 "ledger changed during conversion; inspect original root",
             ));
         }
         policies(&store, &state, caller).await?;
-        let operation = operation_to_convert(&store, &state).await?;
-        if state.version == crate::types::STAMPED_LEDGER_VERSION && operation.is_none() {
-            return Err(refusal(
-                "ledger_changed",
-                "the incomplete conversion has already finished",
-            ));
-        }
-        let changes_deployment_content = state.version == 1 || conversion;
         if state.version == 1 {
             authorization::refuse_pending_recovery(&store).await?;
             serve::read_snapshot_for_ledger_upgrade(&store)
@@ -462,41 +455,16 @@ async fn upgrade_deployment_ledger_in_store(
                 .map_err(|mut diagnostics| diagnostics.remove(0))?;
             state.applied_revision.schema_contracts =
                 Some(capture_applied_graph_contracts(&store, &state).await?);
+            state.version = 2;
             state.ledger_id = Some(Ulid::new().to_string());
             state.next_sequence = Some(1);
             state.applied_revision.result_revision = Some(0);
             state.deployment_results = Some(Vec::new());
         }
-        if changes_deployment_content {
-            state.state_revision = state
-                .state_revision
-                .checked_add(1)
-                .ok_or_else(|| refusal("revision_exhausted", "ledger revision exhausted"))?;
-        }
-        let generation = state
-            .admission_stamp
-            .as_ref()
-            .map_or(0, |stamp| stamp.generation)
+        state.state_revision = state
+            .state_revision
             .checked_add(1)
-            .ok_or_else(|| {
-                refusal(
-                    "cluster_admission_generation_exhausted",
-                    "ledger admission generation exhausted",
-                )
-            })?;
-        let stamp = crate::types::AdmissionStamp {
-            lock_id: guard.lock_id().to_owned(),
-            generation,
-        };
-        state.version = crate::types::STAMPED_LEDGER_VERSION;
-        state.admission_stamp = Some(stamp.clone());
-        let operation = operation
-            .map(|(mut record, version)| {
-                record.admission_stamp = Some(stamp);
-                crate::operations::encode(&record)?;
-                Ok::<_, Diagnostic>((record, version))
-            })
-            .transpose()?;
+            .ok_or_else(|| refusal("revision_exhausted", "ledger revision exhausted"))?;
         validate_state(&state)?;
         if encoded_size(&state)? > MAX_LEDGER_BYTES {
             return Err(refusal(
@@ -504,10 +472,10 @@ async fn upgrade_deployment_ledger_in_store(
                 "converted ledger exceeds its encoded byte limit",
             ));
         }
-        Ok::<_, Diagnostic>((state, cas, operation))
+        Ok::<_, Diagnostic>((state, cas))
     }
     .await;
-    let (state, cas, operation) = match preflight {
+    let (state, cas) = match preflight {
         Ok(prepared) => prepared,
         Err(error) => {
             return Err(admission::release_refused_preflight(&store, guard.lock_id(), error).await);
@@ -517,65 +485,8 @@ async fn upgrade_deployment_ledger_in_store(
         .write_state_for_ledger_upgrade(&state, &cas)
         .await
         .map_err(|error| retained_error(error, guard.lock_id()))?;
-    if let Some((record, version)) = operation {
-        use crate::OperationWrite;
-        let result = store
-            .write_operations(&record, Some(&version))
-            .await
-            .map_err(|error| retained_error(error, guard.lock_id()))?;
-        let error = match result {
-            OperationWrite::Written { .. } => None,
-            OperationWrite::Conflict => Some(refusal(
-                "operation_record_changed",
-                "operation record changed during conversion",
-            )),
-            OperationWrite::Refused { error } => Some(refusal("operation_record_refused", error)),
-            OperationWrite::InDoubt { error } => {
-                Some(refusal("operation_record_outcome_unknown", error))
-            }
-        };
-        if let Some(error) = error {
-            return Err(retained_error(error, guard.lock_id()));
-        }
-    }
     store.release_settled(guard.lock_id()).await?;
     deployment_status_in_store(store, None, caller).await
-}
-
-/// On an interrupted conversion the ledger is already v3, but an existing
-/// operation record may still have its legacy header. A stopped retry stamps
-/// it under a new admission. Absent and foreign records need no conversion.
-async fn operation_to_convert(
-    store: &ClusterStore,
-    state: &ClusterState,
-) -> Result<Option<(crate::OperationRecord, String)>, Diagnostic> {
-    let Some(ledger_id) = state.ledger_id.as_deref() else {
-        return Ok(None);
-    };
-    let (record, version) = match store.read_operations().await {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return Ok(None),
-        // An invalid record remains isolated just as it is on ordinary boot.
-        Err(error) if error.code == "operation_record_invalid" => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if record.ledger_id != ledger_id {
-        return Ok(None);
-    }
-    if let Some(previous) = &record.admission_stamp {
-        if state.admission_stamp.as_ref().is_none_or(|ledger| {
-            previous.generation > ledger.generation
-                || (previous.generation == ledger.generation && previous.lock_id != ledger.lock_id)
-        }) {
-            return Err(Diagnostic::error(
-                "cluster_admission_superseded",
-                crate::CLUSTER_OPERATIONS_FILE,
-                "operation stamp conflicts with the ledger being converted; inspect the current owner and look up submitted work by its original ID before retrying",
-            ));
-        }
-        return Ok(None);
-    }
-    Ok(Some((record, version)))
 }
 
 pub(super) fn empty_ledger() -> ClusterState {
@@ -611,7 +522,7 @@ pub(super) fn bootstrap_state(stamp: crate::types::AdmissionStamp) -> ClusterSta
 }
 
 /// Initialize only an empty root; all graph effects then use the same
-/// deployment protocol as updates. Existing v1 state is never executed.
+/// deployment protocol as updates. Existing roots require a stamped ledger.
 pub(super) async fn bootstrap_ledger(
     store: &ClusterStore,
     bundle: &DeploymentBundle,
@@ -619,7 +530,7 @@ pub(super) async fn bootstrap_ledger(
 ) -> Result<(), Diagnostic> {
     caller.authority()?;
     if let Some(state) = store.read_state(&mut store.observations()).await?.state {
-        return require_deployment_ledger(&state);
+        return crate::admission::require_current_version(&state);
     }
     authorize_bootstrap_bundle(bundle, caller)?;
     let mut observations = store.observations();
@@ -3205,8 +3116,8 @@ async fn reconcile_deployment_in_store(
     .await?
     .ok_or_else(|| {
         refusal(
-            "ledger_upgrade_required",
-            "recovery requires an upgraded cluster ledger",
+            "state_missing",
+            "cluster ledger disappeared before recovery admission; inspect the original cluster root and deployment ID",
         )
     })?;
     let (mut state, mut cas) = read_existing(&store).await?;

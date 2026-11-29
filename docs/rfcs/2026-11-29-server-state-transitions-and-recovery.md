@@ -186,9 +186,8 @@ The deployment operator remains responsible for these conditions.
   removes. An open reader's snapshot can be absent from the durable
   retention roots.
   [Cleanup prerequisites](../user/operations/maintenance.md)
-- **Format upgrades.** Run the stamp-only upgrade and the ledger upgrade
-  with writers stopped. Ledger conversion also requires prior graph and
-  control I/O to have settled. [Ledger conversion](../user/clusters/index.md#direct-deployments-and-conversion)
+- **Graph-format upgrades.** Stop writers before running a stamp-only graph
+  upgrade. Fresh cluster bootstrap initializes the admission ledger.
 - **Raw and older writers.** Exclude them from the cluster root.
 - **Local roots**, which keep their exclusion requirement for the control
   objects.
@@ -446,9 +445,9 @@ stamped record. If another create wins, it validates and preserves the
 winning contents. A foreign or unreadable record stays in place. Recorded
 operations report `operation_record_foreign` or the read error. Ordinary
 graphs can serve, and graph deletion logs and skips that record.
-Only bootstrap creates a missing ledger.
-The stopped-writer format upgrade initializes the stamp on a validated
-predecessor and preserves the records belonging to that ledger.
+Only fresh bootstrap initializes the stamped ledger. Serving and writing
+require that ledger. If an existing operation record lacks a stamp, the server
+preserves its bytes for inspection and refuses recorded operations.
 Local roots retain their existing exclusion requirement because their
 conditional update uses a separate read, compare and put.
 [Operation records](2026-10-29-remote-optimize-through-the-serving-owner.md) ·
@@ -984,8 +983,7 @@ and report each result. A missing bucket or role, a skipped case, or a
 fallback to local storage or an emulator fails qualification. Keep the log,
 verified upstream AWS endpoint and region, candidate commit, case outcomes
 and S3 request IDs with the release qualification record. The existing RustFS CI
-job exercises the emulator. [CI workflow](../../.github/workflows/ci.yml) ·
-[Manual qualification precedent](../dev/test-ownership.md#manual-012-cluster-upgrade-qualification)
+job exercises the emulator. [CI workflow](../../.github/workflows/ci.yml)
 
 For the three crash cases, hold the outgoing conditional request in a test
 fixture outside its sender. Once the fixture has the full request, kill the
@@ -1048,7 +1046,7 @@ issue; two have one. The startup refusal can land first.
 ## Rollout
 
 The first implementation PR for [issue #1589](https://github.com/ModernRelay/omnigraph/issues/1589)
-delivers step 1. Its recovery tests cover bounded stamp retries and a crash
+delivers step 1 on freshly bootstrapped clusters. Its recovery tests cover bounded stamp retries and a crash
 after the ledger stamp lands and before the operation-record stamp is sent.
 
 1. **The control-object stamp**, under a new ledger version. It comes first

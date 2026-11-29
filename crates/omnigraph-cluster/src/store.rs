@@ -98,7 +98,7 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
             return Err(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "completed receipts contain obsolete runtime fields; stop serving, writers and maintenance, establish prior I/O quiescence, then run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`",
+                "completed receipts contain obsolete runtime fields; for read-only inspection, stop serving, writers and maintenance, settle prior I/O, and run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`; serving and writing this root require its compatible build",
             ));
         }
         return Err(invalid(strict_error.to_string()));
@@ -1063,7 +1063,7 @@ impl ClusterStore {
         version: &str,
     ) -> Result<(crate::OperationWrite, String), Diagnostic> {
         use crate::OperationWrite;
-        let payload = encode_ledger(state)?;
+        let payload = encode_ledger(state, false)?;
         let key = self.uri(CLUSTER_STATE_FILE);
         let result = match self
             .adapter
@@ -1099,7 +1099,7 @@ impl ClusterStore {
         observations: &mut StateObservations,
         upgrade: bool,
     ) -> Result<(), Diagnostic> {
-        let payload = encode_ledger(state)?;
+        let payload = encode_ledger(state, upgrade)?;
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let current = self.read_versioned_opt(&state_uri).await.map_err(|err| {
             Diagnostic::error(
@@ -1112,7 +1112,17 @@ impl ClusterStore {
         if let Some((text, _)) = &current {
             let (previous, _) = decode_ledger(text, upgrade)?;
             validate_state(&previous)?;
-            if !upgrade && previous.admission_stamp != state.admission_stamp {
+            if previous.version > state.version {
+                return Err(Diagnostic::error(
+                    "unsupported_state_version",
+                    CLUSTER_STATE_FILE,
+                    "cannot downgrade a cluster ledger",
+                ));
+            }
+            if !upgrade {
+                crate::admission::require_current_version(&previous)?;
+            }
+            if previous.admission_stamp != state.admission_stamp {
                 let stamp = state
                     .admission_stamp
                     .as_ref()
@@ -1443,14 +1453,18 @@ impl ClusterStore {
     }
 }
 
-fn encode_ledger(state: &ClusterState) -> Result<String, Diagnostic> {
+fn encode_ledger(state: &ClusterState, legacy_upgrade: bool) -> Result<String, Diagnostic> {
     validate_state(state)?;
-    if state.version != crate::types::STAMPED_LEDGER_VERSION {
-        return Err(Diagnostic::error(
-            "ledger_upgrade_required",
-            CLUSTER_STATE_FILE,
-            "legacy ledgers are read only; run cluster upgrade-ledger --writers-stopped before writing",
-        ));
+    if legacy_upgrade {
+        if state.version != 2 {
+            return Err(Diagnostic::error(
+                "unsupported_state_version",
+                CLUSTER_STATE_FILE,
+                "the historical ledger conversion only produces v2",
+            ));
+        }
+    } else {
+        crate::admission::require_current_version(state)?;
     }
     encode_json_bounded(state, MAX_LEDGER_BYTES, false)
         .map_err(|error| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, error))

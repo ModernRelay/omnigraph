@@ -22,8 +22,8 @@ pub struct GraphReadAuthority {
 impl GraphReadAuthority {
     /// Capture before opening a graph for a genuinely read-only operation.
     /// A stored-query consumer supplies the CAS of its captured query registry.
-    /// Standalone reads retain their existing open contract; a v1 cluster must
-    /// complete explicit stopped-writer ledger conversion first.
+    /// Standalone reads retain their existing open contract. A v1 cluster must
+    /// complete the stopped-writer conversion to v2 for read-only access.
     pub async fn capture(
         graph_uri: &str,
         expected_state_cas: Option<&str>,
@@ -73,7 +73,7 @@ impl GraphReadAuthority {
             return Err(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "upgrade the stopped cluster ledger before opening its graphs",
+                "convert the stopped v1 ledger to v2 for read-only graph access",
             ));
         }
         if state.outstanding_deployment_id().is_some() {

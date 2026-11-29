@@ -150,8 +150,6 @@ altering one fails `Check Workflow Action Pins` and this job. The 120-minute
 budget covers a cold predecessor cache, two source builds of about 25 minutes
 each, then the current tree's test targets.
 
-The released 0.12 cluster-ledger journey is separate
-[manual release qualification](test-ownership.md#manual-012-cluster-upgrade-qualification).
 The complete current-version live-apply CLI journey runs in `Tests slow nightly`.
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 

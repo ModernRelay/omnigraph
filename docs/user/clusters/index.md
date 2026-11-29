@@ -200,19 +200,9 @@ with the build that accepted their exact inputs before upgrading.
 Direct apply requires the serving owner to stop and hand off its lock. Start the
 server after apply settles to activate the applied revision.
 
-Before serving or writing a cluster with a v1 or v2 ledger, stop all writers,
-including maintenance, and confirm that their graph and control I/O has settled.
-Then convert the ledger to v3:
-
-```bash
-omnigraph --target file:///srv/company-brain \
-  cluster upgrade-ledger --writers-stopped --json
-```
-
-Conversion preserves graph data, history, applied resources and v2 deployment IDs,
-sequences and outcomes. It removes recognized obsolete activation fields from old
-receipts and stamps the ledger and any matching, valid operation record. Older
-binaries refuse ledger v3.
+Bootstrap a fresh storage root with ledger v3. Existing v1 and v2 roots
+remain usable with their original toolchain. The historical
+`cluster upgrade-ledger` command produces ledger v2.
 
 Serving stamps `state.json` and then `operations.json`, even with recorded operations
 disabled. A successor preserves an operation update that landed between stamps.

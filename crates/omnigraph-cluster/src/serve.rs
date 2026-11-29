@@ -115,7 +115,7 @@ impl RootBoundServingSnapshot {
 }
 
 /// Serving input captured while holding the cluster's lifetime admission.
-/// Legacy ledgers must be explicitly converted before ordinary serving.
+/// Serving requires a cluster bootstrapped with a stamped v3 ledger.
 #[derive(Debug, Clone)]
 pub struct AdmittedServingSnapshot {
     snapshot: ServingSnapshot,
@@ -463,7 +463,7 @@ async fn resolve_graph_storage_uri_with_store(
         return Err(Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "upgrade the stopped cluster ledger before using its graphs",
+            "graph resolution requires a v2 or v3 ledger; use a compatible build for this root",
         ));
     }
     let address = format!("graph.{graph_id}");
@@ -510,7 +510,7 @@ async fn cluster_graph_ids_with_store(backend: &ClusterStore) -> Result<Vec<Stri
         return Err(Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "upgrade the stopped cluster ledger before using its graphs",
+            "graph resolution requires a v2 or v3 ledger; use a compatible build for this root",
         ));
     }
     Ok(applied_graph_ids(&state))
@@ -688,7 +688,7 @@ async fn read_snapshot_impl(
         return Err(vec![Diagnostic::error(
             "ledger_upgrade_required",
             CLUSTER_STATE_FILE,
-            "upgrade the stopped cluster ledger before serving",
+            "convert the stopped v1 ledger to v2 to read its applied snapshot",
         )]);
     }
     if let Some(candidate) = candidate {

@@ -345,7 +345,7 @@ async fn plan_config_dir_impl(
             return Some(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "upgrade the stopped cluster ledger before planning deployments",
+                "convert the stopped v1 ledger to v2 for read-only deployment planning",
             ));
         }
         match &bundle {
@@ -614,7 +614,7 @@ async fn observe_desired(
                     diagnostics.push(Diagnostic::error(
                         "ledger_upgrade_required",
                         CLUSTER_STATE_FILE,
-                        "upgrade the stopped cluster ledger before observing its graphs",
+                        "convert the stopped v1 ledger to v2 for read-only graph observation",
                     ));
                     None
                 }

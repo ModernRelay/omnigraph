@@ -101,10 +101,10 @@ operation id answers `unknown` and is accepted as a new operation if it is
 submitted again, and the next full-catalog run starts at the first table.
 
 When restoring a valid copy of the operation record, stop the writer, confirm
-its I/O has settled and restart after restoration. Startup checks the ledger ID
-and stamps the record for the new admission. A running writer that finds an
-unstamped or missing record refuses recorded work. Healthy graphs can still
-answer ordinary queries.
+its I/O has settled and restart after restoration. Startup verifies the ledger ID
+and the previous admission stamp before transferring ownership. An existing
+record without a stamp stays in place. Recorded operations refuse with
+`operation_record_invalid`, and healthy graphs can still answer queries.
 
 | Refusal | Status |
 |---|---|

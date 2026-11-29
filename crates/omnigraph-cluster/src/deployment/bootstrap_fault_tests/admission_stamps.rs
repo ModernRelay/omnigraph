@@ -380,16 +380,18 @@ async fn deletion_cannot_restart_its_exhausted_stamp_budget_issue_1589() {
 
 #[tokio::test(start_paused = true)]
 async fn operation_create_races_a_successors_absence_check_issue_1589() {
-    for late_wins in [true, false] {
+    for (late_wins, stamped) in [(false, true), (true, true), (true, false)] {
         let (_dir, bundle, store, adapter) = fixture();
         let receipt = bootstrap_in_store(&store, &bundle, &super::super::tests::owner())
             .await
             .unwrap();
         assert!(store.read_operations().await.unwrap().is_none());
         let mut prior = crate::OperationRecord::new(&receipt.ledger_id);
-        prior.admission_stamp = Some(crate::types::AdmissionStamp::first(
-            &receipt.bootstrap_lock_id,
-        ));
+        if stamped {
+            prior.admission_stamp = Some(crate::types::AdmissionStamp::first(
+                &receipt.bootstrap_lock_id,
+            ));
+        }
         let id = add_operation(&mut prior);
         let delayed = crate::operations::encode(&prior).unwrap();
         if late_wins {
@@ -410,6 +412,22 @@ async fn operation_create_races_a_successors_absence_check_issue_1589() {
                     .await
                     .unwrap()
             );
+        }
+        if !stamped {
+            // The competing create won with an unstamped operation. Preserve
+            // its exact bytes and keep recorded operations unavailable.
+            assert_eq!(
+                b.peek_operations().await.unwrap_err().code,
+                "operation_record_invalid"
+            );
+            assert_eq!(
+                adapter
+                    .read_text(&format!("{ROOT}/{CLUSTER_OPERATIONS_FILE}"))
+                    .await
+                    .unwrap(),
+                delayed
+            );
+            continue;
         }
         let (record, _) = b.peek_operations().await.unwrap().unwrap();
         assert_eq!(record.admission_stamp.as_ref(), Some(b.stamp()));

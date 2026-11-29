@@ -257,7 +257,7 @@ Prefer relative paths; they are what keep a bundle portable and hermetic.
 | `status` | no | Read recorded deployment and lock status; server status also observes activation |
 | `observe` | no | Report current observations without changing authority |
 | `force-unlock` | yes | Remove one proven-stale lock by exact ID |
-| `upgrade-ledger` | state only | Convert a stopped legacy ledger without resetting graph data |
+| `upgrade-ledger` | state only | Convert v1 to legacy v2 or normalize legacy v2 receipts while writers are stopped |
 
 All execution uses ledger v3 and requires `state.lock: true`. A server target
 submits apply to its existing writer and activates without restart. Direct

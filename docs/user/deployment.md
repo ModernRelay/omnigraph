@@ -6,8 +6,8 @@ and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
 Servers use the v0.14 HTTP contract and open graph storage formats v14 to v18. The
-cluster ledger has a separate version. Explicit conversion to v3 preserves
-graph data and history. Start with [Operating a cluster](clusters/index.md) to
+cluster ledger has a separate version. Fresh bootstrap creates ledger v3.
+Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
 
 ## Binary
@@ -314,9 +314,9 @@ to obtain the lock ID; unlocking never resolves an uncertain deployment.
 Use the same current toolchain for restart. Older binaries refuse the released
 S3 lock record; do not delete that record to bypass the version check.
 
-Both v1 and v2 ledgers require conversion for serving and writes. Stop their previous
-owners and explicitly [convert the ledger](clusters/index.md#direct-deployments-and-conversion)
-before using the current admission protocol.
+Serving and writing require a v3 ledger created on a fresh storage root.
+Use the originating release to operate an existing v1 or v2 cluster.
+[Cluster deployment](clusters/index.md#direct-deployments-and-conversion)
 
 Read replicas and zero-downtime overlapping writer replicas are not currently a
 supported topology. Prefer stop-then-start replacement for a mutation-capable
@@ -345,6 +345,5 @@ Back up the whole cluster root, not selected physical files. Before a release:
 4. upgrade the fleet together;
 5. restart and run representative reads and writes.
 
-Graph-format upgrades and cluster-ledger conversion are separate operations.
-Follow the [storage upgrade guide](operations/upgrade.md) for qualified format
-routes; `cluster upgrade-ledger` never resets or rewrites graph history.
+For supported upgrades to the graph storage format, follow the
+[storage upgrade guide](operations/upgrade.md).

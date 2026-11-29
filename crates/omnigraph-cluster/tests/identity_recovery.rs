@@ -250,9 +250,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         file_bytes(dir.path()) == before_denied_conversion,
         "denied conversion must not change graph, ledger, catalog or admission bytes"
     );
-    Box::pin(upgrade_deployment_ledger(root, true, &original))
-        .await
-        .unwrap();
     let ledger_path = dir.path().join("__cluster/state.json");
     let original_state: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();

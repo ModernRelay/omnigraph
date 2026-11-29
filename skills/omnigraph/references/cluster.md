@@ -150,9 +150,8 @@ its originally recorded root. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
 
-Before serving or writing a v1 or v2 cluster, stop all owners, establish that
-prior graph and control I/O has settled, and run
-`cluster upgrade-ledger --target ROOT --writers-stopped`. V3 stamps
+Create a fresh cluster root for ledger v3. Use the originating release to
+operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
 A direct graph command reuses its admission on subsequent opens of that root.
 After stamp contention inspect the current lock and status before retrying.
