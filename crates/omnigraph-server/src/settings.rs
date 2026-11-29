@@ -782,6 +782,7 @@ mod tests {
         use axum::body::{Body, to_bytes};
         use axum::http::{Request, StatusCode};
         use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
         use tower::ServiceExt;
 
         let Ok(bucket) = env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
@@ -878,9 +879,17 @@ mod tests {
         assert_ne!(owner.lock_id(), receipt.bootstrap_lock_id);
         assert_eq!(owner.canonical_root(), receipt.canonical_root);
         assert_eq!(config.witness.state_revision, receipt.state_revision);
+        let serving_ledger = storage
+            .read_text(&format!("{root}/{}", omnigraph_cluster::CLUSTER_STATE_FILE))
+            .await
+            .unwrap();
+        let stamped: Value = serde_json::from_str(&serving_ledger).unwrap();
+        assert_eq!(stamped["admission_stamp"]["lock_id"], owner.lock_id());
+        let serving_cas = format!("sha256:{:x}", Sha256::digest(serving_ledger.as_bytes()));
+        assert_ne!(serving_cas, receipt.state_cas);
         assert_eq!(
             config.witness.state_cas.as_deref(),
-            Some(receipt.state_cas.as_str())
+            Some(serving_cas.as_str())
         );
         let serving_lock = storage.read_text(&lock_uri).await.unwrap();
         assert!(
@@ -929,6 +938,7 @@ mod tests {
         let (code, ready) = response(&app, "GET", "/readyz", Value::Null).await;
         assert_eq!(code, StatusCode::OK, "{ready}");
         assert_eq!(ready["ready_graph_count"], 0);
+        assert_eq!(ready["state_cas"], serving_cas);
         let (code, inventory) = response(&app, "GET", "/graphs", Value::Null).await;
         assert_eq!(code, StatusCode::OK, "{inventory}");
         assert!(inventory["graphs"].as_array().unwrap().is_empty());
