@@ -114,13 +114,19 @@ route.
 - `key_conflict`: an append or strict insert found an existing id. Decide
   whether that entity is the intended one; do not silently turn the operation
   into an upsert.
-- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current}`):
-  the branch's writer epoch refused the writing process, because another
-  process claimed the branch or the serving one holds no claim. Nothing was
-  written and the same request to the same process is refused again. No CLI
-  command or HTTP route claims a branch in this release; report it to the
-  operator and do not retry. A process another one replaced can answer reads
-  from before the claim until a write of its own is refused.
+- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
+  admission?, current_admission?}`): the branch's writer epoch refused the
+  writing process, because another process claimed the branch or the serving
+  one holds no claim there. Nothing was written and the same request to the
+  same process is refused again. A cluster server claims each graph's `main`
+  before it serves writes. `current_admission` means a later cluster
+  admission took over: the answering server has closed write admission on
+  every graph, so send new work to the current server and look up earlier
+  work by its original id. No HTTP route claims a branch; an operator claims
+  `main` with `--claim` on a direct command after stopping the server
+  ([cluster](cluster.md)). Report the refusal to the operator and do not
+  retry. A process another one replaced can answer reads from before the
+  claim until a write of its own is refused.
 - `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
   not-ready one included. Pick another name, or `branch delete` the holder.
 - `branch_deleted` (HTTP `409`): the branch was deleted under the operation,

@@ -185,8 +185,11 @@ precedes schema, graph-creation or graph-deletion invocation. Schema and birth
 recovery never replay the original invocation. They record `NotStarted` as not
 attempted, or persist an engine-issued settlement intent before reconciling
 `Started`. Strict numeric publication at the prepared base
-plus one permits a neutral lineage fence or a qualified occupied-version proof
-to establish nonpublication. Missing evidence remains unknown. Such proof
+plus one permits a qualified occupied-version proof to establish
+nonpublication: the reconciler claims `main` under its own admission, and
+that claim occupies the version when nothing else took it. A neutral lineage
+fence already at that version is read as the same proof. Missing evidence
+remains unknown. Such proof
 does not authorize adopting a foreign schema into the applied projection.
 
 Deletion is recorded in that same outstanding record with its exact canonical
