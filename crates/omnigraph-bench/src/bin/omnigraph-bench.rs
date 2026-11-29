@@ -27,9 +27,9 @@ use omnigraph_bench::registered_fixture::{
     stage_registered_fixture_binding, verify_registered_fixture,
 };
 use omnigraph_bench::{
-    Diagnostic, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun, ResolvedSuite,
-    RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome, execute_run,
-    load_case, load_suite,
+    Diagnostic, NotFinishedRun, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun,
+    ResolvedSuite, RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome,
+    execute_run, load_case, load_suite,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -539,8 +539,6 @@ struct SuiteRunArgs {
     measured_text: Option<String>,
     #[arg(long, requires = "dataset", conflicts_with = "file")]
     repetitions: Option<u32>,
-    #[arg(long, requires = "dataset", conflicts_with = "file")]
-    deadline_seconds: Option<u64>,
     #[arg(long, requires = "dataset", conflicts_with = "file", value_parser=["apfs","xfs"])]
     filesystem: Option<String>,
     /// Select exactly one case id from the suite.
@@ -1703,7 +1701,6 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 measured_step,
                 measured_text,
                 repetitions,
-                deadline_seconds,
                 filesystem,
             } = *args;
             let served = match server_args.resolve() {
@@ -1766,7 +1763,6 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 omnigraph_bench::gqt_case::MeasuredStep { ordinal, text },
                 backend,
                 reset,
-                Some(deadline_seconds.unwrap_or(60)),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2128,6 +2124,7 @@ async fn execute_resolved_suite(
                     0,
                     None,
                     &[],
+                    &[],
                     None,
                     Some(&root),
                     &error,
@@ -2169,6 +2166,9 @@ async fn execute_resolved_suite(
     });
     let mut receipts = Vec::with_capacity(selected.len());
     let mut completed_run_count = prior.map_or(0usize, |prior| prior.completed_run_count);
+    let mut not_finished = prior
+        .map(|prior| prior.not_finished.clone())
+        .unwrap_or_default();
     let mut bound_points: std::collections::BTreeSet<_> = diagnostic_runs
         .iter()
         .flatten()
@@ -2180,6 +2180,7 @@ async fn execute_resolved_suite(
             Ok(execution) => execution,
             Err(mut error) => {
                 let partial_run = error.context.gqt_partial_run.as_deref().cloned();
+                let past_budget = NotFinishedRun::classify(run, &error);
                 let censored = if let Some(recording) = recording.as_ref() {
                     match classify_censored_prefix(
                         partial_run.clone().filter(|partial| {
@@ -2200,6 +2201,7 @@ async fn execute_resolved_suite(
                                 completed_run_count,
                                 partial_run.as_ref(),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
@@ -2225,6 +2227,7 @@ async fn execute_resolved_suite(
                                 completed_run_count,
                                 Some(&partial),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
@@ -2233,11 +2236,22 @@ async fn execute_resolved_suite(
                         }
                     }
                 }
+                if let Some(row) = past_budget {
+                    match options.product_commit.as_deref() {
+                        Some(commit) => {
+                            eprintln!("{} {}", &commit[..commit.len().min(12)], row.summary_line())
+                        }
+                        None => eprintln!("{}", row.summary_line()),
+                    }
+                    not_finished.push(row);
+                    continue;
+                }
                 return Err(print_runner_failure(
                     &suite,
                     completed_run_count,
                     diagnostic_runs.as_deref(),
                     &receipts,
+                    &not_finished,
                     recording.as_ref(),
                     &error,
                     json,
@@ -2264,6 +2278,7 @@ async fn execute_resolved_suite(
                         completed_run_count.saturating_add(1),
                         Some(&execution),
                         &receipts,
+                        &not_finished,
                         Some(recording),
                         Some(&recording.archive_root),
                         &error,
@@ -2310,6 +2325,7 @@ async fn execute_resolved_suite(
         local_route: (options.local_route != Default::default())
             .then(|| options.local_route.name()),
         completed_run_count,
+        not_finished,
         runs: diagnostic_runs,
         durable_archive: recording.map(|recording| DurableArchiveOutput {
             archive_format_version: omnigraph_bench::archive::ARCHIVE_FORMAT_VERSION,
@@ -2528,6 +2544,7 @@ async fn run_at(
                 suite_path: suite.suite_path.clone(),
                 local_route: None,
                 completed_run_count: 0,
+                not_finished: Vec::new(),
                 runs: Some(Vec::new()),
                 durable_archive: None,
                 store_records: Some(StoreRecordsOutput {
@@ -2592,7 +2609,10 @@ async fn run_at(
                         at: outputs
                             .into_iter()
                             .map(|(_, target)| target)
-                            .filter(|target| target.output.completed_run_count > 0)
+                            .filter(|target| {
+                                target.output.completed_run_count > 0
+                                    || !target.output.not_finished.is_empty()
+                            })
                             .collect(),
                     };
                     if completed.at.is_empty() {
@@ -2601,7 +2621,7 @@ async fn run_at(
                     if json {
                         for target in &completed.at {
                             eprintln!(
-                                "completed before `{reference}` failed at `{scenario}`: {} {} ({} record(s) put)",
+                                "completed before `{reference}` failed at `{scenario}`: {} {} ({} record(s) put{})",
                                 target.reference,
                                 &target.commit[..12],
                                 target
@@ -2609,7 +2629,8 @@ async fn run_at(
                                     .store_records
                                     .as_ref()
                                     .map(|records| records.records.len())
-                                    .unwrap_or(0)
+                                    .unwrap_or(0),
+                                not_finished_note(&target.output.not_finished)
                             );
                         }
                     } else {
@@ -2672,6 +2693,16 @@ fn print_at_table(output: &AtRunOutput) {
                     .as_ref()
                     .map(|records| records.records.len())
                     .unwrap_or(0)
+            );
+        }
+    }
+    for target in &output.at {
+        for run in &target.output.not_finished {
+            println!(
+                "{} {}: {}",
+                target.reference,
+                &target.commit[..12],
+                run.summary_line()
             );
         }
     }
@@ -3186,6 +3217,10 @@ struct SuiteRunOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     local_route: Option<&'static str>,
     completed_run_count: usize,
+    /// The scenarios that ran past their budget, each left where it stopped
+    /// while the suite went on; absent when every selected scenario finished.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_finished: Vec<NotFinishedRun>,
     /// Present only for diagnostic, non-archive execution. Durable archive
     /// records already own the complete raw repetitions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3208,19 +3243,23 @@ struct DurableArchiveOutput {
 
 fn print_execution(output: &SuiteRunOutput) -> ExitCode {
     println!(
-        "completed suite {} ({} run{})",
+        "completed suite {} ({} run{}{})",
         output.suite,
         output.completed_run_count,
         if output.completed_run_count == 1 {
             ""
         } else {
             "s"
-        }
+        },
+        not_finished_note(&output.not_finished)
     );
     if let Some(runs) = &output.runs {
         for run in runs {
             print_run_execution(run);
         }
+    }
+    for run in &output.not_finished {
+        println!("{}", run.summary_line());
     }
     if let Some(archive) = &output.durable_archive {
         println!(
@@ -3296,14 +3335,19 @@ struct RunnerFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RunnerError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_runner_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     completed_runs: Option<&[RunExecution]>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     error: &RunnerError,
     json: bool,
@@ -3318,16 +3362,18 @@ fn print_runner_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: recording.map(|context| context.archive_root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -3339,6 +3385,16 @@ fn print_runner_failure(
         }
     }
     ExitCode::FAILURE
+}
+
+/// `, K not finished` for a line that counts a run's outcomes; empty when
+/// every scenario finished.
+fn not_finished_note(not_finished: &[NotFinishedRun]) -> String {
+    if not_finished.is_empty() {
+        String::new()
+    } else {
+        format!(", {} not finished", not_finished.len())
+    }
 }
 
 #[derive(Debug)]
@@ -3534,14 +3590,19 @@ struct RecordingFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RecordingError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_recording_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     unpublished_run: Option<&RunExecution>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     archive_root: Option<&Path>,
     error: &RecordingError,
@@ -3557,16 +3618,18 @@ fn print_recording_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: archive_root.map(|root| root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -3842,6 +3905,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000001"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &error,
         };
 
@@ -3941,6 +4005,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &recording,
         };
 
@@ -3982,6 +4047,7 @@ mod tests {
             suite_path: PathBuf::from("suite.yaml"),
             local_route: None,
             completed_run_count: 1,
+            not_finished: Vec::new(),
             runs: None,
             store_records: None,
             durable_archive: Some(DurableArchiveOutput {
@@ -4057,6 +4123,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &records,
+            not_finished: &[],
             error: &error,
         };
 
@@ -4078,6 +4145,154 @@ mod tests {
             ],
         );
         assert_json_object_keys(&encoded["error"], &["code", "message"]);
+    }
+
+    #[test]
+    fn not_finished_scenarios_are_in_the_summary_only_when_there_are_any() {
+        let mut output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 1,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            store_records: None,
+            durable_archive: None,
+        };
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert!(encoded.get("not_finished").is_none());
+
+        output.not_finished.push(NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::DeclaredDeadline,
+            budget_seconds: 1,
+            requested_repetitions: 5,
+            completed_repetitions: 2,
+            completed_elapsed_us: vec![412_000, 388_000],
+            code: "operation_deadline_exceeded".to_string(),
+            message: "repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped".to_string(),
+        });
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert_eq!(encoded["completed_run_count"], 1);
+        let rows = encoded["not_finished"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["case_id"], "tiny-slow");
+        assert_eq!(rows[0]["budget"], "declared-deadline");
+        assert_eq!(rows[0]["budget_seconds"], 1);
+        assert_eq!(rows[0]["requested_repetitions"], 5);
+        assert_eq!(rows[0]["completed_repetitions"], 2);
+        assert_eq!(
+            rows[0]["completed_elapsed_us"],
+            serde_json::json!([412_000, 388_000])
+        );
+        assert_eq!(rows[0]["code"], "operation_deadline_exceeded");
+        assert_eq!(
+            output.not_finished[0].summary_line(),
+            "tiny-slow not finished within 1 s (2 of 5 repetitions completed; operation_deadline_exceeded: repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped)"
+        );
+    }
+
+    #[test]
+    fn a_suite_with_every_scenario_finished_has_the_base_key_set() {
+        let output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 2,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            durable_archive: None,
+            store_records: None,
+        };
+        let text = serde_json::to_string(&output).expect("suite output JSON");
+        assert_eq!(
+            text,
+            r#"{"runner_output_version":2,"suite":"suite","suite_path":"suite.yaml","completed_run_count":2,"runs":[]}"#
+        );
+    }
+
+    #[test]
+    fn the_failure_documents_carry_the_not_finished_rows_gathered_before_them() {
+        let rows = [NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::Watchdog,
+            budget_seconds: 3_600,
+            requested_repetitions: 5,
+            completed_repetitions: 0,
+            completed_elapsed_us: Vec::new(),
+            code: "worker_measurement_watchdog_exceeded".to_string(),
+            message: "repetition 1 did not settle".to_string(),
+        }];
+        let error = RunnerError {
+            code: "worker_protocol_error".to_string(),
+            message: "worker sent a malformed frame".to_string(),
+            context: Box::default(),
+        };
+        let failure = RunnerFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            completed_runs: Some(&[]),
+            archive_session_id: None,
+            archive_root: None,
+            published_records: &[],
+            not_finished: &rows,
+            error: &error,
+        };
+        let encoded = serde_json::to_value(failure).expect("runner failure JSON");
+        assert_json_object_keys(
+            &encoded,
+            &[
+                "completed_run_count",
+                "completed_runs",
+                "error",
+                "not_finished",
+                "ok",
+                "runner_output_version",
+                "suite",
+                "suite_path",
+            ],
+        );
+        let row = &encoded["not_finished"].as_array().expect("rows")[0];
+        assert_json_object_keys(
+            row,
+            &[
+                "budget",
+                "budget_seconds",
+                "case_id",
+                "code",
+                "completed_elapsed_us",
+                "completed_repetitions",
+                "message",
+                "requested_repetitions",
+            ],
+        );
+        assert_eq!(row["budget"], "watchdog");
+        assert_eq!(row["budget_seconds"], 3_600);
+
+        let recording = RecordingError::new("archive_write_failed", "disk full");
+        let failure = RecordingFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            unpublished_run: None,
+            archive_session_id: Some("01K00000000000000000000000"),
+            archive_root: Some("archive".to_string()),
+            published_records: &[],
+            not_finished: &rows,
+            error: &recording,
+        };
+        let encoded = serde_json::to_value(failure).expect("recording failure JSON");
+        assert_eq!(encoded["not_finished"][0]["case_id"], "tiny-slow");
+        assert_eq!(encoded["error"]["code"], "archive_write_failed");
+        assert_eq!(not_finished_note(&rows), ", 1 not finished");
+        assert_eq!(not_finished_note(&[]), "");
     }
 
     #[test]
