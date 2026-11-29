@@ -485,8 +485,9 @@ reads. The catalog tests own row uniqueness, projection and validation;
 
 `genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment` is an ignored,
 Unix-only release qualification test. It creates genuine 0.12 receipts, stops
-the old server, converts the ledger, checks data/history/schema identity and
-historical reads, then applies live schema and policy changes. Storage is
+the old server, converts the ledger to v3 and checks that 0.12 refuses it. It
+verifies graph history, schema identity and historical reads, then applies live
+schema and policy changes. Storage is
 served at format 14 until the candidate's first publish stamps a branch 16.
 Ordinary CI keeps current-version live-deployment coverage; it does
 not download 0.12 or run this journey.
@@ -689,7 +690,10 @@ objects behind `StorageAdapter`. `dst_bench_cost_count_golden` in
 `crates/omnigraph-dst/tests/scenarios.rs` builds the table from a seeded run of
 random operations and from labeled scenarios (`labeled_cost_rows`), refuses a
 build that does not replay identically, and compares it with the file, so a
-cost change fails as a named line. The `DST pinned suite` job of `dst.yml` runs
+cost change fails as a named line. The direct CLI admission rows count the
+cluster adapter requests at the simulated S3 bucket, including the single
+ledger stamp for a new command and the reads when it reuses that admission.
+The `DST pinned suite` job of `dst.yml` runs
 it on every pull request that changes engine input, as a reporting context.
 
 Add or update a row when:

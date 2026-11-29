@@ -69,11 +69,11 @@ impl GraphReadAuthority {
         if expected_state_cas.is_some_and(|expected| expected != state_cas) {
             return Err(revision_changed());
         }
-        if state.version != 2 {
+        if state.version < 2 {
             return Err(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "convert the stopped cluster ledger to v2 before opening its graphs",
+                "upgrade the stopped cluster ledger before opening its graphs",
             ));
         }
         if state.outstanding_deployment_id().is_some() {
@@ -86,7 +86,7 @@ impl GraphReadAuthority {
         let contracts = state
             .applied_revision
             .schema_contracts
-            .expect("validated v2 ledger has exact achieved contracts");
+            .expect("validated deployment ledger has exact achieved contracts");
         let graph_id = admitted_graph_id(&store.canonical_root()?, &contracts, graph_uri)?;
         let expected_contract = contracts[&graph_id].clone();
         Ok(Some(Self {

@@ -1,4 +1,4 @@
-//! Cluster ledger v2 on object storage: bootstrap, graph creation, catalog
+//! Cluster ledger v3 on object storage: bootstrap, graph creation, catalog
 //! publication, serving snapshots from config and bare storage roots, schema
 //! evolution, exact admission handoff, and exact managed-root graph deletion.
 //!
@@ -416,10 +416,36 @@ async fn object_storage_offline_deployment(root: &str) {
     if azure {
         force_unlock_storage_root(root, &lock).await.unwrap();
     }
+    let adapter = omnigraph_storage::storage_for_uri(root).unwrap();
+    let ledger_uri = format!("{root}/__cluster/state.json");
+    let operations_uri = format!("{root}/__cluster/operations.json");
+    let (previous, previous_version) = adapter.read_text_versioned(&ledger_uri).await.unwrap();
     let owner = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
         .await
         .unwrap()
         .unwrap();
+    let ledger: serde_json::Value =
+        serde_json::from_str(&adapter.read_text(&ledger_uri).await.unwrap()).unwrap();
+    let operations: serde_json::Value =
+        serde_json::from_str(&adapter.read_text(&operations_uri).await.unwrap()).unwrap();
+    let stamp = &ledger["admission_stamp"];
+    assert_eq!(stamp["lock_id"], owner.lock_id());
+    assert_eq!(operations["admission_stamp"], *stamp);
+    let mut expected: serde_json::Value = serde_json::from_str(&previous).unwrap();
+    let previous_generation = expected["admission_stamp"]["generation"].as_u64().unwrap();
+    assert_eq!(stamp["generation"], previous_generation + 1);
+    expected["admission_stamp"] = stamp.clone();
+    assert_eq!(
+        ledger, expected,
+        "serving preserves all deployment contents"
+    );
+    assert_eq!(
+        adapter
+            .write_text_if_match(&ledger_uri, &previous, &previous_version)
+            .await
+            .unwrap(),
+        None
+    );
     let serving = read_serving_snapshot_from_storage(root).await.unwrap();
     assert_eq!(serving.queries[0].source, query);
     let db = session(Omnigraph::open_read_only(&graph_root).await.unwrap());
@@ -440,13 +466,10 @@ async fn object_storage_offline_deployment(root: &str) {
         .unwrap();
 
     // Reusing an immutable digest must verify existing bytes before acceptance.
-    let adapter = omnigraph_storage::storage_for_uri(root).unwrap();
     let bundle_uri = format!(
         "{root}/__cluster/resources/deployment/{}.json",
         result.input_digest
     );
-    let ledger_uri = format!("{root}/__cluster/state.json");
-    let ledger = adapter.read_text(&ledger_uri).await.unwrap();
     adapter.write_text(&bundle_uri, "{}").await.unwrap();
     assert_eq!(
         apply_deployment(dir.path(), None, &caller, |_, _, _| {})
@@ -455,7 +478,15 @@ async fn object_storage_offline_deployment(root: &str) {
             .code,
         "deployment_bundle_write"
     );
-    assert_eq!(adapter.read_text(&ledger_uri).await.unwrap(), ledger);
+    let refused: serde_json::Value =
+        serde_json::from_str(&adapter.read_text(&ledger_uri).await.unwrap()).unwrap();
+    let new_stamp = &refused["admission_stamp"];
+    assert_eq!(new_stamp["generation"], previous_generation + 2);
+    expected["admission_stamp"] = new_stamp.clone();
+    assert_eq!(
+        refused, expected,
+        "refused input cannot change deployment contents"
+    );
     assert_eq!(adapter.read_text(&bundle_uri).await.unwrap(), "{}");
     let db = Omnigraph::open_read_only(&graph_root).await.unwrap();
     assert_eq!(

@@ -515,6 +515,19 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         .unwrap();
     force_unlock_storage_root(root, &lock).await.unwrap();
 
+    // Give the operation record its own prior serving stamp. Direct apply
+    // changes only the ledger until the accepted deletion settles operations.
+    let server = omnigraph_cluster::acquire_cluster_admission(
+        root,
+        omnigraph_cluster::ClusterAdmissionPurpose::Serve,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.release_after_settlement().await.unwrap();
+    let operation_path = dir.path().join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
+    let operations_before = fs::read(&operation_path).unwrap();
+
     // A pending deletion: recovery needs what forward deletion needs, `read`
     // and `schema_apply`, and a caller without them is refused before
     // admission too, including the storage owner `--as` principal:applier
@@ -556,6 +569,17 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     for caller in refused.iter().chain([&applier]) {
         refuse_recovery_before_admission(dir.path(), &deletion, caller).await;
     }
+    let wrong_id = deployment_status(root, None, &original)
+        .await
+        .unwrap()
+        .next_deployment_id();
+    assert!(matches!(
+        Box::pin(reconcile_deployment(root, &wrong_id, true, &adopter))
+            .await
+            .unwrap(),
+        DeploymentLookup::NotRecorded
+    ));
+    assert_eq!(fs::read(&operation_path).unwrap(), operations_before);
     assert_eq!(fs::read(&ledger_path).unwrap(), ledger_before_denial);
     assert!(
         file_bytes(dir.path()) == cluster_bytes,
@@ -568,6 +592,20 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     else {
         panic!("expected terminal deletion result");
     };
+    let completed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let operations: serde_json::Value =
+        serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(
+        completed["admission_stamp"]["generation"].as_u64().unwrap(),
+        pending["admission_stamp"]["generation"].as_u64().unwrap() + 1
+    );
+    assert_ne!(
+        completed["admission_stamp"]["lock_id"],
+        pending["admission_stamp"]["lock_id"]
+    );
+    assert_eq!(operations["admission_stamp"], completed["admission_stamp"]);
+    assert_eq!(result.id, deletion);
     assert!(
         matches!(
             result.graphs["knowledge"],

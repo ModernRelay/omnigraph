@@ -150,11 +150,15 @@ its originally recorded root. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
 
-For recognized prior ledger formats or obsolete completed-result fields, stop
-all owners and run `cluster upgrade-ledger --target ROOT --writers-stopped`.
-This changes ledger representation only. Finish outstanding work with its
-originating build before upgrading. Missing graph roots and schema drift require authoritative repair or
-backup restoration; apply does not adopt or recreate them.
+Before serving or writing a v1 or v2 cluster, stop all owners, establish that
+prior graph and control I/O has settled, and run
+`cluster upgrade-ledger --target ROOT --writers-stopped`. V3 stamps
+`state.json` for every writer admission and `operations.json` before serving.
+A direct graph command reuses its admission on subsequent opens of that root.
+After stamp contention inspect the current lock and status before retrying.
+After supersession look up prior work by its original ID. Finish outstanding
+work with its originating build before upgrading. Missing graph roots and schema
+drift require authoritative repair or backup restoration.
 
 ## Managed clusters
 

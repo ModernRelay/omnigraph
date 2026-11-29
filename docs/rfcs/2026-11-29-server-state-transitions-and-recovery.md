@@ -3,7 +3,7 @@ rfc: "2026-11-29-server-state-transitions-and-recovery"
 title: "Server state transitions and recovery"
 track: maintainer
 status: accepted
-implementation: not-started
+implementation: in-progress
 authors:
   - aaltshuler
 created: 2026-11-29

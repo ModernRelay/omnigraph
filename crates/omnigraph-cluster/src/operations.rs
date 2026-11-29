@@ -335,6 +335,8 @@ pub struct OptimizeState {
 #[serde(deny_unknown_fields)]
 pub struct OperationRecord {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission_stamp: Option<crate::types::AdmissionStamp>,
     /// The cluster ledger the record belongs to. A record naming another
     /// ledger is from an earlier ledger at this root and is never merged.
     pub ledger_id: String,
@@ -513,6 +515,7 @@ impl OperationRecord {
     pub fn new(ledger_id: impl Into<String>) -> Self {
         Self {
             version: OPERATIONS_VERSION,
+            admission_stamp: None,
             ledger_id: ledger_id.into(),
             active: BTreeMap::new(),
             unresolved: Vec::new(),
@@ -832,6 +835,13 @@ impl OperationRecord {
 
     /// The bounds and identities every read and write checks.
     pub fn validate(&self) -> Result<(), Diagnostic> {
+        if self
+            .admission_stamp
+            .as_ref()
+            .is_some_and(|stamp| !stamp.is_valid())
+        {
+            return Err(invalid("invalid operation-record admission stamp"));
+        }
         if self.version != OPERATIONS_VERSION {
             return Err(invalid(format!(
                 "unsupported operation record version {}",

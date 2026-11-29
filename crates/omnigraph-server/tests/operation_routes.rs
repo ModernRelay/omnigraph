@@ -476,6 +476,50 @@ async fn a_known_ending_survives_a_failed_final_write_and_a_repeat_answers_the_r
     drop(child);
 }
 
+/// An unreadable or foreign record blocks recorded operations while a healthy
+/// graph remains queryable. Starting the serving owner must preserve the bytes
+/// that explain the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_operation_record_at_boot_preserves_graph_reads_issue_1589() {
+    for (bytes, expected_error) in [
+        (b"{invalid".as_slice(), "operation_record_invalid"),
+        (
+            br#"{"version":1,"ledger_id":"01JC0000000000000000000003"}"#.as_slice(),
+            "operation_record_foreign",
+        ),
+    ] {
+        let temp = applied_cluster();
+        apply_cluster_fixture(temp.path()).await;
+        let record = temp.path().join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
+        fs::write(&record, bytes).unwrap();
+        let (mut child, address) = spawn_server(temp.path(), None);
+        let client = Client {
+            http: reqwest::Client::new(),
+            base: format!("http://{address}"),
+        };
+        client.wait_ready(&mut child.0).await;
+
+        let (status, answer) = client
+            .send(
+                client.http.post(format!("{}/graphs/knowledge/query", client.base))
+                    .bearer_auth("read-secret")
+                    .json(&json!({"query": "query people() { match { $p: Person } return { $p.name } }"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["row_count"], 0, "{answer}");
+        let (status, refused) = client
+            .submit("op-secret", json!({"operation_id": OPERATION_ID}))
+            .await;
+        assert_eq!(status, 409, "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(expected_error),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+    }
+}
+
 /// How a test breaks the reads of one control object.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]

@@ -39,7 +39,7 @@ fn add_second_graph(dir: &Path) {
 }
 
 #[tokio::test]
-async fn bootstrap_and_add_graph_use_one_v2_protocol_without_reset_or_unlock_issue_1359() {
+async fn bootstrap_and_add_graph_use_one_protocol_without_reset_or_unlock_issue_1359() {
     let dir = crate::tests::identity_fixture();
     let root = dir.path().to_str().unwrap();
     let first = bootstrap(dir.path()).await;
@@ -49,7 +49,8 @@ async fn bootstrap_and_add_graph_use_one_v2_protocol_without_reset_or_unlock_iss
     ));
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap()).unwrap();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], crate::types::STAMPED_LEDGER_VERSION);
+    assert_eq!(state["admission_stamp"]["generation"], 2);
     assert!(state.get("mode").is_none());
     let uri = dir.path().join("graphs/knowledge.omni");
     let original = Omnigraph::open_read_only(uri.to_str().unwrap())
@@ -306,6 +307,7 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         .await
         .unwrap()
         .unwrap();
+    let serving_stamp = serde_json::to_value(admission.stamp()).unwrap();
     let db = Arc::new(
         Omnigraph::open(dir.path().join("graphs/knowledge.omni").to_str().unwrap())
             .await
@@ -381,6 +383,7 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
                 let state: serde_json::Value =
                     serde_json::from_slice(&fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap())
                         .unwrap();
+                assert_eq!(state["admission_stamp"], serving_stamp);
                 assert_eq!(state["outstanding"]["id"], id);
                 assert_eq!(state["outstanding"]["input_digest"], input_digest);
                 assert_eq!(recorded_digest, input_digest);
@@ -508,6 +511,30 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         matches!(deleted, DeploymentLookup::Complete { result } if result.converged && matches!(&result.graphs["second"], GraphDeploymentResult::Deleted { contract: old } if old == contract))
     );
     assert!(!dir.path().join("graphs/second.omni").exists());
+
+    // A delayed settlement read now sees the successor's healthy record.
+    // Continuing past that refusal would let the old deleter resume its purge.
+    unlock(root).await;
+    let successor = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = ClusterStore::for_storage_root(root).unwrap();
+    let before = successor.peek_operations().await.unwrap().unwrap().1;
+    let refused = execution::settle_graph_operations(
+        &store,
+        &admission,
+        "second",
+        &contract.schema_identity_domain,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "cluster_admission_superseded");
+    assert_eq!(
+        successor.peek_operations().await.unwrap().unwrap().1,
+        before
+    );
 }
 
 #[tokio::test]
@@ -966,10 +993,12 @@ async fn authenticated_bootstrap_is_explicit_exact_and_single_use() {
     assert_eq!(error.code, "bootstrap_authority_mismatch");
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
     fs::write(dir.path().join("people.pg"), schema).unwrap();
-    // A pristine v2 ledger may already exist after initialization lost its
+    // A pristine stamped ledger may already exist after initialization lost its
     // caller before acceptance. Repeated observed plans consume no authority.
     let store = ClusterStore::for_config_dir(dir.path());
-    let pristine = execution::empty_ledger();
+    let pristine = execution::bootstrap_state(crate::types::AdmissionStamp::first(
+        &Ulid::new().to_string(),
+    ));
     store
         .write_state(&pristine, None, &mut store.observations())
         .await

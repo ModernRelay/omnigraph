@@ -1864,7 +1864,8 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
     );
     let legacy_cas = observations.state_cas.clone();
 
-    state.version = 2;
+    state.version = types::STAMPED_LEDGER_VERSION;
+    state.admission_stamp = Some(types::AdmissionStamp::first(&Ulid::new().to_string()));
     state.ledger_id = Some(Ulid::new().to_string());
     state.next_sequence = Some(1);
     state.deployment_results = Some(Vec::new());
@@ -1872,12 +1873,12 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
     assert!(state.applied_revision.resources.is_empty());
     state.applied_revision.schema_contracts = Some(BTreeMap::new());
     store
-        .write_state(&state, legacy_cas.as_deref(), &mut observations)
+        .write_state_for_ledger_upgrade(&state, legacy_cas.as_deref().unwrap())
         .await
         .unwrap();
     let compact = fs::read_to_string(&path).unwrap();
     assert_eq!(compact, serde_json::to_string(&state).unwrap());
-    let cas = observations.state_cas.clone();
+    let cas = Some(format!("sha256:{}", sha256_hex(compact.as_bytes())));
     assert_eq!(
         store
             .read_state(&mut store.observations())
@@ -1886,6 +1887,25 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
             .state_cas,
         cas
     );
+
+    for stamp in [
+        None,
+        Some(types::AdmissionStamp {
+            lock_id: "bad".into(),
+            generation: 1,
+        }),
+        Some(types::AdmissionStamp {
+            lock_id: Ulid::new().to_string(),
+            generation: 0,
+        }),
+    ] {
+        let mut invalid = state.clone();
+        invalid.admission_stamp = stamp;
+        assert_eq!(
+            deployment::validate_state(&invalid).unwrap_err().code,
+            "invalid_state_version"
+        );
+    }
 
     let mut invalid = state.clone();
     invalid.version = 1;
@@ -2025,6 +2045,74 @@ async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
 }
 
 #[tokio::test]
+async fn stopped_ledger_upgrade_preserves_and_recovers_matching_operation_stamp_issue_1589() {
+    let dir = identity_fixture();
+    apply_identity_fixture(dir.path()).await;
+    let root = dir.path().to_str().unwrap();
+    let caller = DeploymentCaller::storage_owner(None);
+    let mut predecessor = read_state_json(dir.path());
+    predecessor["version"] = json!(2);
+    predecessor
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_stamp");
+    let state_path = dir.path().join(CLUSTER_STATE_FILE);
+    fs::write(&state_path, serde_json::to_vec(&predecessor).unwrap()).unwrap();
+    let record = json!({
+        "version": 1,
+        "ledger_id": predecessor["ledger_id"],
+        "eviction_mark_ms": 42
+    });
+    let record_path = dir.path().join(CLUSTER_OPERATIONS_FILE);
+    let legacy_record = serde_json::to_vec(&record).unwrap();
+    fs::write(&record_path, &legacy_record).unwrap();
+
+    upgrade_deployment_ledger(root, true, &caller)
+        .await
+        .unwrap();
+    let mut first = read_state_json(dir.path());
+    assert_eq!(first["version"], 3);
+    let stamp = first
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_stamp")
+        .unwrap();
+    assert_eq!(stamp["generation"], 1);
+    assert!(stamp["lock_id"].as_str().unwrap().parse::<Ulid>().is_ok());
+    first["version"] = json!(2);
+    assert_eq!(first, predecessor);
+    let upgraded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    let mut expected = record.clone();
+    expected["admission_stamp"] = stamp.clone();
+    assert_eq!(upgraded, expected);
+
+    // Recreate the exact two object versions left by a crash after the
+    // ledger CAS and before the matching operation PUT. A stopped retry
+    // takes a new lock and can complete either prefix of the conversion.
+    fs::write(&record_path, legacy_record).unwrap();
+    upgrade_deployment_ledger(root, true, &caller)
+        .await
+        .unwrap();
+    let ledger = read_state_json(dir.path());
+    assert_eq!(ledger["state_revision"], predecessor["state_revision"]);
+    assert_eq!(ledger["admission_stamp"]["generation"], 2);
+    assert_ne!(ledger["admission_stamp"]["lock_id"], stamp["lock_id"]);
+    let completed = fs::read(&record_path).unwrap();
+    expected["admission_stamp"] = ledger["admission_stamp"].clone();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&completed).unwrap(),
+        expected
+    );
+    let settled_ledger = fs::read(&state_path).unwrap();
+    upgrade_deployment_ledger(root, true, &caller)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&record_path).unwrap(), completed);
+    assert_eq!(fs::read(&state_path).unwrap(), settled_ledger);
+}
+
+#[tokio::test]
 async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     let dir = identity_fixture();
     apply_identity_fixture(dir.path()).await;
@@ -2039,6 +2127,8 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     for activated in [false, true] {
         let current = read_state_json(dir.path());
         let mut previous = current.clone();
+        previous["version"] = json!(2);
+        previous.as_object_mut().unwrap().remove("admission_stamp");
         let receipts = previous["deployment_results"].as_array_mut().unwrap();
         assert!(!receipts.is_empty());
         for receipt in receipts {
@@ -2132,7 +2222,14 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
             .unwrap();
         let mut expected = current;
         expected["state_revision"] = json!(expected["state_revision"].as_u64().unwrap() + 1);
-        assert_eq!(read_state_json(dir.path()), expected);
+        let actual = read_state_json(dir.path());
+        assert_eq!(actual["admission_stamp"]["generation"], 1);
+        assert_ne!(
+            actual["admission_stamp"]["lock_id"],
+            expected["admission_stamp"]["lock_id"]
+        );
+        expected["admission_stamp"] = actual["admission_stamp"].clone();
+        assert_eq!(actual, expected);
         assert!(converted.lock_id.is_none());
         assert_eq!(identity_manifest_version(dir.path()).await, graph_before);
         let converted_bytes = fs::read(&legacy_path).unwrap();
@@ -2143,6 +2240,7 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     }
     legacy["version"] = json!(1);
     for key in [
+        "admission_stamp",
         "ledger_id",
         "next_sequence",
         "outstanding",
@@ -2537,7 +2635,6 @@ async fn offline_deployment_query_only_preserves_branched_graph_history() {
         .unwrap()
         .graph_manifest_version();
     drop(replacement);
-    let ledger_before = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     let (_, _, admission) = admit_serving_snapshot(root).await.unwrap().into_parts();
     let admission = admission.unwrap();
     // Admission captures the achieved contract without opening graph engines.
@@ -2556,6 +2653,7 @@ async fn offline_deployment_query_only_preserves_branched_graph_history() {
         .await
         .unwrap();
 
+    let ledger_before = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     fs::write(&config_path, config).unwrap(); // Re-add the stored query only.
     let error = apply_deployment(dir.path(), None, &caller, |_, _, _| {})
         .await
@@ -2832,6 +2930,7 @@ fn offline_deployment_reserves_partial_projection_resource_count() {
     };
     let mut state = ClusterState {
         version: 2,
+        admission_stamp: None,
         ledger_id: Some(ledger_id.clone()),
         next_sequence: Some(2),
         state_revision: 1,

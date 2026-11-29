@@ -3,6 +3,7 @@
 
 use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
 use std::fs;
+use std::path::Path;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -14,6 +15,29 @@ use tower::ServiceExt;
 
 mod support;
 use support::*;
+
+/// Serving takes both stamps and preserves the deployed state, even when a
+/// later settings or graph-open check refuses.
+fn assert_serving_stamp(root: &Path, previous: &[u8], lock_id: &str) -> Vec<u8> {
+    let mut expected: Value = serde_json::from_slice(previous).unwrap();
+    let previous_stamp = &expected["admission_stamp"];
+    assert_ne!(previous_stamp["lock_id"], lock_id);
+    let generation = previous_stamp["generation"].as_u64().unwrap() + 1;
+    expected["admission_stamp"] = serde_json::json!({"lock_id": lock_id, "generation": generation});
+    let bytes = fs::read(root.join("__cluster/state.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+    let operations: Value =
+        serde_json::from_slice(&fs::read(root.join("__cluster/operations.json")).unwrap()).unwrap();
+    assert_eq!(operations["ledger_id"], expected["ledger_id"]);
+    assert_eq!(operations["admission_stamp"], expected["admission_stamp"]);
+    bytes
+}
+
+fn held_lock_id(root: &Path) -> String {
+    let lock: Value =
+        serde_json::from_slice(&fs::read(root.join("__cluster/lock.json")).unwrap()).unwrap();
+    lock["lock_id"].as_str().unwrap().to_owned()
+}
 
 #[tokio::test]
 async fn cluster_management_policy_can_boot_beside_legacy_catalog_rules() {
@@ -154,6 +178,7 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
     let settings = cluster_settings(temp.path()).await.unwrap();
     let owner = settings.cluster_admission.as_ref().unwrap();
     let lock_id = owner.lock_id().to_string();
+    let admitted = assert_serving_stamp(temp.path(), &state_before, &lock_id);
     assert_eq!(
         owner.canonical_root(),
         format!(
@@ -164,14 +189,7 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
     let blocked = cluster_settings(temp.path()).await.unwrap_err();
     assert!(blocked.to_string().contains("state_lock_held"), "{blocked}");
     drop(settings);
-    let lock: Value =
-        serde_json::from_slice(&fs::read(temp.path().join("__cluster/lock.json")).unwrap())
-            .unwrap();
-    assert_eq!(lock["lock_id"], lock_id);
-    assert_eq!(
-        fs::read(temp.path().join("__cluster/state.json")).unwrap(),
-        state_before
-    );
+    assert_eq!(held_lock_id(temp.path()), lock_id);
     let graph = temp.path().join("graphs/knowledge.omni");
     let blocked = AppState::open_with_bearer_tokens(graph.to_string_lossy(), Vec::new()).await;
     assert!(
@@ -180,6 +198,10 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
             .unwrap()
             .to_string()
             .contains("state_lock_held")
+    );
+    assert_eq!(
+        fs::read(temp.path().join("__cluster/state.json")).unwrap(),
+        admitted
     );
 }
 
@@ -247,13 +269,9 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let mut settings = cluster_settings(temp.path()).await.unwrap();
         // Metadata-only settings capture has opened no engine. Explicitly
         // release that test owner so the public startup helper acquires its own.
-        settings
-            .cluster_admission
-            .take()
-            .unwrap()
-            .release_after_settlement()
-            .await
-            .unwrap();
+        let admission = settings.cluster_admission.take().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, admission.lock_id());
+        admission.release_after_settlement().await.unwrap();
         let ServerConfigMode::Multi {
             graphs,
             config_path,
@@ -307,7 +325,9 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let status = omnigraph_cluster::deployment_status(&root, None, &caller)
             .await
             .unwrap();
-        omnigraph_cluster::force_unlock_storage_root(&root, status.lock_id.as_deref().unwrap())
+        let lock_id = status.lock_id.as_deref().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, lock_id);
+        omnigraph_cluster::force_unlock_storage_root(&root, lock_id)
             .await
             .unwrap();
 
@@ -328,7 +348,9 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let status = omnigraph_cluster::deployment_status(&root, None, &caller)
             .await
             .unwrap();
-        omnigraph_cluster::force_unlock_storage_root(&root, status.lock_id.as_deref().unwrap())
+        let lock_id = status.lock_id.as_deref().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, lock_id);
+        omnigraph_cluster::force_unlock_storage_root(&root, lock_id)
             .await
             .unwrap();
         let healthy = temp.path().join("graphs/healthy.omni");
@@ -336,10 +358,7 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
             .await
             .unwrap();
         drop(direct);
-        assert_eq!(
-            fs::read(temp.path().join("__cluster/state.json")).unwrap(),
-            ledger
-        );
+        assert_serving_stamp(temp.path(), &ledger, &held_lock_id(temp.path()));
     }
 }
 
@@ -452,6 +471,7 @@ async fn data_trust_root_mismatch_refuses_before_recovery_open() {
         ));
         let trust_path = temp.path().join("trust.json");
         fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
+        let ledger = fs::read(temp.path().join("__cluster/state.json")).unwrap();
         let result = omnigraph_server::load_server_settings_with_data_token_trust(
             Some(&temp.path().to_path_buf()),
             Some("127.0.0.1:0".into()),
@@ -465,6 +485,18 @@ async fn data_trust_root_mismatch_refuses_before_recovery_open() {
                 .unwrap_err()
                 .to_string()
                 .contains("serving-root binding")
+        );
+        // The settings check runs after the transfer but before engine open.
+        assert!(!temp.path().join("__cluster/lock.json").exists());
+        let operations: Value = serde_json::from_slice(
+            &fs::read(temp.path().join("__cluster/operations.json")).unwrap(),
+        )
+        .unwrap();
+        let lock_id = operations["admission_stamp"]["lock_id"].as_str().unwrap();
+        assert_serving_stamp(temp.path(), &ledger, lock_id);
+        assert_eq!(
+            fs::read(recovery.join("unresolved.json")).unwrap(),
+            b"malformed sidecar"
         );
     }
 }
@@ -2164,6 +2196,9 @@ mod owned_shutdown {
             .len();
         let (mut child, address, output_thread) = spawn_owned_child(root, mode);
         wait_ready(&address, &mut child.0, "serving").await;
+        let admitted_ledger = ledger_before
+            .as_deref()
+            .map(|before| assert_serving_stamp(root, before, &held_lock_id(root)));
         // Keep the authenticated MCP connection pool alive across shutdown;
         // its server-side owners must drain before the native lock is released.
         let mcp_client = reqwest::Client::new();
@@ -2246,9 +2281,10 @@ mod owned_shutdown {
                 assert_eq!(status.code(), Some(2));
             }
             output_thread.join().unwrap();
+            let admitted_ledger = admitted_ledger.unwrap();
             assert_eq!(
                 fs::read(root.join("__cluster/state.json")).unwrap(),
-                ledger_before.unwrap()
+                admitted_ledger
             );
             if mode == "v2-finish" {
                 assert!(!root.join("__cluster/lock.json").exists());
@@ -2263,6 +2299,8 @@ mod owned_shutdown {
                 );
                 let successor_lock = fs::read(root.join("__cluster/lock.json")).unwrap();
                 assert_ne!(Some(successor_lock), retained_lock);
+                let successor_ledger =
+                    assert_serving_stamp(root, &admitted_ledger, &held_lock_id(root));
                 assert_eq!(
                     unsafe { libc::kill(successor.0.id() as libc::pid_t, libc::SIGTERM) },
                     0
@@ -2278,6 +2316,10 @@ mod owned_shutdown {
                 assert_eq!(status.code(), Some(0));
                 output_thread.join().unwrap();
                 assert!(!root.join("__cluster/lock.json").exists());
+                assert_eq!(
+                    fs::read(root.join("__cluster/state.json")).unwrap(),
+                    successor_ledger
+                );
             } else {
                 assert_eq!(
                     fs::read(root.join("__cluster/lock.json")).unwrap(),
@@ -2285,6 +2327,10 @@ mod owned_shutdown {
                 );
                 let refusal = cluster_settings(root).await.unwrap_err();
                 assert!(refusal.to_string().contains("state_lock_held"), "{refusal}");
+                assert_eq!(
+                    fs::read(root.join("__cluster/state.json")).unwrap(),
+                    admitted_ledger
+                );
             }
             return;
         }

@@ -6,7 +6,7 @@ and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
 Servers use the v0.14 HTTP contract and open graph storage formats v14 to v18. The
-cluster ledger has a separate version: explicitly converting it to v2 preserves
+cluster ledger has a separate version. Explicit conversion to v3 preserves
 graph data and history. Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
 
@@ -271,14 +271,14 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-service":"secret"}' \
 Use the same wrapper with `--mode job` and the same canonical `--root` for
 bootstrap/apply jobs, `cluster upgrade-ledger`, root-addressed reconciliation,
 `cluster force-unlock`, direct graph writers, and maintenance. Root-addressed
-deployment status is read-only and does not need the lease. A v2 cluster's persisted
+deployment status is read-only and does not need the lease. The cluster's persisted
 lock is additional admission; it does not replace the Azure lease or its
 qualification boundary. The container entrypoint wraps an `az://` cluster automatically.
 Replica-count settings are not a correctness fence: the admission lease is.
 
 The checked-in [Azure reference deployment](../../deploy/azure/README.md)
 contains the supported Container Apps topology, validation command, and
-stuck-lease runbook. A stranded Azure lease and a retained v2 cluster lock are
+stuck-lease runbook. A stranded Azure lease and a retained cluster lock are
 separate: complete the lease recovery procedure before starting a wrapped
 cluster-unlock or reconciliation job. Do not break a lease until the owner has
 been identified and stopped.
@@ -286,7 +286,7 @@ been identified and stopped.
 ## Writer topology
 
 Run one mutation-capable writer process per cluster. This includes servers,
-direct CLI writes, deployments, branch controls, and maintenance. On a v2
+direct CLI writes, deployments, branch controls, and maintenance. On a v3
 cluster, supported servers and direct CLI writers acquire the same exclusive
 cluster admission before writable graph work and recheck the applied inventory.
 CLI queries, exports, schema inspection/planning, lint and stored-query
@@ -314,7 +314,7 @@ to obtain the lock ID; unlocking never resolves an uncertain deployment.
 Use the same current toolchain for restart. Older binaries refuse the released
 S3 lock record; do not delete that record to bypass the version check.
 
-A legacy v1 ledger refuses ordinary serving and writes. Stop its previous
+Both v1 and v2 ledgers require conversion for serving and writes. Stop their previous
 owners and explicitly [convert the ledger](clusters/index.md#direct-deployments-and-conversion)
 before using the current admission protocol.
 

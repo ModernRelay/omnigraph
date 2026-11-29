@@ -46,9 +46,9 @@ pub mod lease_protocol {
     pub use crate::state_lock::leased_lock_record;
 }
 pub use admission::{
-    ClusterAdmission, ClusterAdmissionPurpose, OperationsLock, OperationsUpdate,
-    acquire_cluster_admission, acquire_graph_admission, acquire_graph_admission_with_binding,
-    canonical_graph_uri,
+    ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, OperationsLock,
+    OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,
+    acquire_graph_admission_with_binding, canonical_graph_uri,
 };
 pub use authorization::{
     AuthorizedEffect, AuthorizedPlanOutput, IdentityAuthorization, PlanAuthorization,
@@ -338,14 +338,14 @@ async fn plan_config_dir_impl(
     } else {
         Vec::new()
     };
-    // The same v2 scope rules govern previews and execution. A refused scope
+    // The same deployment scope rules govern previews and execution. A refused scope
     // is wholly pre-effect; no approval artifact can authorize a removed path.
     let scope_error = prior_state.as_ref().and_then(|state| {
-        if state.version != 2 {
+        if state.version < 2 {
             return Some(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "convert the stopped cluster ledger to v2 before planning deployments",
+                "upgrade the stopped cluster ledger before planning deployments",
             ));
         }
         match &bundle {
@@ -363,6 +363,7 @@ async fn plan_config_dir_impl(
     let snapshot = store::StateSnapshot {
         state: prior_state,
         state_cas: prior_cas,
+        version_token: None,
     };
 
     if !has_errors(&diagnostics) {
@@ -608,12 +609,12 @@ async fn observe_desired(
     } else {
         match backend.read_state(&mut observations).await {
             Ok(snapshot) => match snapshot.state {
-                Some(state) if state.version == 2 => Some(state),
+                Some(state) if state.version >= 2 => Some(state),
                 Some(_) => {
                     diagnostics.push(Diagnostic::error(
                         "ledger_upgrade_required",
                         CLUSTER_STATE_FILE,
-                        "convert the stopped cluster ledger to v2 before observing its graphs",
+                        "upgrade the stopped cluster ledger before observing its graphs",
                     ));
                     None
                 }

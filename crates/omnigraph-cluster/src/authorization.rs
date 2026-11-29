@@ -769,7 +769,7 @@ pub async fn authorize_apply_plan(
     let snapshot = backend.read_state(&mut observations).await?;
     let captured = capture_desired_deployment(&desired, sources.sources, None)?;
     if let Some(state) = &snapshot.state {
-        if state.version != 2 {
+        if state.version < 2 {
             return Err(refusal(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,

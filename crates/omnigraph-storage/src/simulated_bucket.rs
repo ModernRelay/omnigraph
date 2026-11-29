@@ -79,6 +79,7 @@ pub struct SimulatedBucket {
     provider: Provider,
     objects: InMemory,
     raw: Mutex<BTreeSet<String>>,
+    observe: Option<fn(&'static str, &str)>,
 }
 
 /// The guard of one [`SimulatedBucket::answer_to`]: dropping it frees the names.
@@ -98,11 +99,27 @@ impl Drop for BucketNames {
 
 impl SimulatedBucket {
     pub fn new(provider: Provider) -> Arc<Self> {
+        Self::with_request_observer(provider, None)
+    }
+
+    /// Report the request and object key before the in-memory backend answers.
+    /// This includes refused requests and distinguishes conditional PUTs.
+    pub fn with_request_observer(
+        provider: Provider,
+        observe: Option<fn(&'static str, &str)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             provider,
             objects: InMemory::new(),
             raw: Mutex::default(),
+            observe,
         })
+    }
+
+    fn request(&self, method: &'static str, path: Option<&Path>) {
+        if let Some(observe) = self.observe {
+            observe(method, path.map_or("", Path::as_ref));
+        }
     }
 
     pub fn provider(&self) -> Provider {
@@ -300,6 +317,14 @@ impl ObjectStore for SimulatedBucket {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
+        self.request(
+            match &options.mode {
+                PutMode::Create => "create",
+                PutMode::Update(_) => "cas",
+                PutMode::Overwrite => "put",
+            },
+            Some(location),
+        );
         let options = self.compared(options)?;
         let result = self.objects.put_opts(location, payload, options).await?;
         Ok(reported_write(self.provider, result))
@@ -310,6 +335,7 @@ impl ObjectStore for SimulatedBucket {
         location: &Path,
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        self.request("multipart", Some(location));
         let upload = self.objects.put_multipart_opts(location, options).await?;
         Ok(Box::new(ReportedUpload {
             provider: self.provider,
@@ -318,6 +344,7 @@ impl ObjectStore for SimulatedBucket {
     }
 
     async fn get_opts(&self, location: &Path, mut options: GetOptions) -> Result<GetResult> {
+        self.request(if options.head { "head" } else { "get" }, Some(location));
         if self.provider == Provider::Gcs {
             options.if_match = options.if_match.as_deref().map(compared_etags);
             options.if_none_match = options.if_none_match.as_deref().map(compared_etags);
@@ -331,11 +358,21 @@ impl ObjectStore for SimulatedBucket {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        self.objects.delete_stream(locations)
+        let observe = self.observe;
+        self.objects.delete_stream(
+            locations
+                .inspect_ok(move |path| {
+                    if let Some(observe) = observe {
+                        observe("delete", path.as_ref());
+                    }
+                })
+                .boxed(),
+        )
     }
 
     /// In key order, as S3 lists: a client may rely on it.
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.request("list", prefix);
         let raw = self.raw_under(prefix);
         let provider = self.provider;
         let named = self
@@ -362,6 +399,7 @@ impl ObjectStore for SimulatedBucket {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.request("list", prefix);
         let mut level = self.objects.list_with_delimiter(prefix).await?;
         level.objects = level
             .objects
@@ -388,6 +426,7 @@ impl ObjectStore for SimulatedBucket {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.request("copy", Some(to));
         self.objects.copy_opts(from, to, options).await
     }
 }

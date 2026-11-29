@@ -17,8 +17,8 @@ pub(super) async fn read_existing(
     ))
 }
 
-fn require_v2(state: &ClusterState) -> Result<(), Diagnostic> {
-    if state.version != 2 {
+fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
+    if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
         return Err(refusal(
             "ledger_upgrade_required",
             "explicitly upgrade the stopped cluster ledger before deploying",
@@ -195,7 +195,7 @@ async fn deployment_status_in_store(
     caller: &DeploymentCaller,
 ) -> Result<DeploymentStatus, Diagnostic> {
     let (state, _) = read_existing(&store).await?;
-    require_v2(&state)?;
+    require_deployment_ledger(&state)?;
     lookup_policies(&store, &state, caller, id).await?;
     let mut observations = store.observations();
     let mut diagnostics = Vec::new();
@@ -228,7 +228,7 @@ pub async fn deployment_receipt(
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let store = ClusterStore::for_storage_root(root)?;
     let (state, _) = read_existing(&store).await?;
-    require_v2(&state)?;
+    require_deployment_ledger(&state)?;
     let authority = state
         .outstanding
         .as_ref()
@@ -406,7 +406,7 @@ async fn upgrade_deployment_ledger_in_store(
             "conversion requires --writers-stopped",
         ));
     }
-    let (before, conversion) = store.read_state_for_ledger_upgrade().await?;
+    let (before, _) = store.read_state_for_ledger_upgrade().await?;
     let before = before
         .state
         .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
@@ -416,17 +416,19 @@ async fn upgrade_deployment_ledger_in_store(
             "complete the outstanding deployment with its originating build before ledger conversion",
         ));
     }
-    if before.version == 2 && !conversion {
+    // Refuse unauthorized conversion before acquiring durable admission, then
+    // recheck current policy under the lock.
+    policies(&store, &before, caller).await?;
+    if before.version == crate::types::STAMPED_LEDGER_VERSION
+        && operation_to_convert(&store, &before).await?.is_none()
+    {
         return deployment_status_in_store(store, None, caller).await;
     }
-    // Refuse unauthorized conversion before acquiring durable admission; a
-    // denied caller must not strand a lock. Recheck current policy under it.
-    policies(&store, &before, caller).await?;
     let mut observations = store.observations();
     let mut guard = store
         .acquire_lock("upgrade_ledger", &mut observations)
         .await?;
-    // Lost conversion acknowledgement must not silently release v2 admission.
+    // A lost conversion acknowledgement must retain this exact lock.
     guard.hold_on_drop();
     // All work in this phase is awaited control reads and read-only graph
     // validation. Only the later replacement may write converted state.
@@ -438,13 +440,21 @@ async fn upgrade_deployment_ledger_in_store(
         let cas = snapshot
             .state_cas
             .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
-        if state.version != before.version || (state.version == 2 && !conversion) {
+        if state.version != before.version || state.outstanding.is_some() {
             return Err(refusal(
                 "ledger_changed",
                 "ledger changed during conversion; inspect original root",
             ));
         }
         policies(&store, &state, caller).await?;
+        let operation = operation_to_convert(&store, &state).await?;
+        if state.version == crate::types::STAMPED_LEDGER_VERSION && operation.is_none() {
+            return Err(refusal(
+                "ledger_changed",
+                "the incomplete conversion has already finished",
+            ));
+        }
+        let changes_deployment_content = state.version == 1 || conversion;
         if state.version == 1 {
             authorization::refuse_pending_recovery(&store).await?;
             serve::read_snapshot_for_ledger_upgrade(&store)
@@ -452,18 +462,41 @@ async fn upgrade_deployment_ledger_in_store(
                 .map_err(|mut diagnostics| diagnostics.remove(0))?;
             state.applied_revision.schema_contracts =
                 Some(capture_applied_graph_contracts(&store, &state).await?);
-            state.version = 2;
             state.ledger_id = Some(Ulid::new().to_string());
             state.next_sequence = Some(1);
             state.applied_revision.result_revision = Some(0);
             state.deployment_results = Some(Vec::new());
         }
-        // Validate the exact representation replace() will write, including
-        // its incremented revision, while this is still a read-only phase.
-        let previous_revision = state.state_revision;
-        state.state_revision = previous_revision
+        if changes_deployment_content {
+            state.state_revision = state
+                .state_revision
+                .checked_add(1)
+                .ok_or_else(|| refusal("revision_exhausted", "ledger revision exhausted"))?;
+        }
+        let generation = state
+            .admission_stamp
+            .as_ref()
+            .map_or(0, |stamp| stamp.generation)
             .checked_add(1)
-            .ok_or_else(|| refusal("revision_exhausted", "ledger revision exhausted"))?;
+            .ok_or_else(|| {
+                refusal(
+                    "cluster_admission_generation_exhausted",
+                    "ledger admission generation exhausted",
+                )
+            })?;
+        let stamp = crate::types::AdmissionStamp {
+            lock_id: guard.lock_id().to_owned(),
+            generation,
+        };
+        state.version = crate::types::STAMPED_LEDGER_VERSION;
+        state.admission_stamp = Some(stamp.clone());
+        let operation = operation
+            .map(|(mut record, version)| {
+                record.admission_stamp = Some(stamp);
+                crate::operations::encode(&record)?;
+                Ok::<_, Diagnostic>((record, version))
+            })
+            .transpose()?;
         validate_state(&state)?;
         if encoded_size(&state)? > MAX_LEDGER_BYTES {
             return Err(refusal(
@@ -471,31 +504,84 @@ async fn upgrade_deployment_ledger_in_store(
                 "converted ledger exceeds its encoded byte limit",
             ));
         }
-        state.state_revision = previous_revision;
-        Ok::<_, Diagnostic>((state, cas))
+        Ok::<_, Diagnostic>((state, cas, operation))
     }
     .await;
-    let (mut state, cas) = match preflight {
+    let (state, cas, operation) = match preflight {
         Ok(prepared) => prepared,
         Err(error) => {
             return Err(admission::release_refused_preflight(&store, guard.lock_id(), error).await);
         }
     };
-    state.state_revision = state
-        .state_revision
-        .checked_add(1)
-        .ok_or_else(|| refusal("revision_exhausted", "ledger revision exhausted"))?;
     store
         .write_state_for_ledger_upgrade(&state, &cas)
         .await
         .map_err(|error| retained_error(error, guard.lock_id()))?;
+    if let Some((record, version)) = operation {
+        use crate::OperationWrite;
+        let result = store
+            .write_operations(&record, Some(&version))
+            .await
+            .map_err(|error| retained_error(error, guard.lock_id()))?;
+        let error = match result {
+            OperationWrite::Written { .. } => None,
+            OperationWrite::Conflict => Some(refusal(
+                "operation_record_changed",
+                "operation record changed during conversion",
+            )),
+            OperationWrite::Refused { error } => Some(refusal("operation_record_refused", error)),
+            OperationWrite::InDoubt { error } => {
+                Some(refusal("operation_record_outcome_unknown", error))
+            }
+        };
+        if let Some(error) = error {
+            return Err(retained_error(error, guard.lock_id()));
+        }
+    }
     store.release_settled(guard.lock_id()).await?;
     deployment_status_in_store(store, None, caller).await
+}
+
+/// On an interrupted conversion the ledger is already v3, but an existing
+/// operation record may still have its legacy header. A stopped retry stamps
+/// it under a new admission. Absent and foreign records need no conversion.
+async fn operation_to_convert(
+    store: &ClusterStore,
+    state: &ClusterState,
+) -> Result<Option<(crate::OperationRecord, String)>, Diagnostic> {
+    let Some(ledger_id) = state.ledger_id.as_deref() else {
+        return Ok(None);
+    };
+    let (record, version) = match store.read_operations().await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Ok(None),
+        // An invalid record remains isolated just as it is on ordinary boot.
+        Err(error) if error.code == "operation_record_invalid" => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if record.ledger_id != ledger_id {
+        return Ok(None);
+    }
+    if let Some(previous) = &record.admission_stamp {
+        if state.admission_stamp.as_ref().is_none_or(|ledger| {
+            previous.generation > ledger.generation
+                || (previous.generation == ledger.generation && previous.lock_id != ledger.lock_id)
+        }) {
+            return Err(Diagnostic::error(
+                "cluster_admission_superseded",
+                crate::CLUSTER_OPERATIONS_FILE,
+                "operation stamp conflicts with the ledger being converted; inspect the current owner and look up submitted work by its original ID before retrying",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some((record, version)))
 }
 
 pub(super) fn empty_ledger() -> ClusterState {
     ClusterState {
         version: 2,
+        admission_stamp: None,
         ledger_id: Some(Ulid::new().to_string()),
         next_sequence: Some(1),
         outstanding: None,
@@ -514,7 +600,17 @@ pub(super) fn empty_ledger() -> ClusterState {
     }
 }
 
-/// Initialize only an empty root; all graph effects then use the same v2
+/// Only a confirmed fresh root may create a ledger. The create itself fences
+/// older creates and records its owner before any deployment effect.
+pub(super) fn bootstrap_state(stamp: crate::types::AdmissionStamp) -> ClusterState {
+    ClusterState {
+        version: crate::types::STAMPED_LEDGER_VERSION,
+        admission_stamp: Some(stamp),
+        ..empty_ledger()
+    }
+}
+
+/// Initialize only an empty root; all graph effects then use the same
 /// deployment protocol as updates. Existing v1 state is never executed.
 pub(super) async fn bootstrap_ledger(
     store: &ClusterStore,
@@ -523,7 +619,7 @@ pub(super) async fn bootstrap_ledger(
 ) -> Result<(), Diagnostic> {
     caller.authority()?;
     if let Some(state) = store.read_state(&mut store.observations()).await?.state {
-        return require_v2(&state);
+        return require_deployment_ledger(&state);
     }
     authorize_bootstrap_bundle(bundle, caller)?;
     let mut observations = store.observations();
@@ -543,7 +639,7 @@ pub(super) async fn bootstrap_ledger(
         }
         // Validate the captured input before the first ledger write. Existing
         // unmanaged roots refuse, including after a lost cluster ledger.
-        let state = empty_ledger();
+        let state = bootstrap_state(crate::types::AdmissionStamp::first(guard.lock_id()));
         let id = format!("{}:1:{}", state.ledger_id.as_ref().unwrap(), Ulid::new());
         let input_digest = bundle.input_digest()?;
         Box::pin(prepare_deployment(
@@ -1368,7 +1464,8 @@ async fn capture_deployment_preview(
     admission.validate_deployment().await?;
     let store = admission.store();
     let (state, cas) = read_existing(&store).await?;
-    require_v2(&state)?;
+    admission.verify_ledger_stamp(&state)?;
+    require_deployment_ledger(&state)?;
     let policy = deployment_policies(&store, &state, bundle, caller).await?;
     if state.outstanding.is_some() {
         return Err(refusal(
@@ -1674,30 +1771,58 @@ async fn apply_direct_bundle(
     // Every control and graph write of this deployment runs in one storage
     // scope, so a converged result can prove them settled before release.
     let store = store.with_io_scope(omnigraph_storage::StorageIoScope::new())?;
-    let admission = admission::acquire_with_store(&store, ClusterAdmissionPurpose::Deployment)
-        .await?
-        .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
-    let mut effects_started = false;
-    let result = execute_captured_deployment(
+    // A completed submission can become visible between lookup and acquiring
+    // the lock. Check again on each candidate version, before writing a stamp.
+    validate_bundle(&bundle, &store.canonical_root()?)?;
+    let input_digest = bundle.input_digest()?;
+    let mut prepared = None;
+    let (admission, stamped_cas) = Box::pin(admission::acquire_with_store_checked(
+        &store,
+        ClusterAdmissionPurpose::Deployment,
+        async |state: &ClusterState, cas: &str| {
+            if let Some(id) = requested_id
+                && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
+            {
+                lookup_policies(&store, state, caller, Some(id)).await?;
+                verify_recorded_input(state, id, &bundle)?;
+                return Err(refusal(
+                    "deployment_changed",
+                    format!("the ledger acquired a disposition for {id}; look up that exact deployment ID"),
+                ));
+            }
+            let id = deployment_id_at(state, requested_id)?;
+            prepared = Some(Box::pin(prepare_deployment(
+                &store, &bundle, caller, (state.clone(), cas.to_owned()),
+                &BTreeMap::new(), &id, &input_digest,
+            )).await?);
+            Ok(())
+        },
+    ))
+    .await?
+    .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
+    // Preparation ran against the exact ledger version the transfer replaced.
+    // Only the stamp moved. Bind acceptance to that PUT's resulting CAS.
+    let mut prepared = prepared.expect("successful transfer completed the deployment preflight");
+    prepared.state.admission_stamp = Some(admission.stamp().clone());
+    let pending = prepared
+        .state
+        .outstanding
+        .as_mut()
+        .expect("prepared deployment");
+    pending.authorization.base.capture_cas = stamped_cas.clone();
+    prepared.cas = stamped_cas;
+    admission.validate_deployment().await?;
+    report_id(&pending.id, admission.canonical_root(), admission.lock_id());
+    let result = Box::pin(execute_prepared_deployment(
+        &store,
         &bundle,
-        requested_id,
         caller,
         &admission,
         &BTreeMap::new(),
-        report_id,
+        prepared,
         |_| {},
-        &mut effects_started,
-    )
+    ))
     .await;
-    if !effects_started {
-        return match result {
-            Err(error) => Err(admission.release_refused_preflight(error).await),
-            Ok(result) => {
-                admission.release_after_settlement().await?;
-                Ok(result)
-            }
-        };
-    }
     // A writable deployment can hand the root to a successor only after
     // convergence on a backend with tracked I/O. Azure retains admission.
     match result {
@@ -1809,7 +1934,8 @@ pub(super) async fn execute_captured_deployment_in_store(
     // Existing identities are lookup-only, including while their owner holds
     // the lock. Input equality is required before exposing the original result.
     let (before, before_cas) = read_existing(store).await?;
-    require_v2(&before)?;
+    admission.verify_ledger_stamp(&before)?;
+    require_deployment_ledger(&before)?;
     if let Some(id) = requested_id {
         let existing = lookup(&before, id)?;
         if !matches!(existing, DeploymentLookup::NotRecorded) {
@@ -1838,30 +1964,9 @@ pub(super) async fn execute_captured_deployment_in_store(
         }
     }
     deployment_policies(store, &before, bundle, caller).await?;
-    let sequence = before.next_sequence.unwrap();
-    let id = requested_id.map(str::to_owned).unwrap_or_else(|| {
-        format!(
-            "{}:{sequence}:{}",
-            before.ledger_id.as_ref().unwrap(),
-            Ulid::new()
-        )
-    });
-    let parsed_id = DeploymentId::parse(&id)?;
-    if Some(parsed_id.ledger.as_str()) != before.ledger_id.as_deref()
-        || parsed_id.sequence != sequence
-    {
-        return Err(refusal(
-            "deployment_id_stale",
-            "new deployment must use this ledger's exact next sequence",
-        ));
-    }
+    let id = deployment_id_at(&before, requested_id)?;
     report_id(&id, admission.canonical_root(), admission.lock_id());
-    let PreparedDeployment {
-        mut state,
-        mut cas,
-        policy,
-        ..
-    } = match prepare_deployment(
+    let prepared = prepare_deployment(
         store,
         bundle,
         caller,
@@ -1870,15 +1975,65 @@ pub(super) async fn execute_captured_deployment_in_store(
         &id,
         &input_digest,
     )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error) => return Err(error),
-    };
-    // From here immutable control writes and writable engine opens may start.
-    // Neither an error nor cancellation is a settlement proof for this phase.
+    .await?;
     *effects_started = true;
-    if store.write_deployment_bundle(bundle).await? != input_digest {
+    Box::pin(execute_prepared_deployment(
+        store,
+        bundle,
+        caller,
+        admission,
+        live_graphs,
+        prepared,
+        on_accepted,
+    ))
+    .await
+}
+
+fn deployment_id_at(
+    state: &ClusterState,
+    requested_id: Option<&str>,
+) -> Result<String, Diagnostic> {
+    let sequence = state.next_sequence.unwrap();
+    let id = requested_id.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "{}:{sequence}:{}",
+            state.ledger_id.as_ref().unwrap(),
+            Ulid::new()
+        )
+    });
+    let parsed_id = DeploymentId::parse(&id)?;
+    if Some(parsed_id.ledger.as_str()) != state.ledger_id.as_deref()
+        || parsed_id.sequence != sequence
+    {
+        return Err(refusal(
+            "deployment_id_stale",
+            "new deployment must use this ledger's exact next sequence",
+        ));
+    }
+    Ok(id)
+}
+
+async fn execute_prepared_deployment(
+    store: &ClusterStore,
+    bundle: &DeploymentBundle,
+    caller: &DeploymentCaller,
+    admission: &ClusterAdmission,
+    live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
+    prepared: PreparedDeployment,
+    on_accepted: impl FnOnce(DeploymentLookup),
+) -> Result<DeploymentLookup, Diagnostic> {
+    let PreparedDeployment {
+        mut state,
+        mut cas,
+        policy,
+        ..
+    } = prepared;
+    let pending = state.outstanding.as_ref().expect("prepared deployment");
+    let id = pending.id.clone();
+    let input_digest = &pending.input_digest;
+    // From here immutable writes and writable graph opens may start. The
+    // caller must retain admission on an unsettled error or cancellation.
+    if store.write_deployment_bundle(bundle).await? != *input_digest {
         return Err(refusal(
             "deployment_input_invalid",
             "bundle encoding identity changed",
@@ -2006,7 +2161,7 @@ async fn prepare_deployment(
     input_digest: &str,
 ) -> Result<PreparedDeployment, Diagnostic> {
     let (mut state, cas) = captured_state;
-    require_v2(&state)?;
+    require_deployment_ledger(&state)?;
     let policy = deployment_policies(store, &state, bundle, caller).await?;
     if state.outstanding.is_some() {
         return Err(refusal(
@@ -2092,7 +2247,7 @@ pub(crate) async fn preflight_deployment_at(
 ) -> Result<BTreeMap<String, SchemaMigrationPlan>, Diagnostic> {
     validate_bundle(bundle, &store.canonical_root()?)?;
     let state = snapshot.state.unwrap_or_else(empty_ledger);
-    require_v2(&state)?;
+    require_deployment_ledger(&state)?;
     let id = format!(
         "{}:{}:{}",
         state.ledger_id.as_ref().unwrap(),
@@ -2424,33 +2579,44 @@ async fn complete_graph_deletion(
         &BTreeMap::from([(graph.to_owned(), delete.contract.clone())]),
         &delete.root,
     )?;
+    let operations = {
+        let lock = admission.lock_operations().await;
+        admission
+            .stamp_operations_for_deletion(&lock, deployment_id)
+            .await?
+    };
     // Nothing can settle the graph's recorded operations once its history is
     // gone, so the deletion settles them itself: by the history rule while
     // the root still answers, and as `graph_deleted` once its absence is
     // verified. A resume that finds the root already absent takes the second
     // step alone.
-    settle_graph_operations(
-        store,
-        admission,
-        graph,
-        &delete.contract.schema_identity_domain,
-        true,
-    )
-    .await
-    .map_err(|error| retained_error(error, admission.lock_id()))?;
+    if operations {
+        settle_graph_operations(
+            store,
+            admission,
+            graph,
+            &delete.contract.schema_identity_domain,
+            true,
+        )
+        .await
+        .map_err(|error| retained_error(error, admission.lock_id()))?;
+    }
     store
         .delete_managed_graph_root(graph, &delete.root)
         .await
         .map_err(|error| retained_error(error, admission.lock_id()))?;
-    settle_graph_operations(
-        store,
-        admission,
-        graph,
-        &delete.contract.schema_identity_domain,
-        false,
-    )
-    .await
-    .map_err(|error| retained_error(error, admission.lock_id()))
+    if operations {
+        settle_graph_operations(
+            store,
+            admission,
+            graph,
+            &delete.contract.schema_identity_domain,
+            false,
+        )
+        .await
+        .map_err(|error| retained_error(error, admission.lock_id()))?;
+    }
+    Ok(())
 }
 
 /// The recorded operations of the graph lifetime being deleted. With the
@@ -2461,7 +2627,7 @@ async fn complete_graph_deletion(
 /// conditional write under the record's gate when anything changed. A record
 /// the server already refuses (unreadable, or naming another ledger) is
 /// logged and left alone: it gates admission, never the deletion.
-async fn settle_graph_operations(
+pub(super) async fn settle_graph_operations(
     store: &ClusterStore,
     admission: &ClusterAdmission,
     graph: &str,
@@ -2475,10 +2641,18 @@ async fn settle_graph_operations(
     let record = match admission.peek_operations().await {
         Ok(Some((record, _))) => record,
         Ok(None) => return Ok(()),
-        Err(error) => {
-            tracing::warn!(graph, error = %error.message, "graph deletion leaves an unreadable operation record alone");
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "operation_record_invalid"
+                    | "operation_record_foreign"
+                    | "operation_record_read_error"
+            ) =>
+        {
+            tracing::warn!(graph, error = %error.message, "graph deletion leaves an unreadable or foreign operation record alone");
             return Ok(());
         }
+        Err(error) => return Err(error),
     };
     if record
         .non_terminal_of(graph, schema_identity_domain)
@@ -2621,6 +2795,12 @@ async fn install_catalog_payloads(
 }
 
 fn retained_error(error: Diagnostic, lock_id: &str) -> Diagnostic {
+    if matches!(
+        error.code.as_str(),
+        "cluster_admission_lost" | "cluster_admission_superseded"
+    ) {
+        return error;
+    }
     refusal(
         &error.code,
         format!(
@@ -2914,7 +3094,8 @@ pub async fn applied_deployment_contracts(
     admission.validate_deployment().await?;
     let store = admission.store();
     let (state, _) = read_existing(&store).await?;
-    require_v2(&state)?;
+    admission.verify_ledger_stamp(&state)?;
+    require_deployment_ledger(&state)?;
     if state.outstanding.is_some()
         || state.applied_revision.result_revision != Some(result_revision)
     {
@@ -2959,6 +3140,33 @@ pub async fn reconcile_deployment_with_binding(
     .await
 }
 
+fn authorized_recovery_base<'a>(
+    state: &'a ClusterState,
+    policy: &AppliedPolicies,
+    caller: &DeploymentCaller,
+    id: &str,
+) -> Result<&'a OutstandingDeployment, Diagnostic> {
+    let pending = state
+        .outstanding
+        .as_ref()
+        .ok_or_else(|| refusal("deployment_changed", "original outstanding record changed"))?;
+    if pending.id != id
+        || pending.authorization.base.result_revision
+            != state.applied_revision.result_revision.unwrap()
+        || pending.authorization.base.resource_digests != state_resource_digests(state)
+        || Some(&pending.authorization.base.schema_contracts)
+            != state.applied_revision.schema_contracts.as_ref()
+        || pending.authorization.policy_digests != policy.digests
+    {
+        return Err(refusal(
+            "deployment_base_changed",
+            "outstanding achieved authority changed",
+        ));
+    }
+    authorize_recovery(policy, caller, pending)?;
+    Ok(pending)
+}
+
 async fn reconcile_deployment_in_store(
     store: ClusterStore,
     id: &str,
@@ -2966,7 +3174,7 @@ async fn reconcile_deployment_in_store(
     caller: &DeploymentCaller,
 ) -> Result<DeploymentLookup, Diagnostic> {
     let (before, _) = read_existing(&store).await?;
-    require_v2(&before)?;
+    require_deployment_ledger(&before)?;
     let preflight_policy = lookup_policies(&store, &before, caller, Some(id)).await?;
     let existing = lookup(&before, id)?;
     if !matches!(existing, DeploymentLookup::Outstanding { .. }) {
@@ -2981,35 +3189,30 @@ async fn reconcile_deployment_in_store(
     if let Some(pending) = before.outstanding.as_ref() {
         authorize_recovery(&preflight_policy, caller, pending)?;
     }
-    let admission = admission::acquire_with_store(
+    let (admission, _) = Box::pin(admission::acquire_with_store_checked(
         &store,
         ClusterAdmissionPurpose::Reconcile {
             deployment_id: id.to_owned(),
         },
-    )
+        async |state: &ClusterState, _: &str| {
+            let policy = lookup_policies(&store, state, caller, Some(id)).await?;
+            let pending = authorized_recovery_base(state, &policy, caller, id)?;
+            let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
+            validate_bundle(&bundle, &store.canonical_root()?)?;
+            validate_pending_input(state, pending, &bundle)
+        },
+    ))
     .await?
-    .ok_or_else(|| refusal("ledger_upgrade_required", "recovery requires ledger v2"))?;
+    .ok_or_else(|| {
+        refusal(
+            "ledger_upgrade_required",
+            "recovery requires an upgraded cluster ledger",
+        )
+    })?;
     let (mut state, mut cas) = read_existing(&store).await?;
+    admission.verify_ledger_stamp(&state)?;
     let policy = lookup_policies(&store, &state, caller, Some(id)).await?;
-    let pending = state
-        .outstanding
-        .as_ref()
-        .ok_or_else(|| refusal("deployment_changed", "original outstanding record changed"))?
-        .clone();
-    if pending.id != id
-        || pending.authorization.base.result_revision
-            != state.applied_revision.result_revision.unwrap()
-        || pending.authorization.base.resource_digests != state_resource_digests(&state)
-        || Some(&pending.authorization.base.schema_contracts)
-            != state.applied_revision.schema_contracts.as_ref()
-        || pending.authorization.policy_digests != policy.digests
-    {
-        return Err(refusal(
-            "deployment_base_changed",
-            "outstanding achieved authority changed",
-        ));
-    }
-    authorize_recovery(&policy, caller, &pending)?;
+    let pending = authorized_recovery_base(&state, &policy, caller, id)?.clone();
     let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
     validate_bundle(&bundle, admission.canonical_root())?;
     validate_pending_input(&state, &pending, &bundle)?;

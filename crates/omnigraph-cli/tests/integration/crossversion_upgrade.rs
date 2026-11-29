@@ -334,7 +334,18 @@ fn genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment() {
         "--json",
     ]));
     let converted: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(converted["version"], 3);
+    assert_eq!(converted["admission_stamp"]["generation"], 1);
+    assert_eq!(
+        converted["admission_stamp"]["lock_id"]
+            .as_str()
+            .unwrap()
+            .len(),
+        26
+    );
     let mut expected = old_state.clone();
+    expected["version"] = json!(3);
+    expected["admission_stamp"] = converted["admission_stamp"].clone();
     for receipt in expected["deployment_results"].as_array_mut().unwrap() {
         receipt.as_object_mut().unwrap().remove("restart_required");
         receipt.as_object_mut().unwrap().remove("activation");
@@ -357,9 +368,26 @@ fn genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment() {
     published_by_default(&mut expected["deployment_results"]);
     assert_eq!(
         converted, expected,
-        "only obsolete runtime claims, defaulted commit fields and ledger revision change"
+        "conversion adds the admission stamp and preserves historical deployment outcomes"
     );
     assert!(!root.join("__cluster/lock.json").exists());
+
+    let refused = parse_stdout_json(&output_failure(
+        cli_at(&old)
+            .args(["cluster", "status", "--config"])
+            .arg(root)
+            .arg("--json"),
+    ));
+    assert!(
+        refused["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "invalid_state_json"
+                && diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("admission_stamp")))
+    );
 
     let candidate = spawn_server_with_cluster_binary_env(root, &current_server, &server_env);
     let pid = candidate.id();

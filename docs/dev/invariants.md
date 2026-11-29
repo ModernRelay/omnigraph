@@ -168,7 +168,8 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 
 ## Current support boundaries
 
-- The server is cluster-only and ledger v2 is the sole operational protocol.
+- The server is cluster-only. Serving and writing require ledger v3, which
+  records each writer admission's lock ID and generation.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.

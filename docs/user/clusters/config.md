@@ -259,7 +259,7 @@ Prefer relative paths; they are what keep a bundle portable and hermetic.
 | `force-unlock` | yes | Remove one proven-stale lock by exact ID |
 | `upgrade-ledger` | state only | Convert a stopped legacy ledger without resetting graph data |
 
-All execution uses ledger v2 and requires `state.lock: true`. A server target
+All execution uses ledger v3 and requires `state.lock: true`. A server target
 submits apply to its existing writer and activates without restart. Direct
 apply owns exclusive admission and requires an explicit handoff before serving.
 Retained graph roots and storage formats stay fixed. Policy/provider/Blob bindings
