@@ -1443,20 +1443,18 @@ impl GraphClient {
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
                 refuse_noncanonical_branches([branch])?;
+                if crate::admission::explicit_claim() {
+                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
+                    crate::admission::require_publishing(matches!(
+                        decl.write_mode,
+                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                    ))?;
+                }
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
-                if crate::admission::explicit_claim() {
-                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
-                    if !matches!(
-                        decl.write_mode,
-                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
-                    ) {
-                        bail!("--claim requires a mutation that publishes on its target branch");
-                    }
-                    crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
-                        .await?;
-                }
+                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
+                    .await?;
                 let receipt = session
                     .mutate_as_with_optional_branch_receipt(
                         branch,
@@ -1507,6 +1505,13 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(
+            write,
+            BranchWrite::Merge {
+                as_commit: true,
+                ..
+            }
+        ))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1659,6 +1664,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(write, CommitWrite::Drop { .. }))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1732,9 +1738,6 @@ impl GraphClient {
                         )
                     }
                     CommitWrite::Drop { graph_commit_id } => {
-                        if crate::admission::explicit_claim() {
-                            bail!("--claim requires a command that publishes");
-                        }
                         session
                             .drop_commit_as(&graph_commit_id, actor.as_deref())
                             .await
@@ -2449,6 +2452,7 @@ impl GraphClient {
         // Dispatch, receipt validation and optional deletion all use the names
         // as given, so refuse one the engine and the server would refuse before
         // any storage or HTTP work: none can then fail after publication.
+        crate::admission::require_publishing(!as_commit && !dry_run)?;
         refuse_noncanonical_branches([Some(source), Some(into)])?;
         let output = match self {
             GraphClient::Remote {

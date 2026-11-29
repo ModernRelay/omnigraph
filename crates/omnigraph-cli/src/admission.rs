@@ -35,6 +35,17 @@ pub(crate) fn explicit_claim() -> bool {
         .unwrap_or(false)
 }
 
+/// Reject a claim before opening the graph when the requested operation leaves
+/// its target unpublished.
+pub(crate) fn require_publishing(publishes: bool) -> Result<()> {
+    if explicit_claim() && !publishes {
+        return Err(eyre!(
+            "--claim requires a command that publishes on its target branch"
+        ));
+    }
+    Ok(())
+}
+
 /// Use the same admitted, policy-bound handle for the claim and the command.
 pub(crate) async fn claim_for_write(
     db: &omnigraph::db::Omnigraph,

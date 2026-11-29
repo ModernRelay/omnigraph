@@ -1228,7 +1228,25 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
             .args(["branch", "create", "peer", "--claim", "--target"])
             .arg(&graph),
     );
-    assert_eq!(observe()["writer_epoch"], 2);
+    let claimed = observe();
+    assert_eq!(claimed["writer_epoch"], 2);
+    for proposal in [
+        ["branch", "merge", "peer", "--as-commit"].as_slice(),
+        ["mutate", "-e", "branch merge peer as commit"].as_slice(),
+    ] {
+        let rejected = output_failure(
+            cli()
+                .args(proposal)
+                .args(["--claim", "--target"])
+                .arg(&graph),
+        );
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("--claim requires a command that publishes"),
+            "{message}"
+        );
+        assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
+    }
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose

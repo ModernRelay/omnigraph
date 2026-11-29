@@ -158,7 +158,8 @@ claims each graph's `main` before accepting writes.
 To publish directly on a stopped cluster's claimed `main`, pass `--claim`
 to the direct command and supply an actor permitted `branch_claim` when
 policy is installed. A direct command reuses its admission on subsequent
-opens of that root.
+opens of that root. Use `--claim` with `commit publish` when taking ownership
+to publish a proposal. Creating a proposal with `as commit` refuses the flag.
 After stamp contention inspect the current lock and status before retrying.
 After supersession look up prior work by its original ID. Finish outstanding
 work with its originating build before upgrading. Missing graph roots and schema

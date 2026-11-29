@@ -210,6 +210,8 @@ later start at the same commit succeeds too.
 A mutation or a merge written `as commit` records its result as an unpublished
 commit: the branch head is unchanged, the result is readable at the commit's
 id (`--snapshot <id>`), and the commit lists with `published: false`.
+A direct CLI proposal refuses `--claim`. To take ownership when publishing a
+proposal, pass `--claim` to `commit publish`.
 
 ```gq
 query propose_bob() as commit {

@@ -475,18 +475,27 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         server.stop();
         unlock();
         fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
-        // Deliberately bypass the ledger while every serving writer is stopped.
-        // Text equality must not hide the changed accepted schema contract.
-        let _drifted = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let db = Omnigraph::open(temp.path().join("graphs/knowledge.omni").to_str().unwrap())
-                .await
+        // Introduce graph-schema drift as a stopped storage owner. Acquire
+        // the real generation but deliberately omit deployment-ledger apply.
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
+            let uri = format!("{root}/graphs/knowledge.omni");
+            let binding =
+                CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
+            let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
+            let (owner, _) = command.acquire(&binding, &root).await.unwrap();
+            drop(command);
+            let db = owner
+                .bind_graph(Omnigraph::open(&uri).await.unwrap())
                 .unwrap();
+            db.claim_branch_writer("main").await.unwrap();
             db.apply_schema(
                 "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
             )
             .await
             .unwrap();
-            serde_json::to_value(db.schema_contract_digest()).unwrap()
+            drop(db);
+            owner.release_after_settlement().await.unwrap();
         });
         let recovering = spawn_server_with_cluster_env(temp.path(), &server_env);
         let recovery_pid = recovering.id();
