@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - ragnorc
 created: 2026-10-29
-updated: 2026-11-19
+updated: 2026-11-29
 discussion: https://github.com/ModernRelay/omnigraph/pull/1214
 supersedes: []
 superseded_by: []
@@ -16,6 +16,10 @@ blocked_on:
 ---
 
 # RFC: Remote optimize through the serving owner
+
+> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the upgraded ledger and operation record.
+> Historical: §2.1 and Compatibility describe how the operation record was introduced on ledger v2.
+> Current: this RFC owns operation identity, acceptance, settlement and retention. On an upgraded root, the recovery RFC governs transfer of write authority over the record.
 
 ## Summary
 
@@ -641,16 +645,21 @@ Only the process that holds the cluster lock writes it. Every write is a
 conditional put.
 
 - **Why not `__cluster/state.json`.** `ClusterState` is
-  `deny_unknown_fields`, so a new section would make every older binary refuse
-  the ledger. A recorded operation is also not a configuration deployment:
-  a deployment's truth is the ledger and its deletion intent, a recorded
-  operation's truth is graph history.
+  `deny_unknown_fields`, so adding operation contents to ledger v2 would have
+  made older binaries refuse it. The ledger and its deletion intent determine
+  deployment outcomes. Graph history settles a recorded operation's publication.
 - **Why not the graph commit.** A run that published nothing, failed or was
   cancelled has no commit, but its outcome must still be answerable.
 
-The record names the cluster's ledger id. The server serves only ledger v2,
-and `validate_state` requires a canonical ledger id there, so a served cluster
-always has one. A record whose ledger id differs from the server's belongs to
+The record names the cluster's canonical ledger id, required on ledger v2
+and preserved by the upgrade. At startup on an upgraded root, the server
+stamps the ledger first and copies its lock ID and admission generation to
+the matching operation record. On confirmed absence it conditionally creates
+an empty stamped record. A direct writer also stamps before settling the
+record for a graph deletion. An ordinary record update must match both
+stamp fields and use the object version it read.
+
+A record whose ledger id differs from the server's belongs to
 an earlier ledger at this root. For example, `state.json` was replaced. That
 does not mean its operations ran in another cluster. The server then refuses
 admission and lookups with 409 `conflict`
@@ -709,7 +718,7 @@ prevents one later; nothing in this RFC starts one.
 
 #### 2.3 Writes
 
-The record is written at four points, each a conditional put:
+A run writes its operation state at four points, each a conditional put:
 
 1. **At acceptance,** before the response (`accepted`).
 2. **When execution starts** (`running`).
@@ -1074,7 +1083,7 @@ this document or in an accepted RFC. Stated once:
 | A second process writes the same cluster root | The cluster lock. A direct `optimize`, `cleanup`, `index build`, mutate or load on a cluster root is refused with `state_lock_held` while a server holds it. Only the lock holder writes the record. | Summary; §2.1; [graph access](2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | The owner loses its S3 lease during a run | Storage requests are refused once the lease fences; the run ends unpublished or with its publication in doubt, and the successor resolves the record from the settlement branch's history. | §3.4; §2.4; [storage outcomes](2026-10-19-storage-outcomes-and-restartable-ownership.md) |
 | A late manifest put from the previous owner | Every `__manifest` publish is a put-if-absent of the next version. A late put that meets a version the successor already wrote fails as a conflict and overwrites nothing. One that finds the version still absent lands as that commit: that is the in-doubt publication §2.4 exists to resolve, and the successor's resolution finds it by its nonce. | §1.6; §2.4; [Lance fences](../dev/lance.md), "Catalog publication" |
-| A late record put from the previous owner | Each record write is a conditional put over the version it read; a late one fails its precondition. An ambiguous answer is re-issued and read back before it is believed. | §2.3; #1176 |
+| A late record put from the previous owner | On an upgraded S3 root the previous owner's conditional PUT can win until the successor stamps the operation record. The successor preserves a winning update. After the stamp, a stale PUT fails its precondition and the previous owner refuses a new write on reading the successor's stamp. Ambiguous writes follow control-object settlement. | §2.3; #1176 |
 | Table work that was durable before a handover | Every rewrite is a detached Lance commit the manifest never pinned: unreachable staging the collector reclaims. Nothing replays it, in either process. | §1.7; Invariants; [recovery](../dev/recovery.md) |
 | A reader in any process | Pinned immutable versions. Optimize deletes no file and no version. | §1.10 |
 | Writers in the owner's own process | The schema permit, the main-branch gate and the table gates, held for at most `max_gate_hold` plus one table, the publication and the configuration clear. | §1.2 |
@@ -1215,8 +1224,12 @@ Each of these needs its own requirements and evidence:
 
 ## Compatibility
 
-- **New control object.** `__cluster/operations.json` is new. Older binaries
-  ignore it, and `state.json` is unchanged.
+- **Control objects.** The original operation record added
+  `__cluster/operations.json` alongside ledger v2. Older binaries could
+  ignore it and continue to read `state.json`.
+  On an upgraded root, admission stamps in both objects require the new
+  ledger version. Older binaries refuse that version. A stamp preserves
+  `state_revision`, deployment history and operation contents.
 - **API.** The routes and schemas are additive. Moving `optimize` into the
   HTTP inventory changes no existing route.
 - **CLI.** `omnigraph optimize` against a direct target changes in one
@@ -1234,8 +1247,9 @@ Each of these needs its own requirements and evidence:
   the CLI's does: one table's failure is that table's outcome, not the call's
   error. The served path rewrites one table at a time and ignores
   `OMNIGRAPH_MAINTENANCE_CONCURRENCY`.
-- **Reversibility.** Removing the routes leaves graphs unchanged. A leftover
-  record is ignored.
+- **Reversibility.** Removing the routes leaves graphs unchanged. On ledger
+  v2 a binary without the routes can ignore the record. On an upgraded root
+  the server stamps the valid record at boot even with the routes disabled.
 
 ## Alternatives
 
@@ -1283,9 +1297,10 @@ Each of these needs its own requirements and evidence:
   tables cannot. The record keeps the parts that are generic across kinds
   and typed, binds each to history by its nonce, and leaves the registry to
   the control plane that consumes it (§2.6).
-- **A section in `__cluster/state.json`.** Rejected: older binaries would
-  refuse the ledger (`deny_unknown_fields`). Deployment and the operation
-  record are separate decisions with separate retention.
+- **A section in `__cluster/state.json`.** Adding operation contents to
+  ledger v2 would have broken older readers (`deny_unknown_fields`).
+  Deployment and recorded operations retain separate storage and retention
+  under both ledger formats.
 - **The graph commit as the only record.** Rejected: no-op, failed and
   cancelled runs leave no commit, and acceptance must be durable before any
   effect.
@@ -1653,3 +1668,8 @@ dated pending entry in its decision log:
   known at the failure. The Evidence row that begins “An index link that
   fails after an earlier link of its table committed” gained the coverage
   read. The output token and the record are unchanged.
+- 2026-11-29. [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first)
+  supersedes §2.1's v2-only serving rule, §3.6's unconditional refusal of a
+  late record PUT, and Compatibility's unchanged-ledger and ignored-record
+  guarantees on upgraded roots. The stamp in §2.1 transfers write authority
+  independently of the four operation transitions in §2.3.
