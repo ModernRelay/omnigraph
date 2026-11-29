@@ -250,9 +250,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         file_bytes(dir.path()) == before_denied_conversion,
         "denied conversion must not change graph, ledger, catalog or admission bytes"
     );
-    Box::pin(upgrade_deployment_ledger(root, true, &original))
-        .await
-        .unwrap();
     let ledger_path = dir.path().join("__cluster/state.json");
     let original_state: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
@@ -261,7 +258,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         "node Person { name: String @key\n email: String? }",
     )
     .unwrap();
-    let graph_bytes = file_bytes(&graph);
     let mut id = String::new();
     {
         let _fail = cluster_seams::DEPLOYMENT_AFTER_STARTED.fire_always();
@@ -277,6 +273,7 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     }
     let started: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let graph_bytes = file_bytes(&graph);
     let original_commit =
         started["outstanding"]["graphs"]["knowledge"]["intent"]["lineage"]["graph_commit_id"]
             .as_str()
@@ -394,24 +391,25 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         result:
             SchemaApplySettlement::NotPublished {
                 proof:
-                    SchemaNonPublicationProof::Fence {
-                        commit,
+                    SchemaNonPublicationProof::Occupied {
+                        graph_manifest_version,
+                        head_commit_id,
                         contract: fenced_contract,
                     },
             },
     } = &result.graphs["knowledge"]
     else {
-        panic!("expected neutral-fence proof: {:?}", result.graphs);
+        panic!(
+            "expected the admission claim at the original candidate: {:?}",
+            result.graphs
+        );
     };
+    assert_eq!(*graph_manifest_version, version + 2);
     assert_eq!(
-        intent_nonce(&commit.graph_commit_id).unwrap(),
-        fence["lineage"]["graph_commit_id"].as_str().unwrap()
+        head_commit_id.as_deref(),
+        started["outstanding"]["graphs"]["knowledge"]["intent"]["authority"]["head_commit_id"]
+            .as_str()
     );
-    assert_ne!(
-        intent_nonce(&commit.graph_commit_id).unwrap(),
-        original_commit
-    );
-    assert_eq!(commit.actor_id.as_deref(), Some("principal:recovery"));
     assert_eq!(*fenced_contract, contract);
     let db = Box::pin(Omnigraph::open_read_only(uri)).await.unwrap();
     assert_eq!(db.schema_source().as_str(), SCHEMA);
@@ -422,10 +420,10 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
             .await
             .unwrap()
             .graph_manifest_version(),
-        version + 1
+        version + 2
     );
     let history = db.list_commits(None).await.unwrap();
-    assert_eq!(history.len(), history_len + 1);
+    assert_eq!(history.len(), history_len);
     assert!(
         history
             .iter()
@@ -515,6 +513,19 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         .unwrap();
     force_unlock_storage_root(root, &lock).await.unwrap();
 
+    // Give the operation record its own prior serving stamp. Direct apply
+    // changes only the ledger until the accepted deletion settles operations.
+    let server = omnigraph_cluster::acquire_cluster_admission(
+        root,
+        omnigraph_cluster::ClusterAdmissionPurpose::Serve,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.release_after_settlement().await.unwrap();
+    let operation_path = dir.path().join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
+    let operations_before = fs::read(&operation_path).unwrap();
+
     // A pending deletion: recovery needs what forward deletion needs, `read`
     // and `schema_apply`, and a caller without them is refused before
     // admission too, including the storage owner `--as` principal:applier
@@ -556,6 +567,17 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     for caller in refused.iter().chain([&applier]) {
         refuse_recovery_before_admission(dir.path(), &deletion, caller).await;
     }
+    let wrong_id = deployment_status(root, None, &original)
+        .await
+        .unwrap()
+        .next_deployment_id();
+    assert!(matches!(
+        Box::pin(reconcile_deployment(root, &wrong_id, true, &adopter))
+            .await
+            .unwrap(),
+        DeploymentLookup::NotRecorded
+    ));
+    assert_eq!(fs::read(&operation_path).unwrap(), operations_before);
     assert_eq!(fs::read(&ledger_path).unwrap(), ledger_before_denial);
     assert!(
         file_bytes(dir.path()) == cluster_bytes,
@@ -568,6 +590,20 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     else {
         panic!("expected terminal deletion result");
     };
+    let completed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let operations: serde_json::Value =
+        serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(
+        completed["admission_stamp"]["generation"].as_u64().unwrap(),
+        pending["admission_stamp"]["generation"].as_u64().unwrap() + 1
+    );
+    assert_ne!(
+        completed["admission_stamp"]["lock_id"],
+        pending["admission_stamp"]["lock_id"]
+    );
+    assert_eq!(operations["admission_stamp"], completed["admission_stamp"]);
+    assert_eq!(result.id, deletion);
     assert!(
         matches!(
             result.graphs["knowledge"],

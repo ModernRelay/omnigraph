@@ -435,6 +435,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
 
     // Reboot from the durable projection: no source apply is allowed to hide
     // an activation-only change that was never actually persisted.
+    let retained_history = live_get(&server, "/graphs/tools/commits");
     let boot_receipt = live_policy_handoff_before_restart(temp.path(), &server);
     let boot_deployment = boot_receipt["result"]["id"].as_str().unwrap();
     server.stop();
@@ -461,7 +462,8 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
     assert!(boot_status.get("status").is_none());
     live_policy_state_survives_restart(temp.path(), &server);
     assert_live_graph_absent(&server, "retired");
-    assert_eq!(live_snapshot(&server, "tools"), retained);
+    assert_reclaimed_snapshot(live_snapshot(&server, "tools"), &retained);
+    assert_eq!(live_get(&server, "/graphs/tools/commits"), retained_history);
     assert_live_tool_data(&server);
     assert_live_person_query(&server);
     if let Some(bindings) = &bindings {
@@ -473,19 +475,11 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         server.stop();
         unlock();
         fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
-        // Deliberately bypass the ledger while every serving writer is stopped.
-        // Text equality must not hide the changed accepted schema contract.
-        let _drifted = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let db = Omnigraph::open(temp.path().join("graphs/knowledge.omni").to_str().unwrap())
-                .await
-                .unwrap();
-            db.apply_schema(
-                "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
-            )
-            .await
-            .unwrap();
-            serde_json::to_value(db.schema_contract_digest()).unwrap()
-        });
+        apply_schema_outside_deployment(
+            temp.path(),
+            "knowledge",
+            "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
+        );
         let recovering = spawn_server_with_cluster_env(temp.path(), &server_env);
         let recovery_pid = recovering.id();
         let read_peer = || {
@@ -1077,6 +1071,15 @@ fn live_get(server: &TestServer, path: &str) -> serde_json::Value {
     let body = response.text().unwrap();
     assert!(status.is_success(), "{path}: {status}: {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+/// Restart takes exactly one manifest version for the successor's claim.
+/// Compare every other field, including table pins and entity counts.
+fn assert_reclaimed_snapshot(actual: serde_json::Value, previous: &serde_json::Value) {
+    let mut expected = previous.clone();
+    let version = expected["graph_manifest_version"].as_u64().unwrap();
+    expected["graph_manifest_version"] = (version + 1).into();
+    assert_eq!(actual, expected);
 }
 
 fn live_snapshot(server: &TestServer, graph: &str) -> serde_json::Value {
@@ -1873,9 +1876,9 @@ impl LiveBindingsFixture {
         bindings_external_load(server, "s3://lifecycle-assets/second/asset.bin", false);
         bindings_external_redirect(server, "s3://lifecycle-assets/second/asset.bin");
         self.blobs.assert_complete();
-        assert_eq!(
+        assert_reclaimed_snapshot(
             live_snapshot(server, "bindings"),
-            *self.final_snapshot.borrow().as_ref().unwrap()
+            self.final_snapshot.borrow().as_ref().unwrap(),
         );
     }
 

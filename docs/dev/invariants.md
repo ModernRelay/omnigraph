@@ -168,12 +168,13 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 
 ## Current support boundaries
 
-- The server is cluster-only and ledger v2 is the sole operational protocol.
+- The server is cluster-only. Serving and writing require ledger v3, which
+  records each writer admission's lock ID and generation.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.
-  Direct apply bootstraps or deploys while serving is stopped. Legacy ledger
-  conversion is explicit and preserves data; no v1 executor remains. Removing
+  Direct apply bootstraps ledger v3 on a fresh root or deploys to an existing
+  v3 cluster while serving is stopped. Removing
   a graph declaration authorizes deletion of its exact managed root and all
   retained history, after affected admission closes and admitted work drains.
   The existing ledger records deletion intent before effects and owns resumption
@@ -195,9 +196,11 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   lock. Branch creation/deletion and cleanup retain their existing
   single-writer-process control boundary.
 - The writer epoch fences publications that move a branch's head, on a branch
-  some process claimed ([writes](writes.md#writer-epoch)). Only the embedded
-  engine claims: no command or route does, so a claimed branch refuses the
-  server and the CLI. Branch create and delete are fenced through `main`'s
+  some process claimed ([writes](writes.md#writer-epoch)). A serving cluster
+  admission claims each graph's `main` before opening it to writes. Its
+  admission generation fences a delayed claim from an earlier owner.
+  Direct publishers can explicitly claim under their own admission.
+  Branch create and delete are fenced through `main`'s
   epoch at or above format 18: the branch row and the retired row are
   publications on `main`, and the tombstone on the branch's chain asserts no
   epoch. The collector's deletes and its removal of a retired row's entry,

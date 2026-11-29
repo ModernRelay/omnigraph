@@ -209,9 +209,12 @@ row, or with a row its fork source wrote, is at epoch 0. A process holds an
 epoch for a branch only after a claim it published landed there. The holder
 registry (`omnigraph-catalog/src/writer_epoch.rs`) is process-wide, keyed by
 root identity and branch name, and records the native branch name of the
-claim (the row's at or above format 18, the ref's below); no reload raises an
-entry, a refusal clears it, the process's own delete of the branch drops it,
-and otherwise it ends with the process.
+claim (the row's at or above format 18, the ref's below). A cluster handle
+also captures the generation of the admission that opened it. A claim records
+that generation on the branch. Reopening under a new admission requires a
+new claim even in the same process. A stale handle cannot borrow or clear
+its successor's holder. A refusal withdraws the matching entry, and process
+exit ends ownership.
 
 Every publication that moves a branch's head asserts the epoch.
 `publish_attempts` runs the check on each attempt over the rows that attempt

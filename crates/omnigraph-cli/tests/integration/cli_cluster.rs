@@ -3059,7 +3059,8 @@ fn cluster_apply_json_applies_query_and_policy() {
     let state: Value =
         serde_json::from_slice(&fs::read(temp.path().join("__cluster/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], 3);
+    assert!(state["admission_stamp"]["generation"].as_u64().unwrap() > 0);
     for resource in ["query.knowledge.find_person", "policy.base"] {
         assert_eq!(
             state["applied_revision"]["resources"][resource]["digest"],
@@ -3078,7 +3079,7 @@ fn cluster_apply_json_applies_query_and_policy() {
 }
 
 #[test]
-fn cluster_apply_bootstraps_v2_and_releases_its_lock_issue_1359() {
+fn cluster_apply_bootstraps_stamped_ledger_and_releases_its_lock_issue_1359() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     let output = output_success(
@@ -3258,12 +3259,30 @@ graphs:
 // ── RFC-010 Slice 3: cluster-managed maintenance addressing + init signpost ──
 
 /// Stand up an applied, served cluster with the `knowledge` graph and return
-/// its directory guard. Uses the production v2 bootstrap and releases its completed fixture owner.
+/// its directory guard. Uses the production ledger bootstrap and releases its completed fixture owner.
 fn applied_knowledge_cluster() -> tempfile::TempDir {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     apply_cluster_fixture(temp.path());
     temp
+}
+
+#[test]
+fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
+    let temp = applied_knowledge_cluster();
+    let graph = temp.path().join("graphs/knowledge.omni");
+    let before = manifest_dataset_version(&graph);
+    // The applied policy grants maintain to this actor, but only grants
+    // branch_create among the branch actions.
+    let denied = output_failure(
+        cli()
+            .args(["index", "build", "--claim", "--target"])
+            .arg(temp.path())
+            .args(["--graph", "knowledge", "--as", "act-operator"]),
+    );
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(message.contains("branch_claim"), "{denied:?}");
+    assert_eq!(manifest_dataset_version(&graph), before);
 }
 
 #[test]
@@ -3373,7 +3392,7 @@ fn load_statement_over_the_cluster_root_is_refused_before_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
+async fn root_admission_blocks_cli_write_and_native_control_doors() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
     let owner = omnigraph_cluster::acquire_cluster_admission(
@@ -3444,13 +3463,12 @@ async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
+async fn direct_cli_reads_preserve_admission_and_applied_state() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
     let graph = temp.path().join("graphs/knowledge.omni");
     let state_path = temp.path().join("__cluster/state.json");
     let lock_path = temp.path().join("__cluster/lock.json");
-    let before = fs::read(&state_path).unwrap();
     let schema = temp.path().join("people.pg");
     let query = temp.path().join("people.gq");
     for held in [false, true] {
@@ -3464,6 +3482,7 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
         } else {
             None
         };
+        let before = fs::read(&state_path).unwrap();
         let before_lock = fs::read(&lock_path).ok();
         let mut reads = vec![
             vec!["schema", "show"],
@@ -3505,6 +3524,7 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
     }
     // Stored-query validation must not combine an older registry with a newer
     // ledger, and an observation cannot validate another graph's handle.
+    let before = fs::read(&state_path).unwrap();
     let snapshot = omnigraph_cluster::read_serving_snapshot_from_storage(&root)
         .await
         .unwrap();
@@ -3563,12 +3583,28 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
             ])
             .arg(&graph),
     );
-    assert!(lock_path.exists());
+    let previous: Value = serde_json::from_slice(&before).unwrap();
+    let mut written: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    assert_eq!(written["admission_stamp"]["lock_id"], lock["lock_id"]);
+    assert_ne!(
+        written["admission_stamp"]["lock_id"],
+        previous["admission_stamp"]["lock_id"]
+    );
+    assert_eq!(
+        written["admission_stamp"]["generation"].as_u64(),
+        Some(previous["admission_stamp"]["generation"].as_u64().unwrap() + 1)
+    );
+    written["admission_stamp"] = previous["admission_stamp"].clone();
+    assert_eq!(
+        written, previous,
+        "a graph command changes only the ledger's admission stamp"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_graph_alias_cannot_bypass_server_admission() {
+async fn graph_alias_cannot_bypass_server_admission() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
     let owner = omnigraph_cluster::acquire_cluster_admission(

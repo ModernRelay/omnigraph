@@ -24,7 +24,8 @@ mod row;
 mod schema_publication;
 pub use schema_publication::{
     SchemaPublicationCandidate, SchemaPublicationEvidence, read_schema_publication_at,
-    read_schema_publication_candidate_at,
+    read_schema_publication_candidate_at, read_schema_publication_candidate_with_session,
+    read_schema_publication_with_session,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -66,7 +67,10 @@ pub mod state;
 pub mod unattached;
 pub mod unpublished;
 mod writer_epoch;
-pub use branch_detail::{GraphBranchDetail, GraphBranchListing, list_graph_branches_detailed};
+pub use branch_detail::{
+    GraphBranchDetail, GraphBranchListing, list_graph_branches_detailed,
+    list_graph_branches_detailed_for_admission,
+};
 pub use branch_names::is_merge_input_tag;
 pub use branch_rows::{BranchRow, BranchRows, TombstoneRow};
 pub use migrations::{
@@ -1760,13 +1764,32 @@ impl ManifestCoordinator {
     fn default_batch_publisher(
         root_uri: &str,
         active_branch: Option<&str>,
+        native: Option<&str>,
         control_session: Arc<lance::session::Session>,
+        admission: Option<u64>,
     ) -> Arc<dyn ManifestBatchPublisher> {
-        Arc::new(GraphNamespacePublisher::new_with_session(
-            root_uri,
-            active_branch,
-            control_session,
-        ))
+        let mut publisher =
+            GraphNamespacePublisher::new_with_session(root_uri, active_branch, control_session);
+        publisher.admission = admission;
+        publisher.captured_native = native.map(str::to_owned);
+        Arc::new(publisher)
+    }
+
+    /// The cluster admission this coordinator's publications must assert.
+    pub fn writer_admission(&self) -> Option<u64> {
+        self.publisher.writer_admission()
+    }
+
+    /// Bind a freshly opened coordinator before sharing it with any writer.
+    pub fn bind_writer_admission(&mut self, generation: u64) {
+        self.publisher = Self::default_batch_publisher(
+            &self.root_uri,
+            self.active_branch.as_deref(),
+            self.native_branch.as_deref(),
+            self.dataset.session(),
+            Some(generation),
+        );
+        self.main_publisher = std::sync::OnceLock::new();
     }
 
     /// A coordinator of `active_branch` over one opened `__manifest` version,
@@ -1780,8 +1803,13 @@ impl ManifestCoordinator {
             native_branch,
             main,
         } = opened;
-        let publisher =
-            Self::default_batch_publisher(root_uri, active_branch.as_deref(), dataset.session());
+        let publisher = Self::default_batch_publisher(
+            root_uri,
+            active_branch.as_deref(),
+            native_branch.as_deref(),
+            dataset.session(),
+            None,
+        );
         let ManifestRows {
             tables,
             head,
@@ -3443,7 +3471,7 @@ impl ManifestCoordinator {
         native: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
     ) -> Result<()> {
-        self.publisher.withdraw_held_version(branch);
+        self.publisher.withdraw_held_version(branch, native);
         crate::branch_control::retire_branch_recoverably(control, native, expected_identifier)
             .await?;
         self.publisher.release_writer_epoch(branch, native);
@@ -3535,7 +3563,7 @@ impl ManifestCoordinator {
                 Err(error) => return Err(OmniError::storage(error).before_effect()),
             };
         fail(&BRANCH_DELETE_PRE_TOMBSTONE).map_err(OmniError::before_effect)?;
-        self.publisher.withdraw_held_version(name);
+        self.publisher.withdraw_held_version(name, &row.native);
         if ready {
             let tombstone = TombstoneRow {
                 attempt_id: attempt_id.clone(),
@@ -3547,7 +3575,9 @@ impl ManifestCoordinator {
                 (false, None) => Self::default_batch_publisher(
                     &self.root_uri,
                     Some(name),
+                    Some(&row.native),
                     self.dataset.session(),
+                    self.writer_admission(),
                 ),
             };
             let ended = branch_publisher

@@ -31,6 +31,10 @@ index builds and the full-text rebuild, and `reclaim` for cleanup. A standalone
 graph has no policy. The actor is self-declared, so storage permissions remain
 the trust boundary.
 
+To publish on a claimed `main`, stop the cluster server and pass `--claim` to the direct command, for example `omnigraph index build --claim --target ./cluster-root --graph knowledge`.
+The actor needs both `branch_claim` and the permission for the work. A successful claim remains effective if maintenance fails. Inspect `branch list --detailed` before retrying.
+Follow the [cluster lock release procedure](../clusters/index.md) after the command. The next serving admission claims `main` before accepting writes.
+
 ## Optimize
 
 ```bash

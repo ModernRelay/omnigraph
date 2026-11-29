@@ -2,23 +2,68 @@
 //! Read-only commands observe authority without a lock; HTTP uses its server.
 
 use std::io::Write;
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use color_eyre::eyre::{Result, eyre};
 use omnigraph::storage::{CapturedStorageBinding, storage_for_binding};
-use omnigraph_cluster::{ClusterAdmission, ClusterAdmissionPurpose};
+use omnigraph_cluster::{ClusterAdmission, DirectGraphAdmissions};
 use tokio::sync::Mutex;
 
 use crate::command_outcome::EngineWrite;
 
-type Owners = Arc<Mutex<BTreeMap<String, ClusterAdmission>>>;
-
-tokio::task_local! {
-    static COMMAND: Owners;
+#[derive(Default)]
+struct CommandAdmission {
+    owners: Arc<Mutex<DirectGraphAdmissions>>,
+    explicit_claim: bool,
 }
 
-pub(crate) async fn scope<F: Future>(future: F) -> F::Output {
-    COMMAND.scope(Owners::default(), future).await
+tokio::task_local! {
+    static COMMAND: CommandAdmission;
+}
+
+pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> F::Output {
+    let command = CommandAdmission {
+        explicit_claim,
+        ..Default::default()
+    };
+    COMMAND.scope(command, future).await
+}
+
+pub(crate) fn explicit_claim() -> bool {
+    COMMAND
+        .try_with(|command| command.explicit_claim)
+        .unwrap_or(false)
+}
+
+/// Reject a claim before opening the graph when the requested operation leaves
+/// its target unpublished.
+pub(crate) fn require_publishing(publishes: bool) -> Result<()> {
+    if explicit_claim() && !publishes {
+        return Err(eyre!(
+            "--claim requires a command that publishes on its target branch"
+        ));
+    }
+    Ok(())
+}
+
+/// Use the same admitted, policy-bound handle for the claim and the command.
+pub(crate) async fn claim_for_write(
+    db: &omnigraph::db::Omnigraph,
+    branch: &str,
+    actor: Option<&str>,
+) -> Result<()> {
+    if explicit_claim() {
+        if db.writer_admission().is_some() && branch != "main" {
+            return Err(eyre!(
+                "explicit takeover of managed branch '{branch}' is unavailable; --claim on a cluster graph currently supports main"
+            ));
+        }
+        db.claim_branch_writer_as(branch, actor)
+            .await
+            .engine_write()?;
+        crate::command_outcome::storage_wrote();
+    }
+    Ok(())
 }
 
 /// The storage an embedded command opens its graph with: the captured
@@ -113,7 +158,8 @@ pub(crate) async fn open_writable(
     if let Some(policy) = &external_blob_policy {
         refuse_source_over_root(policy, cluster_root.as_deref().unwrap_or(binding.uri()))?;
     }
-    let policy = match ensure_graph_with_binding(binding, cluster_root, stderr).await? {
+    let owner = ensure_graph_with_binding(binding, cluster_root.as_deref(), stderr).await?;
+    let policy = match &owner {
         Some(owner) => owner.graph_policy(binding.uri()).await.map_err(report)?,
         None => None,
     };
@@ -129,6 +175,10 @@ pub(crate) async fn open_writable(
             None => Ok(db),
         })
         .engine_write()?;
+    let db = match owner {
+        Some(owner) => owner.bind_graph(db).map_err(report)?,
+        None => db,
+    };
     Ok(match policy {
         Some(policy) => db.with_policy(policy),
         None => db,
@@ -159,32 +209,21 @@ fn refuse_source_over_root(policy: &omnigraph::ExternalBlobPolicy, root: &str) -
 
 /// Acquire before the writable opener (including its capability probe), and
 /// reuse only the same canonical root's admission during this command. The
-/// admission a cluster graph is under, or `None` for a standalone graph;
-/// `cluster_root` is the binding's cluster root, as
-/// [`omnigraph_cluster::cluster_root_for_graph_binding`] reports it.
+/// admission a cluster graph is under, or `None` for a standalone graph.
 async fn ensure_graph_with_binding(
     binding: &CapturedStorageBinding,
-    cluster_root: Option<String>,
+    cluster_root: Option<&str>,
     stderr: &mut dyn Write,
 ) -> Result<Option<ClusterAdmission>> {
-    let uri = binding.uri();
     let Some(root) = cluster_root else {
         return Ok(None);
     };
-    let key = binding.for_uri(&root)?.identity();
-    let owners = COMMAND.try_with(Arc::clone).unwrap_or_default();
+    let owners = COMMAND
+        .try_with(|command| Arc::clone(&command.owners))
+        .unwrap_or_default();
     let mut owners = owners.lock().await;
-    if let Some(owner) = owners.get(&key) {
-        owner.validate_graph_uri(uri).await.map_err(report)?;
-        return Ok(Some(owner.clone()));
-    }
-    if let Some(owner) = omnigraph_cluster::acquire_graph_admission_with_binding(
-        binding,
-        ClusterAdmissionPurpose::GraphOperation,
-    )
-    .await
-    .map_err(report)?
-    {
+    let (owner, acquired) = owners.acquire(binding, root).await.map_err(report)?;
+    if acquired {
         // Report before dispatch as well as before any command-local exit or
         // lost output. Success of an arbitrary CLI command is not a qualified
         // native settlement proof; its persisted lock deliberately survives.
@@ -196,10 +235,8 @@ async fn ensure_graph_with_binding(
         writeln!(stderr, "{custody}")
             .and_then(|()| stderr.flush())
             .map_err(|error| color_eyre::Report::from(error).wrap_err(custody))?;
-        owners.insert(key, owner.clone());
-        return Ok(Some(owner));
     }
-    Ok(None)
+    Ok(Some(owner))
 }
 
 fn report(diagnostic: omnigraph_cluster::Diagnostic) -> color_eyre::Report {

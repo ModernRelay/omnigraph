@@ -150,11 +150,21 @@ its originally recorded root. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
 
-For recognized prior ledger formats or obsolete completed-result fields, stop
-all owners and run `cluster upgrade-ledger --target ROOT --writers-stopped`.
-This changes ledger representation only. Finish outstanding work with its
-originating build before upgrading. Missing graph roots and schema drift require authoritative repair or
-backup restoration; apply does not adopt or recreate them.
+Create a fresh cluster root for ledger v3. Use the originating release to
+operate older roots. The current release stamps
+`state.json` for every writer admission and `operations.json` before serving.
+Managed claims require graph storage format 19. The serving admission
+claims each graph's `main` before accepting writes.
+To publish directly on a stopped cluster's claimed `main`, pass `--claim`
+to the direct command and supply an actor permitted `branch_claim` when
+policy is installed. A direct command reuses its admission on subsequent
+opens of that root. Use `--claim` with `commit publish` when taking ownership
+to publish a proposal. Creating a proposal with `as commit` refuses the flag.
+After stamp contention inspect the current lock and status before retrying.
+A server that observes a replaced lock or stamp closes admission on every graph.
+Look up prior work by its original ID with the current owner. Finish outstanding
+work with its originating build before upgrading. Missing graph roots and schema
+drift require authoritative repair or backup restoration.
 
 ## Managed clusters
 

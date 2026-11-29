@@ -3822,6 +3822,81 @@ async fn schema_settlement_proves_foreign_occupancy_but_missing_evidence_stays_u
 
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn schema_settlement_orders_the_original_against_the_successor_claim_issue_1528() {
+    for original_wins in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let first = Omnigraph::init(uri, TEST_SCHEMA)
+            .await
+            .unwrap()
+            .with_writer_admission(1);
+        first.claim_branch_writer("main").await.unwrap();
+        let desired = TEST_SCHEMA.replace("age: I32?", "age: I32?\n    nickname: String?");
+        let original = first
+            .prepare_schema_apply_as(&desired, Some("initiator"))
+            .await
+            .unwrap();
+        let fence = first
+            .prepare_schema_settlement_as(&original, Some("adopter"))
+            .await
+            .unwrap();
+        let successor = Omnigraph::open(uri).await.unwrap().with_writer_admission(2);
+        let receipt = if original_wins {
+            Some(
+                first
+                    .apply_prepared_schema_as(&original, Some("initiator"))
+                    .await
+                    .unwrap()
+                    .commit
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        successor.claim_branch_writer("main").await.unwrap();
+        assert_eq!(
+            successor.schema_source().as_str(),
+            if original_wins { &desired } else { TEST_SCHEMA }
+        );
+        let files = schema_storage_bytes(dir.path());
+        let result = successor
+            .inspect_prepared_schema_settlement_as(&original, &fence, Some("adopter"))
+            .await
+            .unwrap();
+        match (result, receipt) {
+            (SchemaApplySettlement::Committed { commit, contract }, Some(original_receipt)) => {
+                assert_eq!(commit, original_receipt);
+                assert_eq!(contract, *original.desired_contract());
+            }
+            (
+                SchemaApplySettlement::NotPublished {
+                    proof:
+                        SchemaNonPublicationProof::Occupied {
+                            graph_manifest_version,
+                            head_commit_id,
+                            contract,
+                        },
+                },
+                None,
+            ) => {
+                assert_eq!(graph_manifest_version, original.base_manifest_version() + 1);
+                assert_eq!(head_commit_id.as_deref(), original.base_head_commit_id());
+                assert_eq!(contract, *original.base_contract());
+                assert!(
+                    first
+                        .apply_prepared_schema_as(&original, Some("initiator"))
+                        .await
+                        .is_err()
+                );
+            }
+            outcome => panic!("incorrect outcome for original_wins={original_wins}: {outcome:?}"),
+        }
+        assert_eq!(schema_storage_bytes(dir.path()), files);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn schema_settlement_noop_refuses_stale_authority_without_a_fence() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;

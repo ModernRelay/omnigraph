@@ -56,6 +56,9 @@ pub(crate) struct StateSnapshot {
     pub(crate) state: Option<ClusterState>,
     /// Content identity (`sha256:<hex>`) — the public CAS vocabulary.
     pub(crate) state_cas: Option<String>,
+    /// Backend token of the exact bytes decoded above. A stamp uses this
+    /// token so an intervening write cannot fit between validation and CAS.
+    pub(crate) version_token: Option<String>,
 }
 
 /// Canonical address equality never initializes an ambient provider client.
@@ -95,7 +98,7 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
             return Err(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "completed receipts contain obsolete runtime fields; stop serving, writers and maintenance, establish prior I/O quiescence, then run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`",
+                "completed receipts contain obsolete runtime fields; for read-only inspection, stop serving, writers and maintenance, settle prior I/O, and run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`; serving and writing this root require its compatible build",
             ));
         }
         return Err(invalid(strict_error.to_string()));
@@ -986,13 +989,14 @@ impl ClusterStore {
         upgrade: bool,
     ) -> Result<(StateSnapshot, bool), Diagnostic> {
         let state_uri = self.uri(CLUSTER_STATE_FILE);
-        let (text, _version) = match self.read_versioned_opt(&state_uri).await {
+        let (text, version) = match self.read_versioned_opt(&state_uri).await {
             Ok(Some(read)) => read,
             Ok(None) => {
                 return Ok((
                     StateSnapshot {
                         state: None,
                         state_cas: None,
+                        version_token: None,
                     },
                     false,
                 ));
@@ -1027,6 +1031,7 @@ impl ClusterStore {
             StateSnapshot {
                 state: Some(state),
                 state_cas: Some(state_cas),
+                version_token: Some(version),
             },
             converted,
         ))
@@ -1050,6 +1055,34 @@ impl ClusterStore {
             .await
     }
 
+    /// Only admission transfers use this entry point. The holder has already
+    /// checked the decoded predecessor and the lock against this backend token.
+    pub(crate) async fn write_ledger_stamp(
+        &self,
+        state: &ClusterState,
+        version: &str,
+    ) -> Result<(crate::OperationWrite, String), Diagnostic> {
+        use crate::OperationWrite;
+        let payload = encode_ledger(state, false)?;
+        let key = self.uri(CLUSTER_STATE_FILE);
+        let result = match self
+            .adapter
+            .write_text_if_match(&key, &payload, version)
+            .await
+        {
+            Ok(Some(version)) => OperationWrite::Written { version },
+            Ok(None) => OperationWrite::Conflict,
+            Err(error) if error.is_unresolved_conditional() => OperationWrite::InDoubt {
+                error: error.to_string(),
+            },
+            Err(error) => OperationWrite::Refused {
+                error: error.to_string(),
+            },
+        };
+        let cas = format!("sha256:{}", sha256_hex(payload.as_bytes()));
+        Ok((result, cas))
+    }
+
     pub(crate) async fn write_state_for_ledger_upgrade(
         &self,
         state: &ClusterState,
@@ -1066,17 +1099,7 @@ impl ClusterStore {
         observations: &mut StateObservations,
         upgrade: bool,
     ) -> Result<(), Diagnostic> {
-        validate_state(state)?;
-        if state.version != 2 {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "v1 ledgers are read only; explicit conversion must publish v2",
-            ));
-        }
-        // Every operational ledger uses the same compact bounded encoding.
-        let payload = encode_json_bounded(state, MAX_LEDGER_BYTES, false)
-            .map_err(|err| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, err))?;
+        let payload = encode_ledger(state, upgrade)?;
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let current = self.read_versioned_opt(&state_uri).await.map_err(|err| {
             Diagnostic::error(
@@ -1089,11 +1112,24 @@ impl ClusterStore {
         if let Some((text, _)) = &current {
             let (previous, _) = decode_ledger(text, upgrade)?;
             validate_state(&previous)?;
-            if previous.version == 2 && state.version != 2 {
+            if previous.version > state.version {
                 return Err(Diagnostic::error(
                     "unsupported_state_version",
                     CLUSTER_STATE_FILE,
-                    "ledger v2 cannot be downgraded",
+                    "cannot downgrade a cluster ledger",
+                ));
+            }
+            if !upgrade {
+                crate::admission::require_current_version(&previous)?;
+            }
+            if previous.admission_stamp != state.admission_stamp {
+                let stamp = state
+                    .admission_stamp
+                    .as_ref()
+                    .expect("validated stamped ledger");
+                return Err(crate::admission::superseded(
+                    CLUSTER_STATE_FILE,
+                    &stamp.lock_id,
                 ));
             }
         }
@@ -1415,6 +1451,23 @@ impl ClusterStore {
             }
         }
     }
+}
+
+fn encode_ledger(state: &ClusterState, legacy_upgrade: bool) -> Result<String, Diagnostic> {
+    validate_state(state)?;
+    if legacy_upgrade {
+        if state.version != 2 {
+            return Err(Diagnostic::error(
+                "unsupported_state_version",
+                CLUSTER_STATE_FILE,
+                "the historical ledger conversion only produces v2",
+            ));
+        }
+    } else {
+        crate::admission::require_current_version(state)?;
+    }
+    encode_json_bounded(state, MAX_LEDGER_BYTES, false)
+        .map_err(|error| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, error))
 }
 
 /// Refuse during serialization, before an oversized encoded body is collected.

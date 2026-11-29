@@ -5535,6 +5535,7 @@ dependencies = [
  "rand 0.9.4",
  "serde_json",
  "serial_test",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

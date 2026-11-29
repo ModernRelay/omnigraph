@@ -60,6 +60,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) stats: Option<std::path::PathBuf>,
 
+    /// Claim the destination branch for this direct write before publishing.
+    /// On a cluster graph this requires the cluster writer admission and branch_claim.
+    #[arg(long, global = true)]
+    pub(crate) claim: bool,
+
     /// Actor id for direct-engine writes and actor-bound cluster operations;
     /// On a served write, and on every request `mcp` relays, it is an assertion:
     /// the request carries `omnigraph-if-actor`, and the server refuses it
@@ -162,7 +167,7 @@ pub(crate) enum Command {
     /// Initialize a new graph from a schema
     Init(InitArgs),
     /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// the current format this binary serves (v18); other formats are rebuilt by export and load
+    /// the current format this binary serves (v19); other formats are rebuilt by export and load
     Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),

@@ -1,9 +1,21 @@
-//! Root-wide ownership for the v2 deployment protocol.
+//! Root-wide ownership of the deployment ledger and operation record.
 //!
 //! The persisted lock is exclusion among participating storage-owner doors;
 //! it is not native-I/O fencing or permission to reclaim an abandoned owner.
 
-use std::{collections::BTreeMap, sync::Arc};
+mod command;
+mod stamps;
+
+pub use command::DirectGraphAdmissions;
+
+use stamps::{StampBudget, check_lock, check_record};
+pub(crate) use stamps::{claim_bootstrap_stamp, require_current_version, superseded};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use crate::types::{AdmissionStamp, ClusterState};
 
 use omnigraph::db::SchemaContractDigest;
 
@@ -30,7 +42,7 @@ impl ClusterAdmissionPurpose {
     }
 }
 
-/// Lifetime admission to a v2 cluster. Clones share the same persisted lock.
+/// Lifetime admission to a stamped cluster. Clones share the same persisted lock.
 ///
 /// Dropping this value never unlocks. In particular, returning from a command,
 /// draining HTTP owners, or stopping a runtime is not a native settlement proof.
@@ -66,6 +78,9 @@ struct AdmissionOwner {
     schema_contracts: BTreeMap<String, SchemaContractDigest>,
     serving_deployment: Option<crate::DeploymentResult>,
     purpose: ClusterAdmissionPurpose,
+    stamp: AdmissionStamp,
+    ledger_id: String,
+    operation_budget: Mutex<StampBudget>,
 }
 
 impl ClusterAdmission {
@@ -79,6 +94,8 @@ impl ClusterAdmission {
         store: ClusterStore,
         guard: StateLockGuard,
         serving_deployment: Option<crate::DeploymentResult>,
+        stamp: AdmissionStamp,
+        ledger_id: String,
     ) -> Self {
         let purpose = if serving_deployment.is_some() {
             ClusterAdmissionPurpose::Serve
@@ -94,6 +111,9 @@ impl ClusterAdmission {
             store,
             guard,
             schema_contracts: BTreeMap::new(),
+            stamp,
+            ledger_id,
+            operation_budget: Mutex::default(),
             serving_deployment,
             purpose,
         })))
@@ -105,6 +125,31 @@ impl ClusterAdmission {
 
     pub fn lock_id(&self) -> &str {
         self.owner().guard.lock_id()
+    }
+
+    /// Generation issued to this lock by the cluster ledger. Bind a managed
+    /// graph handle to it before claiming or publishing on a branch.
+    pub fn writer_generation(&self) -> u64 {
+        self.stamp().generation
+    }
+
+    /// Bind a newly opened managed graph to the generation captured by this
+    /// admission. Online activation may add graphs after the boot inventory.
+    /// The caller supplies the achieved contract for that activation.
+    pub fn bind_graph(
+        &self,
+        db: omnigraph::db::Omnigraph,
+    ) -> Result<omnigraph::db::Omnigraph, Diagnostic> {
+        canonical_graph_id(self.canonical_root(), db.uri())?;
+        match db.writer_admission() {
+            None => Ok(db.with_writer_admission(self.writer_generation())),
+            Some(generation) if generation == self.writer_generation() => Ok(db),
+            Some(_) => Err(Diagnostic::error(
+                "cluster_admission_mismatch",
+                omnigraph_storage::redacted_storage_uri(db.uri()),
+                "open a fresh graph handle under the active writer admission",
+            )),
+        }
     }
 
     /// A watch on this admission's lease. It holds no reference to the
@@ -161,20 +206,18 @@ impl ClusterAdmission {
     }
 
     async fn validate_current_lock(&self) -> Result<(), Diagnostic> {
-        let mut observations = self.owner().store.observations();
-        let mut diagnostics = Vec::new();
-        self.owner()
-            .store
-            .observe_lock(&mut observations, &mut diagnostics)
-            .await;
-        if let Some(error) = diagnostics.into_iter().next() {
-            return Err(error);
-        }
-        if observations.lock_id.as_deref() != Some(self.lock_id()) {
-            return Err(crate::deployment::refusal(
-                "cluster_admission_lost",
-                "writer no longer owns the exact cluster admission",
-            ));
+        check_lock(&self.owner().store, self.lock_id()).await
+    }
+
+    pub(crate) fn stamp(&self) -> &AdmissionStamp {
+        &self.owner().stamp
+    }
+
+    pub(crate) fn verify_ledger_stamp(&self, state: &ClusterState) -> Result<(), Diagnostic> {
+        if state.admission_stamp.as_ref() != Some(self.stamp())
+            || state.ledger_id.as_deref() != Some(self.owner().ledger_id.as_str())
+        {
+            return Err(superseded(CLUSTER_STATE_FILE, self.lock_id()));
         }
         Ok(())
     }
@@ -196,15 +239,9 @@ impl ClusterAdmission {
                 "a served cluster has a ledger",
             )
         })?;
-        let ledger_id = state.ledger_id.clone().ok_or_else(|| {
-            Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "a recorded operation requires a v2 ledger",
-            )
-        })?;
+        self.verify_ledger_stamp(&state)?;
         Ok((
-            ledger_id,
+            self.owner().ledger_id.clone(),
             state
                 .outstanding
                 .as_ref()
@@ -231,7 +268,11 @@ impl ClusterAdmission {
     pub async fn peek_operations(
         &self,
     ) -> Result<Option<(crate::OperationRecord, String)>, Diagnostic> {
-        self.owner().store.read_operations().await
+        let record = self.owner().store.read_operations().await?;
+        if let Some((record, _)) = &record {
+            check_record(record, &self.owner().ledger_id, self.stamp())?;
+        }
+        Ok(record)
     }
 
     /// The operation record and its version token, under the gate.
@@ -243,7 +284,7 @@ impl ClusterAdmission {
             Arc::ptr_eq(&lock.gate, &self.owner().operations),
             "an operation-record gate is read under the admission that gave it"
         );
-        self.owner().store.read_operations().await
+        self.peek_operations().await
     }
 
     /// One conditional put of the operation record, under the gate. Only this
@@ -259,6 +300,10 @@ impl ClusterAdmission {
             Arc::ptr_eq(&lock.gate, &self.owner().operations),
             "an operation-record gate is written under the admission that gave it"
         );
+        check_record(record, &self.owner().ledger_id, self.stamp())?;
+        if expected_version.is_none() {
+            return Err(missing_operation_record());
+        }
         self.validate_current_lock().await?;
         self.owner()
             .store
@@ -266,9 +311,8 @@ impl ClusterAdmission {
             .await
     }
 
-    /// Read the record (a new one with this cluster's ledger id when the root
-    /// has none), apply `change`, and put it once when the change reports it
-    /// moved something. A record naming another ledger is refused
+    /// Read this admission's stamped record, apply `change`, and put it once
+    /// when the change reports it moved something. A record naming another ledger is refused
     /// (`operation_record_foreign`) and never merged. A put the store refuses
     /// as a conflict is unexpected under the gate and reported as such; one
     /// with no definite answer is `operation_record_outcome_unknown`.
@@ -277,21 +321,12 @@ impl ClusterAdmission {
         lock: &OperationsLock,
         change: impl FnOnce(&mut crate::OperationRecord) -> Result<(bool, T), Diagnostic>,
     ) -> Result<OperationsUpdate<T>, Diagnostic> {
-        let (ledger_id, outstanding_deployment) = self.operations_context().await?;
-        let (mut record, version) = match self.read_operations(lock).await? {
-            Some((record, version)) => (record, Some(version)),
-            None => (crate::OperationRecord::new(ledger_id.clone()), None),
-        };
-        if record.ledger_id != ledger_id {
-            return Err(Diagnostic::error(
-                "operation_record_foreign",
-                crate::CLUSTER_OPERATIONS_FILE,
-                format!(
-                    "the operation record names ledger {} but this cluster's ledger is {ledger_id}; move the record aside",
-                    record.ledger_id
-                ),
-            ));
-        }
+        let (_, outstanding_deployment) = self.operations_context().await?;
+        let (mut record, version) = self
+            .read_operations(lock)
+            .await?
+            .ok_or_else(missing_operation_record)?;
+        let version = Some(version);
         let (changed, value) = change(&mut record)?;
         let version = if changed {
             match self
@@ -451,6 +486,7 @@ impl ClusterAdmission {
             .await?
             .state
             .ok_or_else(missing_state)?;
+        self.verify_ledger_stamp(&state)?;
         crate::authorization::AppliedPolicies::load_graph(&store, &state, &graph).await
     }
 
@@ -462,14 +498,16 @@ impl ClusterAdmission {
         )
     }
 
-    /// Only a completed read-only preflight may call this. Abandonment and
-    /// cancellation never enter this release path; writable work must retain
-    /// admission until independently settled.
-    pub(crate) async fn release_refused_preflight(self, refusal: Diagnostic) -> Diagnostic {
-        let lock_id = self.lock_id().to_owned();
-        match self.release_after_settlement().await {
-            Ok(()) => refusal,
-            Err(error) => release_failure(refusal, &lock_id, error),
+    /// An admitted owner has already written its ledger stamp. A later input
+    /// refusal is not a read-only preflight and cannot release this lock.
+    pub(crate) fn retain_after_stamp(self, refusal: Diagnostic) -> Diagnostic {
+        Diagnostic {
+            message: format!(
+                "{}; retaining admission {} after its ledger stamp",
+                refusal.message,
+                self.lock_id()
+            ),
+            ..refusal
         }
     }
 }
@@ -496,28 +534,33 @@ pub(crate) fn admitted_graph_id(
     schema_contracts: &BTreeMap<String, SchemaContractDigest>,
     graph_uri: &str,
 ) -> Result<String, Diagnostic> {
-    let canonical = canonical_graph_uri(graph_uri)?;
-    let expected_prefix = format!("{}/graphs/", canonical_root.trim_end_matches('/'));
-    let canonical = canonical_store_uri(&canonical)?;
-    let graph_id = canonical
-        .strip_prefix(&expected_prefix)
-        .and_then(|tail| tail.strip_suffix(".omni"))
-        .filter(|id| !id.is_empty() && !id.contains('/'))
-        .ok_or_else(|| {
-            Diagnostic::error(
-                "cluster_graph_root_mismatch",
-                omnigraph_storage::redacted_storage_uri(graph_uri),
-                "graph root is outside the admitted cluster's canonical graph layout",
-            )
-        })?;
-    if !schema_contracts.contains_key(graph_id) {
+    let graph_id = canonical_graph_id(canonical_root, graph_uri)?;
+    if !schema_contracts.contains_key(&graph_id) {
         return Err(Diagnostic::error(
             "graph_not_applied",
             format!("graph.{graph_id}"),
             "graph is not in the admitted cluster's applied inventory",
         ));
     }
-    Ok(graph_id.to_string())
+    Ok(graph_id)
+}
+
+fn canonical_graph_id(canonical_root: &str, graph_uri: &str) -> Result<String, Diagnostic> {
+    let canonical = canonical_graph_uri(graph_uri)?;
+    let expected_prefix = format!("{}/graphs/", canonical_root.trim_end_matches('/'));
+    let canonical = canonical_store_uri(&canonical)?;
+    canonical
+        .strip_prefix(&expected_prefix)
+        .and_then(|tail| tail.strip_suffix(".omni"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "cluster_graph_root_mismatch",
+                omnigraph_storage::redacted_storage_uri(graph_uri),
+                "graph root is outside the admitted cluster's canonical graph layout",
+            )
+        })
 }
 
 fn release_failure(refusal: Diagnostic, lock_id: &str, error: Diagnostic) -> Diagnostic {
@@ -544,7 +587,7 @@ pub(crate) async fn release_refused_preflight(
 }
 
 /// Admit a storage-owner operation addressed directly to its storage root.
-/// A v1 ledger must be explicitly migrated under stopped-writer exclusion.
+/// Serving and writing require a cluster bootstrapped with admission stamps.
 pub async fn acquire_cluster_admission(
     storage_root: &str,
     purpose: ClusterAdmissionPurpose,
@@ -557,7 +600,7 @@ pub async fn acquire_cluster_admission(
 }
 
 /// Admit an embedded graph door before any writable open or native control.
-/// Standalone graphs retain their existing admission contract; cluster v1 is refused.
+/// Standalone graphs retain their existing admission contract.
 pub async fn acquire_graph_admission(
     graph_uri: &str,
     purpose: ClusterAdmissionPurpose,
@@ -565,14 +608,8 @@ pub async fn acquire_graph_admission(
     let Some(root) = crate::serve::cluster_root_for_graph_uri(graph_uri).await? else {
         return Ok(None);
     };
-    let admission = acquire_cluster_admission(&root, purpose).await?;
-    if let Some(owner) = admission {
-        if let Err(refusal) = owner.validate_graph_uri(graph_uri).await {
-            return Err(owner.release_refused_preflight(refusal).await);
-        }
-        return Ok(Some(owner));
-    }
-    Ok(None)
+    let store = ClusterStore::for_storage_root(&root)?;
+    acquire_for_graph(store, graph_uri, purpose).await.map(Some)
 }
 
 /// Admit a graph using the same fixed provider authority for its cluster probe and lock.
@@ -586,99 +623,143 @@ pub async fn acquire_graph_admission_with_binding(
     let root_binding = binding
         .for_uri(&root)
         .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))?;
-    let mut store = ClusterStore::for_storage_binding(&root_binding)?;
+    acquire_for_graph(
+        ClusterStore::for_storage_binding(&root_binding)?,
+        binding.uri(),
+        purpose,
+    )
+    .await
+    .map(Some)
+}
+
+async fn acquire_for_graph(
+    mut store: ClusterStore,
+    graph_uri: &str,
+    purpose: ClusterAdmissionPurpose,
+) -> Result<ClusterAdmission, Diagnostic> {
     if purpose == ClusterAdmissionPurpose::Serve {
         store = store.with_io_scope(omnigraph_storage::StorageIoScope::new())?;
     }
-    let admission = acquire_with_store(&store, purpose).await?;
-    if let Some(owner) = admission {
-        if let Err(refusal) = owner.validate_graph_uri(binding.uri()).await {
-            return Err(owner.release_refused_preflight(refusal).await);
-        }
-        return Ok(Some(owner));
+    let canonical = store.canonical_root()?;
+    acquire_with_store_checked(&store, purpose.clone(), async |state, _| {
+        require_ordinary_purpose(&purpose)?;
+        admitted_graph_id(
+            &canonical,
+            state
+                .applied_revision
+                .schema_contracts
+                .as_ref()
+                .expect("validated ledger"),
+            graph_uri,
+        )
+        .map(drop)
+    })
+    .await?
+    .map(|(owner, _)| owner)
+    .ok_or_else(missing_state)
+}
+
+fn require_ordinary_purpose(purpose: &ClusterAdmissionPurpose) -> Result<(), Diagnostic> {
+    if matches!(purpose, ClusterAdmissionPurpose::Reconcile { .. }) {
+        return Err(crate::deployment::refusal(
+            "cluster_recovery_authorization_required",
+            "enter exact-ID recovery with the deployment caller and stopped-writer evidence",
+        ));
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(crate) async fn acquire_with_store(
     store: &ClusterStore,
     purpose: ClusterAdmissionPurpose,
 ) -> Result<Option<ClusterAdmission>, Diagnostic> {
+    acquire_with_store_checked(store, purpose.clone(), async |_, _| {
+        require_ordinary_purpose(&purpose)
+    })
+    .await
+    .map(|acquired| acquired.map(|(owner, _)| owner))
+}
+
+/// The authorization callback evaluates the exact ledger snapshot whose version
+/// will condition the stamp, including the winner of every definite conflict.
+pub(crate) async fn acquire_with_store_checked(
+    store: &ClusterStore,
+    purpose: ClusterAdmissionPurpose,
+    authorize: impl AsyncFnMut(&ClusterState, &str) -> Result<(), Diagnostic>,
+) -> Result<Option<(ClusterAdmission, String)>, Diagnostic> {
     let mut observations = store.observations();
-    let state = store.read_state(&mut observations).await?.state;
-    let Some(state) = state else {
+    let Some(state) = store.read_state(&mut observations).await?.state else {
         return Ok(None);
     };
-    if state.version != 2 {
-        return Err(crate::deployment::refusal(
-            "ledger_upgrade_required",
-            "explicitly migrate the stopped cluster to ledger v2 before serving or writing",
-        ));
-    }
+    stamps::require_current_version(&state)?;
     let canonical_root = store.canonical_root()?;
     let mut guard = store
         .acquire_lock(purpose.operation(), &mut observations)
         .await?;
-    // No awaited work may occur between receiving the lock and disabling the
-    // legacy destructor's unlock. Cancellation after this point fails closed.
     guard.hold_on_drop();
-    // This entire phase only reads control state. A returned refusal proves
-    // this owner started no native or control write beyond its completed lock.
-    let captured = async {
-        let state = store
-            .read_state(&mut observations)
-            .await?
-            .state
-            .ok_or_else(missing_state)?;
-        if state.version != 2 {
-            return Err(Diagnostic::error(
-                "cluster_admission_version_changed",
-                CLUSTER_STATE_FILE,
-                "cluster version changed while acquiring admission",
-            ));
-        }
-        let allowed = match (&purpose, state.outstanding_deployment_id()) {
-            (ClusterAdmissionPurpose::Reconcile { deployment_id }, Some(outstanding)) => {
-                deployment_id == outstanding
+    let mut budget = StampBudget::default();
+    let transferred = stamps::transfer_ledger(
+        store,
+        guard.lock_id(),
+        &purpose,
+        None,
+        &mut budget,
+        authorize,
+    )
+    .await;
+    let (state, stamped_cas) = match transferred {
+        Ok(state) => state,
+        Err(error)
+            if budget.may_release_refused_capture()
+                && !matches!(
+                    error.code.as_str(),
+                    "cluster_admission_lost"
+                        | "cluster_admission_superseded"
+                        | "cluster_stamp_contention"
+                ) =>
+        {
+            // No ledger PUT took effect. A winner that now refuses this
+            // admission is definitive, so release the exact lock after
+            // settling I/O, including any heartbeat renewal.
+            if let Some(dir) = guard.stop_lease().await {
+                store.remove_lease_dir(&dir).await;
             }
-            (ClusterAdmissionPurpose::Reconcile { .. }, None) => false,
-            (_, None) => true,
-            (_, Some(_)) => false,
-        };
-        if !allowed {
-            return Err(Diagnostic::error(
-                "cluster_deployment_outstanding",
-                CLUSTER_STATE_FILE,
-                "only reconciliation of the exact outstanding deployment is admitted; serving and other writers are refused",
-            ));
+            return Err(release_refused_preflight(store, guard.lock_id(), error).await);
         }
-        let serving_deployment = state.deployment_results.as_ref().and_then(|results| {
-            results.iter().rev().find(|result| {
+        Err(error) => return Err(error),
+    };
+    let serving_deployment = state.deployment_results.as_ref().and_then(|results| {
+        results
+            .iter()
+            .rev()
+            .find(|result| {
                 result.converged
                     && Some(result.result_revision) == state.applied_revision.result_revision
                     && result.config_digest.is_some()
                     && result.config_digest == state.applied_revision.config_digest
-            }).cloned()
-        });
-        Ok::<_, Diagnostic>((state
-            .applied_revision
-            .schema_contracts
-            .expect("validated v2 state has exact achieved contracts"), serving_deployment))
-    }.await;
-    let (schema_contracts, serving_deployment) = match captured {
-        Ok(captured) => captured,
-        Err(error) => return Err(release_refused_preflight(store, guard.lock_id(), error).await),
-    };
-    Ok(Some(ClusterAdmission(Some(Arc::new(AdmissionOwner {
+            })
+            .cloned()
+    });
+    let admission = ClusterAdmission(Some(Arc::new(AdmissionOwner {
         changed: Arc::new(tokio::sync::Notify::new()),
         operations: Arc::default(),
         store: store.clone(),
         guard,
         canonical_root,
-        schema_contracts,
+        schema_contracts: state
+            .applied_revision
+            .schema_contracts
+            .expect("validated ledger"),
         serving_deployment,
+        stamp: state.admission_stamp.expect("transferred ledger"),
+        ledger_id: state.ledger_id.expect("validated ledger"),
+        operation_budget: Mutex::default(),
         purpose,
-    })))))
+    })));
+    if admission.owner().purpose == ClusterAdmissionPurpose::Serve {
+        admission.stamp_for_startup().await?;
+    }
+    Ok(Some((admission, stamped_cas)))
 }
 
 /// Canonical process-owner identity for a graph URI, including local aliases.
@@ -703,6 +784,14 @@ fn canonical_store_uri(uri: &str) -> Result<String, Diagnostic> {
         }
         _ => Ok(uri.to_string()),
     }
+}
+
+fn missing_operation_record() -> Diagnostic {
+    Diagnostic::error(
+        "operation_record_missing",
+        crate::CLUSTER_OPERATIONS_FILE,
+        "the stamped operation record is missing; inspect cluster storage before restarting",
+    )
 }
 
 fn missing_state() -> Diagnostic {
@@ -730,8 +819,12 @@ mod tests {
                 "schema.knowledge": {"digest": "c".repeat(64)}
             }}
         });
-        if version == 2 {
-            state["version"] = json!(2);
+        if version >= 2 {
+            state["version"] = json!(version);
+            if version == crate::types::STAMPED_LEDGER_VERSION {
+                state["admission_stamp"] =
+                    json!({"lock_id":"01K00000000000000000000003","generation":1});
+            }
             state["ledger_id"] = json!("01K00000000000000000000000");
             state["next_sequence"] = json!(if outstanding { 2 } else { 1 });
             state["deployment_results"] = json!([]);
@@ -790,31 +883,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_requires_migration_and_standalone_keeps_existing_admission() {
-        let dir = state_fixture(1, false);
+    async fn unstamped_ledgers_refuse_writers_and_standalone_keeps_existing_admission() {
+        for version in [1, 2] {
+            let dir = state_fixture(version, false);
+            let graph = dir.path().join("graphs/knowledge.omni");
+            assert_eq!(
+                acquire_graph_admission(graph.to_str().unwrap(), ClusterAdmissionPurpose::Serve)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "unsupported_state_version"
+            );
+            assert!(!dir.path().join("__cluster/lock.json").exists());
+            assert!(
+                acquire_graph_admission(
+                    dir.path().join("standalone.omni").to_str().unwrap(),
+                    ClusterAdmissionPurpose::GraphOperation
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_graph_cannot_fall_back_to_standalone_after_its_ledger_disappears_issue_1589() {
+        let dir = state_fixture(3, false);
         let graph = dir.path().join("graphs/knowledge.omni");
+        let uri = graph.to_str().unwrap();
+        let identified = crate::serve::cluster_root_for_graph_uri(uri)
+            .await
+            .unwrap()
+            .unwrap();
+        let store = ClusterStore::for_storage_root(&identified).unwrap();
+        std::fs::remove_file(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
         assert_eq!(
-            acquire_graph_admission(graph.to_str().unwrap(), ClusterAdmissionPurpose::Serve)
+            acquire_for_graph(store, uri, ClusterAdmissionPurpose::GraphOperation)
                 .await
                 .unwrap_err()
                 .code,
-            "ledger_upgrade_required"
-        );
-        assert!(!dir.path().join("__cluster/lock.json").exists());
-        assert!(
-            acquire_graph_admission(
-                dir.path().join("standalone.omni").to_str().unwrap(),
-                ClusterAdmissionPurpose::GraphOperation
-            )
-            .await
-            .unwrap()
-            .is_none()
+            "cluster_state_missing"
         );
     }
 
     #[tokio::test]
-    async fn v2_admission_is_exclusive_and_abandonment_never_unlocks() {
-        let dir = state_fixture(2, false);
+    async fn stamped_admission_is_exclusive_and_abandonment_never_unlocks() {
+        let dir = state_fixture(3, false);
         let root = dir.path().to_str().unwrap();
         let owner = acquire_cluster_admission(root, ClusterAdmissionPurpose::GraphOperation)
             .await
@@ -842,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_settled_release_allows_the_next_owner() {
-        let dir = state_fixture(2, false);
+        let dir = state_fixture(3, false);
         let root = dir.path().to_str().unwrap();
         let owner = acquire_cluster_admission(root, ClusterAdmissionPurpose::GraphOperation)
             .await
@@ -876,7 +991,7 @@ mod tests {
     /// uncertain storage: unlike the server, it checks nothing before the call.
     #[tokio::test]
     async fn uncertain_scope_keeps_the_lock_through_a_settled_release_issue_1359() {
-        let dir = state_fixture(2, false);
+        let dir = state_fixture(3, false);
         let root = dir.path().to_str().unwrap();
         let store = crate::store::ClusterStore::for_storage_root(root)
             .unwrap()
@@ -909,7 +1024,7 @@ mod tests {
         use std::{future::Future, task::Poll, time::Duration};
 
         for refused_release in [false, true] {
-            let dir = state_fixture(2, false);
+            let dir = state_fixture(3, false);
             let owner = acquire_cluster_admission(
                 dir.path().to_str().unwrap(),
                 ClusterAdmissionPurpose::Serve,
@@ -956,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn outstanding_allows_only_exact_original_reconciliation() {
-        let dir = state_fixture(2, true);
+        let dir = state_fixture(3, true);
         let root = dir.path().to_str().unwrap();
         let state_before = std::fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
         let graph = dir.path().join("graphs/knowledge.omni");
@@ -981,19 +1096,52 @@ mod tests {
             assert_eq!(error.code, "cluster_deployment_outstanding");
             assert!(!dir.path().join("__cluster/lock.json").exists());
         }
-        let owner = acquire_cluster_admission(
-            root,
-            ClusterAdmissionPurpose::Reconcile {
-                deployment_id: "01K00000000000000000000000:1:01K00000000000000000000001".into(),
+        let purpose = ClusterAdmissionPurpose::Reconcile {
+            deployment_id: "01K00000000000000000000000:1:01K00000000000000000000001".into(),
+        };
+        assert_eq!(
+            acquire_cluster_admission(root, purpose.clone())
+                .await
+                .unwrap_err()
+                .code,
+            "cluster_recovery_authorization_required"
+        );
+        let refused = acquire_with_store_checked(
+            &ClusterStore::for_storage_root(root).unwrap(),
+            purpose.clone(),
+            async |_, _| {
+                Err(crate::deployment::refusal(
+                    "authorization_denied",
+                    "test grant",
+                ))
             },
         )
         .await
-        .unwrap()
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(refused.code, "authorization_denied");
         assert_eq!(
             std::fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
             state_before
         );
+        let (owner, _) = acquire_with_store_checked(
+            &ClusterStore::for_storage_root(root).unwrap(),
+            purpose,
+            async |_, _| Ok(()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap())
+                .unwrap();
+        let mut before: serde_json::Value = serde_json::from_slice(&state_before).unwrap();
+        assert_eq!(
+            after["admission_stamp"],
+            json!({"lock_id":owner.lock_id(),"generation":2})
+        );
+        after.as_object_mut().unwrap().remove("admission_stamp");
+        before.as_object_mut().unwrap().remove("admission_stamp");
+        assert_eq!(after, before);
         owner.release_after_settlement().await.unwrap();
         assert_eq!(
             acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
@@ -1004,10 +1152,98 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn admission_preserves_unusable_operation_record_and_serves_graph_issue_1589() {
+        let foreign = crate::OperationRecord::new("01K00000000000000000000005");
+        for (code, bytes) in [
+            (
+                "operation_record_foreign",
+                crate::operations::encode(&foreign).unwrap(),
+            ),
+            ("operation_record_invalid", "{broken".to_owned()),
+        ] {
+            let dir = state_fixture(3, false);
+            let record = dir.path().join(crate::CLUSTER_OPERATIONS_FILE);
+            std::fs::write(&record, &bytes).unwrap();
+            let owner = acquire_cluster_admission(
+                dir.path().to_str().unwrap(),
+                ClusterAdmissionPurpose::Serve,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                owner
+                    .expected_serving_schema_contract(
+                        dir.path().join("graphs/knowledge.omni").to_str().unwrap()
+                    )
+                    .is_ok()
+            );
+            let error = owner.peek_operations().await.unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(std::fs::read_to_string(record).unwrap(), bytes);
+            owner.release_after_settlement().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_admission_cannot_write_or_release_the_successor_issue_1589() {
+        let dir = state_fixture(3, false);
+        let store = ClusterStore::for_storage_root(dir.path().to_str().unwrap()).unwrap();
+        let a = acquire_with_store(&store, ClusterAdmissionPurpose::Serve)
+            .await
+            .unwrap()
+            .unwrap();
+        let (old, old_version) = a.peek_operations().await.unwrap().unwrap();
+        // Complete an external ownership transfer while retaining the old
+        // handle so its delayed read, PUT and cleanup can all be exercised.
+        store.release_settled(a.lock_id()).await.unwrap();
+        let b = acquire_with_store(&store, ClusterAdmissionPurpose::Serve)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new, new_version) = b.peek_operations().await.unwrap().unwrap();
+        assert_eq!(b.stamp().generation, a.stamp().generation + 1);
+        let gate = a.lock_operations().await;
+        let graph = dir.path().join("graphs/knowledge.omni");
+        assert_eq!(
+            a.graph_policy(graph.to_str().unwrap())
+                .await
+                .err()
+                .expect("old admission cannot borrow current policy")
+                .code,
+            "cluster_admission_superseded"
+        );
+        assert_eq!(
+            a.peek_operations().await.unwrap_err().code,
+            "cluster_admission_superseded"
+        );
+        assert_eq!(
+            a.write_operations(&gate, &new, Some(&new_version))
+                .await
+                .unwrap_err()
+                .code,
+            "cluster_admission_superseded"
+        );
+        assert_eq!(
+            a.write_operations(&gate, &old, Some(&old_version))
+                .await
+                .unwrap_err()
+                .code,
+            "cluster_admission_lost"
+        );
+        assert!(a.release_after_settlement().await.is_err());
+        assert_eq!(
+            b.peek_operations().await.unwrap().unwrap(),
+            (new, new_version)
+        );
+        b.release_after_settlement().await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn graph_aliases_share_admission_and_inventory_cannot_escape_it() {
-        let dir = state_fixture(2, false);
+        let dir = state_fixture(3, false);
         let alias_dir = tempfile::tempdir().unwrap();
         let alias = alias_dir.path().join("any-name");
         std::os::unix::fs::symlink(dir.path().join("graphs/knowledge.omni"), &alias).unwrap();

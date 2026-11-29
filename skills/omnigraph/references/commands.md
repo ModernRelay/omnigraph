@@ -149,7 +149,8 @@ All support `--json`. `--from` and `--into` default to `main`. `branch create
 `--as-commit` leaves the merge unpublished until `commit publish`. Neither
 combines with `--delete-branch`.
 A served `branch delete --json` needs `--yes`. `branch list --detailed` adds
-each branch's head, the branch (`from`) and commit (`from_commit_id`) it
+the branch's `writer_epoch`, whether the answering process holds it (`held`),
+its head, and the branch (`from`) and commit (`from_commit_id`) it
 started from, and `created_at`/`updated_at`, without reading commit history.
 
 The same operations are GQ branch statements, useful when a client already

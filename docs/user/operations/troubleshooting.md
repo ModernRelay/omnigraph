@@ -219,25 +219,27 @@ keep answering reads from before the claim until a write of its own is refused.
 The refusal is HTTP 409, `code: "writer_fenced"` and
 `writer_fenced: { "held": …, "read": …, "current": … }`: `current` is the
 branch's epoch, `held` the refused process's own and absent when it holds
-none, `read` the epoch a refused claim read. Nothing was written. Deleting
+none, `read` the epoch a refused claim read. If the branch proves that a
+later cluster admission took over, `current_admission` names its generation
+and `admission` names the refused handle’s generation when present. The
+displaced server closes write admission across its graphs. Deleting
 the branch is not refused: an owner whose branch another process deleted
 keeps answering reads from the deleted branch until its own next write
 there.
 
-No CLI command or HTTP route claims a branch in this release. Only a program
-that embeds the engine does, through `Omnigraph::claim_branch_writer`, under
-the [`branch_claim`](policy.md#actions) action, and only on a branch at
-storage format v17 or later: below it the claim is refused and names
-`omnigraph upgrade`. A branch nobody claimed stays at epoch 0 and accepts
-every writer as before. A process holds its claim until it exits or another
-process claims the branch, so an owner that restarts claims again before it
-writes. The epoch of a claimed branch never goes back: after the owner exits,
-every writer is refused until a process claims the branch again. The graph
-records the epoch and not its holder, so no command names the process that
-holds a branch. So `omnigraph-server` and direct CLI commands cannot write a
-claimed branch in this release; write to it through the embedding program
-that holds it. A branch deleted and created again under its name starts at
-epoch 0.
+A cluster server claims each graph's `main` before opening it to writes.
+A successor that claims `main` preserves graph commits that landed before
+its claim. The storage precondition rejects a delayed publication that
+arrives afterward. If a writer reports `writer_fenced`, inspect
+`branch list --detailed` through the successor. Its `writer_epoch` is the
+epoch on that branch, and `held` says whether the answering process holds it.
+
+For intentional direct maintenance on a stopped cluster, use `--claim`
+on the publishing command. It runs under the actor's
+[`branch_claim`](policy.md#actions) permission. The claim ends with that
+command's process. A new admission must claim again. A standalone engine
+can claim a branch explicitly through `Omnigraph::claim_branch_writer`.
+A recreated branch starts at epoch 0.
 
 Writes are atomic at the graph-commit boundary. A normal validation, conflict,
 or limit error does not mean that a subset became visible. When

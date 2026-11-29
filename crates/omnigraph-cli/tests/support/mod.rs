@@ -38,6 +38,29 @@ pub fn bootstrap_cluster_fixture(config: &Path, root: &str) {
     unlock_storage_fixture(root);
 }
 
+/// Change a stopped local cluster's accepted graph contract without updating
+/// the deployment ledger. The direct owner must claim main before publishing.
+pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
+    use omnigraph::db::Omnigraph;
+    use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
+
+    let root = format!("file://{}", root.display());
+    let uri = format!("{root}/graphs/{graph}.omni");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let binding = CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
+        let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
+        let (owner, _) = command.acquire(&binding, &root).await.unwrap();
+        drop(command);
+        let db = owner
+            .bind_graph(Omnigraph::open(&uri).await.unwrap())
+            .unwrap();
+        db.claim_branch_writer("main").await.unwrap();
+        db.apply_schema(schema).await.unwrap();
+        drop(db);
+        owner.release_after_settlement().await.unwrap();
+    });
+}
+
 /// Only call after the fixture's writer has stopped: completed direct writers
 /// other than a converged apply retain admission, and serving restarts need an
 /// explicit exact-ID handoff.
@@ -452,63 +475,10 @@ impl TestServer {
         self.operator.env(token)
     }
 
-    /// Only predecessor executables use their historical operator format.
-    pub fn legacy_credential(&self, token: &str) -> [(&'static str, std::ffi::OsString); 2] {
-        let home = self.operator.home().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::write(
-            home.join("config.yaml"),
-            format!(
-                "servers:\n  {KEYED_SERVER_NAME}:\n    url: {}\n",
-                yaml_string(&self.legacy_base_url())
-            ),
-        )
-        .unwrap();
-        [
-            ("OMNIGRAPH_HOME", home.into_os_string()),
-            (KEYED_SERVER_TOKEN_ENV, token.into()),
-        ]
-    }
-
-    /// The predecessor predates configured CA trust. Its historical HTTP
-    /// fixture stays behind the gateway; current binaries always use base_url.
-    pub fn legacy_base_url(&self) -> String {
-        tls_gateway::http_upstream(&self.base_url)
-    }
-
     pub fn stop(mut self) -> String {
         let _ = self.child.kill();
         self.child.wait().expect("reap test server");
         read_stderr(&self.stderr_log)
-    }
-
-    /// Settle an otherwise idle process through the real shutdown path before
-    /// a cross-version test releases its retained writer lock.
-    #[cfg(unix)]
-    pub fn stop_gracefully(mut self) -> String {
-        // The owned child has not been reaped, so its pid cannot be reused.
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
-            0,
-            "signal test server"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("wait for test server") {
-                assert!(
-                    status.success(),
-                    "server shutdown: {status}\n{}",
-                    self.stderr()
-                );
-                return self.stderr();
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server failed to settle\n{}",
-                self.stderr()
-            );
-            sleep(Duration::from_millis(20));
-        }
     }
 
     /// Everything the server wrote to stderr so far; the diagnostic of a

@@ -812,6 +812,27 @@ impl Omnigraph {
         Self::open_with_storage_and_mode(uri, storage_for_uri(uri)?, OpenMode::ReadWrite).await
     }
 
+    /// Bind a freshly opened graph to its cluster ledger generation. All branch
+    /// coordinators and write attempts opened by this handle inherit the binding.
+    /// The embedding host is trusted to own the graph's storage and supply its
+    /// verified ledger generation. Cluster clients use `ClusterAdmission::bind_graph`;
+    /// generations supplied in client requests confer no ownership.
+    pub fn with_writer_admission(mut self, generation: u64) -> Self {
+        let coordinator = self
+            .coordinator
+            .load()
+            .capture_for_branch_control()
+            .with_writer_admission(Some(generation));
+        self.coordinator = Arc::new(ArcSwap::from_pointee(coordinator));
+        *self.merge_authority_cache.get_mut() = None;
+        self
+    }
+
+    /// The admission captured by a managed handle. Standalone opens have none.
+    pub fn writer_admission(&self) -> Option<u64> {
+        self.coordinator.load().writer_admission()
+    }
+
     /// Open within a caller-owned storage lifetime, including all Lance writes.
     pub async fn open_with_io_scope(
         uri: &str,
@@ -1443,6 +1464,17 @@ impl Omnigraph {
         schema_apply::prepare_schema_settlement(self, original, actor).await
     }
 
+    /// Inspect the exact base and candidate of a stopped owner's persisted
+    /// schema operation. Missing evidence returns `Unknown` without publishing.
+    pub async fn inspect_prepared_schema_settlement_as(
+        &self,
+        original: &PreparedSchemaApply,
+        settlement: &PreparedSchemaSettlement,
+        actor: Option<&str>,
+    ) -> Result<SchemaApplySettlement> {
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, false).await
+    }
+
     /// Settle a stopped owner's original schema intent without replaying it.
     /// May publish the persisted neutral fence at the original candidate only.
     /// The caller must exclude cleanup/other writers and establish prior native
@@ -1453,7 +1485,7 @@ impl Omnigraph {
         settlement: &PreparedSchemaSettlement,
         actor: Option<&str>,
     ) -> Result<SchemaApplySettlement> {
-        schema_apply::settle_prepared_schema(self, original, settlement, actor).await
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, true).await
     }
 
     /// Apply a schema migration with an explicit actor for engine-layer
@@ -1600,7 +1632,9 @@ impl Omnigraph {
                 .await?
             }
         };
-        Ok(coordinator.sharing_history(self.history.clone()))
+        Ok(coordinator
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history.clone()))
     }
 
     /// Capture a source after the branch-control gates and schema-state checks.
@@ -4551,9 +4585,10 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
     ) -> Result<BranchListing> {
         self.ensure_schema_state_valid().await?;
-        let listing = crate::db::manifest::list_graph_branches_detailed(
+        let listing = crate::db::manifest::list_graph_branches_detailed_for_admission(
             self.uri(),
             &self.control_session(),
+            self.writer_admission(),
             can_read,
         )
         .await?;
@@ -5145,7 +5180,7 @@ impl Omnigraph {
             actor,
         )?;
         let target = normalize_branch_name(branch)?;
-        let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        let _schema_permit = self.write_queue().acquire_schema_exclusive().await?;
         let _branch_guard = self.write_queue().acquire_branch(target.as_deref()).await?;
         let installed = self.coordinator.load_full();
         let mut claimed = self
@@ -5153,8 +5188,14 @@ impl Omnigraph {
             .await
             .map_err(OmniError::before_effect)?;
         let epoch = claimed.claim_writer_epoch().await;
-        if target.as_deref() == installed.current_branch() {
-            self.install_coordinator(claimed, &installed);
+        if target.as_deref() == installed.current_branch()
+            && self.install_coordinator(claimed, &installed)
+            && epoch.is_ok()
+        {
+            // A schema publication can win the version our first claim tried.
+            // The handle must serve the schema and tables of the claim's head.
+            self.invalidate_read_caches().await;
+            self.reload_schema_view_from_coordinator().await?;
         }
         epoch
     }
@@ -5838,6 +5879,10 @@ pub struct BranchListing {
 /// lifetime's.
 #[derive(Debug, Clone)]
 pub struct BranchDetail {
+    /// The epoch on the current branch incarnation's latest manifest.
+    pub writer_epoch: u64,
+    /// Whether this handle's admission holds that freshly observed epoch.
+    pub held: bool,
     pub name: String,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. `None` while the branch has
@@ -5881,6 +5926,8 @@ impl BranchDetail {
         });
         Self {
             name: detail.name,
+            writer_epoch: detail.writer_epoch,
+            held: detail.held,
             head,
             from: detail.from,
             from_commit_id: detail.from_commit_id,

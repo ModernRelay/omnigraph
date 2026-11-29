@@ -27,9 +27,9 @@ pub(crate) const MAX_RESOURCES: usize = 4096;
 pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 pub(crate) const GRAPH_COMPLETION_RESERVE_BYTES: usize = 8192;
 
-/// Exact v2 first-initialization base, shared by planning and execution.
+/// Exact first-initialization base, shared by planning and execution.
 pub(crate) fn pristine_bootstrap_state(state: &ClusterState) -> bool {
-    state.version == 2
+    matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION)
         && state.state_revision == 1
         && state.next_sequence == Some(1)
         && state.outstanding.is_none()
@@ -532,6 +532,23 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
 }
 
 pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
+    use crate::types::STAMPED_LEDGER_VERSION;
+    match (state.version, &state.admission_stamp) {
+        (1 | 2, None) => {}
+        (STAMPED_LEDGER_VERSION, Some(stamp)) if stamp.is_valid() => {}
+        (1 | 2 | STAMPED_LEDGER_VERSION, _) => {
+            return Err(refusal(
+                "invalid_state_version",
+                "the admission stamp is missing, invalid or incompatible with the ledger version",
+            ));
+        }
+        _ => {
+            return Err(refusal(
+                "unsupported_state_version",
+                "unknown cluster ledger version",
+            ));
+        }
+    }
     if state.version == 1 {
         if state.ledger_id.is_some()
             || state.next_sequence.is_some()
@@ -546,12 +563,6 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             ));
         }
         return Ok(());
-    }
-    if state.version != 2 {
-        return Err(refusal(
-            "unsupported_state_version",
-            "only operational ledger v2 is supported; v1 must be explicitly migrated",
-        ));
     }
     let ledger_id = state
         .ledger_id
@@ -574,7 +585,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
     {
         return Err(refusal(
             "invalid_state",
-            "invalid v2 ledger identity or bounds",
+            "invalid deployment ledger identity or bounds",
         ));
     }
     let next = state.next_sequence.unwrap();

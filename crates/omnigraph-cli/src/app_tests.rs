@@ -1592,14 +1592,18 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 bytes: Vec::new(),
             };
             let mut stderr = Vec::new();
-            let result = crate::admission::scope(rebuild_full_text_indexes(
-                &crate::scope::capture_storage_binding(&direct_test_target(&uri, false)).unwrap(),
-                "search",
-                Some("maintenance-operator"),
-                json,
-                &mut stdout,
-                &mut stderr,
-            ))
+            let result = crate::admission::scope(
+                false,
+                rebuild_full_text_indexes(
+                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))
+                        .unwrap(),
+                    "search",
+                    Some("maintenance-operator"),
+                    json,
+                    &mut stdout,
+                    &mut stderr,
+                ),
+            )
             .await;
             assert_eq!(result.is_ok(), matches!(fault, OutputFault::Flush));
             let error = finish(
@@ -1651,7 +1655,7 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 fault: OutputFault::AfterPrefix,
                 bytes: Vec::new(),
             };
-            let error = crate::admission::scope(async {
+            let error = crate::admission::scope(false, async {
                 crate::scope::report(
                     &crate::operator::InvocationConfig::at(None, None),
                     &direct_test_target(&uri, false),
@@ -1757,8 +1761,8 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
             assert_eq!(status.result_revision, 1);
             assert!(status.outstanding_id.is_none());
             let state_path = temp.path().join("__cluster/state.json");
-            let state_bytes = std::fs::read(&state_path).unwrap();
-            let state: Value = serde_json::from_slice(&state_bytes).unwrap();
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
             let results = state["deployment_results"].as_array().unwrap();
             assert_eq!(results.len(), 1);
             let id = results[0]["id"].as_str().unwrap();
@@ -1779,6 +1783,20 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
             let lock = later.lock_id().to_owned();
             drop(later);
             let lock = lock.as_str();
+            // Each fresh writer advances only the admission stamp, even if
+            // the command cannot deliver its custody warning.
+            let mut expected = state.clone();
+            let mut read_stamped = |lock_id: &str| {
+                let previous = &expected["admission_stamp"];
+                assert_ne!(previous["lock_id"], lock_id);
+                let generation = previous["generation"].as_u64().unwrap() + 1;
+                expected["admission_stamp"] =
+                    serde_json::json!({"lock_id": lock_id, "generation": generation});
+                let bytes = std::fs::read(&state_path).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+                bytes
+            };
+            let state_bytes = read_stamped(lock);
             let receipt = omnigraph_cluster::deployment_status(root, Some(id), &caller)
                 .await
                 .unwrap()
@@ -1903,15 +1921,18 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 fault,
                 bytes: Vec::new(),
             };
-            let error = crate::admission::scope(graph.mutate(
-                None,
-                "query add() { insert Person { slug: \"never-written\" } }",
-                None,
-                None,
-                None,
-                &[],
-                &mut failing,
-            ))
+            let error = crate::admission::scope(
+                false,
+                graph.mutate(
+                    None,
+                    "query add() { insert Person { slug: \"never-written\" } }",
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &mut failing,
+                ),
+            )
             .await
             .unwrap_err();
             let message = format!("{error:#}");
@@ -1926,7 +1947,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 error.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::BrokenPipe
             );
-            assert_eq!(std::fs::read(&state_path).unwrap(), state_bytes);
+            read_stamped(retained["lock_id"].as_str().unwrap());
             assert_eq!(
                 graph.snapshot("main").await.unwrap().graph_manifest_version,
                 snapshot.graph_manifest_version
