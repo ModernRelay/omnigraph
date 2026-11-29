@@ -706,10 +706,18 @@ mod tests {
 
     /// The scan build, which runs after every edge write, appends each new
     /// id once to one buffer and gives it a 4-byte slot in the table; it
-    /// makes no `String` per id. Its buffers grow by doubling, so the ceiling
-    /// holds the ids and their offsets twice, plus 16 bytes per id for the
-    /// table. The layout before #1337 (an owned `String` per id in the map
-    /// and another in the dense list) holds 146 bytes per id here.
+    /// makes no `String` per id. So it asks the allocator only when its
+    /// value buffer, its offsets or its table grows: 35 times for 1,000 ids
+    /// and 65 for 1,000,000. The layout before #1337 (an owned `String` per
+    /// id in the map and another in the dense list) asks at least twice per
+    /// id. Fewer requests than ids is therefore the check that holds at
+    /// every size and under any growth policy.
+    ///
+    /// The peak bytes are a step function of the size, because a buffer
+    /// that moves while it doubles is counted as its old and its new block.
+    /// The ceiling of 104 bytes per id is set at this size, where this
+    /// layout holds 87 and the old one 146. Past a doubling it does not
+    /// hold: at 150,000 ids this layout holds 117.
     #[test]
     fn building_a_dictionary_holds_each_id_once_issue_1337() {
         const IDS: usize = 100_000;
@@ -718,7 +726,7 @@ mod tests {
             .map(|n| format!("{n:08x}-0000-4000-8000-{:012x}", n * 7919))
             .collect();
         assert!(ids.iter().all(|id| id.len() == ID_BYTES));
-        let (index, peak) = crate::test_alloc::peak_bytes(|| {
+        let (index, allocated) = crate::test_alloc::allocated(|| {
             let mut builder = TypeIndexBuilder::new();
             // Each id is met twice, as an edge scan meets a node on two edges.
             for id in ids.iter().chain(&ids) {
@@ -729,11 +737,17 @@ mod tests {
         assert_eq!(index.len(), IDS);
         assert_eq!(index.to_dense(&ids[7]), Some(7));
         assert_eq!(index.to_id(99_999), Some(ids[99_999].as_str()));
-        let ceiling = IDS * (2 * (ID_BYTES + 8) + 16);
         assert!(
-            peak <= ceiling,
-            "building {IDS} ids held {peak} bytes ({} per id); the ceiling is {ceiling}",
-            peak / IDS
+            allocated.requests < IDS,
+            "building {IDS} ids made {} allocation requests; fewer than {IDS} means none per id",
+            allocated.requests
+        );
+        let ceiling = IDS * 104;
+        assert!(
+            allocated.peak_bytes <= ceiling,
+            "building {IDS} ids held {} bytes ({} per id); the ceiling is {ceiling}",
+            allocated.peak_bytes,
+            allocated.peak_bytes / IDS
         );
     }
 
