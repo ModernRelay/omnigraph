@@ -1445,9 +1445,7 @@ policies:
     );
     unlock_cluster_fixture(&cluster_dir);
 
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let policy = omnigraph::ExternalBlobPolicy::allow(vec![
             omnigraph::ExternalBlobBase::new(
@@ -1560,6 +1558,12 @@ rules:
 /// server is cluster-only, so a graph selector is required).
 pub const PARITY_GRAPH_ID: &str = "parity";
 
+pub fn parity_served_graph(cluster_dir: &Path) -> PathBuf {
+    cluster_dir
+        .join("graphs")
+        .join(format!("{PARITY_GRAPH_ID}.omni"))
+}
+
 /// Build the remote arm's configuration (RFC-011 cluster-only server).
 ///
 /// The remote arm is served from a converged cluster directory whose single
@@ -1643,9 +1647,7 @@ policies:
             .arg(&cluster_dir),
     );
     unlock_cluster_fixture(&cluster_dir);
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
     // A direct write to the cluster graph is judged by its applied policy,
     // which admits `act-parity`.
     output_success(

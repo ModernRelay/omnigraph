@@ -31,6 +31,7 @@ const KNOWN_DIVERGENCES: &[&str] = &[
 struct Parity {
     _temp: TempDir,
     local: std::path::PathBuf,
+    cluster_dir: std::path::PathBuf,
     local_operator_home: std::path::PathBuf,
     server: TestServer,
     blob_external_uri: Option<String>,
@@ -59,6 +60,7 @@ fn parity() -> Parity {
     Parity {
         _temp: temp,
         local,
+        cluster_dir,
         local_operator_home,
         server,
         blob_external_uri: None,
@@ -80,6 +82,7 @@ fn blob_parity() -> Parity {
     Parity {
         _temp: temp,
         local,
+        cluster_dir,
         local_operator_home,
         server,
         blob_external_uri: Some(blob_external_uri),
@@ -204,6 +207,7 @@ fn assert_blob_stat_parity(
     case: &str,
     local: &std::process::Output,
     remote: &std::process::Output,
+    snapshot: &str,
 ) -> serde_json::Value {
     assert_eq!(
         local.status.code(),
@@ -222,10 +226,9 @@ fn assert_blob_stat_parity(
     let local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
     let remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
     for (arm, value) in [("local", &local_json), ("remote", &remote_json)] {
-        let resolved = value["target"]["resolved_snapshot"].as_str().unwrap();
-        assert!(
-            !resolved.is_empty(),
-            "{case}: {arm} stat omitted its exact resolved target"
+        assert_eq!(
+            value["target"]["resolved_snapshot"], snapshot,
+            "{case}: {arm} stat resolved a different snapshot than requested"
         );
     }
 
@@ -245,6 +248,7 @@ fn assert_blob_stat_head_parity(
     local: &std::process::Output,
     remote: &std::process::Output,
     at_snapshot: &serde_json::Value,
+    heads: &[String; 2],
 ) {
     assert!(
         local.status.success() && remote.status.success(),
@@ -252,13 +256,14 @@ fn assert_blob_stat_head_parity(
     );
     let mut local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
     let mut remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
-    for (arm, value) in [("local", &mut local_json), ("remote", &mut remote_json)] {
-        let resolved = value["target"]["resolved_snapshot"].take();
-        assert!(
-            resolved
-                .as_str()
-                .is_some_and(|resolved| !resolved.is_empty()),
-            "{case}: {arm} stat omitted its exact resolved target"
+    for ((arm, value), head) in [("local", &mut local_json), ("remote", &mut remote_json)]
+        .into_iter()
+        .zip(heads)
+    {
+        assert_eq!(
+            value["target"]["resolved_snapshot"].take(),
+            head.as_str(),
+            "{case}: {arm} stat did not resolve its main manifest"
         );
     }
     assert_eq!(
@@ -1008,6 +1013,7 @@ fn parity_load_embedding_diagnostics() {
     let p = Parity {
         _temp: temp,
         local,
+        cluster_dir,
         local_operator_home,
         server,
         blob_external_uri: None,
@@ -1351,6 +1357,31 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
     let p = blob_parity();
     // Both roots retain the same seeded snapshot and its exact native proof.
     let snapshot = resolved_snapshot_id(&p.local, "main");
+    // A branch stat identifies the native manifest version and ETag, including
+    // the served arm's boot claim, which leaves the seeded graph commit alone.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let heads = [&p.local, &parity_served_graph(&p.cluster_dir)].map(|root| {
+        runtime.block_on(async {
+            let manifest = lance::Dataset::open(root.join("__manifest").to_str().unwrap())
+                .await
+                .unwrap();
+            let location = manifest.manifest_location();
+            // Lance discovers the local file by inode. Its object store returns
+            // the wire ETag for that same file, including the quotes.
+            let store = manifest.object_store(None).await.unwrap();
+            let object = store
+                .inner
+                .get_opts(&location.path, Default::default())
+                .await
+                .unwrap();
+            let tag = object.meta.e_tag.expect("the local manifest has an ETag");
+            format!("manifest:main:v{}:etag:{tag}", location.version)
+        })
+    });
+    assert_ne!(
+        heads[0], heads[1],
+        "server boot must advance its main manifest"
+    );
 
     let (local, remote) = p.run(&[
         "blob",
@@ -1363,11 +1394,11 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
         &snapshot,
         "--json",
     ]);
-    let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote);
+    let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote, &snapshot);
     let (local, remote) = p.run(&[
         "blob", "stat", "node", "Document", "readme", "content", "--json",
     ]);
-    assert_blob_stat_head_parity("managed Blob stat", &local, &remote, &local_managed);
+    assert_blob_stat_head_parity("managed Blob stat", &local, &remote, &local_managed, &heads);
     assert_eq!(local_managed["kind"], "managed");
     assert_eq!(local_managed["size"], BLOB_NODE_BYTES.len());
     assert!(
@@ -1387,11 +1418,17 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
         &snapshot,
         "--json",
     ]);
-    let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote);
+    let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote, &snapshot);
     let (local, remote) = p.run(&[
         "blob", "stat", "node", "Document", "external", "content", "--json",
     ]);
-    assert_blob_stat_head_parity("external Blob stat", &local, &remote, &local_external);
+    assert_blob_stat_head_parity(
+        "external Blob stat",
+        &local,
+        &remote,
+        &local_external,
+        &heads,
+    );
     assert_eq!(local_external["kind"], "external");
     assert_eq!(
         local_external["uri"],
