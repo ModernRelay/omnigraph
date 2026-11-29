@@ -475,28 +475,11 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         server.stop();
         unlock();
         fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
-        // Introduce graph-schema drift as a stopped storage owner. Acquire
-        // the real generation but deliberately omit deployment-ledger apply.
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
-            let uri = format!("{root}/graphs/knowledge.omni");
-            let binding =
-                CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
-            let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
-            let (owner, _) = command.acquire(&binding, &root).await.unwrap();
-            drop(command);
-            let db = owner
-                .bind_graph(Omnigraph::open(&uri).await.unwrap())
-                .unwrap();
-            db.claim_branch_writer("main").await.unwrap();
-            db.apply_schema(
-                "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
-            )
-            .await
-            .unwrap();
-            drop(db);
-            owner.release_after_settlement().await.unwrap();
-        });
+        apply_schema_outside_deployment(
+            temp.path(),
+            "knowledge",
+            "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
+        );
         let recovering = spawn_server_with_cluster_env(temp.path(), &server_env);
         let recovery_pid = recovering.id();
         let read_peer = || {
