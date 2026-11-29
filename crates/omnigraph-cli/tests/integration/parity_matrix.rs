@@ -86,18 +86,13 @@ fn blob_parity() -> Parity {
     }
 }
 
-/// The Blob fixture with an independent byte copy as the local arm, so each
-/// arm's writes land in its own files and never in the hard-linked read twin.
+/// Copy the read twin from before server boot so standalone Blob writes use
+/// independent files and the server's writer claim stays on the served arm.
 fn blob_write_parity() -> Parity {
-    let p = blob_parity();
-    let served = p
-        ._temp
-        .path()
-        .join("blob-parity-cluster")
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
-    std::fs::remove_dir_all(&p.local).unwrap();
-    copy_dir(&served, &p.local);
+    let mut p = blob_parity();
+    let local = p._temp.path().join("blob-write.omni");
+    copy_dir(&p.local, &local);
+    p.local = local;
     p
 }
 
@@ -121,6 +116,13 @@ fn assert_parity(verb: &str, local: &std::process::Output, remote: &std::process
             "{verb}: scrubbed JSON diverges (left=local, right=remote)"
         );
     }
+}
+
+/// Boot publishes one control fact after the twins are seeded. A named branch
+/// forked after boot inherits that manifest version too.
+fn account_for_server_boot_claim(expected: &mut serde_json::Value) {
+    let local_version = expected["graph_manifest_version"].as_u64().unwrap();
+    expected["graph_manifest_version"] = (local_version + 1).into();
 }
 
 /// Write receipts name the exact commit produced by each independently-run
@@ -166,8 +168,10 @@ fn assert_write_parity(verb: &str, local: &std::process::Output, remote: &std::p
         payload
     };
 
+    let mut expected = normalize_receipt("local", local);
+    account_for_server_boot_claim(&mut expected["commit"]);
     assert_eq!(
-        normalize_receipt("local", local),
+        expected,
         normalize_receipt("remote", remote),
         "{verb}: normalized write JSON diverges (left=local, right=remote)"
     );
@@ -348,7 +352,10 @@ fn parity_schema_show() {
 fn parity_snapshot() {
     let p = parity();
     let (l, r) = p.run(&["snapshot", "--json"]);
-    assert_parity("snapshot", &l, &r);
+    assert!(l.status.success() && r.status.success(), "{l:?} {r:?}");
+    let mut expected = parse_stdout_json(&l);
+    account_for_server_boot_claim(&mut expected);
+    assert_eq!(expected, parse_stdout_json(&r));
 }
 
 #[test]
@@ -357,12 +364,16 @@ fn parity_branch_list() {
     let (l, r) = p.run(&["branch", "list", "--json"]);
     assert_parity("branch list", &l, &r);
     let (l, r) = p.run(&["branch", "list", "--detailed", "--json"]);
-    assert_parity("branch list --detailed", &l, &r);
-    assert!(
-        parse_stdout_json(&l)["details"][0]["head"]["graph_commit_id"].is_string(),
-        "{}",
-        String::from_utf8_lossy(&l.stdout)
-    );
+    assert!(l.status.success() && r.status.success(), "{l:?} {r:?}");
+    let mut expected = parse_stdout_json(&l);
+    let main = &mut expected["details"][0];
+    assert_eq!(main["name"], "main");
+    assert!(main["head"]["graph_commit_id"].is_string());
+    assert_eq!(main["writer_epoch"], 0);
+    assert_eq!(main["held"], false);
+    main["writer_epoch"] = 1.into();
+    main["held"] = true.into();
+    assert_eq!(expected, parse_stdout_json(&r));
 }
 
 #[test]
@@ -1300,9 +1311,19 @@ fn parity_blob_get_is_byte_exact_for_full_range_empty_edge_and_snapshot_reads() 
 #[test]
 fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
     let p = blob_parity();
+    // Both roots retain the same seeded snapshot and its exact native proof.
+    let snapshot = resolved_snapshot_id(&p.local, "main");
 
     let (local, remote) = p.run(&[
-        "blob", "stat", "node", "Document", "readme", "content", "--json",
+        "blob",
+        "stat",
+        "node",
+        "Document",
+        "readme",
+        "content",
+        "--snapshot",
+        &snapshot,
+        "--json",
     ]);
     let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote);
     assert_eq!(local_managed["kind"], "managed");
@@ -1314,7 +1335,15 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
     );
 
     let (local, remote) = p.run(&[
-        "blob", "stat", "node", "Document", "external", "content", "--json",
+        "blob",
+        "stat",
+        "node",
+        "Document",
+        "external",
+        "content",
+        "--snapshot",
+        &snapshot,
+        "--json",
     ]);
     let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote);
     assert_eq!(local_external["kind"], "external");
@@ -1458,8 +1487,12 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
         ("blob clear of a null cell", with("clear", &[])),
     ] {
         let (local, remote) = p.run(&args);
+        let mut expected = normalized_blob_receipt(verb, "local", &local);
+        if expected["commit"].is_object() {
+            account_for_server_boot_claim(&mut expected["commit"]);
+        }
         assert_eq!(
-            normalized_blob_receipt(verb, "local", &local),
+            expected,
             normalized_blob_receipt(verb, "remote", &remote),
             "{verb}: normalized receipts diverge (left=local, right=remote)"
         );
