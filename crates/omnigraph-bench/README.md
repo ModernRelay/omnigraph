@@ -106,8 +106,10 @@ execution; legacy case/suite file readers remain supported. File paths and sourc
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
 Generated selected loads must make one loader call. Prefix writes are refused,
-and at least one following step must carry an explicit verification
-expectation. A restart alone does not meet that requirement.
+an `--- optimize` among them (the optimized store is a fixture of its own, a
+recipe ending in the step, never a workload's prefix), and at least one
+following step must carry an explicit verification expectation. A restart or
+an optimize alone does not meet that requirement.
 
 For embedded execution, the prefix derives process-cold, warmed-by-program,
 or reopened-after-program treatment. Settings/show are neutral. Warming requires observed engine-read
@@ -119,7 +121,11 @@ storage-cold is representable.
 For embedded execution, the engine operation timer and logical counters close
 before expectations and verification. Reads materialize results within the interval. A selected
 restart installs fresh counting storage before timing, measures the engine
-open, and validates its preparation gate after the interval. Generated load
+open, and validates its preparation gate after the interval. A selected
+optimize is measured like a mutation, the run's elapsed time and the logical
+calls it made, and its report (the commit published, each table's outcome,
+the artifact's refresh) is the step's `optimize` evidence; served it is
+refused, since it republishes the graph every repetition shares. Generated load
 rows are prepared outside a single-call measurement. Optional merge probes
 exist only for selected merges with per-phase attribution. The result carries
 operation-kind/ordinal/occurrence receipts, selected elapsed time, verification

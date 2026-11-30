@@ -984,7 +984,7 @@ impl From<GqtRunRecordV1> for AnyRunRecordV1 {
 }
 
 fn selected_kind(text: &str) -> RecordResult<StepKind> {
-    let suffix = if text.trim() == "--- restart" {
+    let suffix = if matches!(text.trim(), "--- restart" | "--- optimize") {
         ""
     } else {
         "\n--- expect error: descriptor-only validation\n"
