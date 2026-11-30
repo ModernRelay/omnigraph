@@ -7600,8 +7600,20 @@ query insert_person($name: String, $age: I32) {
         let before = manifest_dataset_version(&store);
         let refused = maintain(args, "act-writer");
         assert!(!refused.status.success(), "{args:?}: {refused:?}");
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(action), "{args:?}: {stderr}");
+        let message = if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                json!({"effects": "none", "action": "refresh"}),
+                "{refusal}"
+            );
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(refused.stderr).unwrap()
+        };
+        assert!(message.contains(action), "{args:?}: {message}");
         assert_eq!(manifest_dataset_version(&store), before, "{args:?}");
         let admitted = maintain(args, "act-maintainer");
         assert!(admitted.status.success(), "{args:?}: {admitted:?}");
