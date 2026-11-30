@@ -17,8 +17,12 @@ omnigraph = { package = "omnigraph-engine", path = "../omnigraph", version = "0.
 omnigraph-server = { path = "../omnigraph-server", version = "0.17.2" }
 omnigraph-gqt = { path = "../omnigraph-gqt" }
 omnigraph-gqt-core = { path = "../omnigraph-gqt-core" }
+# `gqt_served_optimize`: the applied cluster a recorded operation requires.
+omnigraph-cluster = { path = "../omnigraph-cluster", version = "0.17.2" }
 axum = { workspace = true }
 datatest-stable = "0.3"
+reqwest = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

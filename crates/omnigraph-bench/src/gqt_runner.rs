@@ -65,6 +65,7 @@ pub enum GqtOperationKind {
     Show,
     BranchRead,
     Restart,
+    Optimize,
     Concurrent,
 }
 impl From<StepKind> for GqtOperationKind {
@@ -83,6 +84,7 @@ impl From<StepKind> for GqtOperationKind {
             StepKind::Show => Self::Show,
             StepKind::BranchRead => Self::BranchRead,
             StepKind::Restart => Self::Restart,
+            StepKind::Optimize => Self::Optimize,
             StepKind::Concurrent => Self::Concurrent,
         }
     }
