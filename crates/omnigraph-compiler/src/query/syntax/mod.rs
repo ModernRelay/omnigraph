@@ -252,7 +252,8 @@ pub struct Ordering {
     /// `None`: no direction written.
     pub descending: Option<bool>,
     /// `nulls first` (`Some(true)`) or `nulls last` (`Some(false)`); `None`:
-    /// the fixed value order's placement, nulls first ascending.
+    /// the fixed value order's placement, nulls last ascending
+    /// ([`crate::ir::IROrdering::fixed_nulls_first`]).
     pub nulls_first: Option<bool>,
 }
 

@@ -129,14 +129,14 @@ query q() {
 
 --- expect ordered
 {"a":0,"h":"acme"}
-{"a":1,"h":"ada"}
 {"a":0,"h":"bolt"}
 {"a":0,"h":"corp"}
 {"a":3,"h":"cy"}
+{"h":"di"}
 
 --- expect shape
 h: String
-a: I64
+a: I64?
 
 --- query
 query q() {
@@ -264,13 +264,13 @@ query q() {
 }
 
 --- expect unordered
-{"c.slug":"acme","p.handle":"di","since":2018}
+{"c.slug":"acme","p.handle":"bob"}
 {"c.slug":"bolt","p.handle":"ada","since":2020}
 
 --- expect shape
 c.slug: String
 p.handle: String
-since: I64
+since: I64?
 
 --- query
 query q() {
@@ -295,8 +295,8 @@ query q() {
 
 --- expect ordered
 {"p.handle":"cy"}
-{"p.handle":"ed"}
 {"p.handle":"ada"}
+{"p.handle":"ed"}
 {"p.handle":"bob"}
 {"p.handle":"di"}
 

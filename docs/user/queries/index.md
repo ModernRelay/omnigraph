@@ -230,10 +230,10 @@ bare nodes deduplicate by identity. Deduplication follows `match` and precedes o
 limiting, so the limit counts distinct rows. Aggregates with `distinct` are refused (`T56`).
 DISTINCT order keys must be projected values or aliases, including property keys (`T42`).
 
-Order is total under the tie rule: after the written keys (ascending puts nulls
-first, descending last; `nulls first` or `nulls last` after a key, as in `order { $p.age desc nulls first }`, places that key's nulls, and rows whose key is null fall to the later keys), each entity identity in the order the pattern writes it (a
+Order is total under the tie rule: after the written keys (null follows every
+value, so ascending puts nulls last and descending first, as in Cypher and PostgreSQL; `nulls first` or `nulls last` after a key, as in `order { $p.age nulls first }`, places that key's nulls, and rows whose key is null fall to the later keys), each entity identity in the order the pattern writes it (a
 traversal's destination before its edge; an edge over several types by its type, then its id), then a `from`'s value columns, all
-ascending; group rows use their keys, bare nodes (by id) first. Ids are read
+ascending with nulls last; group rows use their keys, bare nodes (by id) first. Ids are read
 only when they can change the order. A `limit` with no `order` cuts this order
 alone: `limit 2` returns the two smallest ids, not a scan's first rows, and
 reads every match, at the cost of a sorted `limit`. On ungrouped,

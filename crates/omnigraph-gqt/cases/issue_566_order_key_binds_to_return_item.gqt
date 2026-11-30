@@ -120,9 +120,9 @@ query adults_first() {
 }
 
 --- expect ordered
-{"p.slug": "alice", "adult": true}
-{"p.slug": "bob", "adult": false}
-{"p.slug": "carol"}
+{"p.slug":"carol"}
+{"adult":true,"p.slug":"alice"}
+{"adult":false,"p.slug":"bob"}
 
 --- expect shape
 p.slug: String
@@ -136,9 +136,9 @@ query boolean_key_unbound() {
 }
 
 --- expect ordered
-{"p.slug": "carol"}
-{"p.slug": "bob"}
-{"p.slug": "alice"}
+{"p.slug":"bob"}
+{"p.slug":"alice"}
+{"p.slug":"carol"}
 
 --- expect shape
 p.slug: String
@@ -152,8 +152,8 @@ query computed_key_under_a_limit() {
 }
 
 --- expect ordered
-{"p.slug": "alice"}
-{"p.slug": "bob"}
+{"p.slug":"carol"}
+{"p.slug":"alice"}
 
 --- expect shape
 p.slug: String

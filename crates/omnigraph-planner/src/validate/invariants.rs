@@ -1852,8 +1852,8 @@ impl Requirements {
     /// query names, in column order (`@type` then `@id` for a selected edge),
     /// then every other column in column order, a correlated read's or a
     /// union's value by value and a name the lowering made up (an anonymous
-    /// end, an inlined read's unreturned binding) by identity; ascending,
-    /// nulls first. Two omissions are comparator equivalences and accepted: a
+    /// end, an inlined read's unreturned binding) by identity; ascending in
+    /// the fixed value order. Two omissions are comparator equivalences and accepted: a
     /// key the comparator already holds, and every key when the query
     /// returns only order keys or constants (rows that tie are
     /// indistinguishable). A sort of group rows appends none.

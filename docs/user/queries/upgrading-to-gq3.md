@@ -94,6 +94,7 @@ fix.
 | a body of several statements | one group per `update … where` and `delete … where`, in order, each opening with its `match`; a statement that selects nothing of its own (an `insert`) stays in the group it was written in, ahead of the groups the fix opens, so it runs once rather than once per selected row. A later group that selects a type an earlier statement changes is refused (`T91`, below), and so is the fix's own move where the moved statement changes the type the group selects: `update Doc … where …` then `insert Doc { … }` writes the `insert` first, and the `update`'s group then selects `Doc`, which it changed. Write the two statements as two writes | `Q008` |
 | `insert T { … }` over a type with `@key` | `replace T { … }`, which means what that `insert` meant; narrow it to `insert` where only creation is meant, or `upsert` where only the named properties should change | none: it compiles, and on an existing key, or on a key an earlier statement of the same write inserted (where the older release kept the last row), fails at run time with `key_conflict`, naming `upsert` and `replace`, changing no data |
 | `from:` and `to:` in an edge insert | `@src:` and `@dst:` | `T11` |
+| an `order` key with no `nulls` over a value that can be null, where the read depends on the older placement | the key with that placement written: `nulls first` ascending, `nulls last` descending | none: it compiles, and returns its null rows at the other end |
 | `omnigraph load --mode append`, `load csv … mode append` | `insert` | the CLI's and HTTP's mode refusal, `Q004` |
 | `--mode merge`, `mode merge` | `replace` | the same |
 | a quoted edge name, `$d "in" $x` | the bare name, `$d in $x` (the quoted name is still accepted) | none |
@@ -195,6 +196,11 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
 - Over grouped rows (an aggregate or `return distinct`), every order key must
   be a `return` item or its alias (`T42`); before, a key such as `$p.@id` or
   `$e.@type` was accepted there.
+- Null follows every value in the fixed order, as in Cypher and PostgreSQL: an
+  `order` key with no `nulls` puts nulls last ascending and first descending,
+  where the older release put them first ascending, and the tie rule compares
+  a null after every value too. Write `nulls first` on an ascending key to keep
+  the older rows ([order and limit](index.md#return-order-and-limit)).
 - A `bm25` score is `F64`; it was `F32`. The `nearest` distance stays `F32`.
 - An unaliased ranking in `return` gave `d._distance` or `d._score`; the
   rewrite names the column `_distance` or `_score`.

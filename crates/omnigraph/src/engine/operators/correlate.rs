@@ -542,9 +542,10 @@ fn ordered_cut(
         } else {
             vec![values]
         };
+        // The tie rule falls back on the fixed value order.
         let options = Some(SortOptions {
             descending: false,
-            nulls_first: true,
+            nulls_first: IROrdering::fixed_nulls_first(false),
         });
         keys.extend(
             values

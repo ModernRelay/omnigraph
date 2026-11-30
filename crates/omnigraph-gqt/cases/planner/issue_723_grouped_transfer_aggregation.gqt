@@ -60,8 +60,8 @@ query top_two_senders() {
     limit 2
 }
 --- expect unordered
-{"src.accountId":"a","transfers":2,"sent":30.0}
-{"src.accountId":"b","transfers":2,"sent":14.0}
+{"sent":30,"src.accountId":"a","transfers":2}
+{"src.accountId":"c","transfers":0}
 --- expect shape
 src.accountId: String
 transfers: I64
@@ -182,8 +182,8 @@ query largest_individual_transfers() {
     limit 2
 }
 --- expect ordered
-{"src.accountId":"a","dst.accountId":"sink","t.amount":20}
-{"src.accountId":"a","dst.accountId":"sink","t.amount":10}
+{"dst.accountId":"sink","src.accountId":"a"}
+{"dst.accountId":"sink","src.accountId":"c"}
 --- expect shape
 src.accountId: String
 dst.accountId: String

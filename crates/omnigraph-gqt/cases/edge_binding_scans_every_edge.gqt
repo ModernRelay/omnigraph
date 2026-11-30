@@ -84,8 +84,8 @@ query first_two() {
 }
 
 --- expect ordered
+{"k.@src":"cy"}
 {"k.@src":"ada","k.since":2023}
-{"k.@src":"bob","k.since":2021}
 
 --- expect shape
 k.@src: String

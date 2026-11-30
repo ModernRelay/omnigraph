@@ -417,14 +417,14 @@ pub enum OrderKey {
         nulls_first: bool,
     },
     /// A binding's identity metadata key (`@id`, or `@type` of a selected
-    /// edge): ascending, nulls first.
+    /// edge): ascending, in the fixed value order, so a null reference (an
+    /// `optional` that matched nothing) sorts last.
     Identity(ColumnRef),
 }
 
 impl OrderKey {
-    /// A written or score sort key: its written null placement, else
-    /// ascending keys place nulls first and descending keys nulls last
-    /// (RFC 0047, "One total order").
+    /// A written or score sort key: its written null placement, else the
+    /// fixed value order's ([`IROrdering::fixed_nulls_first`]).
     pub fn of(ordering: &IROrdering) -> Self {
         Self::Expr {
             expr: ordering.expr.clone(),
@@ -444,11 +444,13 @@ impl std::fmt::Display for OrderKey {
                 nulls_first,
             } => {
                 write!(f, "{expr} {}", if *descending { "desc" } else { "asc" })?;
-                // The placement is printed where it is not the direction's.
-                match (*descending, *nulls_first) {
-                    (false, false) => f.write_str(" nulls last"),
-                    (true, true) => f.write_str(" nulls first"),
-                    _ => Ok(()),
+                // The placement is printed where it is not the fixed order's.
+                if *nulls_first == IROrdering::fixed_nulls_first(*descending) {
+                    Ok(())
+                } else if *nulls_first {
+                    f.write_str(" nulls first")
+                } else {
+                    f.write_str(" nulls last")
                 }
             }
             Self::Identity(column) => write!(f, "${column} asc"),
@@ -1052,8 +1054,9 @@ physical_nodes! {
         input: NodeId,
         order_by: Vec<IROrdering>,
         fetch: Option<usize>,
-        /// The metadata columns following `order_by`, ascending nulls first,
-        /// so the order is total; empty where they cannot change visible order.
+        /// The metadata columns following `order_by`, ascending in the fixed
+        /// value order, so the order is total; empty where they cannot change
+        /// visible order.
         tiebreak: Vec<ColumnRef>,
     } => "Sort" [input: NodeId]
         shape: PipelineShape::Breaker,

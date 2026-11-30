@@ -9,7 +9,9 @@
 //! optional `limit`. Two test-only printers write the same tree as
 //! GQ 2 text (the clause list inside `match`, `not { }` with the
 //! fresh name only in its triple) and as GQ 3 text (`match { … }`,
-//! `where … and …`, `not exists { $z: T, … }`). Nothing here reads user
+//! `where … and …`, `not exists { $z: T, … }`, and each order key with GQ
+//! 2's null placement written, since GQ 3 puts null after every value).
+//! Nothing here reads user
 //! text: the printers start from generated trees, and they exist only in
 //! this test.
 //!
@@ -346,7 +348,12 @@ fn item_text(item: &Item) -> String {
     }
 }
 
-fn tail(read: &Read) -> String {
+/// The `return`, `order` and `limit` of `read`. GQ 2 puts null before every
+/// value and has no `nulls` clause; GQ 3 puts it after, so the GQ 3 text
+/// (`gq_3_placement`) writes GQ 2's placement on each key, `nulls first`
+/// ascending and `nulls last` descending, as the respelling map does where
+/// a read depends on it.
+fn tail(read: &Read, gq_3_placement: bool) -> String {
     let mut s = format!(
         "  return {{ {} }}\n",
         read.items
@@ -368,7 +375,12 @@ fn tail(read: &Read) -> String {
                     } => format!("{var}.{prop}"),
                     other => column(other),
                 };
-                format!("{key}{}", if *desc { " desc" } else { "" })
+                let placement = match (gq_3_placement, *desc) {
+                    (false, _) => "",
+                    (true, false) => " nulls first",
+                    (true, true) => " nulls last",
+                };
+                format!("{key}{}{placement}", if *desc { " desc" } else { "" })
             })
             .collect();
         let _ = writeln!(s, "  order {{ {} }}", keys.join(", "));
@@ -400,7 +412,7 @@ fn gq_2(schema: &GenSchema, read: &Read) -> String {
     format!(
         "query q() {{\n  match {{\n    {}\n  }}\n{}}}\n",
         clauses.join("\n    "),
-        tail(read)
+        tail(read, false)
     )
 }
 
@@ -428,7 +440,7 @@ fn gq_3(schema: &GenSchema, read: &Read) -> String {
     if !conjuncts.is_empty() {
         let _ = writeln!(s, "  where {}", conjuncts.join(" and "));
     }
-    s.push_str(&tail(read));
+    s.push_str(&tail(read, true));
     s.push_str("}\n");
     s
 }

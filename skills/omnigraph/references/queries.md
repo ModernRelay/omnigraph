@@ -148,9 +148,10 @@ query recent_signals() {
 }
 ```
 
-An order key's nulls come first ascending and last descending; write
+An order key's nulls come last ascending and first descending (null follows
+every value, as in Cypher and PostgreSQL; GQ 2 put them first ascending); write
 `nulls first` or `nulls last` after the key to place them
-(`order { $s.score desc nulls first }`). Only that key's nulls move: rows
+(`order { $s.score desc nulls last }`). Only that key's nulls move: rows
 whose key is null fall to the later keys.
 
 ### Edge traversal (lowerCamelCase)

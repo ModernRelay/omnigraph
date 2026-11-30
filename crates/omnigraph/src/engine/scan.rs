@@ -789,7 +789,7 @@ fn window_by_identity(batch: &RecordBatch, k: usize, id: &str) -> Result<Option<
     };
     let ascending = Some(arrow_schema::SortOptions {
         descending: false,
-        nulls_first: true,
+        nulls_first: omnigraph_compiler::ir::IROrdering::fixed_nulls_first(false),
     });
     let keys = [
         arrow_ord::sort::SortColumn {

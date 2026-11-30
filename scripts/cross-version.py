@@ -82,6 +82,7 @@ BULLETS = {
     "results.limit-tie-rule": "Results: a read with `limit` and no `order` returns the first rows under the tie rule rather than the first rows a scan yields.",
     "results.integer-float-comparison": "Results: an integer property compared with a whole-number float literal compares as `F64`.",
     "results.distance-rename": "Language (respelling map): an unaliased `nearest` column `d._distance` becomes `_distance`, the one rename the fixed map carries.",
+    "results.null-order": "Results: an `order` key without `nulls` over an expression that can be null puts nulls last ascending and first descending, the reverse of GQ 2, so such a read returns its null rows at the other end.",
     "results.hop-range-self-loop": "Results: a hop range other than the single hop no longer returns its start node through a self-loop, since the start is at distance 0 and the range starts at 1 (section 2's `Expand` row).",
     "results.avg-exact-integer": "Results: `avg` over integers is computed exactly and rounded once to `F64`, where GQ 2 summed in `F64`, so its value changes only where that sum lost precision.",
     "results.bm25-score-rename": "Results: a full-text score GQ 2 returned as `<binding>._score` is the `_score` column, the same rename the fixed map makes for `_distance`.",

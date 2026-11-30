@@ -1636,7 +1636,7 @@ impl Lower for Walk<'_, '_> {
 
     /// The node's keys over the columns its input carries (hidden under the
     /// projection below, plain over an aggregate or a count), then the
-    /// declared tie-break columns, ascending nulls first.
+    /// declared tie-break columns, ascending in the fixed value order.
     fn sort(
         &mut self,
         id: NodeId,
@@ -1734,7 +1734,7 @@ impl Lower for Walk<'_, '_> {
             keys.push(SortKey {
                 column,
                 descending: false,
-                nulls_first: true,
+                nulls_first: IROrdering::fixed_nulls_first(false),
                 types: identity_type.then(|| self.type_order()).transpose()?,
             });
         }

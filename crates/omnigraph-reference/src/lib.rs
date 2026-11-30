@@ -145,20 +145,22 @@ fn exact_sum(values: &[Value]) -> f64 {
     }
 }
 
-/// The total value order: null first, then by kind, numbers by value; two
-/// floats by the total order, so `-0.0` sorts before `0.0`.
+/// The fixed total value order (the GQ 3 RFC, section 2): by kind, numbers
+/// by value, and null after every value, as a list element too; two floats
+/// by the total order, so `-0.0` sorts before `0.0`. An order key places its
+/// nulls by `cmp_key`; the tie rule falls back on this order.
 fn cmp_values(a: &Value, b: &Value) -> Ordering {
     use Value::*;
     if let (Float(x), Float(y)) = (a, b) {
         return x.total_cmp(y);
     }
     let rank = |v: &Value| match v {
-        Null => 0,
-        Bool(_) => 1,
-        Int(_) | Float(_) => 2,
-        Str(_) => 3,
-        List(_) => 4,
-        Ref { .. } => 5,
+        Bool(_) => 0,
+        Int(_) | Float(_) => 1,
+        Str(_) => 2,
+        List(_) => 3,
+        Ref { .. } => 4,
+        Null => 5,
     };
     match (a, b) {
         (Bool(x), Bool(y)) => x.cmp(y),

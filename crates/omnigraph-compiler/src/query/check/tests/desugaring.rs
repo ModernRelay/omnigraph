@@ -552,8 +552,9 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         keep: false,
     };
     assert_eq!(term(&got), &want);
-    // A written null placement stays on its key; `nulls first` over a
-    // descending key is not the default placement, so it is a different term.
+    // A written null placement stays on its key, so `nulls first` over a
+    // descending key, the fixed order's own placement there, is still a
+    // different term from the key without it.
     let placed = |placement: &str| {
         let got = lower(&format!(
             "query f() {{ match {{ $p: Person }} return {{ $p.name }} order {{ $p.age desc{placement} }} limit 3 }}"
@@ -571,7 +572,15 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
     assert_eq!(placed(" nulls first")[0].nulls_first, Some(true));
     assert_eq!(placed(" nulls last")[0].nulls_first, Some(false));
     assert!(placed(" nulls first")[0].places_nulls_first());
-    assert!(!placed("")[0].places_nulls_first());
+    assert!(!placed(" nulls last")[0].places_nulls_first());
+    // The fixed value order puts null after every value: a descending key
+    // with no placement puts nulls first, an ascending one last.
+    assert!(placed("")[0].places_nulls_first());
+    let ascending = IROrdering {
+        descending: false,
+        ..placed("")[0].clone()
+    };
+    assert!(!ascending.places_nulls_first());
     // `return distinct { … }`: Group with no aggregates.
     let got = lower("query f() { match { $p: Person } return distinct { $p.city } }");
     let city = Ty::Value(PropType::scalar(ScalarType::String, true));

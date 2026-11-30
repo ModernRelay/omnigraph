@@ -1,8 +1,10 @@
 # issue: none
 # notes: An order key places its nulls as written: `nulls first` before every non-null value of the
 # notes: key, `nulls last` after, whatever the direction; with neither, the fixed value order's
-# notes: placement holds, nulls first ascending and last descending. Only that key's nulls move:
-# notes: rows whose key is null tie on it and fall to the later keys, then the tie rule. Covered:
+# notes: placement holds: null follows every value, so nulls last ascending and first descending.
+# notes: Only that key's nulls move: rows whose key is null tie on it and fall to the later keys,
+# notes: then the tie rule, which falls back on the same fixed order (a null value after every
+# notes: value, shown by a `limit` with no `order` over distinct values). Covered:
 # notes: an I32, an F64 and a String key, each direction with each placement, a `limit` cutting
 # notes: the placed order, groups cut by a nullable key (group rows take `expect unordered`, so
 # notes: the `limit` shows which groups the placement keeps), and a correlated `from` whose own
@@ -48,12 +50,12 @@ query age_default() {
 }
 
 --- expect ordered
-{"p.name":"bob"}
-{"p.name":"eve"}
 {"p.age":25,"p.name":"dan"}
 {"p.age":30,"p.name":"ann"}
 {"p.age":30,"p.name":"cyd"}
 {"p.age":41,"p.name":"fay"}
+{"p.name":"bob"}
+{"p.name":"eve"}
 
 --- expect shape
 p.name: String
@@ -105,12 +107,12 @@ query age_desc_default() {
 }
 
 --- expect ordered
+{"p.name":"bob"}
+{"p.name":"eve"}
 {"p.age":41,"p.name":"fay"}
 {"p.age":30,"p.name":"ann"}
 {"p.age":30,"p.name":"cyd"}
 {"p.age":25,"p.name":"dan"}
-{"p.name":"bob"}
-{"p.name":"eve"}
 
 --- expect shape
 p.name: String
@@ -214,11 +216,11 @@ query score_desc_limit_past_the_values() {
 }
 
 --- expect ordered
+{"p.name":"fay"}
+{"p.name":"cyd"}
 {"p.name":"eve","p.score":3.25}
 {"p.name":"ann","p.score":1.5}
 {"p.name":"dan","p.score":0}
-{"p.name":"bob","p.score":-2}
-{"p.name":"fay"}
 
 --- expect shape
 p.name: String
@@ -348,3 +350,17 @@ query correlated_oldest_friend_nulls_first() {
 p.name: String
 friend: String
 age: I32?
+
+--- query
+query distinct_cities_tie_rule_limit() {
+    match { $p: Person }
+    return distinct { $p.city }
+    limit 2
+}
+
+--- expect unordered
+{"p.city":"Oslo"}
+{"p.city":"Rome"}
+
+--- expect shape
+p.city: String?

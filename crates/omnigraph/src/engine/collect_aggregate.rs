@@ -264,7 +264,7 @@ fn interpolated_percentile(values: &[f64], p: f64) -> Option<f64> {
 fn ordered(values: &ArrayRef, distinct: bool) -> Result<ArrayRef> {
     let options = SortOptions {
         descending: false,
-        nulls_first: true,
+        nulls_first: omnigraph_compiler::ir::IROrdering::fixed_nulls_first(false),
     };
     let order = arrow_ord::sort::sort_to_indices(values.as_ref(), Some(options), None)?;
     let sorted = arrow_select::take::take(values.as_ref(), &order, None)?;

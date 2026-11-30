@@ -2552,7 +2552,8 @@ pub struct IROrdering {
     pub descending: bool,
     /// The written null placement: `nulls first` (`Some(true)`) or `nulls
     /// last` (`Some(false)`). `None` keeps the fixed value order's
-    /// placement: nulls first ascending, last descending.
+    /// placement ([`IROrdering::fixed_nulls_first`]): nulls last ascending,
+    /// first descending.
     pub nulls_first: Option<bool>,
 }
 
@@ -2566,9 +2567,21 @@ impl IROrdering {
         }
     }
 
-    /// Whether this key sorts its nulls before every non-null value.
+    /// Whether the fixed value order puts nulls first in a key of this
+    /// direction. Null follows every value (the GQ 3 RFC, section 2), so an
+    /// ascending key puts nulls last and a descending key, which reverses
+    /// the order, puts them first. Every sort that follows the fixed order
+    /// (an order key with no written placement, the tie rule, a list in
+    /// value order) reads its placement here.
+    pub const fn fixed_nulls_first(descending: bool) -> bool {
+        descending
+    }
+
+    /// Whether this key sorts its nulls before every non-null value: its
+    /// written placement, else the fixed value order's.
     pub fn places_nulls_first(&self) -> bool {
-        self.nulls_first.unwrap_or(!self.descending)
+        self.nulls_first
+            .unwrap_or(Self::fixed_nulls_first(self.descending))
     }
 }
 

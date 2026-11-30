@@ -374,7 +374,7 @@ the guide has the full rules and this page keeps the promise.
    have no order unless the query gives one with `order` or a ranking. A
    sort is a total order: its keys, then the identity (type and id) of every
    node and edge column in column order, then every other column's value in
-   column order, nulls first, so rows that still tie are equal in every
+   column order, nulls last, so rows that still tie are equal in every
    column. A `limit` without `order` takes the first rows of that order
    without the keys (`read:11`). A triple's written order is its edge's
    declared direction, source first. A hop range is bounded and returns each
@@ -431,8 +431,8 @@ the guide has the full rules and this page keeps the promise.
    types and properties, by word and by meaning `G12`.
 
 10. `read:10` A comparison with null is neither true nor false, and a filter
-    keeps only the rows that are true. Null sorts first ascending and last
-    descending. `distinct` and grouping treat nulls as equal. An aggregate
+    keeps only the rows that are true. Null sorts after every value: last
+    ascending and first descending. `distinct` and grouping treat nulls as equal. An aggregate
     skips nulls; over no rows `count` is 0 and every other aggregate is
     null. An order key can place nulls with `nulls first` or `nulls last`.
     `= null` and `!= null` are type errors whose fix is `is null`. Integer
@@ -665,7 +665,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G12` | `read:9` | Types and properties carry descriptions, and nothing searches them | No design yet |
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
-| `G15` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G15` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G16` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 
 ## Decisions

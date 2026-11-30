@@ -263,7 +263,7 @@ fn the_physical_document_prints_gq_orderings_and_no_query_schema() {
             IROrdering {
                 expr: prop("c", "rank"),
                 descending: true,
-                nulls_first: Some(true),
+                nulls_first: Some(false),
             },
         ],
         limit: Some(10),
@@ -296,12 +296,12 @@ fn the_physical_document_prints_gq_orderings_and_no_query_schema() {
     assert_eq!(sort["node"], "Sort");
     assert_eq!(
         sort["keys"],
-        serde_json::json!(["$c._distance asc", "$c.rank desc nulls first"])
+        serde_json::json!(["$c._distance asc", "$c.rank desc nulls last"])
     );
     assert_eq!(sort["fetch"], 10);
     assert_eq!(
         sort["properties"]["ordering"],
-        serde_json::json!(["$c._distance asc", "$c.rank desc nulls first", "$c.@id asc"]),
+        serde_json::json!(["$c._distance asc", "$c.rank desc nulls last", "$c.@id asc"]),
         "a sort's output order is its whole comparator, identity keys included"
     );
     assert!(sort["properties"].get("schema").is_none());

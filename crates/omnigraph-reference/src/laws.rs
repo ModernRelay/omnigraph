@@ -1162,7 +1162,8 @@ fn generated_recursions_agree_on_their_least_fixpoint_at_nightly_breadth() {
 /// The tie rule compares a nullable reference column in its place among
 /// the references, so two rows that differ tie under no rule: a null and a
 /// reference swapped between two such columns used to tie, and a cut kept
-/// whichever came first.
+/// whichever came first. It falls back on the fixed value order, which puts
+/// null after every value.
 #[test]
 fn the_tie_rule_compares_a_null_reference_in_its_column() {
     let x = Value::Ref {
@@ -1173,10 +1174,10 @@ fn the_tie_rule_compares_a_null_reference_in_its_column() {
     };
     let a: Row = vec![("q".into(), x.clone()), ("r".into(), Value::Null)];
     let b: Row = vec![("q".into(), Value::Null), ("r".into(), x)];
-    assert_eq!(tie(&b, &a), Ordering::Less, "null sorts first in `q`");
-    assert_eq!(tie(&a, &b), Ordering::Greater);
-    assert!(total_order(&[b.clone(), a.clone()], &tie).is_empty());
-    let mut rows = vec![a.clone(), b.clone()];
+    assert_eq!(tie(&b, &a), Ordering::Greater, "null sorts last in `q`");
+    assert_eq!(tie(&a, &b), Ordering::Less);
+    assert!(total_order(&[a.clone(), b.clone()], &tie).is_empty());
+    let mut rows = vec![b.clone(), a.clone()];
     rows.sort_by(tie);
-    assert!(same_rows(&rows, &[b, a]));
+    assert!(same_rows(&rows, &[a, b]));
 }
