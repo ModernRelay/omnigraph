@@ -14909,6 +14909,7 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     let uri = dir.path().to_str().unwrap().to_string();
     let db = Arc::new(init_and_load(&dir).await);
     db.branch_create("feature").await.unwrap();
+    let native = native_name_now(&uri, "feature").await.unwrap();
 
     let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_POST_TOMBSTONE);
     let deleter = Arc::clone(&db);
@@ -14928,16 +14929,30 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
     let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
     assert!(read.to_string().contains("was deleted"), "{read}");
+    let files = helpers::files_under(dir.path());
+    let refused = db
+        .cleanup_as(keep_one(), None)
+        .await
+        .expect_err("the deleter holds no claim on main");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect)
+    );
+    assert_eq!(writer_fenced(refused), (None, None, 1));
+    assert_eq!(helpers::files_under(dir.path()), files);
+
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     assert_eq!(
         manifest_cleanup(&db).await,
         (0, 0),
         "a tombstoned branch with a live row stops nothing and loses nothing"
     );
+    assert!(tree_exists(&dir, &native));
 
-    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     db.branch_delete("feature").await.unwrap();
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(manifest_cleanup(&db).await, (1, 1));
+    assert!(!tree_exists(&dir, &native));
 }
 
 /// A grandchild's live row keeps its deleted parent's and grandparent's trees
