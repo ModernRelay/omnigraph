@@ -978,6 +978,8 @@ mod tests {
         );
     }
 
+    // Making a symlink needs `std::os::unix`; Windows asks a privilege for one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn open_refuses_a_symlink_anywhere_under_the_root() {
         let dir = tempfile::tempdir().unwrap();

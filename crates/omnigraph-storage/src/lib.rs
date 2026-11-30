@@ -8513,6 +8513,7 @@ mod tests {
         let inner = outer.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("a"), b"base a").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut pairs = vec![
             (outer.clone(), outer.clone()),
             (outer.clone(), inner.join("new")),
