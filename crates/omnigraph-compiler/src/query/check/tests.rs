@@ -3254,3 +3254,51 @@ fn every_form_polymorphism_adds_is_refused_at_its_construct() {
         );
     }
 }
+
+/// An integer literal takes the whole range from the smallest `I64` to the
+/// largest `U64`, `-` included, and the type checker refuses one beyond it
+/// (`T3`), in a value, a negation and a list alike. A list of integers is
+/// `[U64]` with a member above the `I64` range and `[F64]` beside a float;
+/// a negative member beside one above the `I64` range is `T3`.
+#[test]
+fn integer_literals_take_the_integer_range_and_lists_meet_in_one_type() {
+    const OUTSIDE: &str = "integer literal is outside the I64 and U64 range";
+    const MIXED: &str = "list literal mixes a negative member with one above 9223372036854775807; no integer type holds both";
+    for (src, message) in [
+        (
+            "query q() { match { $p: Person } return { 18446744073709551616 as v } }",
+            OUTSIDE,
+        ),
+        (
+            "query q() { match { $p: Person } return { -9223372036854775809 as v } }",
+            OUTSIDE,
+        ),
+        (
+            "query q() { match { $p: Person } where $p.age in [1, -9223372036854775809] return { $p.handle } }",
+            OUTSIDE,
+        ),
+        (
+            "query q() { match { $p: Person } where $p.age in [-1, 18446744073709551615] return { $p.handle } }",
+            MIXED,
+        ),
+    ] {
+        let refusal = refused(src, "T3");
+        assert!(refusal.contains(message), "{src}: {refusal}");
+    }
+    for (literal, ty) in [
+        ("18446744073709551615", "U64"),
+        ("-9223372036854775808", "I64"),
+        ("-1", "I64"),
+        ("-0.5", "F64"),
+        ("[3, 18446744073709551615]", "[U64]"),
+        ("[18446744073709551615, 0.5]", "[F64]"),
+        ("[-1, 0.5]", "[F64]"),
+    ] {
+        let src = format!("query q() {{ match {{ $p: Person }} return {{ {literal} as v }} }}");
+        assert_eq!(
+            cols(&ok(&src)),
+            [("v".to_string(), ty.to_string())],
+            "{src}"
+        );
+    }
+}

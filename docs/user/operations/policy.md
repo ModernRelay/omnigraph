@@ -234,8 +234,8 @@ With the example graph policy above, `act-alice` gets:
   branch as their target. Schema apply and the
   system-column upgrade target `main` only, and a storage upgrade authorizes
   each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. `branch_claim` is not listed: no command or route
-  performs it in this release.
+  apply possible there. The direct CLI also checks `branch_claim` for an
+  explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.
 

@@ -1110,7 +1110,6 @@ val: I64
                 },
             },
             ResetMode::None,
-            Some(5),
         )
         .unwrap();
         (directory, plan)
@@ -1425,7 +1424,6 @@ val: I64
             plan.definition.workload.measured_step.clone(),
             GqtEnvironment::embedded(plan.definition.environment.backend.clone()),
             ResetMode::LocalClonefile,
-            Some(5),
         )
         .unwrap();
         let (_, input) = served_input(&plan, &server.url, TOKEN);

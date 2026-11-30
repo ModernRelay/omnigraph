@@ -56,7 +56,7 @@ does: traversals and edge bindings (`$p $k:worksAt $c` then `delete $k`),
 `optional`, and runs once, before its group's first statement. An unbound variable is `T6` and an aggregate `T8`; a filter on one
 binding testing over four properties twice each with `=`, `!=` or `in` fails.
 
-Assignment values are literals, parameters, `now()`, expressions over them,
+Assignment values are literals (`pk: -1` included), parameters, `now()`, expressions over them,
 and values read from the row (`city: $c.city`, `@dst: $c` for an endpoint);
 `[]` takes a list property's element type. Constants are bound once before any retry. They follow the read rules for
 null: a null result, or `null` written as the value, clears a nullable

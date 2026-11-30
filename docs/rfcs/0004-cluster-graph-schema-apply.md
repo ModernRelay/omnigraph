@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - OmniGraph maintainers
 created: 2026-06-10
-updated: 2026-10-04
+updated: 2026-11-29
 discussion: null
 supersedes: []
 superseded_by: []
@@ -15,6 +15,12 @@ blocked_on: []
 ---
 
 # RFC 0004: Cluster graph and schema apply
+
+> **RFC 2026-11-29 disposition:**
+> [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-2-a-name-is-never-used-twice)
+> replaces D1's rule for naming a managed graph root when rollout step 3 lands.
+> Historical: deriving the root from the graph ID alone. Current: graph create
+> and schema apply still go through `cluster apply`.
 
 > **Server runtime disposition:**
 > [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md)
@@ -73,13 +79,16 @@ The Stage 3A classifier gains executable rows. Everything else (catalog resource
 
 | Change | Stage 3A disposition | Phase 4 disposition |
 |---|---|---|
-| `graph.<id>` Create | Deferred | **Applied** (4A): `Omnigraph::init` at the derived root |
+| `graph.<id>` Create | Deferred | **Applied** (4A): `Omnigraph::init` at the managed graph root |
 | `schema.<id>` Create | Deferred | **Applied with the graph create** (the init carries the schema) |
 | `schema.<id>` Update | Deferred | **Applied** (4B): `apply_schema_as` against the live graph |
 | `graph.<id>` / `schema.<id>` Delete | Deferred | **Applied behind approval** (4C): prefix removal |
 | `query.*`/`policy.*` blocked on the above | Blocked | Unblocked in the same apply once the dependency lands (ordering, D5) |
 
-Graph roots remain **derived**: `ClusterRoot/graphs/<id>.omni` (high-risk decision #2 dispositioned: external graph roots are a separate, explicit future feature, not this phase).
+Through the legacy ledger format the graph ID determines the root,
+`ClusterRoot/graphs/<id>.omni`. With rollout step 3 of the recovery RFC,
+the ledger records the existing root on upgrade and a fresh root on each new
+declaration. The cluster owns the root in both formats.
 
 ### D2. Cluster recovery sidecar (exit criterion 2, first half)
 
@@ -232,6 +241,9 @@ Each stage is a separate PR with boundary-matched tests (the Stage 1–3B discip
 
 ## Decision log
 
+- 2026-11-29. The recovery RFC replaces D1's “Graph roots remain **derived**”
+  once the ledger records graph roots. The derived paths in the migration
+  and sequencing sections describe the original Phase 4 rollout.
 - 2026-10-02: The engine's `allow_data_loss` option and the
   `--allow-data-loss` flag are removed. Since detached table commits a hard
   drop executed like a soft one and reclaimed nothing at apply, so no schema

@@ -354,10 +354,11 @@ pub(in crate::db::omnigraph) async fn reconcile_schema_apply(
         .lineage
         .as_ref()
         .expect("effectful intent has lineage");
-    let Some(evidence) = omnigraph_catalog::read_schema_publication_at(
+    let Some(evidence) = omnigraph_catalog::read_schema_publication_with_session(
         &db.root_uri,
         version,
         &intent.graph_commit_id,
+        &db.control_session(),
     )
     .await?
     else {

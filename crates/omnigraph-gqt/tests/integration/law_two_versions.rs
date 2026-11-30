@@ -184,8 +184,9 @@ fn generate(c: &mut Choices, schema: &GenSchema, graph: &GenGraph) -> Read {
             continue;
         }
         let p = props[c.below(props.len())];
-        // GQ 2 has no negative literal (its grammar has no unary
-        // minus), so a negative value stays out of its subset.
+        // A value is drawn from the property's own rows, so it is inside
+        // the property's range; both versions read a negative one, GQ 2 as a
+        // signed literal and GQ 3 as unary minus over a literal.
         let values: Vec<String> = graph.nodes[b.ty]
             .iter()
             .filter_map(|r| {
@@ -194,7 +195,6 @@ fn generate(c: &mut Choices, schema: &GenSchema, graph: &GenGraph) -> Read {
                     .find(|(n, _)| *n == p.name)
                     .map(|(_, v)| v.clone())
             })
-            .filter(|v| !v.starts_with('-'))
             .collect();
         let pick = |c: &mut Choices| -> Option<String> {
             (!values.is_empty())

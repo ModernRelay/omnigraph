@@ -10,6 +10,11 @@ use crate::types::{
     datetime_literal_millis,
 };
 
+/// The refusal of an integer literal no integer type holds: below the `I64`
+/// range or above the `U64` one. The parser reads every integer the exact
+/// carrier holds, so the type checker refuses it, as `T3`.
+pub(crate) const OUTSIDE_INTEGER_RANGE: &str = "integer literal is outside the I64 and U64 range";
+
 /// The type of a literal payload, computed once per occurrence (list
 /// elements included) and retained on the typed node.
 pub(crate) fn literal_type(lit: &Literal) -> Result<PropType> {
@@ -26,10 +31,7 @@ pub(crate) fn literal_type(lit: &Literal) -> Result<PropType> {
             Literal::Integer(n) if u64::try_from(*n).is_ok() => {
                 Ok(PropType::scalar(ScalarType::U64, false))
             }
-            Literal::Integer(_) => Err(CompilerError::typed(
-                T3,
-                "integer literal is outside the I64 and U64 ranges".to_string(),
-            )),
+            Literal::Integer(_) => Err(CompilerError::typed(T3, OUTSIDE_INTEGER_RANGE.to_string())),
             Literal::Float(value) if value.is_infinite() => Err(CompilerError::typed(
                 T3,
                 "float literal is outside the F64 range".to_string(),
@@ -47,6 +49,21 @@ pub(crate) fn literal_type(lit: &Literal) -> Result<PropType> {
                 Ok(PropType::scalar(ScalarType::DateTime, false))
             }
             Literal::List(items) => {
+                // A negative member beside one above the `I64` range has no
+                // integer type to share, whatever else the list holds.
+                let negative = items
+                    .iter()
+                    .any(|i| matches!(i, Literal::Integer(n) if *n < 0));
+                let above_i64 = items
+                    .iter()
+                    .any(|i| matches!(i, Literal::Integer(n) if *n > i128::from(i64::MAX)));
+                if negative && above_i64 {
+                    return Err(CompilerError::typed(
+                        T3,
+                        "list literal mixes a negative member with one above 9223372036854775807; no integer type holds both"
+                            .to_string(),
+                    ));
+                }
                 let mut scalar = None;
                 for item in items {
                     if matches!(item, Literal::List(_)) {
@@ -68,21 +85,20 @@ pub(crate) fn literal_type(lit: &Literal) -> Result<PropType> {
                     scalar = Some(match scalar {
                         None => item_type.scalar,
                         Some(previous) if previous == item_type.scalar => previous,
-                        // `I64` and `U64` elements meet in `U64` where every
-                        // element is non-negative; a negative element beside
-                        // one above the `I64` range has no integer type.
-                        Some(ScalarType::I64 | ScalarType::U64)
-                            if matches!(item_type.scalar, ScalarType::I64 | ScalarType::U64)
-                                && items
-                                    .iter()
-                                    .all(|i| !matches!(i, Literal::Integer(n) if *n < 0)) =>
+                        // Numeric elements meet in `F64` beside a float, else
+                        // in `U64`: an `I64` element is non-negative here when
+                        // a `U64` one is present, refused above otherwise.
+                        Some(previous @ (ScalarType::I64 | ScalarType::U64 | ScalarType::F64))
+                            if matches!(
+                                item_type.scalar,
+                                ScalarType::I64 | ScalarType::U64 | ScalarType::F64
+                            ) =>
                         {
-                            ScalarType::U64
-                        }
-                        Some(ScalarType::I64 | ScalarType::F64)
-                            if matches!(item_type.scalar, ScalarType::I64 | ScalarType::F64) =>
-                        {
-                            ScalarType::F64
+                            if previous == ScalarType::F64 || item_type.scalar == ScalarType::F64 {
+                                ScalarType::F64
+                            } else {
+                                ScalarType::U64
+                            }
                         }
                         Some(_) => {
                             return Err(CompilerError::typed(

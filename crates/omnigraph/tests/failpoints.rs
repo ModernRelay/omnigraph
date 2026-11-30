@@ -14046,6 +14046,40 @@ async fn branch_claim_refuses_a_branch_recreated_under_its_name() {
     assert_eq!(db.claim_branch_writer("feature").await.unwrap(), 1);
 }
 
+/// A failed schema reload reports only what this call published. The first
+/// claim raises the epoch. The same holder's next claim reads it.
+/// contract: E4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_claim_reports_a_landed_claim_when_its_schema_reload_fails() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+
+    let base = version_main(&db).await.unwrap();
+    for evidence in [
+        CompletionEvidence::PartlyPublished {
+            step_unpublished: true,
+        },
+        CompletionEvidence::BeforeEffect,
+    ] {
+        let failure = catalog::SCHEMA_RELOAD_BEFORE_CONTRACT_READ.fail_once_at(1);
+        let refused = db
+            .claim_branch_writer("main")
+            .await
+            .expect_err("the reload after the claim fails");
+        drop(failure);
+        assert_eq!(refused.completion_evidence(), Some(evidence), "{refused}");
+        assert_eq!(version_main(&db).await.unwrap(), base + 1);
+        let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+        assert_eq!(
+            (listing.details[0].writer_epoch, listing.details[0].held),
+            (1, true)
+        );
+    }
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+}
+
 /// What a process held on a deleted branch does not count on the branch
 /// created again under its name, equal epochs included: its publish there is
 /// refused as a process that holds nothing.

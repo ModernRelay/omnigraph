@@ -113,7 +113,10 @@ base_type = { "String" | "Blob" | "Bool" | "I32" | "I64" | "U32" | "U64" | "F32"
 
 edge_binding = { variable ~ ":" }
 edge_wildcard = { "*" }
-traversal_bounds = { "{" ~ digits ~ "," ~ digits? ~ "}" }
+// A bound reads a sign so that `{-1,2}` is refused as a bound rather than
+// read as something else; a hop count is never negative.
+traversal_bounds = { "{" ~ hop_bound ~ "," ~ hop_bound? ~ "}" }
+hop_bound = @{ "-"? ~ ASCII_DIGIT+ }
 
 
 

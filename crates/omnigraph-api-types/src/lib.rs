@@ -553,6 +553,10 @@ pub struct BranchListOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BranchDetailOutput {
     pub name: String,
+    /// The current writer epoch on this branch incarnation, zero before its first claim.
+    pub writer_epoch: u64,
+    /// Whether the answering process holds that epoch under its current admission.
+    pub held: bool,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. Absent while the branch has
     /// no tree to read.
@@ -2871,6 +2875,12 @@ pub struct WriterFencedOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<u64>,
     pub current: u64,
+    /// The refused handle's cluster admission, if it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<u64>,
+    /// The newer cluster admission proven by the branch's durable claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_admission: Option<u64>,
 }
 
 /// A strict insert rejected because `entity_id` already names an entity in the
@@ -3570,6 +3580,8 @@ pub fn branch_list_output(listing: &omnigraph::db::BranchListing) -> BranchListO
 pub fn branch_detail_output(detail: &omnigraph::db::BranchDetail) -> BranchDetailOutput {
     BranchDetailOutput {
         name: detail.name.clone(),
+        writer_epoch: detail.writer_epoch,
+        held: detail.held,
         head: detail.head.as_ref().map(commit_output),
         from: detail.from.clone(),
         from_commit_id: detail.from_commit_id.clone(),

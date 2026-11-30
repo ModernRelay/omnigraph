@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{applied_graph_path, file_bytes};
 use std::sync::Arc;
 
 fn owner() -> DeploymentCaller {
@@ -39,7 +40,7 @@ fn add_second_graph(dir: &Path) {
 }
 
 #[tokio::test]
-async fn bootstrap_and_add_graph_use_one_v2_protocol_without_reset_or_unlock_issue_1359() {
+async fn bootstrap_and_add_graph_use_one_protocol_without_reset_or_unlock_issue_1359() {
     let dir = crate::tests::identity_fixture();
     let root = dir.path().to_str().unwrap();
     let first = bootstrap(dir.path()).await;
@@ -49,9 +50,10 @@ async fn bootstrap_and_add_graph_use_one_v2_protocol_without_reset_or_unlock_iss
     ));
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap()).unwrap();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], crate::types::STAMPED_LEDGER_VERSION);
+    assert_eq!(state["admission_stamp"]["generation"], 2);
     assert!(state.get("mode").is_none());
-    let uri = dir.path().join("graphs/knowledge.omni");
+    let uri = applied_graph_path(dir.path(), "knowledge");
     let original = Omnigraph::open_read_only(uri.to_str().unwrap())
         .await
         .unwrap();
@@ -77,9 +79,10 @@ async fn bootstrap_and_add_graph_use_one_v2_protocol_without_reset_or_unlock_iss
         added.graphs["second"],
         GraphDeploymentResult::Created { .. }
     ));
-    let second = Omnigraph::open_read_only(dir.path().join("graphs/second.omni").to_str().unwrap())
-        .await
-        .unwrap();
+    let second =
+        Omnigraph::open_read_only(applied_graph_path(dir.path(), "second").to_str().unwrap())
+            .await
+            .unwrap();
     assert_ne!(
         second.schema_contract_digest().schema_identity_domain,
         before.schema_identity_domain
@@ -206,7 +209,7 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
         panic!("{result:?}");
     };
     assert!(result.converged);
-    assert!(selected.path().join("graphs/knowledge.omni").is_dir());
+    assert!(applied_graph_path(selected.path(), "knowledge").is_dir());
     assert!(!source.path().join("graphs").exists());
     assert!(!source.path().join(CLUSTER_STATE_FILE).exists());
     let ledger = fs::read(selected.path().join(CLUSTER_STATE_FILE)).unwrap();
@@ -306,11 +309,24 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         .await
         .unwrap()
         .unwrap();
-    let db = Arc::new(
-        Omnigraph::open(dir.path().join("graphs/knowledge.omni").to_str().unwrap())
-            .await
+    let serving_stamp = serde_json::to_value(admission.stamp()).unwrap();
+    let db = Omnigraph::open(
+        applied_graph_path(dir.path(), "knowledge")
+            .to_str()
             .unwrap(),
+    )
+    .await
+    .unwrap();
+    let stale = Omnigraph::open(db.uri())
+        .await
+        .unwrap()
+        .with_writer_admission(admission.writer_generation() - 1);
+    assert_eq!(
+        admission.bind_graph(stale).await.err().unwrap().code,
+        "cluster_admission_mismatch",
     );
+    let db = Arc::new(admission.bind_graph(db).await.unwrap());
+    db.claim_branch_writer("main").await.unwrap();
     let handles = BTreeMap::from([("knowledge".into(), db.clone())]);
     let base = db.schema_contract_digest();
     for field in ["email", "phone"] {
@@ -324,7 +340,7 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         // The serving preview reads control metadata only. Full engine
         // preparation runs after the server closes and drains affected work;
         // reopening here would queue an exclusive schema gate behind writers.
-        let graph_root = dir.path().join("graphs/knowledge.omni");
+        let graph_root = applied_graph_path(dir.path(), "knowledge");
         let parked_root = dir.path().join("parked-knowledge.omni");
         fs::rename(&graph_root, &parked_root).unwrap();
         let preview = prepare_deployment_preview(&bundle, &admission, &owner()).await;
@@ -381,6 +397,7 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
                 let state: serde_json::Value =
                     serde_json::from_slice(&fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap())
                         .unwrap();
+                assert_eq!(state["admission_stamp"], serving_stamp);
                 assert_eq!(state["outstanding"]["id"], id);
                 assert_eq!(state["outstanding"]["input_digest"], input_digest);
                 assert_eq!(recorded_digest, input_digest);
@@ -617,17 +634,9 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         .find(|change| change.resource == "graph.second")
         .unwrap();
     assert_eq!(deletion.operation, PlanOperation::Delete);
-    assert_eq!(
-        deletion.delete_root.as_deref(),
-        Some(
-            format!(
-                "{}/graphs/second.omni",
-                admission.canonical_root().trim_start_matches("file://")
-            )
-            .as_str()
-        )
-    );
-    assert!(dir.path().join("graphs/second.omni").exists());
+    let retired_root = applied_graph_path(dir.path(), "second");
+    assert_eq!(deletion.delete_root.as_deref(), retired_root.to_str());
+    assert!(retired_root.exists());
     let deleted = apply_captured_deployment(
         &bundle,
         None,
@@ -643,7 +652,32 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
     assert!(
         matches!(deleted, DeploymentLookup::Complete { result } if result.converged && matches!(&result.graphs["second"], GraphDeploymentResult::Deleted { contract: old } if old == contract))
     );
-    assert!(!dir.path().join("graphs/second.omni").exists());
+    assert!(!retired_root.exists());
+
+    // A delayed settlement read now sees the successor's healthy record.
+    // Continuing past that refusal would let the old deleter resume its purge.
+    unlock(root).await;
+    let successor = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = ClusterStore::for_storage_root(root).unwrap();
+    let before = successor.peek_operations().await.unwrap().unwrap().1;
+    let refused = execution::settle_graph_operations(
+        &store,
+        &admission,
+        "second",
+        retired_root.to_str().unwrap(),
+        &contract.schema_identity_domain,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "cluster_admission_superseded");
+    assert_eq!(
+        successor.peek_operations().await.unwrap().unwrap().1,
+        before
+    );
 }
 
 #[tokio::test]
@@ -716,126 +750,139 @@ async fn captured_input_is_revalidated_and_preflight_keeps_original_writer() {
 }
 
 #[tokio::test]
-async fn graph_creation_refuses_foreign_root_without_holding_new_admission() {
-    let dir = crate::tests::identity_fixture();
-    let root = dir.path().to_str().unwrap();
-    bootstrap(dir.path()).await;
-    unlock(root).await;
-    add_second_graph(dir.path());
-    let foreign = dir.path().join("graphs/second.omni");
-    let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    for residue in ["root_file", "nested_file", "directory_bound"] {
-        match residue {
-            "root_file" => fs::write(&foreign, b"unmanaged marker").unwrap(),
-            "nested_file" => {
-                fs::create_dir_all(foreign.join("nested")).unwrap();
-                fs::write(foreign.join("nested/keep"), b"unmanaged data").unwrap();
-            }
-            _ => {
-                fs::create_dir(&foreign).unwrap();
-                for index in 0..64 {
-                    fs::create_dir(foreign.join(index.to_string())).unwrap();
-                }
-            }
-        }
-        let error = apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "graph_root_exists", "{residue}: {error:?}");
+async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
+    async fn assert_bootstrap_refused(dir: &Path) {
+        let controls = file_bytes(&dir.join(CLUSTER_STATE_DIR));
+        let captured = capture_deployment(dir).unwrap();
         assert_eq!(
-            fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-            ledger
+            preflight_deployment(&captured, &owner())
+                .await
+                .unwrap_err()
+                .code,
+            "graph_root_exists"
         );
-        assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-        if residue == "root_file" {
-            assert_eq!(fs::read(&foreign).unwrap(), b"unmanaged marker");
-            fs::remove_file(&foreign).unwrap();
-        } else {
-            if residue == "nested_file" {
-                assert_eq!(
-                    fs::read(foreign.join("nested/keep")).unwrap(),
-                    b"unmanaged data"
-                );
-            }
-            fs::remove_dir_all(&foreign).unwrap();
-        }
+        assert_eq!(
+            apply_deployment(dir, None, &owner(), |_, _, _| panic!(
+                "bootstrap accepted graph residue"
+            ))
+            .await
+            .unwrap_err()
+            .code,
+            "graph_root_exists"
+        );
+        assert!(!dir.join(CLUSTER_STATE_FILE).exists());
+        assert!(
+            file_bytes(&dir.join(CLUSTER_STATE_DIR)) == controls,
+            "bootstrap refusal changed control files"
+        );
     }
+
+    let dir = crate::tests::identity_fixture();
+    bootstrap(dir.path()).await;
+    let store = ClusterStore::for_config_dir(dir.path());
+
+    // A populated id-only path has no ledger binding. Adding the same logical
+    // graph creates its own physical lifetime and preserves the unrelated files.
+    let foreign = dir.path().join("graphs/second.omni");
+    // Exact-root preflight may reuse an empty local staging tree only.
+    fs::write(&foreign, b"marker").unwrap();
+    assert!(
+        !store
+            .graph_root_is_empty_local_directory(foreign.to_str().unwrap())
+            .unwrap()
+    );
+    fs::remove_file(&foreign).unwrap();
+    fs::create_dir(&foreign).unwrap();
+    assert!(
+        store
+            .graph_root_is_empty_local_directory(foreign.to_str().unwrap())
+            .unwrap()
+    );
+    for index in 0..64 {
+        fs::create_dir(foreign.join(index.to_string())).unwrap();
+    }
+    assert!(
+        !store
+            .graph_root_is_empty_local_directory(foreign.to_str().unwrap())
+            .unwrap()
+    );
+    fs::remove_dir_all(&foreign).unwrap();
     #[cfg(unix)]
     for broken in [false, true] {
+        fs::create_dir(&foreign).unwrap();
         let external = tempfile::tempdir().unwrap();
         let target = if broken {
-            external.path().join("missing")
+            external.path().join("absent")
         } else {
             external.path().to_path_buf()
         };
-        fs::create_dir(&foreign).unwrap();
-        std::os::unix::fs::symlink(&target, foreign.join("__manifest")).unwrap();
-        let error = apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "graph_root_exists");
-        assert_eq!(
-            fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-            ledger
-        );
-        assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-        assert!(fs::read_dir(external.path()).unwrap().next().is_none());
+        std::os::unix::fs::symlink(target, foreign.join("__manifest")).unwrap();
         assert!(
-            fs::symlink_metadata(foreign.join("__manifest"))
+            !store
+                .graph_root_is_empty_local_directory(foreign.to_str().unwrap())
                 .unwrap()
-                .file_type()
-                .is_symlink()
         );
+        assert!(fs::read_dir(external.path()).unwrap().next().is_none());
         fs::remove_dir_all(&foreign).unwrap();
     }
-    // Existing cloud prefixes (including exact marker objects) never use the
-    // local directory exception; their normal existence refusal stays intact.
-    let store = ClusterStore::for_storage_root(root).unwrap();
+    let original = Omnigraph::init(foreign.to_str().unwrap(), crate::tests::SCHEMA)
+        .await
+        .unwrap();
+    let original_contract = original.schema_contract_digest();
+    drop(original);
+    fs::write(foreign.join("keep"), b"foreign").unwrap();
+    assert!(
+        !store
+            .graph_root_is_empty_local_directory(foreign.to_str().unwrap())
+            .unwrap()
+    );
     for uri in [
         "s3://test/graphs/second.omni",
         "az://test/graphs/second.omni",
     ] {
         assert!(!store.graph_root_is_empty_local_directory(uri).unwrap());
     }
-    Omnigraph::init(foreign.to_str().unwrap(), crate::tests::SCHEMA)
-        .await
-        .unwrap();
-    let error = apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, "graph_root_exists");
-    assert!(
-        deployment_status(root, None, &owner())
+    add_second_graph(dir.path());
+    bootstrap(dir.path()).await;
+    let knowledge = applied_graph_path(dir.path(), "knowledge");
+    let second = applied_graph_path(dir.path(), "second");
+    assert_ne!(second, foreign);
+    assert_ne!(graph_state(dir.path(), "second").await.0, original_contract);
+    assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"foreign");
+    assert_eq!(
+        Omnigraph::open_read_only(foreign.to_str().unwrap())
             .await
             .unwrap()
-            .lock_id
-            .is_none()
+            .schema_contract_digest(),
+        original_contract
     );
 
-    // A lost ledger cannot silently adopt existing graphs or initialize a
-    // replacement ledger over their identities.
-    let knowledge = graph_state(dir.path(), "knowledge").await;
-    let second = graph_state(dir.path(), "second").await;
+    // Losing the ledger removes the authority to adopt or delete either lifetime.
     fs::remove_file(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    let captured = capture_deployment(dir.path()).unwrap();
-    assert_eq!(
-        preflight_deployment(&captured, &owner())
-            .await
-            .unwrap_err()
-            .code,
-        "graph_root_exists"
-    );
-    assert_eq!(
-        apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
-            .await
-            .unwrap_err()
-            .code,
-        "graph_root_exists"
-    );
-    assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
-    assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-    assert_eq!(graph_state(dir.path(), "knowledge").await, knowledge);
-    assert_eq!(graph_state(dir.path(), "second").await, second);
+    assert_bootstrap_refused(dir.path()).await;
+    assert!(knowledge.is_dir() && second.is_dir());
+    assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"foreign");
+
+    #[cfg(unix)]
+    {
+        // A policy-only bootstrap opens no graphs, so the initial inventory
+        // check itself must notice the dangling link.
+        let graphs = dir.path().join(CLUSTER_GRAPHS_DIR);
+        let parked = dir.path().join("retained-graphs");
+        fs::rename(&graphs, &parked).unwrap();
+        let retained = file_bytes(&parked);
+        let absent = dir.path().join("missing-target");
+        std::os::unix::fs::symlink(&absent, &graphs).unwrap();
+        fs::write(dir.path().join(CLUSTER_CONFIG_FILE),
+            "version: 1\npolicies:\n  management:\n    file: ./management.policy.yaml\n    applies_to: [cluster]\n").unwrap();
+        assert_bootstrap_refused(dir.path()).await;
+        assert_eq!(fs::read_link(&graphs).unwrap(), absent);
+        assert!(!absent.exists());
+        assert!(
+            file_bytes(&parked) == retained,
+            "bootstrap refusal changed graph files"
+        );
+    }
 }
 
 fn identity(actor: &str) -> DeploymentCaller {
@@ -877,7 +924,12 @@ async fn authenticated_deployment_checks_current_policy_before_every_effect() {
         fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
         before
     );
-    assert!(!dir.path().join("graphs/second.omni").exists());
+    assert_eq!(
+        fs::read_dir(dir.path().join(CLUSTER_GRAPHS_DIR))
+            .unwrap()
+            .count(),
+        1
+    );
     assert!(
         deployment_status(root, None, &owner())
             .await
@@ -950,7 +1002,7 @@ async fn authenticated_deployment_checks_current_policy_before_every_effect() {
     }
     // An already absent managed root remains removable by an authorized actor,
     // including through the observational planning path.
-    fs::remove_dir_all(dir.path().join("graphs/knowledge.omni")).unwrap();
+    fs::remove_dir_all(applied_graph_path(dir.path(), "knowledge")).unwrap();
     let identity = IdentityAuthorization::authenticated("principal:owner").unwrap();
     let plan = plan_config_dir_authorized(dir.path(), &identity).await;
     assert!(plan.plan.ok, "{plan:?}");
@@ -1102,10 +1154,12 @@ async fn authenticated_bootstrap_is_explicit_exact_and_single_use() {
     assert_eq!(error.code, "bootstrap_authority_mismatch");
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
     fs::write(dir.path().join("people.pg"), schema).unwrap();
-    // A pristine v2 ledger may already exist after initialization lost its
+    // A pristine stamped ledger may already exist after initialization lost its
     // caller before acceptance. Repeated observed plans consume no authority.
     let store = ClusterStore::for_config_dir(dir.path());
-    let pristine = execution::empty_ledger();
+    let pristine = execution::bootstrap_state(crate::types::AdmissionStamp::first(
+        &Ulid::new().to_string(),
+    ));
     store
         .write_state(&pristine, None, &mut store.observations())
         .await
@@ -1133,7 +1187,7 @@ async fn authenticated_bootstrap_is_explicit_exact_and_single_use() {
             before
         );
         assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-        assert!(!dir.path().join("graphs/knowledge.omni").exists());
+        assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
     }
 
     let applied = apply_deployment(dir.path(), None, &capability, |_, _, _| {})
@@ -1177,9 +1231,9 @@ async fn graph_lifecycle_cannot_escape_cluster_root_through_symlink() {
         unlock(root).await;
         let external = tempfile::tempdir().unwrap();
         fs::write(external.path().join("keep"), b"external").unwrap();
-        let graph_root = dir.path().join("graphs/second.omni");
-        if deleting {
-            fs::remove_dir_all(&graph_root).unwrap();
+        let graph_root = if deleting {
+            let root = applied_graph_path(dir.path(), "second");
+            fs::remove_dir_all(&root).unwrap();
             edit_config(dir.path(), |config| {
                 config["graphs"]
                     .as_mapping_mut()
@@ -1188,9 +1242,14 @@ async fn graph_lifecycle_cannot_escape_cluster_root_through_symlink() {
                 config["policies"]["base"]["applies_to"] =
                     yaml_serde::from_str("[knowledge]").unwrap();
             });
+            root
         } else {
             add_second_graph(dir.path());
-        }
+            // A symlink at the common parent redirects every proposed incarnation.
+            let parent = dir.path().join(CLUSTER_GRAPHS_DIR);
+            fs::rename(&parent, dir.path().join("parked-graphs")).unwrap();
+            parent
+        };
         std::os::unix::fs::symlink(external.path(), &graph_root).unwrap();
         let before = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
         let error = apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
@@ -1376,7 +1435,7 @@ fn edit_config(dir: &Path, edit: impl FnOnce(&mut yaml_serde::Value)) {
 }
 
 async fn graph_state(dir: &Path, graph: &str) -> (omnigraph::db::SchemaContractDigest, u64) {
-    let db = Omnigraph::open_read_only(dir.join(format!("graphs/{graph}.omni")).to_str().unwrap())
+    let db = Omnigraph::open_read_only(applied_graph_path(dir, graph).to_str().unwrap())
         .await
         .unwrap();
     let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
@@ -1536,8 +1595,8 @@ async fn graph_removal_deletes_exact_managed_root_and_retains_peers() {
         unlock(root).await;
         let (contract, _) = graph_state(dir.path(), "second").await;
         let peer = graph_state(dir.path(), "knowledge").await;
-        let removed_root = dir.path().join("graphs/second.omni");
-        let neighboring_prefix = dir.path().join("graphs/second.omni-other");
+        let removed_root = applied_graph_path(dir.path(), "second");
+        let neighboring_prefix = removed_root.with_added_extension("other");
         fs::create_dir_all(&neighboring_prefix).unwrap();
         fs::write(neighboring_prefix.join("keep"), "peer").unwrap();
         let external_blob = dir.path().join("external-blob.bin");
@@ -1635,13 +1694,203 @@ async fn graph_removal_deletes_exact_managed_root_and_retains_peers() {
 }
 
 #[tokio::test]
+async fn redeclared_graph_is_isolated_from_delayed_old_storage_requests() {
+    async fn root(dir: &Path) -> PathBuf {
+        read_serving_snapshot_from_storage(dir.to_str().unwrap())
+            .await
+            .unwrap()
+            .graphs
+            .into_iter()
+            .find(|graph| graph.graph_id == "second")
+            .unwrap()
+            .root
+    }
+    async fn load(root: &Path, name: &str) -> omnigraph::db::Snapshot {
+        let db = omnigraph::Session::from_defaults(
+            Arc::new(Omnigraph::open(root.to_str().unwrap()).await.unwrap()),
+            omnigraph::settings::SessionSettings::default(),
+        );
+        let row = serde_json::json!({"type":"Person","data":{"name":name}});
+        db.load_jsonl(&row.to_string(), omnigraph::loader::LoadMode::Replace)
+            .await
+            .unwrap();
+        db.snapshot_of("main").await.unwrap()
+    }
+    fn manifest_key(root: &Path, version: u64) -> PathBuf {
+        root.join("__manifest/_versions")
+            .join(format!("{:020}.manifest", u64::MAX - version))
+    }
+
+    let dir = crate::tests::identity_fixture();
+    add_second_graph(dir.path());
+    let config = fs::read(dir.path().join(CLUSTER_CONFIG_FILE)).unwrap();
+    bootstrap(dir.path()).await;
+    let old = root(dir.path()).await;
+    let first = load(&old, "retired").await;
+    let data_dir = old
+        .join(&first.dataset("node:Person").unwrap().dataset_path)
+        .join("data");
+    let data_key = fs::read_dir(data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "lance"))
+        .unwrap();
+    let data = fs::read(&data_key).unwrap();
+    let delete_key = manifest_key(&old, first.graph_manifest_version());
+    assert!(delete_key.is_file());
+    let second = load(&old, "retired-again").await;
+    let put_key = manifest_key(&old, second.graph_manifest_version());
+    let manifest = fs::read(&put_key).unwrap();
+
+    // Freeze the backend requests with the exact keys and bytes the old graph used.
+    // Deliver them after the same logical graph name has a writable successor.
+    let delayed_requests = || {
+        fs::create_dir_all(data_key.parent().unwrap()).unwrap();
+        fs::write(&data_key, &data).unwrap();
+        fs::create_dir_all(put_key.parent().unwrap()).unwrap();
+        use std::io::Write;
+        fs::File::create_new(&put_key)
+            .unwrap()
+            .write_all(&manifest)
+            .unwrap();
+        match fs::remove_file(&delete_key) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("delayed delete failed: {error}"),
+        }
+    };
+    edit_config(dir.path(), |config| {
+        config["graphs"]
+            .as_mapping_mut()
+            .unwrap()
+            .remove(yaml_serde::Value::from("second"));
+        config["policies"]["base"]["applies_to"] = yaml_serde::from_str("[knowledge]").unwrap();
+    });
+    let deletion = bootstrap(dir.path()).await;
+    assert!(!old.exists());
+    fs::write(dir.path().join(CLUSTER_CONFIG_FILE), config).unwrap();
+    bootstrap(dir.path()).await;
+    let active = root(dir.path()).await;
+    let before = load(&active, "successor").await;
+    let active_head = manifest_key(&active, before.graph_manifest_version());
+    let active_files = file_bytes(&active);
+    delayed_requests();
+    assert!(
+        active_head.is_file(),
+        "the old DELETE removed the successor's head"
+    );
+    assert!(
+        file_bytes(&active) == active_files,
+        "delayed storage requests changed successor files"
+    );
+    assert_ne!(old, active);
+    assert!(!active.join(data_key.strip_prefix(&old).unwrap()).exists());
+    assert!(!active.join(put_key.strip_prefix(&old).unwrap()).exists());
+
+    // Looking up the completed deletion may see the old prefix reappear. Its
+    // receipt still names the completed deletion and cannot purge the successor.
+    assert!(matches!(
+        reconcile_deployment(dir.path().to_str().unwrap(), &deletion.id, false, &owner())
+            .await
+            .unwrap(),
+        DeploymentLookup::Complete { .. }
+    ));
+    assert!(
+        file_bytes(&active) == active_files,
+        "a lookup of the old delete changed successor files"
+    );
+    let reopened = Omnigraph::open_read_only(active.to_str().unwrap())
+        .await
+        .unwrap();
+    let after = reopened.snapshot_of("main").await.unwrap();
+    assert_eq!(after.graph_head(None), before.graph_head(None));
+    assert_eq!(
+        after.graph_manifest_version(),
+        before.graph_manifest_version()
+    );
+    let row: serde_json::Value =
+        serde_json::from_str(reopened.export_jsonl("main", &[]).await.unwrap().trim()).unwrap();
+    assert_eq!(row["data"]["name"], "successor");
+    let next = load(&active, "next").await;
+    assert_eq!(
+        next.graph_manifest_version(),
+        before.graph_manifest_version() + 1
+    );
+    let reopened = Omnigraph::open_read_only(active.to_str().unwrap())
+        .await
+        .unwrap();
+    let names: BTreeSet<String> = reopened
+        .export_jsonl("main", &[])
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["data"]["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["successor".to_owned(), "next".to_owned()])
+    );
+}
+
+#[tokio::test]
 async fn missing_managed_graph_refuses_without_recreating_storage() {
     let dir = crate::tests::identity_fixture();
     let root = dir.path().to_str().unwrap();
     bootstrap(dir.path()).await;
     unlock(root).await;
     let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    fs::remove_dir_all(dir.path().join("graphs/knowledge.omni")).unwrap();
+    let graph = applied_graph_path(dir.path(), "knowledge");
+    let graph_files = file_bytes(&graph);
+    // A matching graph directory and a complete schema contract cannot supply
+    // a missing physical binding. Neither preflight nor serving may infer one.
+    let mut corrupt: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+    corrupt["applied_revision"]["graph_roots"]
+        .as_object_mut()
+        .unwrap()
+        .remove("knowledge")
+        .unwrap();
+    let corrupt = serde_json::to_vec(&corrupt).unwrap();
+    fs::write(dir.path().join(CLUSTER_STATE_FILE), &corrupt).unwrap();
+    let captured = capture_deployment(dir.path()).unwrap();
+    assert_eq!(
+        preflight_deployment(&captured, &owner())
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_state"
+    );
+    assert_eq!(
+        apply_deployment(dir.path(), None, &owner(), |_, _, _| panic!(
+            "invalid ledger accepted"
+        ))
+        .await
+        .unwrap_err()
+        .code,
+        "invalid_state"
+    );
+    assert!(
+        read_serving_snapshot_from_storage(root)
+            .await
+            .unwrap_err()
+            .iter()
+            .any(|error| error.code == "invalid_state")
+    );
+    assert_eq!(
+        fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
+        corrupt
+    );
+    assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
+    assert!(
+        file_bytes(&graph) == graph_files,
+        "missing ledger binding changed graph files"
+    );
+    fs::write(dir.path().join(CLUSTER_STATE_FILE), &ledger).unwrap();
+    fs::remove_dir_all(&graph).unwrap();
     fs::write(
         dir.path().join("people.pg"),
         format!("{}\nnode Extra {{ value: String }}\n", crate::tests::SCHEMA),
@@ -1666,7 +1915,7 @@ async fn missing_managed_graph_refuses_without_recreating_storage() {
         fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
         ledger
     );
-    assert!(!dir.path().join("graphs/knowledge.omni").exists());
+    assert!(!applied_graph_path(dir.path(), "knowledge").exists());
     assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
 }
 
@@ -1677,7 +1926,7 @@ async fn unrelated_unavailable_graph_does_not_block_affected_graph_preflight_or_
     add_second_graph(dir.path());
     bootstrap(dir.path()).await;
     unlock(root).await;
-    fs::remove_dir_all(dir.path().join("graphs/second.omni")).unwrap();
+    fs::remove_dir_all(applied_graph_path(dir.path(), "second")).unwrap();
     let query_path = dir.path().join("people.gq");
     let source = fs::read_to_string(&query_path).unwrap();
     fs::write(
@@ -1689,7 +1938,7 @@ async fn unrelated_unavailable_graph_does_not_block_affected_graph_preflight_or_
     preflight_deployment(&captured, &owner()).await.unwrap();
     let result = bootstrap(dir.path()).await;
     assert_eq!(result.graphs.keys().collect::<Vec<_>>(), vec!["knowledge"]);
-    assert!(!dir.path().join("graphs/second.omni").exists());
+    assert!(!applied_graph_path(dir.path(), "second").exists());
 }
 
 #[tokio::test]
@@ -1879,7 +2128,7 @@ async fn catalogue_policy_deploys_without_a_managed_graph_and_survives_projectio
     assert!(captured.graph_ids().is_empty());
     let first = bootstrap(dir.path()).await;
     assert!(first.graphs.is_empty());
-    assert!(!dir.path().join("graphs/og_catalog.omni").exists());
+    assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
 
     for snapshot in [
         read_serving_snapshot_from_storage(root).await.unwrap(),
@@ -1929,5 +2178,5 @@ async fn catalogue_policy_deploys_without_a_managed_graph_and_survives_projectio
         .unwrap_err();
     assert_eq!(error.code, "invalid_resource_id");
     assert!(error.message.contains("og_reserved"), "{error:?}");
-    assert!(!dir.path().join("graphs/og_reserved.omni").exists());
+    assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
 }

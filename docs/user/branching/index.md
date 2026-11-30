@@ -26,7 +26,7 @@ omnigraph branch delete review/abandoned --target ./graph.omni
 ```
 
 `branch list --detailed` (served: `GET /branches?detailed=true`; MCP:
-`branches_list` with `detailed`) adds a `details` array. Per branch it reports
+`branches_list` with `detailed`) adds a `details` array with the current epoch (`writer_epoch`), whether the answering process holds it (`held`),
 `head`, the commit a read sees; `from` and `from_commit_id`, the branch and
 commit it started from, as its create receipt named them (a later merge moves
 the merge base, not these); `created_at`, recorded to the second; and
@@ -207,9 +207,9 @@ later start at the same commit succeeds too.
 
 ### Unpublished commits
 
-A mutation or a merge written `as commit` records its result as an unpublished
-commit: the branch head is unchanged, the result is readable at the commit's
-id (`--snapshot <id>`), and the commit lists with `published: false`.
+A mutation or merge written `as commit` records an unpublished commit and leaves the branch head in place.
+Read it with `--snapshot <id>` or find it in the commit list with `published: false`.
+The direct CLI refuses `--claim` during proposal creation. To take ownership when publishing, pass `--claim` to `commit publish`.
 
 ```gq
 query propose_bob() as commit {

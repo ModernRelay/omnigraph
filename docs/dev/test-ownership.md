@@ -399,7 +399,11 @@ CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on
 Deployment tests extend these owners: cluster `tests.rs` pins no-reset
 ledger conversion, captured source bytes, exact-ID lookup, bounded results and
 exact applied schema identity after receipt eviction; `admission.rs` pins lifetime
-exclusion and exact reconciliation admission. Cluster `tests/failpoints.rs` owns
+exclusion and exact reconciliation admission. The storage faults in
+`deployment/bootstrap_fault_tests/admission_stamps.rs` start each case with a
+fresh cluster. They control which conditional write lands first, interrupt
+serving between the ledger and operation-record stamps, and check the next
+owner’s records and retry count. Cluster `tests/failpoints.rs` owns
 interruption windows, killed-process recovery and corrective successors, including
 deletion before start, during partial removal, after root absence and before
 terminal ledger acknowledgement, same-lifetime older manifest survivors,
@@ -537,40 +541,6 @@ the schema accepted at their commit (`point_in_time.rs`, beside the GQT cases
 that apply a schema between commits). The catalog tests own row uniqueness, projection and validation;
 `lance_surface_guards.rs` owns the filtered packed-record scan. See the
 [support matrix](versioning.md#storage-upgrade-support-matrix).
-
-### Manual 0.12 cluster upgrade qualification
-
-`genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment` is an ignored,
-Unix-only release qualification test. It creates genuine 0.12 receipts, stops
-the old server, converts the ledger, checks data/history/schema identity and
-historical reads, then applies live schema and policy changes. Storage is
-served at format 14 until the candidate's first publish stamps a branch 16.
-Ordinary CI keeps current-version live-deployment coverage; it does
-not download 0.12 or run this journey.
-
-Run explicitly from the repository root when qualifying that upgrade path,
-using a native build with Cargo's default `target/` directory. The test
-requires the `release-0.12.0` row, CLI and server, and fails without it.
-Copy the freshly built candidate server so another build cannot replace it
-during qualification:
-
-```bash
-set -euo pipefail
-qualification_dir=$(mktemp -d)
-python3 scripts/predecessors.py provision release-0.12.0
-qualification_features=omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-cargo build --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster --features "$qualification_features"
-cp target/debug/omnigraph-server "$qualification_dir/omnigraph-server"
-env RUST_MIN_STACK=16777216 \
-  "CARGO_BIN_EXE_omnigraph-server=$qualification_dir/omnigraph-server" \
-  cargo test --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster \
-    --features "$qualification_features" --test integration \
-    crossversion_upgrade::genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment \
-    -- --exact --ignored --test-threads=1 --nocapture
-```
-
-Qualification requires `1 passed; 0 failed; 0 ignored`; an empty or ignored run
-is not evidence. Keep its output with the release qualification record.
 
 ## Commands
 
@@ -813,7 +783,10 @@ objects behind `StorageAdapter`. `dst_bench_cost_count_golden` in
 `crates/omnigraph-dst/tests/scenarios.rs` builds the table from a seeded run of
 random operations and from labeled scenarios (`labeled_cost_rows`), refuses a
 build that does not replay identically, and compares it with the file, so a
-cost change fails as a named line. The `DST pinned suite` job of `dst.yml` runs
+cost change fails as a named line. The direct CLI admission rows count the
+cluster adapter requests at the simulated S3 bucket, including the single
+ledger stamp for a new command and the reads when it reuses that admission.
+The `DST pinned suite` job of `dst.yml` runs
 it on every pull request that changes engine input, as a reporting context.
 
 Add or update a row when:

@@ -100,6 +100,9 @@ pub struct ManifestState {
 pub struct WriterEpochRow {
     /// The generation of the process allowed to move the branch's head.
     pub(crate) epoch: u64,
+    /// Cluster ledger generation captured by a managed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission: Option<u64>,
     /// The Lance native ref the row was written on, `None` on main.
     pub(crate) native: Option<String>,
     /// The ULID the operation that wrote the row minted before its first

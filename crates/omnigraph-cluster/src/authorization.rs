@@ -526,34 +526,29 @@ pub(crate) async fn authorize_candidate(
             })
             .collect::<BTreeSet<_>>();
         for graph in affected_graphs {
+            let root = backend.applied_graph_root(state, &graph)?;
             if !captured.resources.contains_key(&graph_address(&graph))
-                && !backend
-                    .graph_root_exists(&backend.graph_root(&graph))
-                    .await
-                    .map_err(|error| {
-                        refusal(
-                            "graph_unavailable",
-                            graph_address(&graph),
-                            error.to_string(),
-                        )
-                    })?
+                && !backend.graph_root_exists(root).await.map_err(|error| {
+                    refusal(
+                        "graph_unavailable",
+                        graph_address(&graph),
+                        error.to_string(),
+                    )
+                })?
             {
                 // The applied identity still authorizes removing an already
                 // absent graph; it must never be recreated to inspect recovery.
                 continue;
             }
-            Omnigraph::ensure_no_pending_recovery_with_storage(
-                &backend.graph_root(&graph),
-                backend.graph_storage(&backend.graph_root(&graph))?,
-            )
-            .await
-            .map_err(|error| {
-                refusal(
-                    "policy_recovery_required",
-                    graph_address(&graph),
-                    error.to_string(),
-                )
-            })?;
+            Omnigraph::ensure_no_pending_recovery_with_storage(root, backend.graph_storage(root)?)
+                .await
+                .map_err(|error| {
+                    refusal(
+                        "policy_recovery_required",
+                        graph_address(&graph),
+                        error.to_string(),
+                    )
+                })?;
         }
         Some(policies)
     };
@@ -741,8 +736,8 @@ pub async fn authorize_plan_read(
 /// Effect-free execution preflight for a trusted orchestrator. This checks the
 /// complete candidate against current applied policy before the caller writes
 /// its own execution artifacts. It is read-only evidence, never writer
-/// authority. V2 deployment independently rechecks current policy and scope
-/// under the root admission; legacy ledgers require explicit conversion.
+/// authority. Deployment rechecks current policy and scope under its stamped
+/// root admission.
 pub async fn authorize_apply_plan(
     config_dir: impl AsRef<Path>,
     identity: &IdentityAuthorization,
@@ -769,11 +764,11 @@ pub async fn authorize_apply_plan(
     let snapshot = backend.read_state(&mut observations).await?;
     let captured = capture_desired_deployment(&desired, sources.sources, None)?;
     if let Some(state) = &snapshot.state {
-        if state.version != 2 {
+        if state.version < 2 {
             return Err(refusal(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "explicitly convert the stopped legacy ledger before planning deployment",
+                "convert the stopped v1 ledger to v2 for read-only deployment planning",
             ));
         }
         crate::deployment::preview_deployment_scope(state, &captured)?;

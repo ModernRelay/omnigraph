@@ -42,7 +42,7 @@ async fn manifest_version(uri: &str) -> u64 {
 
 const RERUN: (&str, &str) = (
     "this omnigraph executable",
-    "then rerun `omnigraph upgrade <graph> --to-format 18` without `--check`",
+    "then rerun `omnigraph upgrade <graph> --to-format 19` without `--check`",
 );
 const PRESERVE_AND_CHECK: (&str, &str) = (
     "the omnigraph executable that started the conversion",
@@ -58,11 +58,11 @@ const FENCING_EXECUTABLE: (&str, &str) = (
 
 /// The route names a report carries, spelled out: a change of `handler` is a
 /// change of what operators and their tooling read.
-const UNROUTED: &str = "history-lance-files-to-v18";
-const FROM_8: &str = "history-lance-files-v8-to-v18";
-const FROM_9: &str = "history-lance-files-v9-to-v18";
-const FROM_13: &str = "history-lance-files-v13-to-v18";
-const STAMP: &str = "stamp-v14-to-v18";
+const UNROUTED: &str = "history-lance-files-to-v19";
+const FROM_8: &str = "history-lance-files-v8-to-v19";
+const FROM_9: &str = "history-lance-files-v9-to-v19";
+const FROM_13: &str = "history-lance-files-v13-to-v19";
+const STAMP: &str = "stamp-v14-to-v19";
 
 fn route_name(stamp: u32) -> &'static str {
     match stamp {
@@ -494,7 +494,7 @@ async fn served(root: &str, native: Option<&str>) -> (Vec<String>, Vec<(String, 
     (keys, heads)
 }
 
-/// Every live ref of `source` is converted: served under stamp 18 with its
+/// Every live ref of `source` is converted: served under the current stamp with its
 /// own head alone, and main is activated three versions above its source.
 async fn assert_converted(source: &Source) {
     let root = source.root.as_str();
@@ -656,8 +656,8 @@ async fn a_target_other_than_the_served_format_is_unsupported() {
         assert_eq!(codes(&report), ["unsupported_target"]);
         assert_eq!(
             report.findings[0].message,
-            "this binary converts storage formats v8, v9 and v13 to v18, stamps v14 to v18 and \
-             serves both; `--to-format` accepts 18 only"
+            "this binary converts storage formats v8, v9 and v13 to v19, stamps v14 to v19 and \
+             serves both; `--to-format` accepts 19 only"
         );
         assert_eq!(report.target_format, target);
         assert!(!report.target_defaulted);
@@ -730,7 +730,7 @@ async fn a_pending_conversion_with_a_valid_intent_is_reported_by_check_as_pendin
         let guidance = pending_report(&json, true, "pending_upgrade", handler).await;
         assert!(
             guidance.contains(&format!(
-                "the pending storage conversion of attempt {attempt} to format v18"
+                "the pending storage conversion of attempt {attempt} to format v19"
             )) && guidance.contains(
                 "rerun `omnigraph upgrade <graph>` without `--check` with this executable"
             ),
@@ -892,7 +892,7 @@ async fn a_v15_graph_is_stamped_current_per_live_ref() {
     stamped_current_per_live_ref(15).await;
 }
 
-/// A v16 graph takes the same stamp route, the only way one reaches 18: the
+/// A v16 graph takes the same stamp route to the current format: the
 /// stamp fences a v16 binary off control-fact rows, nothing in its rows changes.
 #[tokio::test]
 async fn a_v16_graph_is_stamped_current_per_live_ref() {
@@ -968,6 +968,70 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     }
     assert_eq!(version_of(&uri, None).await, versions.0 + 1);
     assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
+    let graph = Omnigraph::open(&uri).await.unwrap();
+    assert_eq!(graph.branch_list().await.unwrap(), vec!["main", "feature"]);
+}
+
+/// A v18 graph holds its branch as a row of main's catalog and has no ref
+/// file. The stamp route takes one commit per live branch, writes no row and
+/// unlinks nothing: the stamp alone lets a claim record its admission.
+#[tokio::test]
+async fn a_v18_graph_is_stamped_current_per_live_branch() {
+    let (dir, uri) = fresh_graph().await;
+    let feature = forked_branch(&uri, "feature").await;
+    for native in [None, Some(feature.as_str())] {
+        let mut manifest = open(&uri, native).await.unwrap();
+        set_stamp_for_test(&mut manifest, 18).await.unwrap();
+    }
+    let row_before = BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+        .unwrap()
+        .by_logical("feature")
+        .cloned()
+        .expect("a v18 branch is a row");
+    assert!(
+        !dir.path().join("__manifest/_refs/branches").exists(),
+        "a branch at v18 has no ref file"
+    );
+    let versions = (
+        version_of(&uri, None).await,
+        version_of(&uri, Some(&feature)).await,
+    );
+    let before = stored_files(dir.path());
+
+    let checked = check(&uri).await;
+    assert_eq!(checked.outcome, UpgradeOutcome::CheckPassed, "{checked:?}");
+    assert_eq!(checked.observed_format, Some(18));
+    assert_eq!(checked.route, [STAMP]);
+    assert_eq!(checked.work.live_refs, 2);
+    assert_eq!(checked.work.rows_written, 0);
+    assert_eq!(checked.work.refs_unlinked, 0);
+    assert!(checked.findings.is_empty() && checked.recovery.is_none());
+    assert_eq!(stored_files(dir.path()), before);
+
+    let report = execute(&uri).await;
+    assert_eq!(report.outcome, UpgradeOutcome::Completed, "{report:?}");
+    assert_eq!(report.completed_handlers, [STAMP]);
+    assert_eq!(report.work.rows_written, 0);
+    assert_eq!(report.work.refs_unlinked, 0);
+    for native in [None, Some(feature.as_str())] {
+        assert_eq!(
+            stamp_of(&uri, native).await,
+            Some(INTERNAL_MANIFEST_SCHEMA_VERSION)
+        );
+    }
+    assert_eq!(version_of(&uri, None).await, versions.0 + 1);
+    assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
+    let row_after = BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+        .unwrap()
+        .by_logical("feature")
+        .cloned()
+        .expect("the stamp commit keeps the branch's row");
+    assert_eq!(row_after, row_before);
+
+    for again in [check(&uri).await, execute(&uri).await] {
+        assert_eq!(again.outcome, UpgradeOutcome::AlreadyCurrent, "{again:?}");
+        assert!(again.route.is_empty());
+    }
     let graph = Omnigraph::open(&uri).await.unwrap();
     assert_eq!(graph.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
@@ -1103,7 +1167,7 @@ fn fragment_files(manifest: &Dataset) -> Vec<Vec<String>> {
 
 /// A v16 main whose `__manifest` holds cold block registry fragments is
 /// raised by the stamp-only route with every fragment named again, and the
-/// next publish at 18 still names the cold ones.
+/// next publish at the current stamp still names the cold ones.
 #[tokio::test]
 async fn a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them() {
     let (_dir, uri) = fresh_graph().await;

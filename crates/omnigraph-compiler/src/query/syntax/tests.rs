@@ -1617,6 +1617,7 @@ const SYNTAX_RULES: &[&str] = &[
     "fw_with",
     "group_by_rec",
     "having_rec",
+    "hop_bound",
     "ident",
     "ident_chars",
     "in_paren_rec",
@@ -1934,19 +1935,57 @@ fn an_integer_literal_reads_the_whole_integer_range_issue_1279() {
         &value("-9223372036854775808"),
         Expr::Neg(inner) if **inner == Expr::Literal(Literal::Integer(1_i128 << 63))
     ));
-    for (text, needle) in [
-        ("18446744073709551616", "above the largest U64"),
-        ("-9223372036854775809", "below the smallest I64"),
+    // An integer above the `U64` range or below the `I64` one parses into
+    // the exact carrier; the type checker refuses it.
+    assert_eq!(
+        value("18446744073709551616"),
+        Expr::Literal(Literal::Integer(i128::from(u64::MAX) + 1))
+    );
+    // A number beyond what any integer carrier reads stays a parse refusal.
+    let src =
+        "query q() { match { $a: A } return { 9999999999999999999999999999999999999999 as n } }";
+    assert_eq!(refusal_of(src).code.as_str(), "Q005");
+}
+
+/// A count is never negative: a hop bound, like `limit`, a vector's
+/// dimension, a setting's value and `branch diff`'s `limit`, refuses a minus
+/// where a number literal takes one.
+#[test]
+fn a_minus_signs_a_literal_never_a_count() {
+    for (src, token, code) in [
+        (
+            "query q() { match { $p: Person, $p knows{-1,2} $f } return { $p.name } }",
+            "-1",
+            "Q001",
+        ),
+        (
+            "query q() { match { $p: Person, $p knows{1,-2} $f } return { $p.name } }",
+            "-2",
+            "Q001",
+        ),
+        (
+            "query q() { match { $p: Person } return { $p.name } limit -1 }",
+            "limit -1",
+            "Q020",
+        ),
+        (
+            "query q($v: Vector(-1)) { match { $p: Person } return { $p.name } }",
+            "-1",
+            "Q001",
+        ),
+        ("set ann_nprobes = -1;", "-1", "Q001"),
+        ("branch diff a to b limit -1", "-1", "Q001"),
     ] {
-        let src = format!("query q() {{ match {{ $a: A }} where $a.n = {text} return {{ $a }} }}");
-        let refused = refusal_of(&src);
-        assert_eq!(refused.code.as_str(), "Q005", "{refused:?}");
-        assert!(refused.message.contains(needle), "{refused:?}");
-        let at = src.find(text.trim_start_matches('-')).unwrap();
+        let refused = refusal_of(src);
+        assert_eq!(refused.code.as_str(), code, "{src}: {refused:?}");
+        assert!(
+            refused.suggestion.is_none(),
+            "{src}: a fix printed: {refused:?}"
+        );
         assert_eq!(
             refused.position.map(|p| p.byte as usize),
-            Some(at),
-            "{refused:?}"
+            Some(src.find(token).unwrap()),
+            "{src}: {refused:?}"
         );
     }
 }

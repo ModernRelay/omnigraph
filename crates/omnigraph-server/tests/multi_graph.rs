@@ -1,6 +1,7 @@
 //! Cluster-mode boot and the concurrent branch-ops matrix.
 //! Moved verbatim from tests/server.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
 use std::fs;
 
@@ -798,9 +799,7 @@ graphs:
     .unwrap();
     support::apply_cluster_fixture(temp.path()).await;
 
-    let graph_uri = temp
-        .path()
-        .join("graphs/knowledge.omni")
+    let graph_uri = applied_graph_path(temp.path(), "knowledge")
         .to_string_lossy()
         .to_string();
     let db = session(Omnigraph::open(&graph_uri).await.unwrap());

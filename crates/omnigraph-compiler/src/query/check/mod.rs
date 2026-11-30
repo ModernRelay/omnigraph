@@ -6184,6 +6184,13 @@ impl Ctx<'_> {
                     value
                 }
                 Expr::Neg(inner) => {
+                    // A negated integer literal below the `I64` range has no
+                    // integer type to take.
+                    if let Expr::Literal(Literal::Integer(n)) = inner.as_ref()
+                        && -*n < i128::from(i64::MIN)
+                    {
+                        return Err(err(T3, literal::OUTSIDE_INTEGER_RANGE.to_string()));
+                    }
                     // `-9223372036854775808`: the literal is above the `I64`
                     // range and its negation is the smallest `I64`, which no
                     // negation of an `I64` reaches, so it is that literal.

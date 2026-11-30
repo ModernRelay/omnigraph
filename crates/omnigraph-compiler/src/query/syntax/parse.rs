@@ -4438,21 +4438,6 @@ fn expr(pair: Pair<Rule>) -> R<Expr> {
                 if first.as_rule() == Rule::unary_minus {
                     let operand = parts.next().unwrap();
                     let negated = expr(operand.clone())?;
-                    // A negated integer literal below the `I64` range has no
-                    // integer type to take.
-                    if let Expr::Literal(Literal::Integer(n)) = &negated
-                        && -*n < i128::from(i64::MIN)
-                    {
-                        return Err(diagnostic_at(
-                            Q005,
-                            format!(
-                                "invalid integer: `-{}` is below the smallest I64",
-                                token_text(&operand).trim()
-                            ),
-                            &operand,
-                        )
-                        .into());
-                    }
                     Ok(Expr::Neg(Box::new(negated)))
                 } else {
                     expr(first)
@@ -5166,17 +5151,6 @@ fn list_value(inner: Pair<Rule>) -> R<Literal> {
             let magnitude = number.as_str().parse::<i128>().map_err(|e| {
                 Refusal::from(diagnostic_at(Q005, format!("invalid integer: {e}"), &inner))
             })?;
-            if -magnitude < i128::from(i64::MIN) {
-                return Err(diagnostic_at(
-                    Q005,
-                    format!(
-                        "invalid integer: `{}` is below the smallest I64",
-                        inner.as_str()
-                    ),
-                    &inner,
-                )
-                .into());
-            }
             Ok(Literal::Integer(-magnitude))
         }
         Rule::float_lit => number
@@ -5210,17 +5184,6 @@ fn literal_of(inner: Pair<Rule>) -> R<Literal> {
             let value = inner.as_str().parse::<i128>().map_err(|e| {
                 Refusal::from(diagnostic_at(Q005, format!("invalid integer: {e}"), &inner))
             })?;
-            if value > i128::from(u64::MAX) {
-                return Err(diagnostic_at(
-                    Q005,
-                    format!(
-                        "invalid integer: `{}` is above the largest U64",
-                        inner.as_str()
-                    ),
-                    &inner,
-                )
-                .into());
-            }
             Literal::Integer(value)
         }
         Rule::exp_float_rec => {

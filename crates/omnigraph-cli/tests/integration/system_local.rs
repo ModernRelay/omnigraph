@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::env;
 use std::fs;
 
@@ -1311,7 +1312,7 @@ fn local_cli_optimize_runs_a_recorded_operation() {
     let direct = cli()
         .arg("optimize")
         .arg("--target")
-        .arg(cluster.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(cluster.path(), "knowledge"))
         .arg("--no-wait")
         .output()
         .unwrap();
@@ -1922,7 +1923,7 @@ graphs:
         .arg("--data")
         .arg(&data)
         .arg("--target")
-        .arg(temp.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(temp.path(), "knowledge"))
         .output()
         .unwrap();
     assert!(output.status.success(), "graph load failed");
@@ -1971,10 +1972,8 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
     let applied = cluster_cli(temp.path(), &["apply"]);
     assert_eq!(applied["result"]["converged"], true, "{applied}");
     let state_path = temp.path().join("__cluster/state.json");
-    let bytes = fs::read(&state_path).unwrap();
-    let ledger: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(ledger["state_revision"].as_u64().unwrap() > 0);
-    let state_cas = format!("sha256:{:x}", Sha256::digest(&bytes));
     let storage_root = std::path::PathBuf::from(format!(
         "file://{}",
         fs::canonicalize(temp.path()).unwrap().display()
@@ -1996,6 +1995,23 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
                 ("OMNIGRAPH_REQUIRE_ALL_GRAPHS", "true"),
             ],
         );
+        let lock: Value = serde_json::from_slice(
+            &fs::read(temp.path().join(omnigraph_cluster::CLUSTER_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        let lock_id = lock["lock_id"].as_str().unwrap();
+        let previous = &ledger["admission_stamp"];
+        assert_ne!(previous["lock_id"], lock_id);
+        let generation = previous["generation"].as_u64().unwrap() + 1;
+        ledger["admission_stamp"] =
+            serde_json::json!({"lock_id": lock_id, "generation": generation});
+        let served_bytes = fs::read(&state_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&served_bytes).unwrap(),
+            ledger
+        );
+        let state_cas = format!("sha256:{:x}", Sha256::digest(&served_bytes));
+
         let client = graph_http_client();
         let ready: Value = client
             .get(format!("{}/readyz", server.base_url))
@@ -2051,7 +2067,7 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
             .unwrap();
         assert_eq!(absent.status().as_u16(), 404);
         assert!(!temp.path().join("graphs").exists());
-        assert_eq!(fs::read(&state_path).unwrap(), bytes);
+        assert_eq!(fs::read(&state_path).unwrap(), served_bytes);
         drop(server);
         unlock_cluster_fixture(temp.path());
     }
@@ -2136,7 +2152,7 @@ graphs:
 }
 
 fn seed_graph(dir: &std::path::Path, graph: &str, row: &str) {
-    seed_as_storage_owner(&dir.join(format!("graphs/{graph}.omni")), row);
+    seed_as_storage_owner(&applied_graph_path(dir, graph), row);
     unlock_cluster_fixture(dir);
 }
 
@@ -2270,6 +2286,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     }
 
     unlock_cluster_fixture(dir);
+    let removed_root = applied_graph_path(dir, "engineering");
     // Removing a declaration deletes its entire owned root. Reboot from the
     // achieved catalog: the removed graph stays absent and its peer keeps data.
     fs::write(dir.join("cluster.yaml"), "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\n").unwrap();
@@ -2278,7 +2295,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         deleted["result"]["graphs"]["engineering"]["outcome"], "deleted",
         "{deleted}"
     );
-    assert!(!dir.join("graphs/engineering.omni").exists());
+    assert!(!removed_root.exists());
     {
         let server = spawn_server_with_cluster(dir);
         let (status, body) = invoke_query(
@@ -2300,15 +2317,9 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         assert_eq!(body["rows"][0]["p.name"], "Ada", "{body}");
     }
     unlock_cluster_fixture(dir);
-    // A raw storage holder deliberately changes the accepted contract. Desired
-    // text alone must not adopt that drift.
+    // Desired text alone must not adopt the stopped writer's contract drift.
     let rogue_pg = "node Person { name: String @key bio: String? rogue: String? }\n";
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let db = Omnigraph::open(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap();
-        db.apply_schema(rogue_pg).await.unwrap();
-    });
+    apply_schema_outside_deployment(dir, "knowledge", rogue_pg);
     // Apply validates only affected graphs. Change this graph's query payload
     // so its exact achieved contract must be checked before catalog publication.
     let query_path = dir.join("people.gq");
@@ -2323,7 +2334,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         .arg("schema")
         .arg("show")
         .arg("--target")
-        .arg(dir.join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(dir, "knowledge"))
         .output()
         .unwrap();
     assert!(!schema_show.status.success());
@@ -2332,11 +2343,15 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "schema show must refuse the achieved contract drift: {schema_show:?}"
     );
     let shown = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        Omnigraph::open_read_only(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap()
-            .schema_source()
-            .to_owned()
+        Omnigraph::open_read_only(
+            applied_graph_path(dir, "knowledge")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .await
+        .unwrap()
+        .schema_source()
+        .to_owned()
     });
     assert!(
         shown.contains("Person"),
@@ -2707,7 +2722,7 @@ fn local_cli_operator_alias_and_server_flag_invoke_stored_query() {
             .arg("--mode")
             .arg("overwrite")
             .arg("--target")
-            .arg(cluster.path().join("graphs").join("local.omni")),
+            .arg(applied_graph_path(cluster.path(), "local")),
     );
     unlock_cluster_fixture(cluster.path());
     let server = spawn_server_with_cluster_env(

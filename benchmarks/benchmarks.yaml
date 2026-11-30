@@ -5,7 +5,6 @@
 version: 2
 defaults:
   repetitions: 1
-  deadline_seconds: 60
   protocol:
     attribution: per-phase
     schedule: manual
@@ -74,7 +73,6 @@ scenarios:
       --- mutate
       branch merge "bench-source" into "bench-target"
   repetitions: 5
-  deadline_seconds: 600
 - id: hot-table-idle-base
   fixture: fixtures/hot_table_idle_base.gqt
   workload: workloads/hot_table_idle_base.gqt

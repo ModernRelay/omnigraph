@@ -1300,6 +1300,10 @@ pub(crate) fn write_branch_list_human(
         if let Some(updated_at) = detail.updated_at {
             line.push_str(&format!(" updated_at={updated_at}"));
         }
+        line.push_str(&format!(
+            " writer_epoch={} held={}",
+            detail.writer_epoch, detail.held
+        ));
         writeln!(writer, "{line}")?;
     }
     Ok(())

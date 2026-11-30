@@ -209,9 +209,12 @@ row, or with a row its fork source wrote, is at epoch 0. A process holds an
 epoch for a branch only after a claim it published landed there. The holder
 registry (`omnigraph-catalog/src/writer_epoch.rs`) is process-wide, keyed by
 root identity and branch name, and records the native branch name of the
-claim (the row's at or above format 18, the ref's below); no reload raises an
-entry, a refusal clears it, the process's own delete of the branch drops it,
-and otherwise it ends with the process.
+claim (the row's at or above format 18, the ref's below). A cluster handle
+also captures the generation of the admission that opened it. A claim records
+that generation on the branch. Reopening under a new admission requires a
+new claim even in the same process. A stale handle cannot borrow or clear
+its successor's holder. A refusal withdraws the matching entry, and process
+exit ends ownership.
 
 Every publication that moves a branch's head asserts the epoch.
 `publish_attempts` runs the check on each attempt over the rows that attempt
@@ -224,12 +227,15 @@ proceeds on rows at `E`. Any other pair
 is refused as `WriterFenced { held, read, current }`, which is not retried
 and clears the refused entry. The check issues no request: it compares the
 loaded rows with the registry, and a process that holds no branch resolves
-no key. An entry whose native name is not the loaded chain's is dropped, so
-what a process held on a deleted branch never counts on a branch created
+no key. An entry whose native name is not the loaded chain's does not count,
+so what a process held on a deleted branch never counts on a branch created
 again under its name. `main` has no native name: after a root is created
 again or restored while a process still holds its `main`, that entry is
-cleared by the first refusal it meets, and until then it counts whenever
-the root's epoch equals it.
+cleared by the first refusal it meets or replaced by the process's next
+claim there, and until then it counts whenever the root's epoch equals it.
+A claim replaces the entry its attempt saw before it loaded the branch,
+whatever the two epochs are, because its put landed on the rows that load
+read; an entry recorded while the claim ran stands when it is the newer one.
 
 A process that holds its handle's bound branch does not probe that branch's
 head at the sites below: no other process's publication can land on it, and
@@ -265,14 +271,18 @@ process deletes the branch (a tombstone that asserts no epoch at or above
 format 18, a ref delete below it), that publish is refused `branch_deleted` by
 the tombstone its load meets, finds the branch gone, or finds the branch
 created again under its name: there the entry's native name is not the loaded
-chain's, so the entry is dropped and the publish proceeds at epoch 0. The
+chain's, so the entry does not count and the publish proceeds at epoch 0. The
 process's own delete of a branch withdraws the recorded version before it
 tombstones the chain (retires the ref below the stamp) and drops the entry
 once the retirement has landed, so its handles probe.
 
 `Omnigraph::claim_branch_writer_as` claims under `branch_claim` on the branch
-it names, the shared schema permit and the branch gate, through a
-coordinator it opens under those gates. The catalog's `claim_writer_epoch`
+it names, the exclusive schema permit and the branch gate, through a
+coordinator it opens under those gates. A claim on the handle's bound branch
+installs that coordinator and reloads the schema view. If the reload fails,
+the error reports an earlier publication when this call advanced the epoch.
+If the process already held the epoch, the reload error reports no effect.
+The catalog's `claim_writer_epoch`
 writes the loaded rows with the row at `E + 1` and a fresh attempt id as the
 next `__manifest` version, under `PublishPrecondition::ExactBranchIdentity`:
 the branch's name and Lance-native identifier, with no head compare. A moved

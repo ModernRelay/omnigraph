@@ -144,6 +144,20 @@ impl OperationRuntime {
         self.inner.changed.notify_waiters();
     }
 
+    /// A different exact lock or admission stamp displaces all graph handles.
+    /// Close admission here even when the caller only observed a control object.
+    pub(crate) fn retire_if_displaced(&self, error: &omnigraph_cluster::Diagnostic) -> bool {
+        if matches!(
+            error.code.as_str(),
+            "cluster_admission_lost" | "cluster_admission_superseded"
+        ) {
+            self.contain();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn contain_startup(&self) {
         self.contain();
     }

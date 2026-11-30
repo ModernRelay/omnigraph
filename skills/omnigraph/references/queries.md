@@ -119,7 +119,7 @@ integer, `F64` for an integer or `F32` with a float. An integer literal,
 An integer literal reads the whole range from `-9223372036854775808` to
 `18446744073709551615`: one above the `I64` range is a `U64`, written as a
 parameter's value is (`where $a.size = 18446744073709551615`, `replace Account
-{ size: 18446744073709551615, balance: -5 }`); outside it is `Q005`.
+{ size: 18446744073709551615, balance: -5 }`); outside it is `T3`.
 `from { match … return { … } }` joins an inline read's rows; its own
 aggregate, `distinct`, `order` and `limit` run per outer row when it reads
 an outer name (once otherwise), so an outer `where` or `limit` never widens
@@ -525,7 +525,9 @@ operators" page.
 
 `$m.number in $numbers` keeps the rows whose value is a member of a list
 parameter or literal, one query instead of one per candidate; the right side
-must be a list of the value's type. A list literal holds literals (`[-1, 2]`)
+must be a list of the value's type. A list literal holds literals (`[-1, 2]`;
+integers are `[U64]` with one above the `I64` range and `[F64]` beside a float,
+and a negative one beside one above the `I64` range is `T3`)
 and non-null scalar parameters of one declared type, the list's element type:
 `$m.number in [$a, $b, "A-3"]` is pushed down as `in $numbers` is. No element
 is cast, so `[$a, $b]` with `$a: I32` and `$b: I64`, or a literal of another

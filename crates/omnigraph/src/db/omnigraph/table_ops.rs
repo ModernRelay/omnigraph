@@ -1663,25 +1663,9 @@ pub(super) async fn commit_prepared_updates_on_branch_with_expected(
         .await;
     }
 
-    let mut coordinator = match requested_branch.as_deref() {
-        Some(branch) => {
-            GraphCoordinator::open_branch_with_session(
-                db.uri(),
-                branch,
-                Arc::clone(&db.storage),
-                &db.control_session(),
-            )
-            .await?
-        }
-        None => {
-            GraphCoordinator::open_with_session(
-                db.uri(),
-                Arc::clone(&db.storage),
-                &db.control_session(),
-            )
-            .await?
-        }
-    };
+    let mut coordinator = db
+        .open_coordinator_for_branch(requested_branch.as_deref())
+        .await?;
     let PublishedSnapshot {
         graph_manifest_version: manifest_version,
         ..

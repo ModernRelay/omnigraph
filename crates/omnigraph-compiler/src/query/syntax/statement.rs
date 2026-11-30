@@ -5,7 +5,7 @@
 
 use super::Rule;
 use crate::error::{CompilerError, Result, decode_string_literal};
-use crate::query::codes::{Q003, Q004, Q005};
+use crate::query::codes::{Q001, Q003, Q004, Q005};
 use crate::query::diagnostic::{Applicability, Position, QueryDiagnostic, Suggestion, TextEdit};
 use crate::query::file::*;
 use crate::settings::{SessionSettings, SessionSettingsError, SettingId, SettingValue};
@@ -605,6 +605,13 @@ pub(crate) fn parse_traversal_bounds(
     pair: pest::iterators::Pair<Rule>,
 ) -> Result<(u32, Option<u32>)> {
     let mut inner = pair.into_inner();
+    if let Some(negative) = inner.clone().find(|bound| bound.as_str().starts_with('-')) {
+        return Err(CompilerError::query(diagnostic_at(
+            Q001,
+            "a hop bound is a non-negative integer",
+            &negative,
+        )));
+    }
     let min_pair = inner
         .next()
         .ok_or_else(|| CompilerError::Parse("traversal bound missing min hop".to_string()))?;

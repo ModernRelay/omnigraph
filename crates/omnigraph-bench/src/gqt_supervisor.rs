@@ -30,7 +30,7 @@ use crate::runner::{
 };
 
 const AUXILIARY_DEADLINE_FLOOR: Duration = Duration::from_secs(300);
-const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
+pub(crate) const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
 const PROTOCOL_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const REAP_DEADLINE: Duration = Duration::from_secs(10);
 const PROCESS_GROUP_POLL: Duration = Duration::from_millis(10);

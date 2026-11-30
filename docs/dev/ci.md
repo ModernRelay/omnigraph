@@ -176,9 +176,6 @@ into the branch; after it, never. Measured on the 2-CPU dev box, both runner
 builds take about 11 minutes cold and the comparison 5.5 minutes at three
 jobs; on the first hosted run the two cold builds took 45 minutes and each
 comparison pass 6, so the job's budget is 120 minutes.
-
-The released 0.12 cluster-ledger journey is separate
-[manual release qualification](test-ownership.md#manual-012-cluster-upgrade-qualification).
 The complete current-version live-apply CLI journey runs in `Tests slow nightly`.
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 

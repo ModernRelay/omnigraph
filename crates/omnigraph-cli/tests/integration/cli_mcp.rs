@@ -4,6 +4,7 @@
 //! request, and an unreachable server fails each request without anything
 //! being started.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -362,7 +363,7 @@ impl Served {
                 .arg("--mode")
                 .arg("overwrite")
                 .arg("--target")
-                .arg(dir.join("graphs").join("knowledge.omni")),
+                .arg(applied_graph_path(dir, "knowledge")),
         );
         unlock_cluster_fixture(dir);
         let tokens = format!(

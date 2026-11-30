@@ -309,6 +309,40 @@ decide_seam! {
 }
 
 impl Omnigraph {
+    fn enforce_load_change(&self, branch: &str, actor: Option<&str>) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::Change,
+            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
+            actor,
+        )
+    }
+
+    async fn load_destination_missing(&self, branch: &str) -> Result<bool> {
+        let branches = self.branch_list().await.map_err(OmniError::before_effect)?;
+        Ok(!branches.iter().any(|name| name == branch))
+    }
+
+    /// Authorize a direct load before its explicit writer claim can displace
+    /// another writer. A load that creates its destination needs both change
+    /// on that branch and branch creation from its base, and claims `main`
+    /// for the new branch row. An existing destination needs only change.
+    pub async fn load_claim_branch<'a>(
+        &self,
+        branch: &'a str,
+        base: Option<&str>,
+        actor: Option<&str>,
+    ) -> Result<&'a str> {
+        self.enforce_load_change(branch, actor)?;
+        if let Some(base) = base
+            && branch != "main"
+            && self.load_destination_missing(branch).await?
+        {
+            self.enforce_branch_create_from(base, branch, actor)?;
+            return Ok("main");
+        }
+        Ok(branch)
+    }
+
     fn normalize_load_scope(
         branch: &str,
         base: Option<&str>,
@@ -558,11 +592,7 @@ impl Omnigraph {
         // checks `BranchCreate` — both authorities are genuinely needed
         // for "load into a fresh branch", so the layered check is
         // correct, not redundant.
-        self.enforce(
-            omnigraph_policy::PolicyAction::Change,
-            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
-            actor_id,
-        )?;
+        self.enforce_load_change(branch, actor_id)?;
         let (requested, base_branch) = Self::normalize_load_scope(branch, base)?;
         // Keep the full load state machine off the stack of every public
         // wrapper and its callers; policy and scope checks precede allocation.
@@ -602,32 +632,15 @@ impl Omnigraph {
         // Fork-if-missing only when a base branch was explicitly given.
         // `requested == None` is `main`, which always exists.
         let mut branch_created = false;
-        if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref()) {
-            let exists = self
-                .branch_list()
-                .await
-                .map_err(OmniError::before_effect)?
-                .iter()
-                .any(|name| name == target);
-            if !exists {
-                // Thread the actor through to the implicit BranchCreate so
-                // policy decisions match what an explicit `branch_create_from_as`
-                // call would see. Calling the no-actor variant here would
-                // bypass BranchCreate enforcement when policy is installed —
-                // the footgun guard catches that case too, but threading is
-                // the correct fix.
-                self.branch_create_from_as(
-                    crate::db::ReadTarget::branch(base_name),
-                    target,
-                    actor_id,
-                )
+        if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref())
+            && self.load_destination_missing(target).await?
+        {
+            self.branch_create_from_as(crate::db::ReadTarget::branch(base_name), target, actor_id)
                 .await?;
-                branch_created = true;
-                // DST window (loader walk D1 → D2): the implicit fork is
-                // durable, the load has not begun.
-                fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
-                    .map_err(OmniError::after_earlier_publication)?;
-            }
+            branch_created = true;
+            // The implicit fork is durable before the load stages its rows.
+            fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
+                .map_err(OmniError::after_earlier_publication)?;
         }
         // Direct-to-target writes: no Run state machine, no `__run__` staging
         // branch. Cross-table OCC is enforced by the publisher's

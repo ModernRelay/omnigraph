@@ -2,6 +2,7 @@
 # red_on: d225a85db: `$a.size = 18446744073709551615` and `insert Account { …, size: 18446744073709551615 }` fail to parse with `invalid integer: number too large to fit in target type`, because an integer literal is read through an `i64`, while a `U64` parameter accepts the same value.
 # notes: A negative number assigned to a property is a literal of its type too (it was `not a constant` at the engine).
 # notes: An integer literal is read into the exact carrier and typed by its context with the existing range checks, so a `U64` literal above the `I64` range is written as a parameter's value is.
+# notes: A literal outside both the `I64` and the `U64` range is `T3`; a list of integers is `[U64]` with a member above the `I64` range, `[F64]` beside a float, and `T3` when a negative member stands beside one above the `I64` range.
 
 --- runner
 timeout_ms: 10000
@@ -20,10 +21,11 @@ node Account {
     size: U64?
     balance: I64?
     sizes: [U64]?
+    ratio: F64?
 }
 
 --- seed
-{"type":"Account","data":{"slug":"a","size":1,"balance":-250}}
+{"type":"Account","data":{"slug":"a","size":1,"balance":-250,"ratio":0.5}}
 
 --- mutate
 query insert_max() {
@@ -110,14 +112,14 @@ query mixed_signs() {
     match { $a: Account } where $a.size in [-1, 18446744073709551615]
     return { $a.slug }
 }
---- expect error: T53
+--- expect error: T3: list literal mixes a negative member with one above 9223372036854775807; no integer type holds both
 
 --- query
 query above_u64() {
     match { $a: Account } where $a.size = 18446744073709551616
     return { $a.slug }
 }
---- expect error: invalid integer: `18446744073709551616` is above the largest U64
+--- expect error: T3: integer literal is outside the I64 and U64 range
 
 --- query
 query above_i64_against_i64() {
@@ -125,3 +127,23 @@ query above_i64_against_i64() {
     return { $a.slug }
 }
 --- expect error: T3
+
+--- query
+query unsigned_beside_a_float() {
+    match { $a: Account } where $a.ratio in [18446744073709551615, 0.5]
+    return { $a.slug }
+}
+--- expect unordered
+{"a.slug": "a"}
+--- expect shape
+a.slug: String
+
+--- query
+query negative_beside_a_float() {
+    match { $a: Account } where $a.ratio in [-1, 0.5]
+    return { $a.slug }
+}
+--- expect unordered
+{"a.slug": "a"}
+--- expect shape
+a.slug: String

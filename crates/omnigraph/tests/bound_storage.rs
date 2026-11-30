@@ -327,6 +327,38 @@ async fn bound_handle_workload_child() {
     .await
     .unwrap();
     assert_eq!(rows.num_rows(), 1);
+
+    // Exact-ID recovery reads both immutable versions through this binding,
+    // including a successor claim that displaced the prepared schema.
+    let intent = reopened
+        .prepare_schema_apply_as(&format!("{SCHEMA}\n// new source\n"), None)
+        .await
+        .unwrap();
+    let settlement = reopened
+        .prepare_schema_settlement_as(&intent, None)
+        .await
+        .unwrap();
+    let successor = Omnigraph::open_with_storage(&uri, storage())
+        .await
+        .unwrap()
+        .with_writer_admission(2);
+    successor.claim_branch_writer("main").await.unwrap();
+    assert_eq!(
+        successor
+            .reconcile_schema_apply_as(&intent, None)
+            .await
+            .unwrap(),
+        omnigraph::db::SchemaApplyReconciliation::Unknown
+    );
+    assert!(matches!(
+        successor
+            .inspect_prepared_schema_settlement_as(&intent, &settlement, None)
+            .await
+            .unwrap(),
+        omnigraph::db::SchemaApplySettlement::NotPublished {
+            proof: omnigraph::db::SchemaNonPublicationProof::Occupied { .. }
+        }
+    ));
 }
 
 /// The address of the configured S3-compatible endpoint, when it is one the

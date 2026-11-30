@@ -50,7 +50,7 @@ refuse a branch at 14, and `as unattached branch` refuses one at 14 or 15. To
 stamp a standalone graph first, stop every process using it, back up the
 whole root and run `omnigraph upgrade --target ./graph.omni --check --json`,
 then without `--check`: the stamp-only route (`stamp-v14-to-v16` in 0.14,
-`stamp-v14-to-v18` in the current binary, which stamps 18) writes one
+`stamp-v14-to-v19` in the current binary, which stamps 19) writes one
 metadata-only commit per live branch, main first, with `main`'s commit
 recording every branch in the catalog, then removes the branch ref files; a
 run that stops is finished by running it again. `upgrade` refuses cluster graphs; publish ordinarily on the
@@ -76,9 +76,9 @@ operations under the original identity and key. See the primary
 
 ## Convert a v8, v9 or v13 graph
 
-The current binary serves storage formats 14 to 18 and refuses a v8 or v9
+The current binary serves storage formats 14 to 19 and refuses a v8 or v9
 graph on open, naming `omnigraph upgrade`. Its `upgrade` converts a
-standalone v8, v9 or v13 graph straight to 18 in place and keeps branches,
+standalone v8, v9 or v13 graph straight to 19 in place and keeps branches,
 commit ids and commit history; no table row is rewritten. Each branch moves
 from its ref file into `main`'s catalog: `main`'s commit records a row for
 every branch and one for each retired ref (a deleted branch whose commits are
@@ -86,9 +86,9 @@ kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade
 retired), so `work.rows_written` can be larger than the branch count. The
 run then removes the files under `_refs/branches/` (`work.refs_unlinked`), so
 an empty `_refs/branches/` after the run is expected and no branch is lost. `--to-format`
-accepts 18 only. The same command is the only way a v14 to v17 graph
-reaches 18: no publication stamps a branch 17 or 18, and a graph the current
-binary creates is born at 18. The upgrade is offline and cannot verify that itself: stop
+accepts 19 only. The same command is the only way a v14 to v18 graph
+reaches 19: no publication stamps a branch 17, 18 or 19, and a graph the current
+binary creates is born at 19. The upgrade is offline and cannot verify that itself: stop
 every server, reader, writer and maintenance process, take and verify a
 backup of the whole graph root (rollback is restoring that backup), then
 with the current binary:
@@ -102,7 +102,7 @@ omnigraph commit list --target ./graph.omni --json
 `--check` writes nothing. A run without `--check` marks the graph as pending,
 which every normal open refuses, and a run that stops is resumed by the same
 command with the same executable. Never delete the marker or anything under
-`__history/`. The result is stamped 18, which binaries serving only up to 17
+`__history/`. The result is stamped 19, which binaries serving only up to 18
 refuse: upgrade every binary first. The refusal message on open still shows
 positional `<graph>` examples; pass the graph with `--target`. A v8 or v9
 source brings these with it:
@@ -110,7 +110,7 @@ source brings these with it:
 - Its schema is read from `_schema.pg`, `_schema.ir.json` and
   `__schema_state.json` at the graph root, which must be present, consistent
   and match the tables' columns. The upgrade leaves them in place; formats 14
-  to 18 never read them, and they go stale at the next schema apply. Every
+  to 19 never read them, and they go stale at the next schema apply. Every
   pre-upgrade commit is recorded under the one schema live at the upgrade,
   since that format kept only the latest schema.
 - A `.staging` schema object or a recovery file is refused until a

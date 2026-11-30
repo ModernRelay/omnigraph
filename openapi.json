@@ -14271,7 +14271,9 @@
         "type": "object",
         "description": "One live branch as `GET /branches?detailed=true` reports it. `from` and\n`from_commit_id` say where the branch started, as its `POST /branches`\nreceipt did. A branch deleted and created again under the same name is a\nnew lifetime: its start and creation time are the later creation's. The\noptional fields are absent on `main`; `head`, `from_commit_id` and\n`updated_at` are absent on a branch that is not ready (a create that\nregistered the branch and wrote no tree) and on one whose retirement is\npending.",
         "required": [
-          "name"
+          "name",
+          "writer_epoch",
+          "held"
         ],
         "properties": {
           "created_at": {
@@ -14308,6 +14310,10 @@
               }
             ]
           },
+          "held": {
+            "type": "boolean",
+            "description": "Whether the answering process holds that epoch under its current admission."
+          },
           "name": {
             "type": "string"
           },
@@ -14323,6 +14329,12 @@
             "format": "int64",
             "description": "When the head last moved, as Unix epoch microseconds: the time of the\nbranch's newest commit, or `created_at` while it has written none.\nAbsent with `head`.",
             "example": 1714000000000000
+          },
+          "writer_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The current writer epoch on this branch incarnation, zero before its first claim.",
+            "minimum": 0
           }
         }
       },
@@ -17315,9 +17327,27 @@
           "current"
         ],
         "properties": {
+          "admission": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The refused handle's cluster admission, if it had one.",
+            "minimum": 0
+          },
           "current": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "current_admission": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The newer cluster admission proven by the branch's durable claim.",
             "minimum": 0
           },
           "held": {
