@@ -778,7 +778,10 @@ beside them.
 `run --store <directory | s3://bucket/prefix>` runs an engine-target scenario
 at the `clone` reset level over a fixture store: the scenario's frozen base is
 acquired from the store (built there by this harness when absent, under a
-lease; the key names the recipe and the storage format, never the commit), and
+lease; the key names the recipe and the storage format, never the commit; its
+listing is checked against the manifest before and after every scenario, and
+its content re-read and digested once per run, at the first check that meets
+that manifest, the one after the scenario that built it included), and
 every repetition hands a worker an empty clone root under `clones/` that the
 product's `omnigraph` opens with `--target <clone> --base <base>`. Every step
 of the program is its own `omnigraph` process (`query`, `mutate`, `load`, a
