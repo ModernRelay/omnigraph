@@ -11565,7 +11565,7 @@
             }
           },
           "202": {
-            "description": "Cancellation requested; a `publishing` operation is unchanged",
+            "description": "The operation had not ended and its record now holds the `cancellation_request`, which stays through every ending; `cancelled` means the run stopped, any other ending means it finished first",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {

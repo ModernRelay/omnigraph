@@ -171,11 +171,21 @@ there, so successive bounded runs reach every table that fits the server's
 per-table ceilings; a table over one never moves that position
 ([table ceilings](#table-ceilings-and-the-byte-budget)).
 
-Cancellation stops the run at its next safe boundary. A run that already
-started its publication finishes it and reports that the cancellation arrived
-late; a run that had finished its tables with nothing to publish reports that
-instead. A shutdown and a deployment that affects the graph cancel the running
-operation the same way, and the record names the reason.
+Cancellation asks the run to stop at its next safe boundary. A cancel that
+the server answers 202 is on the operation's record as `cancellation_request`
+(`by`, the actor, and `at`, the time) before the answer, and the record keeps
+it through every ending: `succeeded`, `failed`, `cancelled`, `interrupted`,
+`unsettled`, and a publication settled later from history. The first request
+stays; a second cancel does not replace it. The answer and the ending are
+decided under one hold of the record gate, so a cancel is either answered
+with the final record (200, unchanged) or kept on it.
+
+What the request means depends on the ending. `cancelled` means the run
+stopped. Any other state with a request means the run ended for its own
+reason first, for example because its publication had started. A run that
+started its publication finishes it. A shutdown and a deployment that affect
+the graph cancel the running operation the same way, and the record names the
+reason; they are not caller requests, so they leave no `cancellation_request`.
 
 The record keeps the 32 newest terminal operations and the time of the newest
 id it evicted: an older id answers `unknown`, and a submission under an id
