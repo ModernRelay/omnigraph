@@ -329,9 +329,17 @@ async fn bound_handle_workload_child() {
     assert_eq!(rows.num_rows(), 1);
 
     // Exact-ID recovery reads both immutable versions through this binding,
-    // including a successor claim that displaced the prepared schema.
+    // including a successor claim that displaced the prepared schema. The
+    // prepared schema adds a property: a text-only change plans no step and
+    // publishes nothing, so no claim could displace it.
     let intent = reopened
-        .prepare_schema_apply_as(&format!("{SCHEMA}\n// new source\n"), None)
+        .prepare_schema_apply_as(
+            &SCHEMA.replace(
+                "node Company {\n    name: String @key\n}",
+                "node Company {\n    name: String @key\n    city: String?\n}",
+            ),
+            None,
+        )
         .await
         .unwrap();
     let settlement = reopened
