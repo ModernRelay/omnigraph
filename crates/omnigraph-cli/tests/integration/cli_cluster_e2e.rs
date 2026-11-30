@@ -1315,6 +1315,22 @@ fn live_graph_removal_deletes_owned_storage(
         ]),
     ));
     assert_eq!(empty["row_count"], 0, "{empty}");
+    // The server that removed the graph writes to its replacement: the claim
+    // it held on the removed root does not stand in for one on the new root.
+    output_success(live_policy_cli(server, "live-deployment-token").args([
+        "mutate",
+        "seed",
+        "--target",
+        KEYED_SERVER_NAME,
+        "--graph",
+        "retired",
+        "-e",
+        "query seed() { insert Tool { name: \"Replacement\" } }",
+        "--json",
+    ]));
+    let written = live_snapshot(server, "retired");
+    assert_ne!(written, replacement);
+    let replacement = written;
     fs::write(&config_path, &source).unwrap();
     let observed = parse_stdout_json(&output_failure(
         live_policy_cli(server, "live-deployment-token")

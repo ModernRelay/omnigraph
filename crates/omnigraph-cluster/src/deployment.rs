@@ -414,15 +414,16 @@ fn valid_digests(digests: &BTreeMap<String, String>) -> bool {
             .all(|(address, digest)| valid_address(address) && authorization::valid_digest(digest))
 }
 
-fn valid_root_shape(graph: &str, root: &str) -> bool {
-    root.len() <= 4096
+/// The name of an exact root an outstanding create or delete records, when
+/// the root is an incarnation of `graph` under some cluster's `graphs/`.
+fn exact_root_name<'a>(graph: &str, root: &'a str) -> Option<&'a str> {
+    let (_, name) = root.rsplit_once("/graphs/")?;
+    (root.len() <= 4096
         && (Path::new(root).is_absolute()
             || omnigraph_storage::storage_kind_for_uri(root)
                 .is_ok_and(|kind| kind.is_object_store()))
-        && root
-            .rsplit_once("/graphs/")
-            .and_then(|(_, leaf)| crate::graph_id::managed_graph_id(leaf))
-            == Some(graph)
+        && crate::graph_id::managed_graph_id(name) == Some(graph))
+    .then_some(name)
 }
 
 fn valid_graph_creation(state: &ClusterState, graph: &str, entry: &GraphDeployment) -> bool {
@@ -435,7 +436,7 @@ fn valid_graph_creation(state: &ClusterState, graph: &str, entry: &GraphDeployme
     };
     create.validate().is_ok()
         && (state.version != crate::types::STAMPED_LEDGER_VERSION
-            || (valid_root_shape(graph, create.root())
+            || (exact_root_name(graph, create.root()).is_some()
                 && !state.applied_revision.graph_roots.contains_key(graph)))
         && entry.intent.is_none()
         && entry.delete.is_none()
@@ -461,7 +462,7 @@ fn valid_graph_roots(
     roots.keys().eq(contracts.keys())
         && roots
             .iter()
-            .all(|(graph, root)| valid_root_shape(graph, root))
+            .all(|(graph, name)| crate::graph_id::managed_graph_id(name) == Some(graph.as_str()))
 }
 
 fn valid_base(base: &AchievedDeploymentBase, version: u32) -> bool {
@@ -600,6 +601,12 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             return Err(refusal(
                 "unsupported_state_version",
                 "ledger v3 has no graph root incarnations; initialize a fresh cluster for this release",
+            ));
+        }
+        (4, _) => {
+            return Err(refusal(
+                "unsupported_state_version",
+                "ledger v4 records each graph root by location; initialize a fresh cluster for this release",
             ));
         }
         _ => {
@@ -800,7 +807,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
                     || (entry.create.is_none() && entry.delete.is_none() && entry.observed_manifest_version == 0)
                     || entry.delete.as_ref().is_some_and(|delete| {
                         !valid_contract(&delete.contract)
-                            || (current && state.applied_revision.graph_roots.get(graph) != Some(&delete.root))
+                            || (current && exact_root_name(graph, &delete.root).is_none_or(|name| state.applied_revision.graph_roots.get(graph).map(String::as_str) != Some(name)))
                             || (!current && (delete.root.len() > 4096 || !delete.root.ends_with(&format!("/graphs/{graph}.omni"))))
                             || pending.authorization.base.schema_contracts.get(graph) != Some(&delete.contract)
                             || entry.intent.is_some()

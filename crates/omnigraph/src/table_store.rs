@@ -1586,6 +1586,87 @@ struct PreflightedExternalBlob {
     version: Option<String>,
 }
 
+/// Why an external object's `HEAD` or `GET` gave no object: the URI resolves
+/// to no store, or the store answered with an error.
+enum ExternalObjectFault {
+    Resolve(String),
+    Store(object_store::Error),
+}
+
+impl ExternalObjectFault {
+    fn text(&self) -> String {
+        match self {
+            Self::Resolve(text) => text.clone(),
+            Self::Store(error) => error.to_string(),
+        }
+    }
+
+    fn into_error(self, uri: &str) -> OmniError {
+        OmniError::external_blob_source(uri, self.text())
+    }
+
+    /// The store's answer as a probe verdict: no object is `Missing`, a
+    /// refused credential or action `Denied`, everything else `Error`.
+    fn into_probe(self) -> ExternalSourceProbe {
+        let text = self.text();
+        match self {
+            Self::Store(object_store::Error::NotFound { .. }) => ExternalSourceProbe::Missing(text),
+            Self::Store(
+                object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. },
+            ) => ExternalSourceProbe::Denied(text),
+            Self::Resolve(_) | Self::Store(_) => ExternalSourceProbe::Error(text),
+        }
+    }
+}
+
+/// What one `load csv` source answers to the engine's probe
+/// ([`TableStore::probe_external_source`]): the policy's authorization, the
+/// `HEAD` every external read starts from, then one `GET` of the first byte
+/// under the `If-Match` and version the load's reads carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalSourceProbe {
+    /// The object is readable: its size, and whether the store named a
+    /// version id that every read of it is pinned to.
+    Readable { size: u64, versioned: bool },
+    /// The policy refused the URI, or the store refused the credential or the
+    /// action; the refusal as the policy or the store worded it.
+    Denied(String),
+    /// The store has no object at the URI.
+    Missing(String),
+    /// The URI resolves to no store, or the store answered otherwise (a
+    /// timeout, an object replaced between the `HEAD` and the `GET`).
+    Error(String),
+}
+
+/// The `HEAD` every external read starts from: the store and path the
+/// registry resolves `normalized` to, then the object's metadata.
+async fn head_external_object(
+    registry: Arc<lance::io::ObjectStoreRegistry>,
+    normalized: NormalizedExternalBlobUri,
+) -> std::result::Result<PreflightedExternalBlob, ExternalObjectFault> {
+    let uri = normalized.as_str().to_string();
+    let (store, path) = lance::io::ObjectStore::from_uri_and_params(
+        registry,
+        &uri,
+        &lance::io::ObjectStoreParams::default(),
+    )
+    .await
+    .map_err(|error| ExternalObjectFault::Resolve(error.to_string()))?;
+    crate::instrumentation::record_external_blob_probe();
+    let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+        .await
+        .map_err(ExternalObjectFault::Store)?;
+    Ok(PreflightedExternalBlob {
+        normalized_uri: normalized,
+        store,
+        path,
+        object_size: meta.size,
+        e_tag: meta.e_tag,
+        version: meta.version,
+    })
+}
+
 /// One external object as a `load csv` statement captured it: the bytes of
 /// one response, with the size and the validators its metadata probe
 /// reported and the read was bound to.
@@ -1787,6 +1868,22 @@ impl PreflightedExternalBlob {
         Ok(Arc::<[u8]>::from(bytes.as_ref()))
     }
 
+    /// `range` as one `get_opts` request under the probe's `If-Match` and
+    /// version, the store's answer as given.
+    async fn get_range_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<object_store::GetResult, object_store::Error> {
+        crate::instrumentation::external_payload_read_stall().await;
+        let options = object_store::GetOptions {
+            if_match: self.e_tag.clone(),
+            version: self.version.clone(),
+            range: Some(object_store::GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        self.store.inner.get_opts(&self.path, options).await
+    }
+
     /// `range` as one `get_opts` response under the probe's `If-Match` and
     /// version, its size, validator and range checked against the probe; a
     /// local object's range is one blocking read, never the 8 KiB chunk stream.
@@ -1805,17 +1902,8 @@ impl PreflightedExternalBlob {
         let capacity = usize::try_from(length).map_err(|_| {
             OmniError::external_blob_source(uri, "external Blob range does not fit usize")
         })?;
-        crate::instrumentation::external_payload_read_stall().await;
-        let options = object_store::GetOptions {
-            if_match: self.e_tag.clone(),
-            version: self.version.clone(),
-            range: Some(object_store::GetRange::Bounded(range.clone())),
-            ..Default::default()
-        };
         let response = self
-            .store
-            .inner
-            .get_opts(&self.path, options)
+            .get_range_pinned(range.clone())
             .await
             .map_err(|error| match error {
                 object_store::Error::Precondition { .. }
@@ -2281,28 +2369,10 @@ impl TableStore {
             let registry = Arc::clone(&registry);
             async move {
                 let uri = normalized.as_str().to_string();
-                let (store, path) = lance::io::ObjectStore::from_uri_and_params(
-                    registry,
-                    &uri,
-                    &lance::io::ObjectStoreParams::default(),
-                )
-                .await
-                .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                crate::instrumentation::record_external_blob_probe();
-                let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+                let blob = head_external_object(registry, normalized)
                     .await
-                    .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                Ok::<_, OmniError>((
-                    aliases,
-                    Arc::new(PreflightedExternalBlob {
-                        normalized_uri: normalized,
-                        store,
-                        path,
-                        object_size: meta.size,
-                        e_tag: meta.e_tag,
-                        version: meta.version,
-                    }),
-                ))
+                    .map_err(|fault| fault.into_error(&uri))?;
+                Ok::<_, OmniError>((aliases, Arc::new(blob)))
             }
         }))
         .buffer_unordered(EXTERNAL_BLOB_PROBE_CONCURRENCY)
@@ -2349,6 +2419,43 @@ impl TableStore {
         Ok(ExternalSource {
             blob: Arc::clone(entry),
         })
+    }
+
+    /// One `load csv` source as the loader would meet it, no payload read: the
+    /// policy's authorization, the `HEAD` every external read starts from,
+    /// then one `GET` of the first byte under the `If-Match` and version the
+    /// load's reads carry, so the store authorizes the exact requests a load
+    /// sends. An empty object has no byte to read, so its `HEAD` alone
+    /// answers. Nothing is parsed, staged or written.
+    pub(crate) async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        let normalized = match self.external_blob_policy.authorize(uri) {
+            Ok(normalized) => normalized,
+            Err(error @ OmniError::ExternalBlobPolicy { .. }) => {
+                return ExternalSourceProbe::Denied(error.to_string());
+            }
+            Err(error) if crate::blob::file_target_is_missing(uri) => {
+                return ExternalSourceProbe::Missing(error.to_string());
+            }
+            Err(error) => return ExternalSourceProbe::Error(error.to_string()),
+        };
+        let registry = crate::lance_access::external_source_registry(&self.session);
+        let blob = match head_external_object(registry, normalized).await {
+            Ok(blob) => blob,
+            Err(fault) => return fault.into_probe(),
+        };
+        if blob.object_size > 0 {
+            let bytes = match blob.get_range_pinned(0..1).await {
+                Ok(response) => response.bytes().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = bytes {
+                return ExternalObjectFault::Store(error).into_probe();
+            }
+        }
+        ExternalSourceProbe::Readable {
+            size: blob.object_size,
+            versioned: blob.version.is_some(),
+        }
     }
 
     // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no

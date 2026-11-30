@@ -9,7 +9,9 @@ mod stamps;
 pub use command::DirectGraphAdmissions;
 
 use stamps::{StampBudget, check_lock, check_record};
-pub(crate) use stamps::{claim_bootstrap_stamp, require_current_version, superseded};
+pub(crate) use stamps::{
+    claim_bootstrap_stamp, refused_for_version, require_current_version, superseded,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -155,23 +157,17 @@ impl ClusterAdmission {
         state: &ClusterState,
     ) -> Result<omnigraph::db::Omnigraph, Diagnostic> {
         self.verify_ledger_stamp(state)?;
-        graph_id_for_root(self.canonical_root(), db.uri(), |graph| {
-            state
-                .applied_revision
-                .graph_roots
-                .get(graph)
-                .map(String::as_str)
-                .or_else(|| {
-                    state
-                        .outstanding
-                        .as_ref()?
-                        .graphs
-                        .get(graph)?
-                        .create
-                        .as_ref()
-                        .map(|create| create.root())
-                })
-        })?;
+        graph_id_for_root(
+            self.canonical_root(),
+            db.uri(),
+            |graph, name, root| match state.applied_revision.graph_roots.get(graph) {
+                Some(applied) => Some(applied == name),
+                None => {
+                    let create = state.outstanding.as_ref()?.graphs.get(graph)?;
+                    Some(create.create.as_ref()?.root() == root)
+                }
+            },
+        )?;
         self.bind_validated_graph(db)
     }
 
@@ -601,15 +597,19 @@ pub(crate) fn admitted_graph_id(
     graph_roots: &BTreeMap<String, String>,
     graph_uri: &str,
 ) -> Result<String, Diagnostic> {
-    graph_id_for_root(canonical_root, graph_uri, |graph| {
-        graph_roots.get(graph).map(String::as_str)
+    graph_id_for_root(canonical_root, graph_uri, |graph, name, _| {
+        graph_roots.get(graph).map(|recorded| recorded == name)
     })
 }
 
-fn graph_id_for_root<'a>(
+/// The graph a URI addresses in this cluster's layout. `recorded` is given
+/// the graph, the root's name under `graphs/` and the canonical root, and
+/// answers whether the ledger records that incarnation, or `None` when it
+/// records none for the graph.
+fn graph_id_for_root(
     canonical_root: &str,
     graph_uri: &str,
-    recorded: impl FnOnce(&str) -> Option<&'a str>,
+    recorded: impl FnOnce(&str, &str, &str) -> Option<bool>,
 ) -> Result<String, Diagnostic> {
     let canonical = canonical_graph_uri(graph_uri)?;
     let mismatch = || {
@@ -619,18 +619,18 @@ fn graph_id_for_root<'a>(
             "graph root differs from the incarnation recorded in the admitted cluster",
         )
     };
-    let graph = canonical
+    let name = canonical
         .strip_prefix(
             canonical_root
                 .trim_start_matches("file://")
                 .trim_end_matches('/'),
         )
         .and_then(|path| path.strip_prefix("/graphs/"))
-        .and_then(crate::graph_id::managed_graph_id)
         .ok_or_else(mismatch)?;
-    match recorded(graph) {
-        Some(root) if root == canonical => Ok(graph.to_string()),
-        Some(_) => Err(mismatch()),
+    let graph = crate::graph_id::managed_graph_id(name).ok_or_else(mismatch)?;
+    match recorded(graph, name, &canonical) {
+        Some(true) => Ok(graph.to_string()),
+        Some(false) => Err(mismatch()),
         None => Err(Diagnostic::error(
             "graph_not_applied",
             format!("graph.{graph}"),
@@ -882,7 +882,12 @@ mod tests {
             state["version"] = json!(version);
             if version == crate::types::STAMPED_LEDGER_VERSION {
                 state["applied_revision"]["graph_roots"] =
-                    json!({"knowledge": dir.path().join(KNOWLEDGE_ROOT).canonicalize().unwrap()});
+                    json!({"knowledge": KNOWLEDGE_ROOT.strip_prefix("graphs/").unwrap()});
+            } else if version == 4 {
+                // v4 recorded the location of each root.
+                state["applied_revision"]["graph_roots"] = json!({
+                    "knowledge": dir.path().canonicalize().unwrap().join(KNOWLEDGE_ROOT)
+                });
             }
             if version >= 3 {
                 state["admission_stamp"] =
@@ -947,8 +952,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unstamped_ledgers_refuse_writers_and_standalone_keeps_existing_admission() {
-        for version in [1, 2, 3] {
+    async fn other_ledger_versions_refuse_writers_and_standalone_keeps_existing_admission() {
+        // 6 stands for a version a later build wrote.
+        for version in [1, 2, 3, 4, 6] {
             let dir = state_fixture(version, false);
             let graph = dir.path().join(KNOWLEDGE_ROOT);
             assert_eq!(
@@ -959,6 +965,19 @@ mod tests {
                 "unsupported_state_version"
             );
             assert!(!dir.path().join("__cluster/lock.json").exists());
+            // The ledger's refusal says which build operates the root, so it
+            // is the answer however the graph is selected: by the cluster
+            // target and graph ID, and by the path an earlier layout gave it.
+            let by_id = crate::resolve_graph_storage_uri(dir.path().to_str().unwrap(), "knowledge")
+                .await
+                .unwrap_err();
+            assert_eq!(by_id.code, "unsupported_state_version", "v{version}");
+            let earlier_layout = dir.path().join("graphs/knowledge.omni");
+            std::fs::create_dir_all(&earlier_layout).unwrap();
+            let by_path = crate::cluster_root_for_graph_uri(earlier_layout.to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(by_path, by_id, "v{version}");
             assert!(
                 acquire_graph_admission(
                     dir.path().join("standalone.omni").to_str().unwrap(),

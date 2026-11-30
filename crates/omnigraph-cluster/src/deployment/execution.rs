@@ -21,7 +21,10 @@ fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
     if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
         return Err(refusal(
             "ledger_upgrade_required",
-            "deployment inspection requires ledger v2 or v4; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
+            format!(
+                "deployment inspection requires ledger v2 or v{}; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
+                crate::types::STAMPED_LEDGER_VERSION
+            ),
         ));
     }
     validate_state(state)
@@ -151,8 +154,8 @@ async fn lookup_policies(
                     )
                 })?;
             let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-            validate_bundle(&bundle, &store.canonical_root()?)?;
             authorize_bootstrap_bundle(&bundle, caller)?;
+            validate_accepted_bundle(&bundle, pending, &store.canonical_root()?)?;
             return AppliedPolicies::load_optional(store, state).await;
         }
     }
@@ -676,6 +679,37 @@ fn bundle_from_capture(
     }
 }
 
+async fn accepted_bundle(
+    store: &ClusterStore,
+    pending: &OutstandingDeployment,
+    root: &str,
+) -> Result<DeploymentBundle, Diagnostic> {
+    let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
+    validate_accepted_bundle(&bundle, pending, root)?;
+    Ok(bundle)
+}
+
+/// The caller must be authorized to see the root that accepted this deployment.
+fn validate_accepted_bundle(
+    bundle: &DeploymentBundle,
+    pending: &OutstandingDeployment,
+    root: &str,
+) -> Result<(), Diagnostic> {
+    if bundle.canonical_root != root {
+        return Err(refusal(
+            "deployment_root_mismatch",
+            format!(
+                "deployment {id} was accepted at {accepted}. First check cluster status at that root with --deployment-id {id}. \
+                 Reconcile it there if it is still outstanding. Only if the original root is missing, \
+                 restore the backup there with writers stopped and prior I/O settled, then check the same ID",
+                id = pending.id,
+                accepted = omnigraph_storage::redacted_storage_uri(&bundle.canonical_root),
+            ),
+        ));
+    }
+    validate_bundle(bundle, root)
+}
+
 pub(super) fn validate_bundle(bundle: &DeploymentBundle, root: &str) -> Result<(), Diagnostic> {
     validate_bundle_with_root(bundle, root, |declared| {
         crate::store::canonical_storage_root(declared)
@@ -1040,7 +1074,7 @@ async fn open_graph_read_only(
     graph: &str,
     policies: &AppliedPolicies,
 ) -> Result<Omnigraph, Diagnostic> {
-    let db = open_graph_engine(store, store.applied_graph_root(state, graph)?, true).await?;
+    let db = open_graph_engine(store, &store.applied_graph_root(state, graph)?, true).await?;
     Ok(match policies.graph(graph) {
         Some(policy) => db.with_policy(policy),
         None => db,
@@ -1076,7 +1110,7 @@ async fn claim_schema_graph(
 ) -> Result<Omnigraph, Diagnostic> {
     let root = store.applied_graph_root(state, graph)?;
     let db =
-        admission.bind_deployment_graph(open_graph_engine(store, root, false).await?, state)?;
+        admission.bind_deployment_graph(open_graph_engine(store, &root, false).await?, state)?;
     if db.schema_contract_digest() != *achieved {
         return Err(refusal(
             "applied_schema_drift",
@@ -1227,10 +1261,11 @@ pub(crate) fn reserve_completion(
         let mut terminal = state.clone();
         for (graph, entry) in &state.outstanding.as_ref().unwrap().graphs {
             if let Some(create) = &entry.create {
+                let name = ClusterStore::managed_graph_root_name(create.root());
                 terminal
                     .applied_revision
                     .graph_roots
-                    .insert(graph.clone(), create.root().to_owned());
+                    .insert(graph.clone(), name.to_owned());
                 terminal
                     .applied_revision
                     .schema_contracts
@@ -1662,7 +1697,7 @@ pub(crate) fn annotate_plan_changes(
                     "graph deletion requires an applied graph root",
                 )
             })?;
-            change.delete_root = Some(store.applied_graph_root(state, &graph)?.to_owned());
+            change.delete_root = Some(store.applied_graph_root(state, &graph)?);
         }
     }
     Ok(())
@@ -2454,7 +2489,7 @@ async fn prepare_graphs(
             continue;
         }
         if !bundle.resources.contains_key(&graph_address(&graph)) {
-            let root = store.applied_graph_root(state, &graph)?.to_owned();
+            let root = store.applied_graph_root(state, &graph)?;
             let contract =
                 state.applied_revision.schema_contracts.as_ref().unwrap()[&graph].clone();
             if store
@@ -2969,10 +3004,11 @@ async fn finish(
                     "created graph has no recorded creation intent",
                 )
             })?;
+            let name = ClusterStore::managed_graph_root_name(create.root());
             state
                 .applied_revision
                 .graph_roots
-                .insert(graph.clone(), create.root().to_owned());
+                .insert(graph.clone(), name.to_owned());
         }
         if matches!(outcome, GraphDeploymentResult::Deleted { .. }) {
             state.applied_revision.graph_roots.remove(graph);
@@ -3313,8 +3349,7 @@ async fn reconcile_deployment_in_store(
         async |state: &ClusterState, _: &str| {
             let policy = lookup_policies(&store, state, caller, Some(id)).await?;
             let pending = authorized_recovery_base(state, &policy, caller, id)?;
-            let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-            validate_bundle(&bundle, &store.canonical_root()?)?;
+            let bundle = accepted_bundle(&store, pending, &store.canonical_root()?).await?;
             validate_pending_input(&store, state, pending, &bundle)
         },
     ))
@@ -3329,8 +3364,7 @@ async fn reconcile_deployment_in_store(
     admission.verify_ledger_stamp(&state)?;
     let policy = lookup_policies(&store, &state, caller, Some(id)).await?;
     let pending = authorized_recovery_base(&state, &policy, caller, id)?.clone();
-    let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-    validate_bundle(&bundle, admission.canonical_root())?;
+    let bundle = accepted_bundle(&store, &pending, admission.canonical_root()).await?;
     validate_pending_input(&store, &state, &pending, &bundle)?;
     install_catalog_payloads(&store, &state, &bundle).await?;
     for (graph, entry) in pending.graphs {
@@ -3413,7 +3447,7 @@ async fn reconcile_deployment_in_store(
                     if entry.create.is_none() && entry.intent.is_none() =>
                 {
                     admission
-                        .validate_graph_uri(store.applied_graph_root(&state, &graph)?)
+                        .validate_graph_uri(&store.applied_graph_root(&state, &graph)?)
                         .await?;
                     let db = open_graph_read_only(&store, &state, &graph, &policy).await?;
                     let snapshot = db
@@ -3476,7 +3510,7 @@ async fn reconcile_deployment_in_store(
                         )
                     })?;
                     admission
-                        .validate_graph_uri(store.applied_graph_root(&state, &graph)?)
+                        .validate_graph_uri(&store.applied_graph_root(&state, &graph)?)
                         .await?;
                     let db = open_graph_read_only(&store, &state, &graph, &policy).await?;
                     // Persist one settlement identity before its first invocation.
