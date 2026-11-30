@@ -738,10 +738,17 @@ raw and older writers. A raw writer can bypass the format check.
   before preparing a release or sending a delete. After attestation, the
   first inventory must open each retained manifest and verify the referenced
   files, including data and managed Blob payloads. An unreadable retained
-  file blocks completion and the sweep. To recover on a fresh prefix, verify
-  the destination's retained history and referenced files against a trusted
-  backup before cutover. An export/import rebuild is another option when
-  new history is acceptable. It starts new branch ancestry and snapshots.
+  file blocks completion and the sweep.
+
+  Before cutting over to a fresh prefix, deny the verifier access to the
+  original prefix and verify every retained manifest and referenced file at
+  the destination against a trusted backup. A named branch can read inherited
+  data from the original prefix and pass verification while that prefix is
+  accessible. If any retained history depends on the original path, keep using
+  that root. If it is missing, stop writers, settle prior I/O and restore the
+  backup at its original path. The first release at that root still requires the
+  attestation above. If new history is acceptable, export from the readable
+  source and rebuild at a fresh prefix with new branch ancestry and snapshots.
   [Rebuild guarantees and managed cutover](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
 - **Layout.** Fresh bootstrap creates ledger v5. Each graph creation has its own
   physical root. Existing clusters use their originating build. There is no

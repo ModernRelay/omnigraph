@@ -38,10 +38,10 @@ a named branch still reads the data it inherited at the path where the branch
 was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
 Every outstanding deployment settles only under the canonical root that
 accepted it, whatever it changes: its stored input records that root, and an
-outstanding create or delete records its exact graph root. Read under another
-root, the ID is refused as `deployment_root_mismatch`, which names the root to
-restore before the ID is reconciled there. Declaring a removed ID again
-allocates a fresh root.
+outstanding create or delete records its exact graph root. Storage-owner
+status can inspect a copied ledger. Reconciliation at the copy returns
+`deployment_root_mismatch` with the original root, where the operator checks
+the ID's current status. Declaring a removed ID again allocates a fresh root.
 Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions

@@ -200,14 +200,13 @@ with the build that accepted their exact inputs before upgrading.
 Direct apply requires the serving owner to stop and hand off its lock. Start the
 server after apply settles to activate the applied revision.
 
-The ledger records each graph's root by name. Removing and declaring the same
-ID again creates a new graph with its own files and history. Target the cluster
-and select the graph by ID to reach its current root.
+The ledger records each graph's root by name. Removing and declaring the same ID again creates a graph
+with its own files and history. Select it by cluster and graph ID. Named branches read inherited data
+at the absolute path where they were created.
 
-Restore a backup to the path it was taken from. A named branch reads the data
-it inherited at the path where the branch was created. An outstanding
-deployment settles only at the root that accepted it: at another path its ID is
-refused as `deployment_root_mismatch`, which names the root to restore.
+If reconciliation on a copy returns `deployment_root_mismatch`, run `cluster status --deployment-id ID`
+at the original root named in the error. Reconcile there if the ID is still outstanding. If the original
+root is missing, stop writers, settle prior I/O and restore the backup at that path before checking the ID.
 
 Bootstrap a fresh storage root with ledger v5. Existing v1 to v4 roots remain
 usable with their original build. The historical `cluster upgrade-ledger`

@@ -153,8 +153,9 @@ async fn lookup_policies(
                         "bootstrap capability may observe only its original accepted invocation",
                     )
                 })?;
-            let bundle = accepted_bundle(store, pending, &store.canonical_root()?).await?;
+            let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
             authorize_bootstrap_bundle(&bundle, caller)?;
+            validate_accepted_bundle(&bundle, pending, &store.canonical_root()?)?;
             return AppliedPolicies::load_optional(store, state).await;
         }
     }
@@ -678,30 +679,35 @@ fn bundle_from_capture(
     }
 }
 
-/// The stored input of an outstanding deployment, validated for `root`.
-///
-/// The input is authority over the canonical root that accepted it, whatever
-/// the deployment changes, so the deployment settles only there. Read under
-/// any other root, a copy or a moved cluster, it is refused with the root to
-/// return to before anything else about it is examined.
 async fn accepted_bundle(
     store: &ClusterStore,
     pending: &OutstandingDeployment,
     root: &str,
 ) -> Result<DeploymentBundle, Diagnostic> {
     let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
+    validate_accepted_bundle(&bundle, pending, root)?;
+    Ok(bundle)
+}
+
+/// The caller must be authorized to see the root that accepted this deployment.
+fn validate_accepted_bundle(
+    bundle: &DeploymentBundle,
+    pending: &OutstandingDeployment,
+    root: &str,
+) -> Result<(), Diagnostic> {
     if bundle.canonical_root != root {
         return Err(refusal(
             "deployment_root_mismatch",
             format!(
-                "deployment {id} was accepted at {accepted}, and an outstanding deployment settles only at the root that accepted it; restore the cluster to that location and reconcile deployment {id} there",
+                "deployment {id} was accepted at {accepted}. First check cluster status at that root with --deployment-id {id}. \
+                 Reconcile it there if it is still outstanding. Only if the original root is missing, \
+                 restore the backup there with writers stopped and prior I/O settled, then check the same ID",
                 id = pending.id,
                 accepted = omnigraph_storage::redacted_storage_uri(&bundle.canonical_root),
             ),
         ));
     }
-    validate_bundle(&bundle, root)?;
-    Ok(bundle)
+    validate_bundle(bundle, root)
 }
 
 pub(super) fn validate_bundle(bundle: &DeploymentBundle, root: &str) -> Result<(), Diagnostic> {

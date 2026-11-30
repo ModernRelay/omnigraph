@@ -199,13 +199,13 @@ docker run --rm -p 8080:8080 \
   ghcr.io/modernrelay/omnigraph-server:<tag>
 ```
 
-For a local cluster, mount the complete cluster directory and point
-`OMNIGRAPH_CLUSTER` at the mount:
+Mount the whole cluster at its original absolute path inside the container.
+Named branches read inherited data there, and outstanding deployments reconcile there.
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -v /srv/company-brain:/var/lib/omnigraph/cluster \
-  -e OMNIGRAPH_CLUSTER=/var/lib/omnigraph/cluster \
+  -v /srv/company-brain:/srv/company-brain \
+  -e OMNIGRAPH_CLUSTER=/srv/company-brain \
   -e OMNIGRAPH_SERVER_BEARER_TOKEN \
   ghcr.io/modernrelay/omnigraph-server:<tag>
 ```
