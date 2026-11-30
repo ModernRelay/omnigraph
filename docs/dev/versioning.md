@@ -212,7 +212,7 @@ the route, and the report names it per source:
 unreadable intent, or recovery sidecars on a stamp no route converts) names
 `history-lance-files-to-v19` as its failed handler. A graph whose live
 branches are all at stamp 19 and whose `_refs/branches/` holds no ref file
-reports `already_current`; a graph with a live branch at 14 to 17 takes
+reports `already_current`; a graph with a live branch at 14 to 18 takes
 `stamp-v14-to-v19`. A stamp above 19 is the finding
 `newer_than_binary`, any other stamp outside `UPGRADE_SOURCE_FORMATS` is
 `unsupported_source` with the open guard's refusal text, and a `--to-format`
@@ -423,7 +423,7 @@ and skipped required cases fail the job.
 | Source format | Normal open | `omnigraph upgrade` | Required coverage owner |
 |---|---|---|---|
 | Current / v19 | Accepted | `already_current` for the default or target 19; any other target is `unsupported_target` | `upgrade/tests.rs` and CLI `crossversion_upgrade.rs::storage_upgrade_current_binary_reports_already_current_on_a_fresh_graph`; stamp tests in `migrations.rs` |
-| v18 (release 0.17.x) | Accepted for standalone access. Ordinary writes preserve v18. | `stamp-v14-to-v19` stamps each live branch on a stopped standalone graph. | Engine upgrade tests and the lower-format managed-claim refusal |
+| v18 (release 0.17.x) | Accepted for standalone access. Ordinary writes preserve v18. | `stamp-v14-to-v19` stamps each live branch on a stopped standalone graph: one metadata commit per live branch, no row written and no ref file to unlink. | `upgrade/tests.rs::a_v18_graph_is_stamped_current_per_live_branch`; the lower-format managed-claim refusal in `omnigraph-catalog` `tests.rs` |
 | v17 (release 0.16.0) | Accepted; a publish keeps it at 17, branches as ref files | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, then every ref file unlinked; `check_passed` then `completed` | `upgrade/tests.rs` (the stamp route's row and unlink tests); stamp tests in `migrations.rs` |
 | v16 (releases 0.14.x and 0.15.0) | Accepted; a publish keeps it at 16 | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, then every ref file unlinked; `check_passed` then `completed` | `upgrade/tests.rs::a_v16_graph_is_stamped_current_per_live_ref` and `a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them`; `omnigraph-catalog` `tests.rs::v17_a_publish_writes_back_the_stamp_it_loaded`; CLI `crossversion_upgrade.rs::genuine_lance11_storage_upgrade_round_trip`, whose predecessor reads what the candidate published |
 | v15 (main builds 2026-10-10 to 2026-10-11) | Accepted; stamped 16 by its first publish | `stamp-v14-to-v19`: as v16; `check_passed` then `completed` | `upgrade/tests.rs::a_v15_graph_is_stamped_current_per_live_ref` and `a_v15_graph_is_served_and_stamped_by_its_first_publish`; stamp tests in `migrations.rs` |

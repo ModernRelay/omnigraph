@@ -28,9 +28,11 @@ The CLI selects the storage root from its captured target. `--config` supplies
 source only; an optional source `storage:` is an equality assertion against that
 root. Relative assertions resolve against the source directory. Server capture
 checks its authenticated canonical root, and the server independently validates
-canonical identity under its admission. Graph roots are derived as
-`graphs/<graph_id>.omni` beneath that root. Embedded/server callers retain their
-existing configuration-owned root selection.
+canonical identity under its admission. Accepting a graph creation records the
+exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
+Recovery uses that root. The achieved revision keeps it for serving and
+removal. Declaring a removed ID again allocates a fresh root.
+Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
 
@@ -81,14 +83,14 @@ scope, response validation and refusal tests.
 
 | Path | Role |
 |---|---|
-| `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the v3 admission stamp |
+| `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the admission stamp |
 | `__cluster/resources/` | Content-addressed queries, policies and immutable deployment bundles |
 | `__cluster/recoveries/` | Legacy evidence, never executed or swept: serving quarantines a graph a sidecar names, plan/status/observe warn, an identity-authorized plan refuses, and ledger conversion requires it resolved |
 | `__cluster/approvals/` | Preserved legacy audit artifacts; no operational approval writer |
 | `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
 | `__cluster/operations.json` | The operation record: each admission scope's active operation, unresolved publications, bounded terminal results, the eviction mark and each kind's state per graph |
-| `graphs/<id>.omni/` | Derived graph roots managed through apply |
+| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded in the applied revision |
 
 All stored control objects use the shared storage adapter. Filesystem replacement and object-store PUT/CAS details stay below that boundary; higher layers deal in versioned reads, conditional writes, and normalized roots.
 
@@ -140,7 +142,7 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-Fresh apply creates ledger v3 under its bootstrap lock. Each new writer
+Fresh apply creates ledger v4 under its bootstrap lock. Each new writer
 admission records its lock ID and advances the admission generation by a
 conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
@@ -148,7 +150,7 @@ stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
 returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v3. Ordinary serving and writes refuse earlier ledger versions.
+ledger v4. Ordinary serving and writes refuse earlier ledger versions.
 The historical stopped-writer converter handles v1 and v2 and writes v2.
 Unknown versions and `state.lock: false` refuse. There is no offline/online
 mode field or legacy apply, import, refresh or approval executor.
@@ -185,8 +187,11 @@ precedes schema, graph-creation or graph-deletion invocation. Schema and birth
 recovery never replay the original invocation. They record `NotStarted` as not
 attempted, or persist an engine-issued settlement intent before reconciling
 `Started`. Strict numeric publication at the prepared base
-plus one permits a neutral lineage fence or a qualified occupied-version proof
-to establish nonpublication. Missing evidence remains unknown. Such proof
+plus one permits a qualified occupied-version proof to establish
+nonpublication: the reconciler claims `main` under its own admission, and
+that claim occupies the version when nothing else took it. A neutral lineage
+fence already at that version is read as the same proof. Missing evidence
+remains unknown. Such proof
 does not authorize adopting a foreign schema into the applied projection.
 
 Deletion is recorded in that same outstanding record with its exact canonical

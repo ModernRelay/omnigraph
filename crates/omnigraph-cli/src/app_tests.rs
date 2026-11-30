@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::io::{self, Write};
 
 use color_eyre::eyre::eyre;
@@ -1808,9 +1809,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 receipt["result"]["authority"]["actor"],
                 "deployment-operator"
             );
-            let graph_uri = temp
-                .path()
-                .join("graphs/people.omni")
+            let graph_uri = applied_graph_path(temp.path(), "people")
                 .to_str()
                 .unwrap()
                 .to_owned();
@@ -1987,6 +1986,53 @@ async fn run_cli(args: &[&str]) -> (Completion, String, String) {
         String::from_utf8(stdout).unwrap(),
         String::from_utf8(stderr).unwrap(),
     )
+}
+
+#[tokio::test]
+async fn repeated_claim_preserves_the_refused_commands_effects() {
+    let temp = tempfile::tempdir().unwrap();
+    let graph = temp.path().join("people.omni");
+    let uri = graph.to_str().unwrap();
+    let db = omnigraph::db::Omnigraph::init(uri, "node Person { slug: String @key }")
+        .await
+        .unwrap();
+    let main = omnigraph::db::ReadTarget::branch("main");
+    let before = db.graph_manifest_version_of(main.clone()).await.unwrap();
+
+    // contract: E4. Only the first invocation raises the epoch before the data write is refused.
+    for (effects, exit) in [
+        ("partial", crate::EXIT_OUTCOME_UNKNOWN),
+        ("none", crate::EXIT_PRECONDITION_FAILED),
+    ] {
+        let (completion, stdout, stderr) = run_cli(&[
+            "omnigraph",
+            "mutate",
+            "--target",
+            uri,
+            "--claim",
+            "--if-commit",
+            "stale",
+            "-e",
+            r#"query add() { insert Person { slug: "never" } }"#,
+            "--json",
+        ])
+        .await;
+        let refused: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            refused["precondition_failure"]["expected"], "stale",
+            "{refused}"
+        );
+        assert_eq!(
+            db.graph_manifest_version_of(main.clone()).await.unwrap(),
+            before + 1
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects": effects, "action": "refresh"}),
+            "{refused}"
+        );
+        assert_eq!(completion.code(), exit, "{refused} {stderr}");
+    }
 }
 
 #[tokio::test]

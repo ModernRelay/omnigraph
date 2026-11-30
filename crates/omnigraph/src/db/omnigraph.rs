@@ -80,8 +80,8 @@ pub use table_ops::{
 
 use super::commit_graph::GraphCommit;
 use super::manifest::{
-    GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange, SchemaContractRow,
-    TableRegistration, TableTombstone,
+    ClaimPublication, GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange,
+    SchemaContractRow, TableRegistration, TableTombstone,
 };
 use super::schema_state::{
     SchemaContractIdentity, render_schema_contract, snapshot_contract_identity,
@@ -4278,6 +4278,22 @@ impl Omnigraph {
         self.branch_create_from_as(from, name, None).await
     }
 
+    pub(crate) fn enforce_branch_create_from(
+        &self,
+        source: &str,
+        target: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::BranchCreate,
+            &omnigraph_policy::ResourceScope::BranchTransition {
+                source: source.to_string(),
+                target: target.to_string(),
+            },
+            actor,
+        )
+    }
+
     /// Create `name` from `from` with an explicit actor for engine-layer
     /// policy enforcement (MR-722 fan-out): a branch, whose head the new
     /// branch starts at, or a published graph commit
@@ -4302,23 +4318,13 @@ impl Omnigraph {
     ) -> Result<BranchCreated> {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
-                self.enforce(
-                    omnigraph_policy::PolicyAction::BranchCreate,
-                    &omnigraph_policy::ResourceScope::BranchTransition {
-                        source: branch.clone(),
-                        target: name.to_string(),
-                    },
-                    actor,
-                )?;
+                self.enforce_branch_create_from(&branch, name, actor)?;
                 CreateStart::Head(branch)
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
-                let scope = omnigraph_policy::ResourceScope::BranchTransition {
-                    source: addressed.target_branch().unwrap_or("main").to_string(),
-                    target: name.to_string(),
-                };
-                match self.enforce(omnigraph_policy::PolicyAction::BranchCreate, &scope, actor) {
+                let source = addressed.target_branch().unwrap_or("main");
+                match self.enforce_branch_create_from(source, name, actor) {
                     Err(OmniError::Policy(_)) if actor.is_some() => {
                         return Err(commit_not_found(&id));
                     }
@@ -5174,6 +5180,18 @@ impl Omnigraph {
     /// written. Every claim is a takeover: the engine does not decide that
     /// the previous owner is gone.
     pub async fn claim_branch_writer_as(&self, branch: &str, actor: Option<&str>) -> Result<u64> {
+        self.claim_branch_writer_with_outcome_as(branch, actor)
+            .await
+            .map(|(epoch, _)| epoch)
+    }
+
+    /// Claim the writer epoch as [`Self::claim_branch_writer_as`] does,
+    /// returning the held epoch and whether this call published a new version.
+    pub async fn claim_branch_writer_with_outcome_as(
+        &self,
+        branch: &str,
+        actor: Option<&str>,
+    ) -> Result<(u64, ClaimPublication)> {
         self.enforce(
             omnigraph_policy::PolicyAction::BranchClaim,
             &omnigraph_policy::ResourceScope::TargetBranch(branch.to_string()),
@@ -5187,17 +5205,25 @@ impl Omnigraph {
             .open_coordinator_for_branch(target.as_deref())
             .await
             .map_err(OmniError::before_effect)?;
-        let epoch = claimed.claim_writer_epoch().await;
+        let claim = claimed.claim_writer_epoch().await;
         if target.as_deref() == installed.current_branch()
             && self.install_coordinator(claimed, &installed)
-            && epoch.is_ok()
         {
-            // A schema publication can win the version our first claim tried.
-            // The handle must serve the schema and tables of the claim's head.
+            // A schema publication can win the version the claim first tried,
+            // so the handle serves the schema and tables of the head it now
+            // holds, whether or not the claim landed.
             self.invalidate_read_caches().await;
-            self.reload_schema_view_from_coordinator().await?;
+            let reloaded = self.reload_schema_view_from_coordinator().await;
+            if let Ok((_, publication)) = claim {
+                reloaded.map_err(|error| match publication {
+                    ClaimPublication::Published => {
+                        error.before_effect().after_earlier_publication()
+                    }
+                    ClaimPublication::AlreadyHeld => error.before_effect(),
+                })?;
+            }
         }
-        epoch
+        claim
     }
 
     /// Drop the unpublished commit `commit_id`, under `commit_drop` on its

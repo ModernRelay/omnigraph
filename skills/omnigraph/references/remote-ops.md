@@ -81,10 +81,11 @@ omnigraph mutate update_person --target production --graph knowledge \
   --params '{"name":"Ada"}' --if-commit <graph_commit_id> --json
 ```
 
-Any intervening branch commit makes the condition fail without effects. The CLI
-exits `4`; HTTP returns `412` with `precondition_failure: {expected, actual?}`.
-Re-read and decide again. Fetching a head id after the read does not close the
-race.
+An intervening branch commit makes the condition fail. HTTP returns `412` with
+`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+had no earlier effects. A direct command whose `--claim` advanced the writer
+epoch before the mismatch exits `2`. Re-read the data before choosing a new
+condition. Fetching a head id after the read does not close the race.
 
 Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
@@ -114,13 +115,19 @@ route.
 - `key_conflict`: an append or strict insert found an existing id. Decide
   whether that entity is the intended one; do not silently turn the operation
   into an upsert.
-- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current}`):
-  the branch's writer epoch refused the writing process, because another
-  process claimed the branch or the serving one holds no claim. Nothing was
-  written and the same request to the same process is refused again. No CLI
-  command or HTTP route claims a branch in this release; report it to the
-  operator and do not retry. A process another one replaced can answer reads
-  from before the claim until a write of its own is refused.
+- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
+  admission?, current_admission?}`): the branch's writer epoch refused the
+  writing process, because another process claimed the branch or the serving
+  one holds no claim there. Nothing was written and the same request to the
+  same process is refused again. A cluster server claims each graph's `main`
+  before it serves writes. `current_admission` means a later cluster
+  admission took over: the answering server has closed write admission on
+  every graph, so send new work to the current server and look up earlier
+  work by its original id. No HTTP route claims a branch; an operator claims
+  `main` with `--claim` on a direct command after stopping the server
+  ([cluster](cluster.md)). Report the refusal to the operator and do not
+  retry. A process another one replaced can answer reads from before the
+  claim until a write of its own is refused.
 - `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
   not-ready one included. Pick another name, or `branch delete` the holder.
 - `branch_deleted` (HTTP `409`): the branch was deleted under the operation,

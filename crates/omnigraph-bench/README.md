@@ -548,8 +548,16 @@ If a later repetition fails after at least one earlier repetition was fully
 measured and verified, archive mode publishes exactly that verified prefix as
 a `censored` record, persists the failed repetition index plus a closed stable
 stage and canonical error-code token,
-and still exits nonzero. A repetition that merely reached `Settled` is never
-included. A failure before the first verified sample publishes no record.
+and still exits nonzero, unless the failure is the scenario's budget. A
+repetition that ran past the scenario's budget, the workload's `timeout_ms`
+(`operation_deadline_exceeded` from the supervisor, `gqt_budget_exceeded` from
+the worker's own stop), is not a defect:
+the censored prefix is published the same way, the scenario is recorded under
+`not_finished` in the summary with the budget it ran past and the repetitions
+it completed, and the run goes on to the next scenario and exits 0 unless a
+scenario failed for another reason. A repetition that merely reached `Settled`
+is never included. A failure before the first verified sample publishes no
+record, and a budget stop before it leaves only the `not_finished` row.
 Censored records are permanently ineligible for performance claims. A complete
 acquisition is necessary but not sufficient: `claim_eligible` also requires
 every record-level proof gate, including effective-codegen proof. The current
@@ -723,9 +731,14 @@ execution projection whose runs have `durable_record: false`; it must not be
 copied into the archive. With `--archive`, each complete run is canonically
 encoded, published, and then dropped from CLI memory. A failed run may publish
 one censored verified prefix under the rules above, while the command remains a
-failure. The success output omits
-the raw `runs` array and carries only `completed_run_count` plus authoritative
-content addresses and invocation pointers. Archive-mode failures likewise
+failure; a run stopped by its budget publishes the same prefix and the command
+goes on. The success output omits
+the raw `runs` array and carries only `completed_run_count`, the `not_finished`
+rows when any scenario ran past its budget (case id, the budget and its kind,
+the requested and completed repetitions, the settled time of each completed
+repetition, the runner's code and message), plus
+authoritative content addresses and invocation pointers; the human summary
+prints one line per not-finished scenario after the runs. Archive-mode failures likewise
 report the completed count and known receipts without duplicating previously
 published raw samples. A complete execution or censored verified prefix whose
 record could not be published is retained once as state-neutral
@@ -940,7 +953,8 @@ reads a store, prints a concurrent record it finds there with its run and,
 per label, every repetition's rate, p50, p99 and conflicts in repetition
 order. It summarizes nothing across repetitions, and its `*_us` columns time
 whole blocks. The supervisor's deadline and the worker's whole-file timeout
-both count past the block's declared warmup and duration.
+are the workload's `timeout_ms`, both counted past the block's declared
+warmup and duration.
 
 ### A server per repetition
 

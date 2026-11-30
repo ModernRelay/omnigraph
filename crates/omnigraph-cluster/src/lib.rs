@@ -22,6 +22,8 @@ use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
 pub mod seams;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 
 mod admission;
 mod authorization;
@@ -101,6 +103,17 @@ fn store_for(config_dir: &Path, storage_root: Option<&str>) -> Result<ClusterSto
         Some(root) => ClusterStore::for_storage_root(root),
         None => Ok(ClusterStore::for_config_dir(config_dir)),
     }
+}
+
+fn store_for_parsed_config(
+    config_dir: &Path,
+    raw: Option<&RawClusterConfig>,
+) -> Result<ClusterStore, Diagnostic> {
+    let root = raw
+        .and_then(|raw| raw.storage.as_deref())
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    store_for(config_dir, root)
 }
 
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
@@ -353,7 +366,12 @@ async fn plan_config_dir_impl(
             Err(error) => Some(error.clone()),
         }
     });
-    if let Err(error) = annotate_plan_changes(&backend, &mut changes, scope_error.as_ref()) {
+    if let Err(error) = annotate_plan_changes(
+        &backend,
+        prior_state.as_ref(),
+        &mut changes,
+        scope_error.as_ref(),
+    ) {
         diagnostics.push(error);
     }
     if let Some(error) = scope_error {
@@ -435,14 +453,7 @@ async fn plan_config_dir_impl(
 pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -504,14 +515,7 @@ pub async fn force_unlock_config_dir(
 ) -> ForceUnlockOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);

@@ -21,7 +21,7 @@ fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
     if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
         return Err(refusal(
             "ledger_upgrade_required",
-            "deployment inspection requires ledger v2 or v3; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
+            "deployment inspection requires ledger v2 or v4; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
         ));
     }
     validate_state(state)
@@ -336,7 +336,7 @@ async fn capture_applied_graph_contracts(
     }
     let mut contracts = BTreeMap::new();
     for graph in graph_ids(state) {
-        let uri = store.graph_root(&graph);
+        let uri = store.legacy_graph_root(&graph)?;
         Omnigraph::ensure_no_pending_recovery_with_storage(&uri, store.graph_storage(&uri)?)
             .await
             .map_err(|e| refusal("graph_recovery_required", e.to_string()))?;
@@ -500,6 +500,7 @@ pub(super) fn empty_ledger() -> ClusterState {
         state_revision: 1,
         applied_revision: AppliedRevisionState {
             schema_contracts: Some(BTreeMap::new()),
+            graph_roots: BTreeMap::new(),
             result_revision: Some(0),
             config_digest: None,
             resources: BTreeMap::new(),
@@ -519,6 +520,25 @@ pub(super) fn bootstrap_state(stamp: crate::types::AdmissionStamp) -> ClusterSta
         admission_stamp: Some(stamp),
         ..empty_ledger()
     }
+}
+
+/// A missing ledger cannot authorize adopting any surviving graph lifetime.
+async fn require_empty_graph_namespace(store: &ClusterStore) -> Result<(), Diagnostic> {
+    let graphs = omnigraph_storage::join_uri(&store.canonical_root()?, crate::CLUSTER_GRAPHS_DIR);
+    if store
+        .graph_root_exists(&graphs)
+        .await
+        .map_err(|error| refusal("graph_unavailable", error.to_string()))?
+        && !store
+            .graph_root_is_empty_local_directory(&graphs)
+            .map_err(|error| refusal("graph_unavailable", error.to_string()))?
+    {
+        return Err(refusal(
+            "graph_root_exists",
+            "the ledger is missing and graph storage remains; inspect the original cluster before applying",
+        ));
+    }
+    Ok(())
 }
 
 /// Initialize only an empty root; all graph effects then use the same
@@ -550,6 +570,7 @@ pub(super) async fn bootstrap_ledger(
         }
         // Validate the captured input before the first ledger write. Existing
         // unmanaged roots refuse, including after a lost cluster ledger.
+        require_empty_graph_namespace(store).await?;
         let state = bootstrap_state(crate::types::AdmissionStamp::first(guard.lock_id()));
         let id = format!("{}:1:{}", state.ledger_id.as_ref().unwrap(), Ulid::new());
         let input_digest = bundle.input_digest()?;
@@ -998,12 +1019,28 @@ fn source_for<'a>(bundle: &'a DeploymentBundle, address: &str) -> Result<&'a str
         })
 }
 
+fn validate_live_graph(
+    store: &ClusterStore,
+    state: &ClusterState,
+    graph: &str,
+    uri: &str,
+) -> Result<(), Diagnostic> {
+    if admission::canonical_graph_uri(uri)? != store.applied_graph_root(state, graph)? {
+        return Err(refusal(
+            "cluster_graph_root_mismatch",
+            format!("serving handle for graph {graph} differs from the applied graph root"),
+        ));
+    }
+    Ok(())
+}
+
 async fn open_graph_read_only(
     store: &ClusterStore,
+    state: &ClusterState,
     graph: &str,
     policies: &AppliedPolicies,
 ) -> Result<Omnigraph, Diagnostic> {
-    let db = open_graph_engine(store, graph, true).await?;
+    let db = open_graph_engine(store, store.applied_graph_root(state, graph)?, true).await?;
     Ok(match policies.graph(graph) {
         Some(policy) => db.with_policy(policy),
         None => db,
@@ -1012,18 +1049,17 @@ async fn open_graph_read_only(
 
 async fn open_graph_engine(
     store: &ClusterStore,
-    graph: &str,
+    uri: &str,
     read_only: bool,
 ) -> Result<Omnigraph, Diagnostic> {
-    let uri = store.graph_root(graph);
-    let storage = store.graph_storage(&uri)?;
-    Omnigraph::ensure_no_pending_recovery_with_storage(&uri, storage.clone())
+    let storage = store.graph_storage(uri)?;
+    Omnigraph::ensure_no_pending_recovery_with_storage(uri, storage.clone())
         .await
         .map_err(|error| refusal("graph_recovery_required", error.to_string()))?;
     if read_only {
-        Omnigraph::open_read_only_with_storage(&uri, storage).await
+        Omnigraph::open_read_only_with_storage(uri, storage).await
     } else {
-        Omnigraph::open_with_storage(&uri, storage).await
+        Omnigraph::open_with_storage(uri, storage).await
     }
     .map_err(|error| refusal("graph_unavailable", error.to_string()))
 }
@@ -1032,12 +1068,15 @@ async fn open_graph_engine(
 /// Install graph policy on the returned handle for subsequent actor-owned work.
 async fn claim_schema_graph(
     store: &ClusterStore,
+    state: &ClusterState,
     graph: &str,
     admission: &ClusterAdmission,
     policy: &AppliedPolicies,
     achieved: &omnigraph::db::SchemaContractDigest,
 ) -> Result<Omnigraph, Diagnostic> {
-    let db = admission.bind_graph(open_graph_engine(store, graph, false).await?)?;
+    let root = store.applied_graph_root(state, graph)?;
+    let db =
+        admission.bind_deployment_graph(open_graph_engine(store, root, false).await?, state)?;
     if db.schema_contract_digest() != *achieved {
         return Err(refusal(
             "applied_schema_drift",
@@ -1188,6 +1227,10 @@ pub(crate) fn reserve_completion(
         let mut terminal = state.clone();
         for (graph, entry) in &state.outstanding.as_ref().unwrap().graphs {
             if let Some(create) = &entry.create {
+                terminal
+                    .applied_revision
+                    .graph_roots
+                    .insert(graph.clone(), create.root().to_owned());
                 terminal
                     .applied_revision
                     .schema_contracts
@@ -1482,11 +1525,7 @@ pub async fn plan_captured_deployment(
                 format!("graph {graph} has no ready serving handle for an observed plan"),
             ));
         };
-        admission::admitted_graph_id(
-            &bundle.canonical_root,
-            state.applied_revision.schema_contracts.as_ref().unwrap(),
-            db.uri(),
-        )?;
+        validate_live_graph(&store, &state, graph, db.uri())?;
         let expected = &state.applied_revision.schema_contracts.as_ref().unwrap()[graph];
         if &db.schema_contract_digest() != expected {
             return Err(refusal(
@@ -1523,7 +1562,7 @@ pub async fn plan_captured_deployment(
             change.migration = Some(migration);
         }
     }
-    annotate_plan_changes(&store, &mut changes, diagnostics.first())?;
+    annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
         match resource_kind(address) {
@@ -1599,6 +1638,7 @@ pub async fn plan_captured_deployment(
 
 pub(crate) fn annotate_plan_changes(
     store: &ClusterStore,
+    state: Option<&ClusterState>,
     changes: &mut [PlanChange],
     error: Option<&Diagnostic>,
 ) -> Result<(), Diagnostic> {
@@ -1616,7 +1656,13 @@ pub(crate) fn annotate_plan_changes(
         if let ResourceKind::Graph(graph) = resource_kind(&change.resource)
             && change.operation == PlanOperation::Delete
         {
-            change.delete_root = Some(store.canonical_managed_graph_root(&graph)?);
+            let state = state.ok_or_else(|| {
+                refusal(
+                    "state_missing",
+                    "graph deletion requires an applied graph root",
+                )
+            })?;
+            change.delete_root = Some(store.applied_graph_root(state, &graph)?.to_owned());
         }
     }
     Ok(())
@@ -1990,7 +2036,7 @@ async fn execute_prepared_deployment(
     // Read-only preflight authorized every effect and validated the candidate
     // before any claim. Only an unaccepted schema intent may be prepared again.
     let mut executors = BTreeMap::new();
-    let pending = state.outstanding.as_mut().expect("prepared deployment");
+    let mut pending = state.outstanding.take().expect("prepared deployment");
     for (graph, entry) in &mut pending.graphs {
         let Some(intent) = entry.intent.as_ref() else {
             continue;
@@ -2005,7 +2051,8 @@ async fn execute_prepared_deployment(
                 format!("the live schema handle for {graph} belongs to another admission"),
             ));
         }
-        let claimed = claim_schema_graph(store, graph, admission, &policy, achieved).await?;
+        let claimed =
+            claim_schema_graph(store, &state, graph, admission, &policy, achieved).await?;
         let db = live_graphs
             .get(graph)
             .cloned()
@@ -2033,6 +2080,7 @@ async fn execute_prepared_deployment(
         }
         executors.insert(graph.clone(), db);
     }
+    state.outstanding = Some(pending);
     if !executors.is_empty() {
         reserve_completion(&mut state, bundle)?;
         validate_state(&state)?;
@@ -2081,6 +2129,7 @@ async fn execute_prepared_deployment(
                 .state = GraphDeploymentState::Started;
             cas = replace(store, &mut state, &cas).await?;
             seams::fail(&DEPLOYMENT_AFTER_STARTED)?;
+            store.validate_managed_graph_root(&graph, create.root())?;
             let db = Omnigraph::apply_prepared_graph_create_with_storage(create, store.graph_storage(create.root())?).await
                 .map_err(|error| refusal("deployment_outcome_unknown", format!("deployment {id} graph creation remains outstanding under admission {}: {error}", admission.lock_id())))?;
             let snapshot = db
@@ -2203,6 +2252,7 @@ async fn prepare_deployment(
         base: AchievedDeploymentBase {
             result_revision: state.applied_revision.result_revision.unwrap(),
             resource_digests: state_resource_digests(&state),
+            graph_roots: state.applied_revision.graph_roots.clone(),
             schema_contracts: state.applied_revision.schema_contracts.clone().unwrap(),
             capture_cas: cas.clone(),
         },
@@ -2248,7 +2298,14 @@ pub(crate) async fn preflight_deployment_at(
     store: &ClusterStore,
 ) -> Result<BTreeMap<String, SchemaMigrationPlan>, Diagnostic> {
     validate_bundle(bundle, &store.canonical_root()?)?;
-    let state = snapshot.state.unwrap_or_else(empty_ledger);
+    let state = match snapshot.state {
+        Some(state) => state,
+        None => {
+            authorize_bootstrap_bundle(bundle, caller)?;
+            require_empty_graph_namespace(store).await?;
+            empty_ledger()
+        }
+    };
     require_deployment_ledger(&state)?;
     let id = format!(
         "{}:{}:{}",
@@ -2366,25 +2423,11 @@ async fn prepare_graphs(
                     ),
                 ));
             }
-            let uri = store.graph_root(&graph);
-            let canonical = admission::canonical_graph_uri(&uri)?;
-            let expected_uri = format!(
-                "{}/graphs/{graph}.omni",
-                bundle.canonical_root.trim_start_matches("file://")
-            );
-            if canonical != expected_uri {
-                return Err(refusal(
-                    "cluster_graph_root_mismatch",
-                    "graph root is outside the admitted cluster's canonical graph layout",
-                ));
-            }
+            let uri = store.new_managed_graph_root(&graph)?;
             if store
                 .graph_root_exists(&uri)
                 .await
                 .map_err(|error| refusal("graph_unavailable", error.to_string()))?
-                && !store
-                    .graph_root_is_empty_local_directory(&uri)
-                    .map_err(|error| refusal("graph_unavailable", error.to_string()))?
             {
                 return Err(refusal(
                     "graph_root_exists",
@@ -2400,17 +2443,18 @@ async fn prepare_graphs(
             )
             .await
             .map_err(|error| refusal("graph_create_preflight_failed", error.to_string()))?;
-            admission::admitted_graph_id(
-                &bundle.canonical_root,
-                &BTreeMap::from([(graph.clone(), create.desired_contract().clone())]),
-                create.root(),
-            )?;
+            if create.root() != uri {
+                return Err(refusal(
+                    "cluster_graph_root_mismatch",
+                    format!("graph {graph} resolved to a different root during creation preflight"),
+                ));
+            }
             entry.create = Some(create);
             graphs.insert(graph, entry);
             continue;
         }
         if !bundle.resources.contains_key(&graph_address(&graph)) {
-            let root = store.canonical_managed_graph_root(&graph)?;
+            let root = store.applied_graph_root(state, &graph)?.to_owned();
             let contract =
                 state.applied_revision.schema_contracts.as_ref().unwrap()[&graph].clone();
             if store
@@ -2420,13 +2464,11 @@ async fn prepare_graphs(
             {
                 let db = match live_graphs.get(&graph) {
                     Some(db) => db.clone(),
-                    None => std::sync::Arc::new(open_graph_read_only(store, &graph, policy).await?),
+                    None => std::sync::Arc::new(
+                        open_graph_read_only(store, state, &graph, policy).await?,
+                    ),
                 };
-                admission::admitted_graph_id(
-                    &bundle.canonical_root,
-                    state.applied_revision.schema_contracts.as_ref().unwrap(),
-                    db.uri(),
-                )?;
+                validate_live_graph(store, state, &graph, db.uri())?;
                 if db.schema_contract_digest() != contract {
                     return Err(refusal(
                         "applied_schema_drift",
@@ -2447,13 +2489,9 @@ async fn prepare_graphs(
             != bundle.resources[&schema_address].digest;
         let db = match live_graphs.get(&graph) {
             Some(db) => db.clone(),
-            None => std::sync::Arc::new(open_graph_read_only(store, &graph, policy).await?),
+            None => std::sync::Arc::new(open_graph_read_only(store, state, &graph, policy).await?),
         };
-        admission::admitted_graph_id(
-            &bundle.canonical_root,
-            state.applied_revision.schema_contracts.as_ref().unwrap(),
-            db.uri(),
-        )?;
+        validate_live_graph(store, state, &graph, db.uri())?;
         let snapshot = db
             .snapshot_of(ReadTarget::branch("main"))
             .await
@@ -2576,11 +2614,7 @@ async fn complete_graph_deletion(
     admission: &ClusterAdmission,
 ) -> Result<(), Diagnostic> {
     admission.validate_completion(deployment_id).await?;
-    admission::admitted_graph_id(
-        admission.canonical_root(),
-        &BTreeMap::from([(graph.to_owned(), delete.contract.clone())]),
-        &delete.root,
-    )?;
+    store.validate_managed_graph_root(graph, &delete.root)?;
     let operations = {
         let lock = admission.lock_operations().await;
         admission
@@ -2597,6 +2631,7 @@ async fn complete_graph_deletion(
             store,
             admission,
             graph,
+            &delete.root,
             &delete.contract.schema_identity_domain,
             true,
         )
@@ -2612,6 +2647,7 @@ async fn complete_graph_deletion(
             store,
             admission,
             graph,
+            &delete.root,
             &delete.contract.schema_identity_domain,
             false,
         )
@@ -2633,6 +2669,7 @@ pub(super) async fn settle_graph_operations(
     store: &ClusterStore,
     admission: &ClusterAdmission,
     graph: &str,
+    root: &str,
     schema_identity_domain: &str,
     root_readable: bool,
 ) -> Result<(), Diagnostic> {
@@ -2667,9 +2704,8 @@ pub(super) async fn settle_graph_operations(
     if root_readable {
         let mut released = record.clone();
         released.orphan_lifetime(graph, schema_identity_domain);
-        let uri = store.graph_root(graph);
-        let opened = match store.graph_storage(&uri) {
-            Ok(storage) => Omnigraph::open_read_only_with_storage(&uri, storage)
+        let opened = match store.graph_storage(root) {
+            Ok(storage) => Omnigraph::open_read_only_with_storage(root, storage)
                 .await
                 .ok(),
             Err(_) => None,
@@ -2813,6 +2849,7 @@ fn retained_error(error: Diagnostic, lock_id: &str) -> Diagnostic {
 }
 
 fn validate_pending_input(
+    store: &ClusterStore,
     state: &ClusterState,
     pending: &OutstandingDeployment,
     bundle: &DeploymentBundle,
@@ -2830,17 +2867,8 @@ fn validate_pending_input(
     for (graph, entry) in &pending.graphs {
         let address = schema_address(graph);
         if let Some(create) = &entry.create {
-            admission::admitted_graph_id(
-                &bundle.canonical_root,
-                &BTreeMap::from([(graph.clone(), create.desired_contract().clone())]),
-                create.root(),
-            )?;
-            let expected_root = admission::canonical_graph_uri(&format!(
-                "{}/graphs/{graph}.omni",
-                bundle.canonical_root.trim_end_matches('/')
-            ))?;
-            if create.root() != expected_root
-                || create.desired_contract().source_hash != bundle.resources[&address].digest
+            store.validate_managed_graph_root(graph, create.root())?;
+            if create.desired_contract().source_hash != bundle.resources[&address].digest
                 || entry.intent.is_some()
                 || pending
                     .authorization
@@ -2858,11 +2886,7 @@ fn validate_pending_input(
         if let Some(delete) = &entry.delete {
             if bundle.resources.contains_key(&graph_address(graph))
                 || pending.authorization.base.schema_contracts.get(graph) != Some(&delete.contract)
-                || delete.root
-                    != format!(
-                        "{}/graphs/{graph}.omni",
-                        bundle.canonical_root.trim_start_matches("file://")
-                    )
+                || store.applied_graph_root(state, graph)? != delete.root
                 || entry.create.is_some()
                 || entry.intent.is_some()
             {
@@ -2938,7 +2962,20 @@ async fn finish(
                 .unwrap()
                 .insert(graph.clone(), contract.clone());
         }
+        if matches!(outcome, GraphDeploymentResult::Created { .. }) {
+            let create = pending.graphs[graph].create.as_ref().ok_or_else(|| {
+                refusal(
+                    "invalid_state",
+                    "created graph has no recorded creation intent",
+                )
+            })?;
+            state
+                .applied_revision
+                .graph_roots
+                .insert(graph.clone(), create.root().to_owned());
+        }
         if matches!(outcome, GraphDeploymentResult::Deleted { .. }) {
+            state.applied_revision.graph_roots.remove(graph);
             state
                 .applied_revision
                 .schema_contracts
@@ -3046,6 +3083,7 @@ async fn finish(
     result.converged = result.graphs.values().all(GraphDeploymentResult::accepted)
         && achieved_resources == serde_json::to_value(&bundle.resources).unwrap();
     if achieved_resources != before_resources
+        || state.applied_revision.graph_roots != pending.authorization.base.graph_roots
         || state.applied_revision.schema_contracts.as_ref()
             != Some(&pending.authorization.base.schema_contracts)
         || (result.converged
@@ -3093,9 +3131,21 @@ pub async fn applied_deployment_contracts(
     admission: &ClusterAdmission,
     result_revision: u64,
 ) -> Result<BTreeMap<String, omnigraph::db::SchemaContractDigest>, Diagnostic> {
+    Ok(activation_state(admission, result_revision)
+        .await?
+        .0
+        .applied_revision
+        .schema_contracts
+        .unwrap())
+}
+
+pub(crate) async fn activation_state(
+    admission: &ClusterAdmission,
+    result_revision: u64,
+) -> Result<(ClusterState, String), Diagnostic> {
     admission.validate_deployment().await?;
     let store = admission.store();
-    let (state, _) = read_existing(&store).await?;
+    let (state, cas) = read_existing(&store).await?;
     admission.verify_ledger_stamp(&state)?;
     require_deployment_ledger(&state)?;
     if state.outstanding.is_some()
@@ -3106,7 +3156,7 @@ pub async fn applied_deployment_contracts(
             "achieved revision changed while capturing activation contracts",
         ));
     }
-    Ok(state.applied_revision.schema_contracts.unwrap())
+    Ok((state, cas))
 }
 
 /// Reconcile only the original accepted invocation. Never resumes its schema
@@ -3158,6 +3208,7 @@ fn authorized_recovery_base<'a>(
         || pending.authorization.base.resource_digests != state_resource_digests(state)
         || Some(&pending.authorization.base.schema_contracts)
             != state.applied_revision.schema_contracts.as_ref()
+        || pending.authorization.base.graph_roots != state.applied_revision.graph_roots
         || pending.authorization.policy_digests != policy.digests
     {
         return Err(refusal(
@@ -3170,7 +3221,7 @@ fn authorized_recovery_base<'a>(
 }
 
 async fn settle_claimed_schema(
-    graph: &str,
+    target: (&ClusterState, &str),
     admission: &ClusterAdmission,
     policy: &AppliedPolicies,
     db: &Omnigraph,
@@ -3178,6 +3229,7 @@ async fn settle_claimed_schema(
     settlement: &PreparedSchemaSettlement,
     caller: &DeploymentCaller,
 ) -> Result<SchemaApplySettlement, Diagnostic> {
+    let (state, graph) = target;
     let unknown = |error: omnigraph::error::OmniError| {
         refusal(
             "deployment_outcome_unknown",
@@ -3208,6 +3260,7 @@ async fn settle_claimed_schema(
         // during the claim can therefore be the original authorized publication.
         match claim_schema_graph(
             &admission.store(),
+            state,
             graph,
             admission,
             policy,
@@ -3262,7 +3315,7 @@ async fn reconcile_deployment_in_store(
             let pending = authorized_recovery_base(state, &policy, caller, id)?;
             let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
             validate_bundle(&bundle, &store.canonical_root()?)?;
-            validate_pending_input(state, pending, &bundle)
+            validate_pending_input(&store, state, pending, &bundle)
         },
     ))
     .await?
@@ -3278,14 +3331,14 @@ async fn reconcile_deployment_in_store(
     let pending = authorized_recovery_base(&state, &policy, caller, id)?.clone();
     let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
     validate_bundle(&bundle, admission.canonical_root())?;
-    validate_pending_input(&state, &pending, &bundle)?;
+    validate_pending_input(&store, &state, &pending, &bundle)?;
     install_catalog_payloads(&store, &state, &bundle).await?;
     for (graph, entry) in pending.graphs {
         let result = if let Some(delete) = &entry.delete {
             if matches!(entry.state, GraphDeploymentState::Settled { .. }) {
                 continue;
             }
-            if store.canonical_managed_graph_root(&graph)? != delete.root {
+            if store.applied_graph_root(&state, &graph)? != delete.root {
                 return Err(refusal(
                     "cluster_graph_root_mismatch",
                     "graph deletion root differs from original authority",
@@ -3300,7 +3353,7 @@ async fn reconcile_deployment_in_store(
                 .map_err(|error| refusal("deployment_outcome_unknown", error.to_string()))?
             {
                 let opened = if matches!(entry.state, GraphDeploymentState::NotStarted) {
-                    open_graph_read_only(&store, &graph, &policy).await
+                    open_graph_read_only(&store, &state, &graph, &policy).await
                 } else {
                     // A partial purge need not have a complete recovery catalog.
                     // Still reject a readable foreign manifest before deleting it.
@@ -3360,9 +3413,9 @@ async fn reconcile_deployment_in_store(
                     if entry.create.is_none() && entry.intent.is_none() =>
                 {
                     admission
-                        .validate_graph_uri(&store.graph_root(&graph))
+                        .validate_graph_uri(store.applied_graph_root(&state, &graph)?)
                         .await?;
-                    let db = open_graph_read_only(&store, &graph, &policy).await?;
+                    let db = open_graph_read_only(&store, &state, &graph, &policy).await?;
                     let snapshot = db
                         .snapshot_of(ReadTarget::branch("main"))
                         .await
@@ -3423,9 +3476,9 @@ async fn reconcile_deployment_in_store(
                         )
                     })?;
                     admission
-                        .validate_graph_uri(&store.graph_root(&graph))
+                        .validate_graph_uri(store.applied_graph_root(&state, &graph)?)
                         .await?;
-                    let db = open_graph_read_only(&store, &graph, &policy).await?;
+                    let db = open_graph_read_only(&store, &state, &graph, &policy).await?;
                     // Persist one settlement identity before its first invocation.
                     // Later operators adopt it, preserving its authored receipt.
                     let settlement = match entry.settlement {
@@ -3452,7 +3505,7 @@ async fn reconcile_deployment_in_store(
                     cas = replace(&store, &mut state, &cas).await?;
                     seams::fail(&DEPLOYMENT_AFTER_SETTLEMENT_INTENT)?;
                     let result = settle_claimed_schema(
-                        &graph,
+                        (&state, &graph),
                         &admission,
                         &policy,
                         &db,

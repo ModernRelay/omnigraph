@@ -1,4 +1,4 @@
-//! Cluster ledger v3 on object storage: bootstrap, graph creation, catalog
+//! Cluster ledger v4 on object storage: bootstrap, graph creation, catalog
 //! publication, serving snapshots from config and bare storage roots, schema
 //! evolution, exact admission handoff, and exact managed-root graph deletion.
 //!
@@ -173,7 +173,9 @@ async fn object_storage_cluster_full_lifecycle(root: &str, expected_scheme: &str
     assert_eq!(via_config.graphs.len(), 1);
     let graph_root = via_config.graphs[0].root.to_string_lossy().to_string();
     assert!(
-        graph_root.starts_with(expected_scheme) && graph_root.ends_with("graphs/knowledge.omni"),
+        graph_root.starts_with(expected_scheme)
+            && graph_root.starts_with(&format!("{root}/graphs/knowledge."))
+            && graph_root.ends_with(".omni"),
         "{graph_root}"
     );
     let adapter = omnigraph_storage::storage_for_uri(root).unwrap();
@@ -333,7 +335,14 @@ async fn object_storage_offline_deployment(root: &str) {
     let dir = tempfile::tempdir().unwrap();
     write_cluster_fixture(dir.path(), root, SCHEMA_V1);
     deploy_fixture(dir.path(), root).await;
-    let graph_root = format!("{root}/graphs/knowledge.omni");
+    let graph_root = read_serving_snapshot_from_storage(root)
+        .await
+        .unwrap()
+        .graphs[0]
+        .root
+        .to_str()
+        .unwrap()
+        .to_owned();
     let db = session(Omnigraph::open(&graph_root).await.unwrap());
     db.load(
         "main",
@@ -672,10 +681,19 @@ async fn s3_cluster_graph_removal_deletes_every_key_and_declares_again_issue_152
     };
     let spelling = "c^1~[x]|y";
     let root = format!("s3://{bucket}/{prefix}/{spelling}");
-    let graph_keys = format!("{prefix}/{spelling}/graphs/knowledge.omni/");
     let dir = tempfile::tempdir().unwrap();
     write_cluster_fixture(dir.path(), &root, SCHEMA_V1);
     let created = deploy_fixture(dir.path(), &root).await;
+    let original = read_serving_snapshot_from_storage(&root)
+        .await
+        .unwrap()
+        .graphs[0]
+        .root
+        .clone();
+    let graph_keys = format!(
+        "{prefix}/{spelling}/graphs/{}/",
+        original.file_name().unwrap().to_str().unwrap()
+    );
     let keys = bucket_keys(&bucket, &prefix).await;
     assert!(
         keys.iter().any(|key| key.starts_with(&graph_keys)),
@@ -707,11 +725,19 @@ async fn s3_cluster_graph_removal_deletes_every_key_and_declares_again_issue_152
     write_cluster_fixture(dir.path(), &root, SCHEMA_V1);
     let again = deploy_fixture(dir.path(), &root).await;
     assert_ne!(created.id, again.id);
-    assert!(
-        bucket_keys(&bucket, &prefix)
-            .await
-            .iter()
-            .any(|key| key.starts_with(&graph_keys))
+    let successor = read_serving_snapshot_from_storage(&root)
+        .await
+        .unwrap()
+        .graphs[0]
+        .root
+        .clone();
+    assert_ne!(original, successor);
+    let successor_keys = format!(
+        "{prefix}/{spelling}/graphs/{}/",
+        successor.file_name().unwrap().to_str().unwrap()
     );
+    let keys = bucket_keys(&bucket, &prefix).await;
+    assert!(keys.iter().any(|key| key.starts_with(&successor_keys)));
+    assert!(keys.iter().all(|key| !key.starts_with(&graph_keys)));
     delete_keys(&bucket, &prefix).await;
 }

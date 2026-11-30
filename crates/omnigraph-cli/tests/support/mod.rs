@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -45,14 +46,17 @@ pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
     use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
 
     let root = format!("file://{}", root.display());
-    let uri = format!("{root}/graphs/{graph}.omni");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, graph)
+            .await
+            .unwrap();
         let binding = CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
         let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
         let (owner, _) = command.acquire(&binding, &root).await.unwrap();
         drop(command);
         let db = owner
             .bind_graph(Omnigraph::open(&uri).await.unwrap())
+            .await
             .unwrap();
         db.claim_branch_writer("main").await.unwrap();
         db.apply_schema(schema).await.unwrap();
@@ -783,7 +787,7 @@ pub fn converged_loaded_cluster(graph_id: &str, policy_yaml: Option<&str>) -> Cl
     apply_cluster_fixture(&dir);
 
     // `POLICY_YAML` lets no actor change the protected `main`.
-    let served_root = dir.join("graphs").join(format!("{graph_id}.omni"));
+    let served_root = applied_graph_path(&dir, graph_id);
     seed_as_storage_owner(
         &served_root,
         &fs::read_to_string(fixture("test.jsonl")).unwrap(),
@@ -1445,9 +1449,7 @@ policies:
     );
     unlock_cluster_fixture(&cluster_dir);
 
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let policy = omnigraph::ExternalBlobPolicy::allow(vec![
             omnigraph::ExternalBlobBase::new(
@@ -1560,11 +1562,15 @@ rules:
 /// server is cluster-only, so a graph selector is required).
 pub const PARITY_GRAPH_ID: &str = "parity";
 
+pub fn parity_served_graph(cluster_dir: &Path) -> PathBuf {
+    applied_graph_path(cluster_dir, PARITY_GRAPH_ID)
+}
+
 /// Build the remote arm's configuration (RFC-011 cluster-only server).
 ///
 /// The remote arm is served from a converged cluster directory whose single
 /// graph (id `parity`) carries the parity Cedar bundle (bound to the graph
-/// scope). The cluster's derived graph root (`<dir>/graphs/parity.omni`) is
+/// scope). The cluster's applied graph root is
 /// seeded with the SAME fixture data as the local twin so the two arms compare
 /// like-for-like. The local (`--store`) arm carries no Cedar policy (RFC-011),
 /// which is fine because the parity bundle is permissive for `act-parity`.
@@ -1643,9 +1649,7 @@ policies:
             .arg(&cluster_dir),
     );
     unlock_cluster_fixture(&cluster_dir);
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
     // A direct write to the cluster graph is judged by its applied policy,
     // which admits `act-parity`.
     output_success(

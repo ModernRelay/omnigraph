@@ -1,6 +1,7 @@
 //! Data commands: load/query/mutate/branch/commit/export/snapshot/policy/embed/maintenance.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use assert_cmd::Command;
@@ -1247,6 +1248,91 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         );
         assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
     }
+
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    // A load that forks its destination publishes the branch row on `main`,
+    // so its claim is of `main`. The branch it creates starts at epoch 0.
+    let load_fork = |claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args([
+                "load", "--mode", "merge", "--branch", "forked", "--from", "main",
+            ])
+            .args(claim)
+            .arg("--json")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let fenced = output_failure(&mut load_fork(&[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+    output_success(&mut load_fork(&["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(3), Some(0)));
+
+    // A merge that deletes its source publishes the retired row on `main`
+    // after its commit on the target, so its claim is of both.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "forked", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], true, "{merged}");
+    assert_eq!(
+        (epoch_of("main"), epoch_of("peer"), epoch_of("forked")),
+        (Some(4), Some(1), None)
+    );
+
+    // Merging main into a named target still reports the source deletion
+    // failure separately. Only the target has a publication to claim.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "main", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], false, "{merged}");
+    assert_eq!(
+        merged["branch_delete_error_details"]["error"],
+        "cannot delete branch 'main'"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
+
+    // The system-column upgrade publishes on `main`: it takes the claim, and
+    // its check, which publishes nothing, refuses the flag.
+    let checked = output_failure(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--check"])
+            .args(["--claim", "--target"])
+            .arg(&graph),
+    );
+    assert!(
+        String::from_utf8_lossy(&checked.stderr)
+            .contains("--claim requires a direct graph command that publishes"),
+        "{checked:?}"
+    );
+    assert_eq!(epoch_of("main"), Some(4));
+    output_success(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--claim", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(epoch_of("main"), Some(5));
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose
@@ -7023,7 +7109,7 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     // The same graph addressed by its store answers from the cluster's
     // applied ledger, exactly as the root target does, and an unapplied
     // `storage:` in the cluster's configuration moves neither answer.
-    let store = cluster.path().join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(cluster.path(), "knowledge");
     let by_store = || {
         parse_stdout_json(&output_success(
             cli().arg("access").arg("--target").arg(&store).args([
@@ -7038,6 +7124,30 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let mut expected = main.clone();
     expected["target"] = json!(store.to_string_lossy());
     assert_eq!(by_store(), expected);
+    let by_uri = |uri: &str| {
+        let mut command = cli();
+        command.args([
+            "access",
+            "--target",
+            uri,
+            "--as",
+            "act-bruno",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        command
+    };
+    let file_uri = format!("file://{}", store.display());
+    let report = parse_stdout_json(&output_success(&mut by_uri(&file_uri)));
+    assert_eq!(report["graph_id"], main["graph_id"]);
+    assert_eq!(report["actions"], main["actions"]);
+    assert_eq!(report["graph_wide"], main["graph_wide"]);
+    let retired = store.with_file_name("knowledge.01K00000000000000000000024.omni");
+    fs::create_dir(&retired).unwrap();
+    let refusal = parse_stdout_json(&output_failure(&mut by_uri(retired.to_str().unwrap())));
+    assert_eq!(refusal["code"], "not_found", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     let config = cluster.path().join("cluster.yaml");
     let applied = fs::read_to_string(&config).unwrap();
     let elsewhere = tempdir().unwrap();
@@ -7289,7 +7399,7 @@ rules:
 fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
     let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
     let root = cluster.path().to_path_buf();
-    let store = root.join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(&root, "knowledge");
     let temp = tempdir().unwrap();
     let mutation = temp.path().join("insert.gq");
     write_query_file(

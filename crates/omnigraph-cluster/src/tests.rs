@@ -11,6 +11,7 @@ use serde_json::json;
 use tempfile::tempdir;
 
 use super::*;
+use crate::test_support::applied_graph_path;
 
 pub(crate) const SCHEMA: &str = r#"
 node Person {
@@ -96,7 +97,7 @@ async fn apply_identity_fixture(dir: &Path) -> DeploymentResult {
 }
 
 async fn identity_manifest_version(dir: &Path) -> u64 {
-    let uri = dir.join("graphs/knowledge.omni");
+    let uri = applied_graph_path(dir, "knowledge");
     let db = Omnigraph::open_read_only(uri.to_str().unwrap())
         .await
         .unwrap();
@@ -1055,8 +1056,8 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
         .unwrap();
         fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap()
     };
-    let overlapping_root =
-        || store::ClusterStore::for_config_dir(dir.path()).with_display_root("s3://assets/cluster");
+    let overlapping_snapshot =
+        || read_serving_snapshot_with_display_root(dir.path(), "s3://assets/cluster");
 
     let ledger = write_ledger(true);
     // Against the local root the base is disjoint, and the ledger's digests
@@ -1065,9 +1066,7 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
     assert_eq!(control.graphs.len(), 2);
     assert!(control.quarantined_graphs.is_empty());
 
-    let snapshot = serve::read_snapshot_with_store(&overlapping_root())
-        .await
-        .unwrap();
+    let snapshot = overlapping_snapshot().await.unwrap();
     assert_eq!(
         snapshot
             .graphs
@@ -1080,7 +1079,11 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
         snapshot.quarantined_graphs,
         vec![ServingBlockedGraph {
             graph_id: "knowledge".to_string(),
-            root: PathBuf::from("s3://assets/cluster/graphs/knowledge.omni"),
+            root: Path::new("s3://assets/cluster/graphs").join(
+                applied_graph_path(dir.path(), "knowledge")
+                    .file_name()
+                    .unwrap()
+            ),
         }],
     );
     assert_eq!(
@@ -1099,9 +1102,7 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
 
     // With every applied graph quarantined the reader refuses to serve.
     let ledger = write_ledger(false);
-    let refused = serve::read_snapshot_with_store(&overlapping_root())
-        .await
-        .unwrap_err();
+    let refused = overlapping_snapshot().await.unwrap_err();
     assert!(
         refused.iter().any(|diagnostic| {
             diagnostic.code == "cluster_no_healthy_graphs" && diagnostic.path == CLUSTER_STATE_FILE
@@ -2166,6 +2167,9 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
             .unwrap();
         assert_eq!(fs::read(&legacy_path).unwrap(), converted_bytes);
     }
+    let modern_root = applied_graph_path(dir.path(), "knowledge");
+    let legacy_root = dir.path().join("graphs/knowledge.omni");
+    fs::rename(&modern_root, &legacy_root).unwrap();
     legacy["version"] = json!(1);
     for key in [
         "ledger_id",
@@ -2175,7 +2179,7 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     ] {
         legacy.as_object_mut().unwrap().remove(key);
     }
-    for key in ["result_revision", "schema_contracts"] {
+    for key in ["result_revision", "schema_contracts", "graph_roots"] {
         legacy["applied_revision"]
             .as_object_mut()
             .unwrap()
@@ -2183,7 +2187,7 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     }
     fs::write(legacy_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
     let root = dir.path().to_str().unwrap();
-    let graph_uri = derived_graph_uri(dir.path(), "knowledge");
+    let graph_uri = legacy_root.to_string_lossy().into_owned();
     let db = omnigraph::Session::from_defaults(
         std::sync::Arc::new(Omnigraph::open(&graph_uri).await.unwrap()),
         omnigraph::settings::SessionSettings::default(),
@@ -2227,7 +2231,7 @@ async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
     // Root-addressed conversion must not parse desired configuration.
     fs::remove_file(dir.path().join(CLUSTER_CONFIG_FILE)).unwrap();
     fs::remove_file(dir.path().join("people.pg")).unwrap();
-    let graph_path = dir.path().join("graphs/knowledge.omni");
+    let graph_path = legacy_root.clone();
     let unavailable = dir.path().join("temporarily-unavailable.omni");
     fs::rename(&graph_path, &unavailable).unwrap();
     let refused = upgrade_deployment_ledger(root, true, &caller)
@@ -2431,7 +2435,9 @@ async fn offline_deployment_query_only_preserves_branched_graph_history() {
     let dir = identity_fixture();
     apply_identity_fixture(dir.path()).await;
     let root = dir.path().to_str().unwrap();
-    let uri = derived_graph_uri(dir.path(), "knowledge");
+    let uri = applied_graph_path(dir.path(), "knowledge")
+        .to_string_lossy()
+        .into_owned();
     let db = Omnigraph::open(&uri).await.unwrap();
     db.branch_create("feature").await.unwrap();
     let main = db
@@ -2542,7 +2548,7 @@ async fn offline_deployment_query_only_preserves_branched_graph_history() {
             .lookup,
         Some(DeploymentLookup::ResultExpired { .. })
     ));
-    fs::remove_dir_all(dir.path().join("graphs/knowledge.omni")).unwrap();
+    fs::remove_dir_all(applied_graph_path(dir.path(), "knowledge")).unwrap();
     let replacement = Omnigraph::init(&uri, SCHEMA).await.unwrap();
     let replaced_contract = replacement.schema_contract_digest();
     assert_eq!(replaced_contract.source_hash, achieved_contract.source_hash);
@@ -2850,6 +2856,15 @@ fn offline_deployment_reserves_partial_projection_resource_count() {
         next_sequence: Some(2),
         state_revision: 1,
         applied_revision: AppliedRevisionState {
+            graph_roots: ["a", "z"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.into(),
+                        format!("/cluster/graphs/{id}.{}.omni", Ulid::new()),
+                    )
+                })
+                .collect(),
             schema_contracts: Some(
                 ["a", "z"]
                     .into_iter()
@@ -2885,6 +2900,7 @@ fn offline_deployment_reserves_partial_projection_resource_count() {
             ledger_id,
             authority,
             base: AchievedDeploymentBase {
+                graph_roots: state.applied_revision.graph_roots.clone(),
                 schema_contracts: state.applied_revision.schema_contracts.clone().unwrap(),
                 result_revision: 0,
                 resource_digests: state_resource_digests(&state),
@@ -3075,9 +3091,10 @@ async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
     let dir = fixture();
     let desired = load_desired(dir.path()).desired.unwrap();
     let mut state: ClusterState = serde_json::from_value(json!({
-        "version": 1,
+        "version": types::STAMPED_LEDGER_VERSION,
         "state_revision": 7,
         "applied_revision": {
+            "graph_roots": {"knowledge": derived_graph_uri(dir.path(),"knowledge")},
             "resources": {
                 "graph.knowledge": { "digest": "prior-graph" },
                 "schema.knowledge": { "digest": "prior-schema" }
@@ -3149,7 +3166,7 @@ fn write_applyable_state(config_dir: &Path) {
     );
 }
 
-/// Build an intentionally synthetic v2 ledger for read-only projection tests.
+/// Build an applied ledger for read-only projection tests.
 /// Exact live-graph tests use `apply_identity_fixture` instead.
 fn write_state_resources(config_dir: &Path, resources: &[(&str, &str)]) {
     let resource_map: serde_json::Map<String, serde_json::Value> = resources
@@ -3176,15 +3193,19 @@ fn write_state_resources(config_dir: &Path, resources: &[(&str, &str)]) {
             )
         })
         .collect();
+    let roots: BTreeMap<_, _> = contracts
+        .keys()
+        .map(|graph| (graph, derived_graph_uri(config_dir, graph)))
+        .collect();
     let state_dir = config_dir.join(CLUSTER_STATE_DIR);
     fs::create_dir_all(&state_dir).unwrap();
     fs::write(state_dir.join("state.json"), serde_json::to_vec_pretty(&json!({
-        "version": 2,
+        "version": types::STAMPED_LEDGER_VERSION, "admission_stamp": types::AdmissionStamp::first(&Ulid::new().to_string()),
         "ledger_id": Ulid::new().to_string(),
         "next_sequence": 1,
         "deployment_results": [],
         "state_revision": 1,
-        "applied_revision": { "result_revision": 0, "schema_contracts": contracts, "resources": resource_map }
+        "applied_revision": { "result_revision": 0, "schema_contracts": contracts, "graph_roots": roots, "resources": resource_map }
     })).unwrap()).unwrap();
 }
 
@@ -3307,9 +3328,10 @@ async fn verification_skips_graph_and_schema_resources() {
 
 fn derived_graph_uri(config_dir: &Path, graph_id: &str) -> String {
     display_path(
-        &config_dir
+        &fs::canonicalize(config_dir)
+            .unwrap()
             .join(CLUSTER_GRAPHS_DIR)
-            .join(format!("{graph_id}.omni")),
+            .join(format!("{graph_id}.00000000000000000000000000.omni")),
     )
 }
 
@@ -3366,7 +3388,7 @@ async fn plan_embeds_migration_preview_for_schema_update() {
     );
 
     let caller = DeploymentCaller::storage_owner(Some("principal:owner".into()));
-    let root = dir.path().join("graphs/knowledge.omni");
+    let root = applied_graph_path(dir.path(), "knowledge");
     let db = Omnigraph::open(root.to_str().unwrap()).await.unwrap();
     db.branch_create("feature").await.unwrap();
     let before = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
@@ -3583,18 +3605,12 @@ graphs:
     .unwrap();
     let graph_dir = dir.path().join(CLUSTER_GRAPHS_DIR);
     fs::create_dir_all(&graph_dir).unwrap();
-    Omnigraph::init(
-        graph_dir.join("knowledge.omni").to_string_lossy().as_ref(),
-        SCHEMA,
-    )
-    .await
-    .unwrap();
-    Omnigraph::init(
-        graph_dir.join("archive.omni").to_string_lossy().as_ref(),
-        SCHEMA,
-    )
-    .await
-    .unwrap();
+    Omnigraph::init(derived_graph_uri(dir.path(), "knowledge").as_str(), SCHEMA)
+        .await
+        .unwrap();
+    Omnigraph::init(derived_graph_uri(dir.path(), "archive").as_str(), SCHEMA)
+        .await
+        .unwrap();
     let desired = validate_config_dir(dir.path());
     assert!(desired.ok, "{:?}", desired.diagnostics);
     let schema_digest = desired.resource_digests["schema.knowledge"].clone();
@@ -4382,7 +4398,7 @@ async fn storage_root_defaults_to_config_dir_layout() {
     // No storage: key — the original on-disk layout, byte-compatible.
     assert!(dir.path().join(CLUSTER_STATE_FILE).exists());
     assert!(dir.path().join(CLUSTER_RESOURCES_DIR).exists());
-    assert!(dir.path().join("graphs/knowledge.omni").exists());
+    assert!(applied_graph_path(dir.path(), "knowledge").exists());
 }
 
 #[tokio::test]
@@ -4402,7 +4418,7 @@ async fn storage_root_file_uri_relocates_the_cluster() {
 
     // Everything lives under the declared root; nothing under config dir.
     assert!(storage.path().join("__cluster/state.json").exists());
-    assert!(storage.path().join("graphs/knowledge.omni").exists());
+    assert!(applied_graph_path(storage.path(), "knowledge").exists());
     assert!(storage.path().join(CLUSTER_RESOURCES_DIR).exists());
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
     assert!(!dir.path().join("graphs").exists());
@@ -4420,7 +4436,9 @@ async fn storage_root_file_uri_relocates_the_cluster() {
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
 
     assert!(
-        snapshot.graphs[0].root.starts_with(storage.path()),
+        snapshot.graphs[0]
+            .root
+            .starts_with(fs::canonicalize(storage.path()).unwrap()),
         "{:?}",
         snapshot.graphs[0].root
     );
@@ -4453,7 +4471,10 @@ async fn serving_snapshot_reads_converged_cluster() {
     assert_eq!(bound.into_snapshot().config_digest, snapshot.config_digest);
     assert_eq!(snapshot.graphs.len(), 1);
     assert_eq!(snapshot.graphs[0].graph_id, "knowledge");
-    assert!(snapshot.graphs[0].root.ends_with("graphs/knowledge.omni"));
+    assert_eq!(
+        snapshot.graphs[0].root,
+        applied_graph_path(dir.path(), "knowledge")
+    );
     assert_eq!(snapshot.queries.len(), 1);
     assert_eq!(snapshot.queries[0].name, "find_person");
     assert!(snapshot.queries[0].source.contains("query find_person"));
@@ -4833,7 +4854,7 @@ async fn plan_observes_graph_removal_and_policy_rebinding() {
                     .any(|change| change.resource == "graph.knowledge"
                         && change.operation == PlanOperation::Delete)
             );
-            assert!(dir.path().join("graphs/knowledge.omni").exists());
+            assert!(applied_graph_path(dir.path(), "knowledge").exists());
         } else {
             assert!(
                 plan.changes

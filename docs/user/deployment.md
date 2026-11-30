@@ -6,7 +6,7 @@ and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
 Servers use the v0.14 HTTP contract and open graph storage formats v14 to v19. The
-cluster ledger has a separate version. Fresh bootstrap creates ledger v3.
+cluster ledger has a separate version. Fresh bootstrap creates ledger v4.
 Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
 
@@ -286,7 +286,7 @@ been identified and stopped.
 ## Writer topology
 
 Run one mutation-capable writer process per cluster. This includes servers,
-direct CLI writes, deployments, branch controls, and maintenance. On a v3
+direct CLI writes, deployments, branch controls, and maintenance. On a v4
 cluster, supported servers and direct CLI writers acquire the same exclusive
 cluster admission before writable graph work and recheck the applied inventory.
 CLI queries, exports, schema inspection/planning, lint and stored-query
@@ -314,8 +314,8 @@ to obtain the lock ID; unlocking never resolves an uncertain deployment.
 Use the same current toolchain for restart. Older binaries refuse the released
 S3 lock record; do not delete that record to bypass the version check.
 
-Serving and writing require a v3 ledger created on a fresh storage root.
-Use the originating release to operate an existing v1 or v2 cluster.
+Serving and writing require a v4 ledger created on a fresh storage root.
+Use the originating release to operate an existing v1, v2 or v3 cluster.
 [Cluster deployment](clusters/index.md#direct-deployments-and-conversion)
 
 Read replicas and zero-downtime overlapping writer replicas are not currently a

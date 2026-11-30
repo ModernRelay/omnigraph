@@ -32,6 +32,7 @@
 //!   rollback reads without any storage conversion.
 
 use crate::support;
+use omnigraph_cluster::test_support::applied_graph_path;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1129,7 +1130,7 @@ query revise($body: String) { update Doc set { body: $body } where slug = "dl-ba
     let refusal = output_failure(cli().arg("snapshot").arg("--target").arg(&graph));
     let refusal_stderr = String::from_utf8_lossy(&refusal.stderr);
     assert!(
-        refusal_stderr.contains("ledger_upgrade_required"),
+        refusal_stderr.contains("cluster_graph_root_mismatch"),
         "the CLI must refuse the legacy cluster ledger before opening its graph, got: {refusal_stderr}",
     );
 
@@ -1164,7 +1165,7 @@ query revise($body: String) { update Doc set { body: $body } where slug = "dl-ba
         fs::copy(cluster.join(name), rebuilt_cluster.join(name)).unwrap();
     }
     apply_cluster_fixture(&rebuilt_cluster);
-    let rebuilt = rebuilt_cluster.join("graphs/knowledge.omni");
+    let rebuilt = applied_graph_path(&rebuilt_cluster, "knowledge");
     let rebuilt_uri = rebuilt.to_str().unwrap();
     for (i, branch) in ["main", "review"].into_iter().enumerate() {
         let jsonl = temp.path().join(format!("v09-{branch}.jsonl"));

@@ -98,7 +98,7 @@ pub(crate) fn require_current_version(state: &ClusterState) -> Result<(), Diagno
         return Err(crate::deployment::refusal(
             "unsupported_state_version",
             format!(
-                "serving and writing require a stamped v3 ledger; this root has v{}; use a compatible build for this root or initialize a new cluster root",
+                "cluster graph access requires a v{STAMPED_LEDGER_VERSION} ledger with recorded graph roots; this root has v{}; use a compatible build or initialize a new cluster root",
                 state.version
             ),
         ));
