@@ -27,7 +27,7 @@ use crate::runner::{
     BuildEvidence, ControlCallObservation, ControlSnapshot, LogicalStoreCallObservation,
     MeasurementSignals, RunnerError, RunnerResult, WallClockSummary,
 };
-use crate::store::{BaseManifestV1, FixtureStore, StorageFormatV1, StoreLocation};
+use crate::store::{BaseManifestV1, ContentVerified, FixtureStore, StorageFormatV1, StoreLocation};
 use futures::{FutureExt, future::BoxFuture};
 use lance::io::WrappingObjectStore;
 use omnigraph::db::Omnigraph;
@@ -178,6 +178,10 @@ pub struct RunOptions {
     /// The `omnigraph-server` a `reset: rebuild` run starts per repetition,
     /// over a cluster the product binary applies under the store.
     pub server_product: Option<ServerProduct>,
+    /// The base manifests whose content this run has digested already, shared
+    /// by every scenario: the whole-graph export runs once per base, and the
+    /// listing against the manifest guards every scenario after it.
+    pub content_verified: ContentVerified,
 }
 /// Where a `reset: rebuild` run finds the `omnigraph-server` it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2384,7 +2388,7 @@ fn execute_clone_owned(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open(store_text)?;
+    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let child_environment = child_environment();
@@ -2491,7 +2495,7 @@ fn execute_clone_owned(
                 }
             }
         }
-        block_on_own_thread(store.verify_base(&base))??;
+        block_on_own_thread(store.verify_base_once(&base))??;
         Ok(())
     })();
     if !contained {
