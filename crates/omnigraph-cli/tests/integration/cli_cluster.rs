@@ -1,5 +1,6 @@
 //! Direct, served, and explicitly selected managed cluster command workflows.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use serde_json::Value;
 use std::fs;
 
@@ -3059,7 +3060,7 @@ fn cluster_apply_json_applies_query_and_policy() {
     let state: Value =
         serde_json::from_slice(&fs::read(temp.path().join("__cluster/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["version"], 3);
+    assert_eq!(state["version"], 4);
     assert!(state["admission_stamp"]["generation"].as_u64().unwrap() > 0);
     for resource in ["query.knowledge.find_person", "policy.base"] {
         assert_eq!(
@@ -3097,8 +3098,8 @@ fn cluster_apply_bootstraps_stamped_ledger_and_releases_its_lock_issue_1359() {
         String::from_utf8_lossy(&output.stderr).contains(receipt["result"]["id"].as_str().unwrap())
     );
     assert!(
-        temp.path()
-            .join("graphs/knowledge.omni/__manifest")
+        applied_graph_path(temp.path(), "knowledge")
+            .join("__manifest")
             .exists()
     );
     // The stderr custody line named the lock; the converged apply released it,
@@ -3270,7 +3271,7 @@ fn applied_knowledge_cluster() -> tempfile::TempDir {
 #[test]
 fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
     let temp = applied_knowledge_cluster();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = manifest_dataset_version(&graph);
     // The applied policy grants maintain to this actor, but only grants
     // branch_create among the branch actions.
@@ -3447,7 +3448,7 @@ fn optimize_resolves_a_cluster_graph_by_id() {
 #[test]
 fn load_statement_over_the_cluster_root_is_refused_before_admission() {
     let temp = applied_knowledge_cluster();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let other_graph = temp.path().join("graphs/other.omni");
     fs::create_dir_all(&other_graph).unwrap();
     let version_before = manifest_dataset_version(&graph);
@@ -3533,7 +3534,7 @@ async fn root_admission_blocks_cli_write_and_native_control_doors() {
     .await
     .unwrap()
     .unwrap();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     // A write under `--base` builds a read-through adapter, which writes the
     // clone marker, so it must be refused before that adapter is built.
@@ -3597,7 +3598,7 @@ async fn root_admission_blocks_cli_write_and_native_control_doors() {
 async fn direct_cli_reads_preserve_admission_and_applied_state() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let state_path = temp.path().join("__cluster/state.json");
     let lock_path = temp.path().join("__cluster/lock.json");
     let schema = temp.path().join("people.pg");
@@ -3747,7 +3748,7 @@ async fn graph_alias_cannot_bypass_server_admission() {
     .unwrap();
     let alias_dir = tempdir().unwrap();
     let alias = alias_dir.path().join("arbitrary-name");
-    std::os::unix::fs::symlink(temp.path().join("graphs/knowledge.omni"), &alias).unwrap();
+    std::os::unix::fs::symlink(applied_graph_path(temp.path(), "knowledge"), &alias).unwrap();
     let before_state = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     let before_lock = fs::read(temp.path().join("__cluster/lock.json")).unwrap();
     output_success(cli().args(["schema", "show", "--target"]).arg(&alias));
@@ -3760,9 +3761,13 @@ async fn graph_alias_cannot_bypass_server_admission() {
         String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
         "{output:?}"
     );
-    let unknown = temp.path().join("graphs/unknown.omni");
+    let unknown = temp
+        .path()
+        .join("graphs/unknown.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     fs::create_dir(&unknown).unwrap();
-    let escaped = temp.path().join("graphs/escaped.omni");
+    let escaped = temp
+        .path()
+        .join("graphs/escaped.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     let outside = alias_dir.path().join("outside.omni");
     init_graph(&outside);
     std::os::unix::fs::symlink(&outside, &escaped).unwrap();
@@ -3927,7 +3932,7 @@ fn schema_apply_refuses_a_cluster_managed_graph_and_signposts_cluster_apply() {
         "node Person {\n  name: String @key\n  age: I32?\n  bio: String?\n}\n",
     )
     .unwrap();
-    let graph = temp.path().join("graphs").join("knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = parse_stdout_json(&output_success(
         cli()
             .arg("snapshot")

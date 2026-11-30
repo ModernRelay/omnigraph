@@ -4,6 +4,7 @@
 //! A separate binary: the journey re-executes it to run a production server
 //! that holds the cluster's admission, which the record requires.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -106,7 +107,10 @@ async fn routes_refuse_without_a_grant_an_operator_switch_or_a_cluster() {
     let (status, error) = json_response(&app, post(route, "op-secret", body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert!(
-        error["error"].as_str().unwrap().contains("v2 cluster"),
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires cluster serving admission"),
         "{error}"
     );
 }
@@ -267,7 +271,7 @@ impl Client {
 async fn seed_optimize_fragments(root: &Path) {
     // Three loads leave three small fragments for the run to compact.
     let db = session(
-        omnigraph::db::Omnigraph::open(root.join("graphs/knowledge.omni").to_str().unwrap())
+        omnigraph::db::Omnigraph::open(applied_graph_path(root, "knowledge").to_str().unwrap())
             .await
             .unwrap(),
     );
@@ -478,7 +482,9 @@ async fn recorded_ending_fixture(displace: bool) {
                 .unwrap();
         let generation = ledger["admission_stamp"]["generation"].as_u64().unwrap();
         let successor = omnigraph::db::Omnigraph::open(
-            temp.path().join("graphs/knowledge.omni").to_str().unwrap(),
+            applied_graph_path(temp.path(), "knowledge")
+                .to_str()
+                .unwrap(),
         )
         .await
         .unwrap()

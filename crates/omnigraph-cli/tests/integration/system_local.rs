@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::env;
 use std::fs;
 
@@ -1313,7 +1314,7 @@ fn local_cli_optimize_runs_a_recorded_operation() {
     let direct = cli()
         .arg("optimize")
         .arg("--target")
-        .arg(cluster.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(cluster.path(), "knowledge"))
         .arg("--no-wait")
         .output()
         .unwrap();
@@ -1923,7 +1924,7 @@ graphs:
         .arg("--data")
         .arg(&data)
         .arg("--target")
-        .arg(temp.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(temp.path(), "knowledge"))
         .output()
         .unwrap();
     assert!(output.status.success(), "graph load failed");
@@ -2152,7 +2153,7 @@ graphs:
 }
 
 fn seed_graph(dir: &std::path::Path, graph: &str, row: &str) {
-    seed_as_storage_owner(&dir.join(format!("graphs/{graph}.omni")), row);
+    seed_as_storage_owner(&applied_graph_path(dir, graph), row);
     unlock_cluster_fixture(dir);
 }
 
@@ -2286,6 +2287,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     }
 
     unlock_cluster_fixture(dir);
+    let removed_root = applied_graph_path(dir, "engineering");
     // Removing a declaration deletes its entire owned root. Reboot from the
     // achieved catalog: the removed graph stays absent and its peer keeps data.
     fs::write(dir.join("cluster.yaml"), "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\n").unwrap();
@@ -2294,7 +2296,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         deleted["result"]["graphs"]["engineering"]["outcome"], "deleted",
         "{deleted}"
     );
-    assert!(!dir.join("graphs/engineering.omni").exists());
+    assert!(!removed_root.exists());
     {
         let server = spawn_server_with_cluster(dir);
         let (status, body) = invoke_query(
@@ -2333,7 +2335,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         .arg("schema")
         .arg("show")
         .arg("--target")
-        .arg(dir.join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(dir, "knowledge"))
         .output()
         .unwrap();
     assert!(!schema_show.status.success());
@@ -2342,11 +2344,15 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "schema show must refuse the achieved contract drift: {schema_show:?}"
     );
     let shown = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        Omnigraph::open_read_only(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap()
-            .schema_source()
-            .to_owned()
+        Omnigraph::open_read_only(
+            applied_graph_path(dir, "knowledge")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .await
+        .unwrap()
+        .schema_source()
+        .to_owned()
     });
     assert!(
         shown.contains("Person"),
@@ -2717,7 +2723,7 @@ fn local_cli_operator_alias_and_server_flag_invoke_stored_query() {
             .arg("--mode")
             .arg("overwrite")
             .arg("--target")
-            .arg(cluster.path().join("graphs").join("local.omni")),
+            .arg(applied_graph_path(cluster.path(), "local")),
     );
     unlock_cluster_fixture(cluster.path());
     let server = spawn_server_with_cluster_env(

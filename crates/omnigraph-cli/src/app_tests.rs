@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::io::{self, Write};
 
 use color_eyre::eyre::eyre;
@@ -1808,9 +1809,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 receipt["result"]["authority"]["actor"],
                 "deployment-operator"
             );
-            let graph_uri = temp
-                .path()
-                .join("graphs/people.omni")
+            let graph_uri = applied_graph_path(temp.path(), "people")
                 .to_str()
                 .unwrap()
                 .to_owned();

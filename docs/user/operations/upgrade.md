@@ -318,15 +318,15 @@ server or an embedded host that installs the policy. See
 
 ## Cluster cutover
 
-Cluster graph roots are derived as `<cluster-root>/graphs/<graph-id>.omni`; a
-graph declaration cannot point at an arbitrary replacement root. Choose one of
-these cutovers:
+The cluster ledger assigns each new graph a root under
+`<cluster-root>/graphs/<graph-id>.<incarnation>.omni`. Removing and declaring
+the same ID again creates an empty graph at a new root. Choose a cutover below.
 
 - **New graph ID in the same cluster.** Add (for example)
   `knowledge-next` with the desired schema, query, provider, and policy
   bindings. Validate, plan, and submit `cluster apply --target <server-target>
   --config <bundle>` so the running
-  owner creates and activates its derived root. Load through that server, verify
+  owner creates and activates its recorded root. Load through that server, verify
   the new ID, back up what you need, and move clients. Removing the old declaration
   and applying deletes its managed storage and all retained history.
 - **Same graph ID in a parallel cluster root.** Copy the source bundle and keep

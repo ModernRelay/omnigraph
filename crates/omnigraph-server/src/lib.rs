@@ -4579,6 +4579,7 @@ async fn claim_serving_main(
     verify_server_schema_contract(&db, expected)?;
     let db = owner
         .bind_graph(db)
+        .await
         .map_err(|error| eyre!("[{}] {}", error.code, error.message))?;
     db.claim_branch_writer("main").await?;
     // An earlier publication may have won the version before the claim. The
@@ -4658,8 +4659,7 @@ async fn prepare_multi_graph_state(
             .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
         for graph in &graphs {
             owner
-                .validate_graph_uri(&graph.uri)
-                .await
+                .validate_serving_graph(&graph.graph_id, &graph.uri)
                 .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
         }
     }

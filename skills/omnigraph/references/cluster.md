@@ -15,7 +15,7 @@ company-brain/                 # declared source, safe to version in Git
 └── graph.policy.yaml
 
 company-data/                  # selected direct root, never version in Git
-├── graphs/<id>.omni            # created by apply
+├── graphs/<id>.<incarnation>.omni            # created by apply
 └── __cluster/                 # deployment authority
 ```
 
@@ -146,11 +146,12 @@ before recovery takes the lock.
 
 Reconciliation never replays uncertain schema execution or graph creation.
 Unknown results stay outstanding. Accepted deletion can continue removing only
-its originally recorded root. A settled partial result permits a corrective
+its originally recorded root. Declaring the graph ID again allocates a fresh root.
+Select the current graph with the cluster target and `--graph <id>`. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
 
-Create a fresh cluster root for ledger v3. Use the originating release to
+Create a fresh cluster root for ledger v4. Use the originating release to
 operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
 Managed claims require graph storage format 19. The serving admission

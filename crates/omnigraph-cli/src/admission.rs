@@ -224,7 +224,7 @@ pub(crate) async fn open_writable(
         })
         .engine_write()?;
     let db = match owner {
-        Some(owner) => owner.bind_graph(db).map_err(report)?,
+        Some(owner) => owner.bind_graph(db).await.map_err(report)?,
         None => db,
     };
     Ok(match policy {

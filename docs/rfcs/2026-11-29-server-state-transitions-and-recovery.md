@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - aaltshuler
 created: 2026-11-29
-updated: 2026-11-29
+updated: 2026-11-30
 discussion: https://github.com/ModernRelay/omnigraph/issues/1589
 supersedes: []
 superseded_by: []
@@ -492,15 +492,12 @@ offset before the manifest must protect its file. A freshly uploaded file
 can be selected immediately if the offset alone exceeds seven days.
 [Orphan sweep](../../crates/omnigraph/src/db/omnigraph/collector.rs)
 
-**The graph root** is the exception. Its path is derived from the graph ID
-([cluster store](../../crates/omnigraph-cluster/src/store.rs)), so removing
-a graph and declaring it again reuses every name under it. This RFC makes
-the root a recorded identity. A graph created after the change gets
-`<storage>/graphs/<id>.<incarnation>.omni`, with the incarnation minted at
-creation and recorded in the cluster ledger beside the graph. An existing
-graph keeps the root it has, recorded as it is. Removal deletes the recorded
-root, as it deletes the derived one today, and a later declaration mints a
-new incarnation.
+**The graph root** is recorded in the cluster ledger. On a fresh v4
+cluster, accepting a create allocates `<storage>/graphs/<id>.<incarnation>.omni`
+and persists that exact root before the first graph write. Recovery inspects the
+accepted root, and the achieved revision retains it for serving and removal.
+Removing a graph deletes its recorded root. Declaring the same ID again
+allocates a new incarnation.
 
 A late file from the removed graph then lands under a root nothing opens.
 It cannot block the create, become the new catalog's latest version, or be
@@ -739,10 +736,9 @@ raw and older writers. A raw writer can bypass the format check.
   backup before cutover. An export/import rebuild is another option when
   new history is acceptable. It starts new branch ancestry and snapshots.
   [Rebuild guarantees and managed cutover](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
-- **Layout.** The ledger records each graph's root. An existing graph keeps
-  `<id>.omni`; only a graph created after the change carries an incarnation.
-  The ledger change needs its own version, so that an older binary refuses
-  it instead of deriving a root that is not the graph's.
+- **Layout.** Fresh bootstrap creates ledger v4. Each graph creation has its own
+  physical root. Existing clusters use their originating build. There is no
+  in-place conversion to v4.
 - **Control objects.** Two fields, the owner's lock ID and admission
   generation, in the ledger and in the operation record, under the same
   ledger change. The lock record does not change. `state_revision` keeps its
@@ -1063,9 +1059,10 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    [native S3 qualification](#native-s3-qualification) before publishing
    AWS takeover support. The deployment operator then qualifies the
    deployed serving role before enabling takeover.
-3. **The graph root's incarnation**, under the ledger version of step 1 or a
-   later one. Independent of step 2. From here a graph declared again
-   cannot be reached by its predecessor.
+3. **The graph root's incarnation.** Fresh clusters use ledger v4. The recovery
+   test removes and recreates a graph, then delivers its predecessor's data PUT,
+   manifest PUT and DELETE. The successor retains its files, rows and head and
+   accepts another write.
 4. **The release and the collector as its reconciler**, at or above the
    branch-row stamp. With step 2, a displaced collector is refused on a
    claimed root. Without it, the release still orders the deletes against

@@ -5,9 +5,8 @@
 // Match the cluster test harness budget for composed deployment/recovery futures.
 #![recursion_limit = "256"]
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use omnigraph::db::{Omnigraph, ReadTarget, SchemaApplySettlement, SchemaNonPublicationProof};
 use omnigraph::seams::catalog;
@@ -18,6 +17,10 @@ use omnigraph_cluster::{
     force_unlock_storage_root, plan_config_dir_authorized, reconcile_deployment,
     upgrade_deployment_ledger,
 };
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+use test_support::{applied_graph_path, file_bytes};
 
 fn intent_nonce(commit_id: &str) -> Option<&str> {
     commit_id.rsplit('.').next()
@@ -30,25 +33,6 @@ fn session(db: Omnigraph) -> omnigraph::Session {
         std::sync::Arc::new(db),
         omnigraph::settings::SessionSettings::default(),
     )
-}
-
-fn file_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn collect(base: &Path, path: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect(base, &path, files);
-            } else {
-                files.insert(
-                    path.strip_prefix(base).unwrap().to_owned(),
-                    fs::read(path).unwrap(),
-                );
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    collect(root, root, &mut files);
-    files
 }
 
 #[tokio::test]
@@ -88,7 +72,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     // staging is unreachable garbage — so it must NOT block planning. Only a
     // sidecar from a build that predates detached commits can occupy
     // `__recovery/`, and this build cannot interpret one; plant that.
-    let graph = dir.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(dir.path(), "knowledge");
     let uri = graph.to_str().unwrap();
     let writer = session(Box::pin(Omnigraph::open(uri)).await.unwrap());
     {
@@ -209,7 +193,7 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
         "version: 1\ngraphs:\n  knowledge:\n    schema: people.pg\npolicies:\n  graph:\n    file: graph.policy.yaml\n    applies_to: [knowledge]\n  management:\n    file: cluster.policy.yaml\n    applies_to: [cluster]\n",
     ).unwrap();
     bootstrap(dir.path()).await;
-    let graph = dir.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(dir.path(), "knowledge");
     let uri = graph.to_str().unwrap();
     let writer = session(Box::pin(Omnigraph::open(uri)).await.unwrap());
     Box::pin(writer.mutate(

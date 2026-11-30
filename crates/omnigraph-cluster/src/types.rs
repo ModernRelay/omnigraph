@@ -578,8 +578,8 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
-/// The first ledger format that fences writes by an admission generation.
-pub(crate) const STAMPED_LEDGER_VERSION: u32 = 3;
+/// Current writable format: admission stamps and per-creation graph roots.
+pub(crate) const STAMPED_LEDGER_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -634,6 +634,9 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
+    /// Exact canonical roots of the currently applied graph lifetimes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_contracts: Option<BTreeMap<String, omnigraph::db::SchemaContractDigest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,6 +676,20 @@ pub(crate) struct StateResource {
 }
 
 impl ClusterState {
+    pub(crate) fn graph_root(&self, graph: &str) -> Result<&str, Diagnostic> {
+        self.applied_revision
+            .graph_roots
+            .get(graph)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "graph_not_applied",
+                    graph_address(graph),
+                    "no applied graph root for this graph",
+                )
+            })
+    }
+
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }
