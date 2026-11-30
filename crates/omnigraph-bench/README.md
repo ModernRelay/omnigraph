@@ -39,7 +39,23 @@ plans and executes, in seconds and before any fixture is built; exit 1 names
 each scenario that did not. The workload's own loads run. A step whose success
 needs the seed (an edge between seeded nodes, an `error:` the data causes, a
 `bind` on a write that matches nothing) fails under `check` and is the run's to
-prove. `init --help` explains config generation. All support JSON output.
+prove. `check NAME --sources` probes every `load csv` source of the selected
+scenarios instead of running them: the engine authorizes each URI under the
+policy its load runs under (a fixture's URI under the fixture's source policy
+exactly as the fixture build installs it, so a URI spelled through a symlink of
+its directory is outside the base here as it is there; a workload's URI as the
+run's product binary authorizes a `load csv` of its own, a `file://` source under
+its own directory and any other scheme refused), sends the `HEAD` every external
+read starts from, then one `GET` of the first byte pinned to the version the
+`HEAD` saw, with the process's own credentials, so an object store authorizes the
+exact requests a fixture build sends; no row is loaded. One row per distinct URI
+(`ok` with the object's size and whether a version id was seen, `denied`,
+`missing` or `error` with the engine's text) names the scenarios that load it;
+exit 0 when every source is `ok`, 1 otherwise, 2 on a selection that names
+nothing. A `--- csv` section is staged by the runner and is no source. A fixture
+source whose directory does not exist fails the scenario's source policy, as it
+fails the fixture build. `init --help` explains config generation. All support
+JSON output.
 `cache status NAME` and paginated `cache list` are read-only: `present` validates
 published evidence, while `--verify` audits bytes before reporting `cached`.
 Missing sources and absent cache entries remain distinct. See `help config`,

@@ -561,6 +561,27 @@ fn policy_error(reason: impl Into<String>) -> OmniError {
     OmniError::external_blob_policy("<redacted>", reason)
 }
 
+/// Whether `uri` names a `file://` target that does not exist: the one
+/// refusal of [`ExternalBlobPolicy::authorize`] that is the object's absence
+/// and not the policy's, since a local target is canonicalized at
+/// authorization where an object store's answers with its `HEAD`. A symlink
+/// to nothing is a target that does not exist.
+pub(crate) fn file_target_is_missing(uri: &str) -> bool {
+    let Ok(candidate) = NormalizedExternalUri::parse(uri, UriRole::Input) else {
+        return false;
+    };
+    if candidate.scheme != "file" {
+        return false;
+    }
+    let Ok(path) = file_path_from_normalized_uri(&candidate.uri()) else {
+        return false;
+    };
+    matches!(
+        std::fs::metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn scope_order(scope: ExternalBlobExecutionScope) -> u8 {
     match scope {
         ExternalBlobExecutionScope::ServerSafe => 0,
