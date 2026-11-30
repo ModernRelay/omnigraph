@@ -150,8 +150,11 @@ its originally recorded root. Declaring the graph ID again allocates a fresh roo
 Select the current graph with the cluster target and `--graph <id>`. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
+An outstanding ID reconciles only at the root that accepted it. At another
+path it is refused as `deployment_root_mismatch`, which names that root, so
+restore a backup to the path it was taken from.
 
-Create a fresh cluster root for ledger v4. Use the originating release to
+Create a fresh cluster root for ledger v5. Use the originating build to
 operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
 Managed claims require graph storage format 19. The serving admission

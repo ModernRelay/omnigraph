@@ -753,9 +753,10 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
     }
 }
 
-/// The achieved revision names each root and records no location, so a
-/// settled cluster is the same cluster wherever its storage is read from: a
-/// restored copy, a renamed directory, a container mount.
+/// The achieved revision names each root and records no location, so the
+/// ledger resolves, serves and deploys each graph under the root it is read
+/// from. That is the ledger's part only: a named branch still reads the data
+/// it inherited at the path where the branch was created (#1233).
 #[tokio::test]
 async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     let dir = crate::tests::identity_fixture();
@@ -2127,4 +2128,28 @@ async fn catalogue_policy_deploys_without_a_managed_graph_and_survives_projectio
     assert_eq!(error.code, "invalid_resource_id");
     assert!(error.message.contains("og_reserved"), "{error:?}");
     assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
+
+    // With no graph, a ledger differs from the v4 one only in its version: v4
+    // recorded the location of each root under the field that now holds a
+    // name. The version is what lets this release refuse that root before it
+    // writes the first name there, which the v4 build could not read.
+    let state = dir.path().join(CLUSTER_STATE_FILE);
+    let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert!(ledger["applied_revision"].get("graph_roots").is_none());
+    ledger["version"] = 4.into();
+    let earlier = serde_json::to_vec(&ledger).unwrap();
+    fs::write(&state, &earlier).unwrap();
+    fs::write(
+        &config,
+        "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n",
+    )
+    .unwrap();
+    let error = apply_deployment(dir.path(), None, &owner(), |_, _, _| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unsupported_state_version");
+    assert!(error.message.contains("v4"), "{error:?}");
+    assert_eq!(fs::read(&state).unwrap(), earlier);
+    assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
+    assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
 }

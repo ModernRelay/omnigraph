@@ -220,6 +220,41 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
         fs::remove_file(dir.path().join("cluster.yaml")).unwrap();
         fs::remove_file(dir.path().join("people.pg")).unwrap();
         fs::remove_file(dir.path().join("people.gq")).unwrap();
+        // An outstanding ID settles only under the canonical root that
+        // accepted it, whatever it changes and however far it got. A copy of
+        // the stopped cluster refuses the ID, names the root to return to and
+        // changes nothing; the original then finishes below.
+        if status.outstanding_id.is_some() {
+            let elsewhere = tempdir().unwrap();
+            let copy = elsewhere.path().join("copy");
+            for (name, bytes) in file_bytes(dir.path()) {
+                let file = copy.join(name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, bytes).unwrap();
+            }
+            let copied = file_bytes(&copy);
+            let refused = Box::pin(reconcile_deployment(
+                copy.to_str().unwrap(),
+                &id,
+                true,
+                &deployment_owner(),
+            ))
+            .await
+            .unwrap_err();
+            assert_eq!(
+                refused.code,
+                "deployment_root_mismatch",
+                "{}: {refused:?}",
+                seam.name()
+            );
+            let accepted = format!("file://{}", dir.path().canonicalize().unwrap().display());
+            assert!(
+                refused.message.contains(&id) && refused.message.contains(&accepted),
+                "{}: {refused:?}",
+                seam.name()
+            );
+            assert_eq!(file_bytes(&copy), copied, "{}", seam.name());
+        }
         let recovered = Box::pin(reconcile_deployment(root, &id, true, &deployment_owner()))
             .await
             .unwrap();

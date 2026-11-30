@@ -462,12 +462,20 @@ async fn cluster_graph_impl(
             };
             let Some(graph_id) = crate::graph_id::managed_graph_id(&leaf) else {
                 // No root this release records has this name. An earlier
-                // ledger names its graphs `<id>.omni`: when the ledger reads
-                // as one, its version refusal says which build operates it.
-                if let Ok(snapshot) = store.read_state(&mut store.observations()).await
-                    && let Some(state) = snapshot.state
-                {
-                    crate::admission::require_current_version(&state)?;
+                // ledger names its graphs `<id>.omni`: when this release does
+                // not operate the ledger, the ledger's version refusal says
+                // which build does, as it does for the cluster target. A
+                // ledger that cannot be read keeps the path refusal.
+                match store.read_state(&mut store.observations()).await {
+                    Ok(snapshot) => {
+                        if let Some(state) = snapshot.state {
+                            crate::admission::require_current_version(&state)?;
+                        }
+                    }
+                    Err(error) if crate::admission::refused_for_version(&error) => {
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
                 return Err(mismatch());
             };

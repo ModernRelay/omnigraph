@@ -9,7 +9,9 @@ mod stamps;
 pub use command::DirectGraphAdmissions;
 
 use stamps::{StampBudget, check_lock, check_record};
-pub(crate) use stamps::{claim_bootstrap_stamp, require_current_version, superseded};
+pub(crate) use stamps::{
+    claim_bootstrap_stamp, refused_for_version, require_current_version, superseded,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -881,6 +883,11 @@ mod tests {
             if version == crate::types::STAMPED_LEDGER_VERSION {
                 state["applied_revision"]["graph_roots"] =
                     json!({"knowledge": KNOWLEDGE_ROOT.strip_prefix("graphs/").unwrap()});
+            } else if version == 4 {
+                // v4 recorded the location of each root.
+                state["applied_revision"]["graph_roots"] = json!({
+                    "knowledge": dir.path().canonicalize().unwrap().join(KNOWLEDGE_ROOT)
+                });
             }
             if version >= 3 {
                 state["admission_stamp"] =
@@ -945,8 +952,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unstamped_ledgers_refuse_writers_and_standalone_keeps_existing_admission() {
-        for version in [1, 2, 3] {
+    async fn other_ledger_versions_refuse_writers_and_standalone_keeps_existing_admission() {
+        // 6 stands for a version a later build wrote.
+        for version in [1, 2, 3, 4, 6] {
             let dir = state_fixture(version, false);
             let graph = dir.path().join(KNOWLEDGE_ROOT);
             assert_eq!(
@@ -957,6 +965,19 @@ mod tests {
                 "unsupported_state_version"
             );
             assert!(!dir.path().join("__cluster/lock.json").exists());
+            // The ledger's refusal says which build operates the root, so it
+            // is the answer however the graph is selected: by the cluster
+            // target and graph ID, and by the path an earlier layout gave it.
+            let by_id = crate::resolve_graph_storage_uri(dir.path().to_str().unwrap(), "knowledge")
+                .await
+                .unwrap_err();
+            assert_eq!(by_id.code, "unsupported_state_version", "v{version}");
+            let earlier_layout = dir.path().join("graphs/knowledge.omni");
+            std::fs::create_dir_all(&earlier_layout).unwrap();
+            let by_path = crate::cluster_root_for_graph_uri(earlier_layout.to_str().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(by_path, by_id, "v{version}");
             assert!(
                 acquire_graph_admission(
                     dir.path().join("standalone.omni").to_str().unwrap(),

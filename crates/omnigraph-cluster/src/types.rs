@@ -578,8 +578,11 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
-/// Current writable format: admission stamps and per-creation graph roots.
-pub(crate) const STAMPED_LEDGER_VERSION: u32 = 4;
+/// Current writable format: admission stamps and per-creation graph roots,
+/// each recorded by name. v4 recorded each root's location under the same
+/// field, so the two take different versions: a build refuses the other's
+/// ledger before it changes it.
+pub(crate) const STAMPED_LEDGER_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

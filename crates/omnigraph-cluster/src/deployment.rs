@@ -603,6 +603,12 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
                 "ledger v3 has no graph root incarnations; initialize a fresh cluster for this release",
             ));
         }
+        (4, _) => {
+            return Err(refusal(
+                "unsupported_state_version",
+                "ledger v4 records each graph root by location; initialize a fresh cluster for this release",
+            ));
+        }
         _ => {
             return Err(refusal(
                 "unsupported_state_version",

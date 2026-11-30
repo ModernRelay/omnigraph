@@ -93,6 +93,15 @@ impl StampBudget {
     }
 }
 
+/// Whether a ledger read refused the ledger's version. Another build operates
+/// such a root, so no other reading of the root replaces this refusal.
+pub(crate) fn refused_for_version(error: &Diagnostic) -> bool {
+    matches!(
+        error.code.as_str(),
+        "unsupported_state_version" | "ledger_upgrade_required"
+    )
+}
+
 pub(crate) fn require_current_version(state: &ClusterState) -> Result<(), Diagnostic> {
     if state.version != STAMPED_LEDGER_VERSION {
         return Err(crate::deployment::refusal(

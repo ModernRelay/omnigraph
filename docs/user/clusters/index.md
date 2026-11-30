@@ -202,12 +202,16 @@ server after apply settles to activate the applied revision.
 
 The ledger records each graph's root by name. Removing and declaring the same
 ID again creates a new graph with its own files and history. Target the cluster
-and select the graph by ID to reach its current root. A settled cluster keeps
-its graphs when its storage is copied, restored or mounted at another path.
+and select the graph by ID to reach its current root.
 
-Bootstrap a fresh storage root with ledger v4. Existing v1, v2 and v3 roots
-remain usable with their original toolchain. The historical
-`cluster upgrade-ledger` command produces ledger v2.
+Restore a backup to the path it was taken from. A named branch reads the data
+it inherited at the path where the branch was created. An outstanding
+deployment settles only at the root that accepted it: at another path its ID is
+refused as `deployment_root_mismatch`, which names the root to restore.
+
+Bootstrap a fresh storage root with ledger v5. Existing v1 to v4 roots remain
+usable with their original build. The historical `cluster upgrade-ledger`
+command produces ledger v2.
 
 Serving stamps `state.json` and then `operations.json`, even with recorded operations
 disabled. A successor preserves an operation update that landed between stamps.

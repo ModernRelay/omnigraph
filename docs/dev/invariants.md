@@ -168,14 +168,14 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 
 ## Current support boundaries
 
-- The server is cluster-only. Serving and writing require ledger v4, which
+- The server is cluster-only. Serving and writing require ledger v5, which
   records each writer admission's lock ID and generation and the name of each
   applied graph's root. A new creation of the same graph ID gets a fresh root.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.
-  Direct apply bootstraps ledger v4 on a fresh root or deploys to an existing
-  v4 cluster while serving is stopped. Removing
+  Direct apply bootstraps ledger v5 on a fresh root or deploys to an existing
+  v5 cluster while serving is stopped. Removing
   a graph declaration authorizes deletion of its exact managed root and all
   retained history, after affected admission closes and admitted work drains.
   The existing ledger records deletion intent before effects and owns resumption

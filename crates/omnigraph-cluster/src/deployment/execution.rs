@@ -21,7 +21,10 @@ fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
     if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
         return Err(refusal(
             "ledger_upgrade_required",
-            "deployment inspection requires ledger v2 or v4; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
+            format!(
+                "deployment inspection requires ledger v2 or v{}; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
+                crate::types::STAMPED_LEDGER_VERSION
+            ),
         ));
     }
     validate_state(state)
@@ -150,8 +153,7 @@ async fn lookup_policies(
                         "bootstrap capability may observe only its original accepted invocation",
                     )
                 })?;
-            let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-            validate_bundle(&bundle, &store.canonical_root()?)?;
+            let bundle = accepted_bundle(store, pending, &store.canonical_root()?).await?;
             authorize_bootstrap_bundle(&bundle, caller)?;
             return AppliedPolicies::load_optional(store, state).await;
         }
@@ -674,6 +676,32 @@ fn bundle_from_capture(
             .map(|(digest, source)| (digest, source.to_string()))
             .collect(),
     }
+}
+
+/// The stored input of an outstanding deployment, validated for `root`.
+///
+/// The input is authority over the canonical root that accepted it, whatever
+/// the deployment changes, so the deployment settles only there. Read under
+/// any other root, a copy or a moved cluster, it is refused with the root to
+/// return to before anything else about it is examined.
+async fn accepted_bundle(
+    store: &ClusterStore,
+    pending: &OutstandingDeployment,
+    root: &str,
+) -> Result<DeploymentBundle, Diagnostic> {
+    let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
+    if bundle.canonical_root != root {
+        return Err(refusal(
+            "deployment_root_mismatch",
+            format!(
+                "deployment {id} was accepted at {accepted}, and an outstanding deployment settles only at the root that accepted it; restore the cluster to that location and reconcile deployment {id} there",
+                id = pending.id,
+                accepted = omnigraph_storage::redacted_storage_uri(&bundle.canonical_root),
+            ),
+        ));
+    }
+    validate_bundle(&bundle, root)?;
+    Ok(bundle)
 }
 
 pub(super) fn validate_bundle(bundle: &DeploymentBundle, root: &str) -> Result<(), Diagnostic> {
@@ -3315,8 +3343,7 @@ async fn reconcile_deployment_in_store(
         async |state: &ClusterState, _: &str| {
             let policy = lookup_policies(&store, state, caller, Some(id)).await?;
             let pending = authorized_recovery_base(state, &policy, caller, id)?;
-            let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-            validate_bundle(&bundle, &store.canonical_root()?)?;
+            let bundle = accepted_bundle(&store, pending, &store.canonical_root()?).await?;
             validate_pending_input(&store, state, pending, &bundle)
         },
     ))
@@ -3331,8 +3358,7 @@ async fn reconcile_deployment_in_store(
     admission.verify_ledger_stamp(&state)?;
     let policy = lookup_policies(&store, &state, caller, Some(id)).await?;
     let pending = authorized_recovery_base(&state, &policy, caller, id)?.clone();
-    let bundle = store.read_deployment_bundle(&pending.input_digest).await?;
-    validate_bundle(&bundle, admission.canonical_root())?;
+    let bundle = accepted_bundle(&store, &pending, admission.canonical_root()).await?;
     validate_pending_input(&store, &state, &pending, &bundle)?;
     install_catalog_payloads(&store, &state, &bundle).await?;
     for (graph, entry) in pending.graphs {

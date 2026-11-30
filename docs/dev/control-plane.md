@@ -32,11 +32,16 @@ canonical identity under its admission. Accepting a graph creation records the
 exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
 Recovery uses that root. The achieved revision keeps the root's name,
 `<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
-cluster root the ledger is read from. It records no location, so a settled
-cluster keeps its graphs when its storage is copied, restored or mounted
-elsewhere. An outstanding create or delete records its exact root and settles
-only under the root that accepted it. Declaring a removed ID again allocates a
-fresh root.
+cluster root the ledger is read from, so the ledger records no location for an
+applied graph. That is all it settles about a cluster read from another path:
+a named branch still reads the data it inherited at the path where the branch
+was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+Every outstanding deployment settles only under the canonical root that
+accepted it, whatever it changes: its stored input records that root, and an
+outstanding create or delete records its exact graph root. Read under another
+root, the ID is refused as `deployment_root_mismatch`, which names the root to
+restore before the ID is reconciled there. Declaring a removed ID again
+allocates a fresh root.
 Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
@@ -147,7 +152,7 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-Fresh apply creates ledger v4 under its bootstrap lock. Each new writer
+Fresh apply creates ledger v5 under its bootstrap lock. Each new writer
 admission records its lock ID and advances the admission generation by a
 conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
@@ -155,7 +160,7 @@ stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
 returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v4. Ordinary serving and writes refuse earlier ledger versions.
+ledger v5. Ordinary serving and writes refuse earlier ledger versions.
 The historical stopped-writer converter handles v1 and v2 and writes v2.
 Unknown versions and `state.lock: false` refuse. There is no offline/online
 mode field or legacy apply, import, refresh or approval executor.

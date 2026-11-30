@@ -492,15 +492,19 @@ offset before the manifest must protect its file. A freshly uploaded file
 can be selected immediately if the offset alone exceeds seven days.
 [Orphan sweep](../../crates/omnigraph/src/db/omnigraph/collector.rs)
 
-**The graph root** is recorded in the cluster ledger. On a fresh v4
+**The graph root** is recorded in the cluster ledger. On a fresh v5
 cluster, accepting a create allocates `<storage>/graphs/<id>.<incarnation>.omni`
 and persists that exact root before the first graph write. Recovery inspects the
 accepted root. The achieved revision retains the root's name,
 `<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
 storage root the ledger is read from: the ledger records the identity of each
-root and never the location of the cluster, so a settled cluster can be
-copied, restored or mounted elsewhere. Removing a graph deletes its recorded
-root. Declaring the same ID again allocates a new incarnation.
+root and no location for an applied graph. Two things still bind a cluster to
+its path. An outstanding deployment settles only under the canonical root that
+accepted it. A named branch reads the data it inherited at the path where the
+branch was created
+([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)). Removing a
+graph deletes its recorded root. Declaring the same ID again allocates a new
+incarnation.
 
 A late file from the removed graph then lands under a root nothing opens.
 It cannot block the create, become the new catalog's latest version, or be
@@ -739,9 +743,9 @@ raw and older writers. A raw writer can bypass the format check.
   backup before cutover. An export/import rebuild is another option when
   new history is acceptable. It starts new branch ancestry and snapshots.
   [Rebuild guarantees and managed cutover](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
-- **Layout.** Fresh bootstrap creates ledger v4. Each graph creation has its own
+- **Layout.** Fresh bootstrap creates ledger v5. Each graph creation has its own
   physical root. Existing clusters use their originating build. There is no
-  in-place conversion to v4.
+  in-place conversion to v5.
 - **Control objects.** Two fields, the owner's lock ID and admission
   generation, in the ledger and in the operation record, under the same
   ledger change. The lock record does not change. `state_revision` keeps its
@@ -1062,7 +1066,7 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    [native S3 qualification](#native-s3-qualification) before publishing
    AWS takeover support. The deployment operator then qualifies the
    deployed serving role before enabling takeover.
-3. **The graph root's incarnation.** Fresh clusters use ledger v4. The recovery
+3. **The graph root's incarnation.** Fresh clusters use ledger v5. The recovery
    test removes and recreates a graph, then delivers its predecessor's data PUT,
    manifest PUT and DELETE. The successor retains its files, rows and head and
    accepts another write.
