@@ -643,7 +643,7 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
 
     let dir = crate::tests::identity_fixture();
     bootstrap(dir.path()).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
 
     // A populated id-only path has no ledger binding. Adding the same logical
     // graph creates its own physical lifetime and preserves the unrelated files.
@@ -951,7 +951,7 @@ async fn authenticated_deployment_records_the_authenticated_actor() {
             .code,
         "policy_denied"
     );
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (mut state, cas) = execution::read_existing(&store).await.unwrap();
     let attributed = &state.deployment_results.as_ref().unwrap()[0];
     assert_eq!(attributed.authority.kind, AuthorityKind::StorageOwner);
@@ -1020,7 +1020,7 @@ async fn authenticated_bootstrap_is_explicit_exact_and_single_use() {
     fs::write(dir.path().join("people.pg"), schema).unwrap();
     // A pristine stamped ledger may already exist after initialization lost its
     // caller before acceptance. Repeated observed plans consume no authority.
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let pristine = execution::bootstrap_state(crate::types::AdmissionStamp::first(
         &Ulid::new().to_string(),
     ));
@@ -1325,7 +1325,7 @@ async fn current_policy_authorizes_policy_edits_rebinding_and_removal() {
         .await
         .unwrap();
     assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     let policies = crate::authorization::AppliedPolicies::load(&store, &state)
         .await
@@ -1426,7 +1426,7 @@ async fn provider_crud_binding_and_blob_updates_preserve_graph_identity() {
         graph.remove(yaml_serde::Value::from("external_blobs"));
     });
     bootstrap(dir.path()).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     assert!(
         !state
@@ -1813,7 +1813,7 @@ async fn corrupt_catalog_payloads_refuse_without_repair_or_candidate_authority()
     unlock(root).await;
     let original = graph_state(dir.path(), "knowledge").await;
     let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     let address = "policy.management";
     let digest = &state.applied_revision.resources[address].digest;
@@ -1928,7 +1928,7 @@ async fn configuration_management_does_not_require_unrelated_graph_data_read() {
     });
     bootstrap(dir.path()).await;
     unlock(root).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     assert!(
         crate::authorization::AppliedPolicies::load(&store, &state)

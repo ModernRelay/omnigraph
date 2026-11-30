@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use omnigraph_storage::{
-    StorageAdapter, StorageError, StorageHandle, StorageKind, normalize_root_uri,
-    redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
+    StorageAdapter, StorageError, StorageHandle, StorageKind, normalize_local_path,
+    normalize_root_uri, redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
 };
 
 use crate::deployment::{DeploymentBundle, MAX_BUNDLE_BYTES, MAX_LEDGER_BYTES, validate_state};
@@ -62,6 +62,9 @@ pub(crate) struct StateSnapshot {
 }
 
 /// Canonical address equality never initializes an ambient provider client.
+/// A local root is `file://` before its resolved path in the storage spelling:
+/// `file:///abs/dir`, and on Windows `file://C:/abs/dir`, never the verbatim
+/// `\\?\C:\abs\dir` that `canonicalize` answers with.
 pub(crate) fn canonical_storage_root(root: &str) -> Result<String, Diagnostic> {
     let normalized = normalize_root_uri(root)
         .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))?;
@@ -72,10 +75,28 @@ pub(crate) fn canonical_storage_root(root: &str) -> Result<String, Diagnostic> {
             let path = std::fs::canonicalize(normalized.trim_start_matches("file://")).map_err(
                 |error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()),
             )?;
-            Ok(format!("file://{}", path.to_string_lossy()))
+            let path = normalize_local_path(&path);
+            refuse_uri_delimiters(&path)?;
+            Ok(format!("file://{path}"))
         }
         _ => Ok(normalized),
     }
+}
+
+/// A local cluster root is written `file://` before its path and read back as
+/// a URI, so its path may hold none of the delimiters `?`, `#` and `%`; a
+/// Windows path with only the verbatim form is refused too. Refused before
+/// any read or write.
+fn refuse_uri_delimiters(path: &str) -> Result<(), Diagnostic> {
+    omnigraph_storage::refuse_local_root_delimiters(path, &['?', '#', '%'])
+        .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))
+}
+
+/// A local directory no cluster can be applied at, so a graph beneath it is
+/// never a cluster graph, whatever its path looks like.
+pub(crate) fn is_refused_local_root(root: &str) -> bool {
+    matches!(storage_kind_for_uri(root), Ok(StorageKind::Local))
+        && refuse_uri_delimiters(root).is_err()
 }
 
 fn bootstrap_lock_error(error: StateLockError) -> Diagnostic {
@@ -209,8 +230,17 @@ impl ClusterStore {
 
     /// The default layout: storage root = the config directory itself
     /// (`file://<abs config dir>`), byte-compatible with every pre-existing
-    /// cluster on disk.
-    pub(crate) fn for_config_dir(config_dir: &Path) -> Self {
+    /// cluster on disk. A directory whose path holds `?`, `#` or `%` is
+    /// refused before any read: its `file://` root would name another one.
+    pub(crate) fn for_config_dir(config_dir: &Path) -> Result<Self, Diagnostic> {
+        let store = Self::for_config_dir_unchecked(config_dir);
+        refuse_uri_delimiters(&store.display_root)?;
+        Ok(store)
+    }
+
+    /// [`Self::for_config_dir`] without its root check. Only an output that
+    /// already reports the refused root uses it, for its observation paths.
+    pub(crate) fn for_config_dir_unchecked(config_dir: &Path) -> Self {
         let absolute = std::path::absolute(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
         let display_root = absolute
             .components()
@@ -252,7 +282,7 @@ impl ClusterStore {
             )
         })?;
         if kind == StorageKind::Local {
-            return Ok(Self::for_config_dir(Path::new(&normalized)));
+            return Self::for_config_dir(Path::new(&normalized));
         }
         if kind == StorageKind::Gcs {
             // Graphs may live at gs:// roots; the cluster ledger's serving
@@ -295,6 +325,7 @@ impl ClusterStore {
         })?;
         let display_root = normalized.trim_start_matches("file://").to_owned();
         let root = if binding.kind() == StorageKind::Local {
+            refuse_uri_delimiters(&display_root)?;
             format!("file://{display_root}")
         } else {
             normalized

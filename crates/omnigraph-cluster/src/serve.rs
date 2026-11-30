@@ -322,7 +322,9 @@ pub async fn read_serving_snapshot_with_display_root(
     config_dir: impl AsRef<Path>,
     display_root: &str,
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
-    let backend = ClusterStore::for_config_dir(config_dir.as_ref()).with_display_root(display_root);
+    let backend = ClusterStore::for_config_dir(config_dir.as_ref())
+        .map_err(|diagnostic| vec![diagnostic])?
+        .with_display_root(display_root);
     let mut snapshot = read_snapshot_with_store(&backend).await?;
     let projected = |root: &Path| {
         Path::new(display_root)
@@ -432,7 +434,7 @@ async fn cluster_graph_impl(
         let Some((root, leaf)) = cluster_graph_of_layout(uri) else {
             continue;
         };
-        if !roots.insert(root.clone()) {
+        if !roots.insert(root.clone()) || crate::store::is_refused_local_root(&root) {
             continue;
         }
         let store = match binding {
@@ -569,7 +571,7 @@ fn open_cluster_backend(cluster: &str) -> Result<ClusterStore, Diagnostic> {
     if cluster.contains("://") {
         ClusterStore::for_storage_root(cluster)
     } else {
-        Ok(ClusterStore::for_config_dir(Path::new(cluster)))
+        ClusterStore::for_config_dir(Path::new(cluster))
     }
 }
 

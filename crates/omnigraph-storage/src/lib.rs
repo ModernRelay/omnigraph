@@ -3061,8 +3061,9 @@ pub fn normalize_root_uri(uri: &str) -> Result<String> {
     }
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            let path = local_path_from_uri(uri)?;
-            Ok(normalize_local_path(&path))
+            let path = normalize_local_path(&local_path_from_uri(uri)?);
+            refuse_local_root_delimiters(&path, &['?'])?;
+            Ok(path)
         }
         StorageKind::S3 => {
             s3_root_key(uri)?;
@@ -3070,6 +3071,36 @@ pub fn normalize_root_uri(uri: &str) -> Result<String> {
         }
         StorageKind::Azure => Ok(parse_azure_uri(uri)?.canonical_uri),
         StorageKind::Gcs => Ok(parse_gcs_uri(uri)?.canonical_uri),
+    }
+}
+
+/// Refuse a local root whose spelling holds one of `delimiters`, before
+/// anything is written under it. Lance reads a `?` in a dataset location as
+/// the start of a URL query and writes a branch outside the root; a cluster
+/// reads its `file://` root back as a URI, where `#` and `%` are delimiters
+/// too. A Windows root that [`normalize_local_path`] left in the verbatim
+/// form (`\\?\…`) has no plain path and is refused for that reason.
+#[doc(hidden)]
+pub fn refuse_local_root_delimiters(root: &str, delimiters: &[char]) -> Result<()> {
+    let refusal = |reason: &str| {
+        Err(StorageError::backend(
+            StorageFailureKind::Configuration,
+            format!("local storage root '{root}' {reason}"),
+        ))
+    };
+    if cfg!(windows) && root.starts_with(r"\\?\") {
+        return refusal(
+            "has no plain Windows path: it is longer than 260 characters or holds a name \
+             Windows reserves (such as CON, or one ending in a dot or a space); move the graph \
+             or cluster to a shorter path without ?, # or %",
+        );
+    }
+    match root.chars().find(|ch| delimiters.contains(ch)) {
+        Some(delimiter) => refusal(&format!(
+            "holds '{delimiter}', which a storage location reads as a URI delimiter; move the \
+             graph or cluster to a path without ?, # or %"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -3099,27 +3130,31 @@ pub fn write_queue_root_identity(normalized_root: &str) -> Result<String> {
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
 
-    loop {
+    let identity = loop {
         if let Ok(canonical) = std::fs::canonicalize(ancestor) {
             let mut identity = canonical;
             for component in suffix.iter().rev() {
                 identity.push(component);
             }
-            return Ok(normalize_local_path(&identity));
+            break normalize_local_path(&identity);
         }
 
         let Some(name) = ancestor.file_name() else {
             // Filesystem roots should always canonicalize. Falling back to the
             // lexical absolute path preserves queue availability on unusual
             // platforms/filesystems without changing the storage root.
-            return Ok(normalize_local_path(&absolute));
+            break normalize_local_path(&absolute);
         };
         suffix.push(name.to_os_string());
         let Some(parent) = ancestor.parent() else {
-            return Ok(normalize_local_path(&absolute));
+            break normalize_local_path(&absolute);
         };
         ancestor = parent;
-    }
+    };
+    // A resolved alias can lead into a path with `?`, and on Windows a path
+    // with no plain form keeps the verbatim `\\?\` prefix.
+    refuse_local_root_delimiters(&identity, &['?'])?;
+    Ok(identity)
 }
 
 pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
@@ -3242,6 +3277,18 @@ fn local_path_from_file_uri(uri: &str) -> Result<PathBuf> {
             format!("invalid file uri '{}': {}", uri, err),
         )
     })?;
+    // A path holds no query or fragment; `to_file_path` would drop one and
+    // name another directory than the one written.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(StorageError::backend(
+            StorageFailureKind::Configuration,
+            format!(
+                "file uri '{}' has a query or a fragment, which no local path holds; move the \
+                 graph or cluster to a path without ?, # or %",
+                redacted_storage_uri(uri)
+            ),
+        ));
+    }
     url.to_file_path().map_err(|_| {
         StorageError::backend(
             StorageFailureKind::Configuration,
@@ -4235,12 +4282,114 @@ fn required_remote_token(
     })
 }
 
-fn normalize_local_path(path: &Path) -> String {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw == "/" {
-        return raw.to_string();
+/// The spelling of a local storage path: normalized local roots, their joins
+/// and [`write_queue_root_identity`] use it, and a cluster writes its local
+/// root as `file://` before it, so one location has one spelling to compare.
+/// A trailing separator is dropped, except from a filesystem root (`/`, `C:/`).
+///
+/// On Windows the spelling separates components with `/` and drops the
+/// verbatim prefix `std::fs::canonicalize` answers with (`\\?\C:\…`,
+/// `\\?\UNC\server\share\…`) wherever the plain path names the same file. In
+/// the verbatim form a joined `/` is part of a name, not a separator, and
+/// Lance cuts a location at its `?`, so `<table>/tree/<branch>` lands outside
+/// the root. Without the prefix Windows reads `/` as a separator, so the
+/// paths joined with `/` (`<root>/graphs/<id>`, `<table>/tree/<branch>`)
+/// name what they spell. A path with no plain form keeps its verbatim
+/// spelling, which [`refuse_local_root_delimiters`] refuses.
+#[doc(hidden)]
+pub fn normalize_local_path(path: &Path) -> String {
+    let spelled = local_path_spelling(path);
+    if Path::new(&spelled).parent().is_none() {
+        return spelled;
     }
-    trim_trailing_slashes(&raw)
+    trim_trailing_slashes(&spelled)
+}
+
+#[cfg(not(windows))]
+fn local_path_spelling(path: &Path) -> String {
+    path.as_os_str().to_string_lossy().into_owned()
+}
+
+#[cfg(windows)]
+fn local_path_spelling(path: &Path) -> String {
+    let verbatim = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    );
+    if !verbatim {
+        return path.as_os_str().to_string_lossy().replace('\\', "/");
+    }
+    match without_verbatim_prefix(path) {
+        Some(plain) => plain.replace('\\', "/"),
+        None => path.as_os_str().to_string_lossy().into_owned(),
+    }
+}
+
+/// `path` without its verbatim prefix, or `None` where only the verbatim
+/// form names the file. This is the rule of the `dunce` crate (`simplified`),
+/// which drops the prefix from a drive path only, extended to a share: every
+/// name must be one Windows accepts outside the verbatim form (not empty, not
+/// a reserved device name such as `CON` or `com1.txt`, not ending in a dot
+/// or a space, none of `<>:"/\|?*` or a control character, at most 255 UTF-16
+/// units), no component may be `.` or `..`, and the verbatim path must fit
+/// in `MAX_PATH`, 260 UTF-16 units.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+    let text = path.to_str()?;
+    let mut components = path.components();
+    let plain = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            // `\\?\C:\…` → `C:\…`
+            Prefix::VerbatimDisk(_) => {
+                let plain = text.get(4..)?;
+                is_windows_drive_path(plain).then(|| plain.to_owned())?
+            }
+            // `\\?\UNC\server\share\…` → `\\server\share\…`
+            Prefix::VerbatimUNC(server, share)
+                if plain_windows_name(server) && plain_windows_name(share) =>
+            {
+                format!(r"\{}", text.get(7..)?)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let plain_names = components.all(|component| match component {
+        Component::RootDir => true,
+        Component::Normal(name) => plain_windows_name(name),
+        _ => false,
+    });
+    (plain_names && text.encode_utf16().count() <= 260).then_some(plain)
+}
+
+#[cfg(windows)]
+fn plain_windows_name(name: &std::ffi::OsStr) -> bool {
+    const RESERVED: [&str; 22] = [
+        "AUX", "NUL", "PRN", "CON", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    // `con.txt` and `con .` are the device too.
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    !name.is_empty()
+        && name.encode_utf16().count() <= 255
+        && !name.ends_with(['.', ' '])
+        && !name.bytes().any(|byte| {
+            matches!(
+                byte,
+                0..=31 | b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+        })
+        && !RESERVED
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
 fn trim_trailing_slashes(value: &str) -> String {
@@ -6797,6 +6946,121 @@ mod tests {
             "custom+transport:opaque-root",
         ] {
             assert_eq!(write_queue_root_identity(root).unwrap(), root);
+        }
+    }
+
+    /// A local identity, which a captured binding executes at, is itself a
+    /// normalized root, and `file://` before it, the cluster's spelling of a
+    /// local root, names the same directory. The space stands in for a Windows
+    /// profile directory such as `C:\Users\Jane Doe`. On Windows the identity
+    /// once kept the `\\?\` prefix `canonicalize` answers with, so its
+    /// `file://` form did not read back and a branch path joined onto it
+    /// could not be created.
+    #[test]
+    fn local_identity_reads_back_through_its_file_uri_issue_1538() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("graph root");
+        std::fs::create_dir(&root).unwrap();
+        let identity = write_queue_root_identity(root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            CapturedStorageBinding::capture(root.to_str().unwrap(), &StorageDestination::Local)
+                .unwrap()
+                .uri(),
+            identity
+        );
+        assert_eq!(normalize_root_uri(&identity).unwrap(), identity);
+        assert_eq!(
+            normalize_root_uri(&format!("file://{identity}")).unwrap(),
+            identity
+        );
+        assert_eq!(write_queue_root_identity(&identity).unwrap(), identity);
+        assert_eq!(
+            std::fs::canonicalize(&identity).unwrap(),
+            std::fs::canonicalize(&root).unwrap()
+        );
+        let branch = join_uri(&identity, "nodes/person/tree/feature");
+        assert_eq!(write_queue_root_identity(&branch).unwrap(), branch);
+        std::fs::create_dir_all(&branch).unwrap();
+        assert_eq!(write_queue_root_identity(&branch).unwrap(), branch);
+    }
+
+    /// A `?` in a local root is refused before any write: Lance cuts a
+    /// location at it and would write a branch outside the root. A `file:`
+    /// URI's query or fragment would be dropped from the path it names, so it
+    /// is refused too. `#` and `%` stay usable in a graph root; a cluster
+    /// root refuses them by passing them as delimiters.
+    #[test]
+    fn local_roots_holding_a_question_mark_are_refused_issue_1538() {
+        let data = if cfg!(windows) { "C:/data" } else { "/data" };
+        let file = |path: &str| format!("file:///{}/{path}", data.trim_start_matches('/'));
+        for refused in [
+            format!("{data}/q?x/graph"),
+            file("q%3Fx/graph"),
+            file("q?x/graph"),
+            file("h#x/graph"),
+        ] {
+            let error = normalize_root_uri(&refused).unwrap_err().to_string();
+            assert!(
+                error.contains("path without ?, # or %"),
+                "{refused}: {error}"
+            );
+            assert!(write_queue_root_identity(&refused).is_err(), "{refused}");
+        }
+        for accepted in [
+            format!("{data}/h#x/graph"),
+            format!("{data}/p%x/graph"),
+            file("h%23x/graph"),
+        ] {
+            assert!(normalize_root_uri(&accepted).is_ok(), "{accepted}");
+        }
+        for (root, delimiter) in [("/data/h#x", '#'), ("/data/p%x", '%'), ("/data/q?x", '?')] {
+            let error = refuse_local_root_delimiters(root, &['?', '#', '%'])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("holds '{delimiter}'")), "{error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_drop_the_verbatim_prefix_only_for_a_plain_equivalent_issue_1538() {
+        for (path, spelled) in [
+            (r"C:\Jane Doe\graph", "C:/Jane Doe/graph"),
+            (r"C:\Jane Doe\graph\", "C:/Jane Doe/graph"),
+            (r"C:\Jane Doe\graph/tree/a", "C:/Jane Doe/graph/tree/a"),
+            (r"\\?\C:\Jane Doe\graph", "C:/Jane Doe/graph"),
+            (r"\\server\share\Jane Doe", "//server/share/Jane Doe"),
+            (r"\\?\UNC\server\share\Jane Doe", "//server/share/Jane Doe"),
+            (r"C:\", "C:/"),
+            (r"\\?\C:\", "C:/"),
+        ] {
+            assert_eq!(normalize_local_path(Path::new(path)), spelled, "{path}");
+        }
+        // Only the verbatim form names these: a reserved device name, a name
+        // ending in a dot, a volume GUID path and a path over 260 characters.
+        let long = format!(r"\\?\C:\{}\{}", "a".repeat(150), "b".repeat(150));
+        for verbatim in [
+            r"\\?\C:\Jane Doe\CON",
+            r"\\?\C:\Jane Doe\graph.",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\graph",
+            long.as_str(),
+        ] {
+            let spelled = normalize_local_path(Path::new(verbatim));
+            assert_eq!(spelled, verbatim);
+            let error = refuse_local_root_delimiters(&spelled, &['?'])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("has no plain Windows path"), "{error}");
+        }
+        assert!(normalize_root_uri(&long).is_err());
+        for (uri, spelled) in [
+            ("file:///C:/Jane%20Doe/graph/", "C:/Jane Doe/graph"),
+            // A cluster's local root, `file://` before the spelling.
+            ("file://C:/Jane Doe/graph", "C:/Jane Doe/graph"),
+            (r"\\?\C:\Jane Doe\graph", "C:/Jane Doe/graph"),
+            (r"C:\Jane Doe\graph", "C:/Jane Doe/graph"),
+        ] {
+            assert_eq!(normalize_root_uri(uri).unwrap(), spelled, "{uri}");
         }
     }
 

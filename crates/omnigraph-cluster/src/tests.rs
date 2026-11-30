@@ -1122,6 +1122,7 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
 
     let refused = serve::read_snapshot_with_store(
         &store::ClusterStore::for_config_dir(dir.path())
+            .unwrap()
             .with_display_root("s3://assets/a//cluster"),
     )
     .await
@@ -1192,7 +1193,9 @@ async fn serving_snapshot_refuses_overlapping_policy_its_digest_does_not_bind() 
     let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
 
     let refused = serve::read_snapshot_with_store(
-        &store::ClusterStore::for_config_dir(dir.path()).with_display_root("s3://assets/cluster"),
+        &store::ClusterStore::for_config_dir(dir.path())
+            .unwrap()
+            .with_display_root("s3://assets/cluster"),
     )
     .await
     .unwrap_err();
@@ -1846,7 +1849,7 @@ async fn external_state_backend_plan_rejected() {
 #[tokio::test]
 async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let desired = config::load_desired(dir.path()).desired.unwrap();
     let mut state = config::initial_import_state(&desired);
     let mut observations = store.observations();
@@ -1864,7 +1867,7 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
         format!("{}\n", serde_json::to_string_pretty(&state).unwrap())
     );
     let stamped_dir = fixture();
-    let store = ClusterStore::for_config_dir(stamped_dir.path());
+    let store = ClusterStore::for_config_dir(stamped_dir.path()).unwrap();
     let path = stamped_dir.path().join(CLUSTER_STATE_FILE);
     let mut observations = store.observations();
     state.version = types::STAMPED_LEDGER_VERSION;
@@ -1967,7 +1970,7 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
 #[tokio::test]
 async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let source_digest = sha256_hex(SCHEMA.as_bytes());
     let mut bundle = deployment::DeploymentBundle {
         version: 2,
@@ -3110,7 +3113,7 @@ async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
     // return ENOTDIR. That is unknown storage state, not authoritative
     // absence.
     fs::write(dir.path().join(CLUSTER_GRAPHS_DIR), "not a directory").unwrap();
-    let backend = ClusterStore::for_config_dir(dir.path());
+    let backend = ClusterStore::for_config_dir(dir.path()).unwrap();
     let errors = observe_declared_graphs(&desired, &backend, &mut state).await;
 
     assert_eq!(errors, 1);
@@ -3226,7 +3229,7 @@ fn query_payload_path(config_dir: &Path, digest: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn durable_store_payload_writes_verify_existing_bytes_without_overwrite() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let kind = ResourceKind::Query {
         graph: "knowledge".to_string(),
         name: "find_person".to_string(),
@@ -4402,10 +4405,13 @@ async fn storage_root_defaults_to_config_dir_layout() {
 }
 
 #[tokio::test]
-async fn storage_root_file_uri_relocates_the_cluster() {
+async fn storage_root_file_uri_relocates_the_cluster_issue_907() {
     let dir = fixture();
     let storage = tempfile::tempdir().unwrap();
-    let storage_path = storage.path().to_string_lossy().to_string();
+    // A space, as in a Windows profile directory such as `C:\Users\Jane Doe`.
+    let storage_root = storage.path().join("cluster storage");
+    fs::create_dir(&storage_root).unwrap();
+    let storage_path = storage_root.to_string_lossy().to_string();
     let mut config = fs::read_to_string(dir.path().join("cluster.yaml")).unwrap();
     config = config.replace(
         "version: 1\n",
@@ -4417,31 +4423,74 @@ async fn storage_root_file_uri_relocates_the_cluster() {
     assert!(out.converged, "{out:?}");
 
     // Everything lives under the declared root; nothing under config dir.
-    assert!(storage.path().join("__cluster/state.json").exists());
-    assert!(applied_graph_path(storage.path(), "knowledge").exists());
-    assert!(storage.path().join(CLUSTER_RESOURCES_DIR).exists());
+    assert!(storage_root.join("__cluster/state.json").exists());
+    assert!(applied_graph_path(&storage_root, "knowledge").exists());
+    assert!(storage_root.join(CLUSTER_RESOURCES_DIR).exists());
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
     assert!(!dir.path().join("graphs").exists());
 
     // Both readers follow the declared root, never the config directory.
     let snapshot = read_serving_snapshot(dir.path()).await.unwrap();
     let bound = read_root_bound_serving_snapshot(dir.path()).await.unwrap();
+    let canonical = fs::canonicalize(&storage_root).unwrap();
     assert_eq!(
         bound.canonical_root(),
         format!(
             "file://{}",
-            fs::canonicalize(storage.path()).unwrap().display()
+            omnigraph_storage::normalize_local_path(&canonical)
         )
     );
+    // The root reads back as the declared directory. On Windows it once
+    // carried the `\\?\` prefix, and no reader mapped it back.
+    let local = omnigraph_storage::normalize_root_uri(bound.canonical_root()).unwrap();
+    assert_eq!(fs::canonicalize(&local).unwrap(), canonical);
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
 
     assert!(
-        snapshot.graphs[0]
-            .root
-            .starts_with(fs::canonicalize(storage.path()).unwrap()),
+        snapshot.graphs[0].root.starts_with(&local),
         "{:?}",
         snapshot.graphs[0].root
     );
+}
+
+/// A config directory whose path holds `?`, `#` or `%` is refused before any
+/// read or write: its `file://` root would name another directory. The first
+/// error names the root and what to do, not a failed lock read.
+#[tokio::test]
+async fn plan_refuses_a_config_dir_path_with_uri_delimiters_issue_907() {
+    // Windows refuses `?` in a name; `#` and `%` cover the rule there.
+    let names = ["og?13", "og#13", "og%2513"];
+    for name in names
+        .into_iter()
+        .filter(|name| cfg!(unix) || !name.contains('?'))
+    {
+        let parent = tempdir().unwrap();
+        let dir = parent.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let source = fixture();
+        for file in [
+            "people.pg",
+            "people.gq",
+            "base.policy.yaml",
+            CLUSTER_CONFIG_FILE,
+        ] {
+            fs::copy(source.path().join(file), dir.join(file)).unwrap();
+        }
+        let out = plan_config_dir(&dir).await;
+        assert!(!out.ok, "{name}: planned a root no file URI names");
+        let error = out
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(error.code, "storage_root_invalid", "{name}: {error:?}");
+        assert!(
+            error.message.contains("path without ?, # or %"),
+            "{name}: {error:?}"
+        );
+        assert!(store::ClusterStore::for_config_dir(&dir).is_err(), "{name}");
+        assert!(!dir.join("__cluster").exists(), "{name}: nothing written");
+    }
 }
 
 #[tokio::test]

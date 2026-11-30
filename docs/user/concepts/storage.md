@@ -14,6 +14,18 @@ datasets directly.
 | `az://container/prefix/graph.omni` | Azure Blob Storage qualification preview |
 | `gs://bucket/prefix/graph.omni` | Google Cloud Storage preview, embedded API only |
 
+On Windows a local root is written `C:\data\graph.omni` or
+`file:///C:/data/graph.omni`. Omnigraph resolves it to a path with `/`
+separators and no `\\?\` prefix, so a cluster's canonical root reads
+`file://C:/data/cluster` and its recorded graph roots `C:/data/cluster/graphs/…`.
+A path Windows names only in the `\\?\` form, one longer than 260 characters
+or holding a reserved name such as `CON`, is refused.
+
+A local root may not hold `?`, which Lance reads as the start of a URL query,
+so a branch would be written outside the root; a cluster root may not hold `#`
+or `%` either. Omnigraph refuses such a root before writing anything. Move the
+directory to a path without them.
+
 An `http://` or `https://` URL addresses an Omnigraph server; it is not a graph
 storage URI. These are engine/server storage capabilities, not CLI target variants.
 Operator version 1 permits only local direct targets. Register a server or managed

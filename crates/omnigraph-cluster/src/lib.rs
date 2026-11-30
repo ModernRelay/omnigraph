@@ -101,7 +101,7 @@ pub const CLUSTER_RECOVERIES_DIR: &str = "__cluster/recoveries";
 fn store_for(config_dir: &Path, storage_root: Option<&str>) -> Result<ClusterStore, Diagnostic> {
     match storage_root {
         Some(root) => ClusterStore::for_storage_root(root),
-        None => Ok(ClusterStore::for_config_dir(config_dir)),
+        None => ClusterStore::for_config_dir(config_dir),
     }
 }
 
@@ -271,7 +271,7 @@ async fn plan_config_dir_impl(
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&outcome.config_dir)
+            ClusterStore::for_config_dir_unchecked(&outcome.config_dir)
         }
     };
     let mut observations = backend.observations();
@@ -457,7 +457,7 @@ pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&parsed.config_dir)
+            ClusterStore::for_config_dir_unchecked(&parsed.config_dir)
         }
     };
     let mut observations = backend.observations();
@@ -519,7 +519,7 @@ pub async fn force_unlock_config_dir(
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&parsed.config_dir)
+            ClusterStore::for_config_dir_unchecked(&parsed.config_dir)
         }
     };
     let mut observations = backend.observations();
@@ -598,7 +598,7 @@ async fn observe_desired(
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&outcome.config_dir)
+            ClusterStore::for_config_dir_unchecked(&outcome.config_dir)
         }
     };
     let mut observations = backend.observations();

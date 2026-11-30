@@ -284,6 +284,27 @@ async fn branch_create_open_list_and_lazy_branching_work() {
     assert_eq!(count_rows(&main, "node:Person").await, 4);
 }
 
+/// Issue #1538: Lance cuts a dataset location at its first `?` and reads the
+/// rest as a URL query, so a branch of a graph whose root path holds a `?`
+/// lands outside the root, where a copy of the root cannot read it. Every
+/// Windows root once held one, in the verbatim prefix `\\?\C:\…`. Until Lance
+/// reads a local location as a path, such a root is refused before anything
+/// is written.
+#[tokio::test]
+async fn a_root_whose_path_has_a_question_mark_is_refused_before_any_write_issue_1538() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("q?x").join("graph");
+    let error = match Omnigraph::init(root.to_str().unwrap(), TEST_SCHEMA).await {
+        Ok(_) => panic!("init accepted a root holding '?'"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("path without ?, # or %"), "{error}");
+    assert!(
+        fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "nothing is written for a refused root"
+    );
+}
+
 /// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
