@@ -159,6 +159,32 @@ section; a `process` setting in a case body refuses the case at parse time. GQ o
 and GQT rows, shape, affected counts, errors and loop semantics are shared by
 both paths. Unordered row comparison preserves duplicate counts.
 
+`--- optimize` runs the engine's optimize on `main`, the run `omnigraph
+optimize` makes: compaction, the catch-up of the declared indexes, the
+adjacency artifact under `__graph_index/`. The header is bare and the step
+carries no `--- expect`: a failed run fails the step with the engine's error,
+and what the run changed is pinned by the steps after it (a hop that plans
+`indexed_scan` again once the edge BTREE a write left uncovered is caught up,
+`cases/optimize_catches_up_the_edge_index_and_changes_no_answer.gqt`); an
+optimized store answers every query as before. The run publishes one
+maintenance commit on `main` when it compacts a table or catches an index up,
+so `main`'s head moves: a branch created before the step merges back as
+`merged`, never as `fast_forward`
+(`cases/optimize_advances_main_so_a_branch_merge_is_three_way.gqt`). The
+engine stays open across the step, and its report (the commit published, each
+table's outcome, the artifact's refresh) is the step's `optimize` record. Against a server the
+step submits the recorded operation (`POST /graphs/{id}/operations/optimize`
+under the run's token) and reads its record every 500 ms until it is
+terminal, as the CLI's default wait does; `succeeded` passes the step and any
+other terminal state fails it with the record's reason. That door needs the
+server's operation routes, an applied cluster and an actor with `maintain`,
+which the corpus conformance server has not, so a corpus case with the step
+declares the engine target only and the served step is proven on a
+cluster-backed server by
+`crates/omnigraph-gqt-served/tests/gqt_served_optimize.rs`. A benchmark
+fixture recipe may end in the step: the optimized store is then a fixture of
+its own ([benchmarks](../../benchmarks/README.md)).
+
 A write's commit id can be bound for the rest of the case (RFC "Unpublished
 graph commits"): `--- bind commit $name`, an empty section directly after the
 `--- expect` of a mutation declaration, a `branch merge` or a `commit publish`

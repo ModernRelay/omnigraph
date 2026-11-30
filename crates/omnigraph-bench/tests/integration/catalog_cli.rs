@@ -92,7 +92,7 @@ fn shared_catalog_leaves_the_volume_to_the_host() {
             .unwrap()
             .definition;
     assert_eq!(shared.defaults.protocol.reset, None);
-    assert_eq!(shared.scenarios.len(), 80);
+    assert_eq!(shared.scenarios.len(), 82);
     let (filesystem, reset) = if cfg!(target_os = "macos") {
         ("apfs", "local-clonefile")
     } else {

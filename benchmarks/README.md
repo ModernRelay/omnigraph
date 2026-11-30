@@ -82,7 +82,12 @@ select scenario IDs without duplicating their definitions. The `run` list is
 the explicit default selection: the repository selects only `local-fast`.
 Large histories and registered FinBench require explicit selection.
 
-- `fixtures/*.gqt` contains schema, seed and preparation/history steps.
+- `fixtures/*.gqt` contains schema, seed and preparation/history steps. A
+  recipe ending in `--- optimize` is the optimized state of the store the
+  recipe before it loads (`tiny_graph_optimized.gqt` beside `tiny_graph.gqt`),
+  so one workload measures both and a report holds them side by side; the
+  step is part of the recipe's identity, and `check` runs it on the empty
+  graph like every other step.
 - `fixtures/finbench/` keeps a registered graph's logical reference and GQT
   preparation together. The invocation supplies its physical source bundle.
 - `workloads/*.gqt` omits schema/seed and contains optional preparation reads,

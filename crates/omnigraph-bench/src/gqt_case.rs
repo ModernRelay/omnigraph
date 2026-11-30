@@ -1191,6 +1191,9 @@ pub(crate) fn served_step_refusal(step: &Step, measured: usize) -> Option<String
         StepKind::Concurrent => Some(
             "writes the graph every repetition shares; a measured block runs against a server started per repetition (reset: rebuild)".into(),
         ),
+        StepKind::Optimize => Some(
+            "compacts and republishes the graph every repetition shares; an optimized state is a fixture of its own (a recipe ending in `--- optimize`)".into(),
+        ),
         _ => Some(
             "is not admissible served; reset:none requires every served workload step, including loops and verification, to be a read, an `as commit` write, or the drop of a bound commit".into(),
         ),
@@ -1218,7 +1221,7 @@ pub(crate) fn engine_preparation(
 pub fn explicit_verification(kind: StepKind) -> bool {
     !matches!(
         kind,
-        StepKind::Restart | StepKind::Settings | StepKind::Concurrent
+        StepKind::Restart | StepKind::Optimize | StepKind::Settings | StepKind::Concurrent
     )
 }
 pub(crate) fn admit_environment(case: &Case) -> Result<(), String> {

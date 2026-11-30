@@ -791,6 +791,34 @@ fn admits_restart_only_step_list() {
     assert_eq!(parse_case("x", &text).unwrap().items.len(), 1);
 }
 
+/// `--- optimize` is a step like `--- restart`: bare, no body, no expect,
+/// one ordinal, admitted on its own and inside a loop.
+#[test]
+fn admits_optimize_as_a_bare_step_without_an_expect() {
+    let text = format!("{HDR}{SCHEMA}{SEED}--- optimize\n");
+    let case = parse_case("x", &text).unwrap();
+    assert_eq!(case.items.len(), 1);
+    assert!(matches!(
+        case.items[0],
+        Item::Step(Step::Optimize { ordinal: 1 })
+    ));
+    let between = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\n{QUERY}{EXPECT}");
+    let steps = parse_case("x", &between).unwrap().steps();
+    assert_eq!(
+        steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        [StepKind::Query, StepKind::Optimize, StepKind::Query]
+    );
+    assert_eq!(steps[1].source, "--- optimize");
+    let looped =
+        format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 2\n--- optimize\n{QUERY}{EXPECT}--- endloop\n");
+    assert!(parse_case("x", &looped).is_ok());
+    let expected = format!("{HDR}{SCHEMA}{SEED}--- optimize\n{EXPECT_OK}");
+    assert!(
+        refusal("x", &expected).contains("step to bind to"),
+        "an expect after `--- optimize` has no step to complete"
+    );
+}
+
 #[test]
 fn schema_and_seed_are_optional_together() {
     let runner = SCHEMA.split_once("--- schema").unwrap().0;
@@ -1528,6 +1556,16 @@ fn refuses_second_params_for_one_step() {
 fn refuses_restart_with_a_body() {
     let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- restart\nstray\n");
     assert!(refusal("x", &text).contains("carries no body"));
+}
+
+#[test]
+fn refuses_optimize_with_a_body_or_an_argument() {
+    let body = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\nstray\n");
+    assert!(refusal("x", &body).contains("carries no body"));
+    let argument = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize main\n");
+    assert!(refusal("x", &argument).contains("`--- optimize` takes no arguments"));
+    let pending = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- optimize\n");
+    assert!(refusal("x", &pending).contains("expect"));
 }
 
 #[test]
@@ -3491,6 +3529,7 @@ fn step_descriptors_preserve_source_and_loop_membership() {
 #[derive(Default)]
 struct RecordingHost {
     events: std::sync::Mutex<Vec<String>>,
+    records: std::sync::Mutex<Vec<(String, Value)>>,
     faults: std::sync::atomic::AtomicUsize,
     storage: Option<Arc<dyn StorageAdapter>>,
     refuse_start: bool,
@@ -3553,12 +3592,14 @@ impl Observer for RecordingHost {
     }
 
     fn record(&self, kind: &str, value: impl FnOnce() -> Value) {
+        let value = value();
         if kind == "assertion" {
             self.events
                 .lock()
                 .unwrap()
-                .push(format!("assertion {}", value()["status"]));
+                .push(format!("assertion {}", value["status"]));
         }
+        self.records.lock().unwrap().push((kind.into(), value));
     }
 }
 
@@ -3665,6 +3706,61 @@ async fn restart_preserves_supplied_storage_and_returns_current_session() {
             "finished 3",
             "assertion \"passed\""
         ]
+    );
+}
+
+/// `--- optimize` runs on the case's handle between the operation hooks with
+/// no reopen: the write before it is read after it and its report is recorded.
+#[tokio::test]
+async fn optimize_runs_on_the_session_between_the_operation_hooks() {
+    let both = "--- expect unordered\n{\"p.name\":\"alice\"}\n{\"p.name\":\"bob\"}\n--- expect shape\np.name: String\n";
+    let text = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- optimize\n{QUERY}{both}");
+    let case = parse_case("optimize_session", &text).unwrap();
+    let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
+    let host = RecordingHost::default();
+    execute_steps(
+        &case,
+        Path::new("unused.gqt"),
+        false,
+        session,
+        &uri,
+        None,
+        &host,
+        &host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        [
+            "started 1",
+            "finished 1",
+            "assertion \"passed\"",
+            "started 2",
+            "finished 2",
+            "assertion \"passed\"",
+            "started 3",
+            "finished 3",
+            "assertion \"passed\""
+        ]
+    );
+    let records = host.records.lock().unwrap();
+    let optimize = records
+        .iter()
+        .find(|(kind, _)| kind == "optimize")
+        .map(|(_, value)| value.clone())
+        .expect("the step records its report");
+    assert_eq!(
+        optimize["artifact"], "skipped",
+        "a schema with no edge type builds no artifact: {optimize}"
+    );
+    assert!(
+        optimize["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| table["type_key"] == "node:Person"),
+        "{optimize}"
     );
 }
 
@@ -3783,6 +3879,7 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             "body_shape_branches_count_above_the_cap",
             &[(BodyShape, 14)],
         ),
+        ("body_shape_optimize_with_an_argument", &[(BodyShape, 20)]),
         ("body_shape_recipe_rows_above_the_limit", &[(BodyShape, 12)]),
         ("body_shape_restart_with_an_argument", &[(BodyShape, 20)]),
         (

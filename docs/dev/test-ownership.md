@@ -710,7 +710,7 @@ pairs through the same
 production core used by GQT correctness tests. It selects one engine operation
 by ordinal and exact header/body echo, then closes its clock and logical
 counters before expectations and subsequent explicit verification. Reads,
-mutations, branch controls, single-call generated loads, and engine restart
+mutations, branch controls, single-call generated loads, engine restart and optimize
 use the same adapter. A workload's `--- concurrent measured` block is the one
 selected step that is not a single operation: the adapter loops its workers
 for the declared warmup and duration, and the sample carries the block's

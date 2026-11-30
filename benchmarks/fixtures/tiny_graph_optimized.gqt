@@ -1,0 +1,17 @@
+# issue: none
+# notes: The tiny graph after one optimize run: compacted, its indexes reconciled, the adjacency artifact written. Pair with the workloads tiny_graph.gqt pairs with, so a report holds the loaded and the optimized store side by side.
+
+--- runner
+timeout_ms: 600000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Item { key: String @key val: I64 }
+
+--- seed
+{"type":"Item","data":{"key":"a","val":1}}
+{"type":"Item","data":{"key":"b","val":2}}
+
+--- optimize
