@@ -1357,6 +1357,7 @@ impl GraphClient {
                 let data = std::fs::read_to_string(data)?;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
+                crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.
                 let receipt = session
@@ -1442,9 +1443,18 @@ impl GraphClient {
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
                 refuse_noncanonical_branches([branch])?;
+                if crate::admission::explicit_claim() {
+                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
+                    crate::admission::require_publishing(matches!(
+                        decl.write_mode,
+                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                    ))?;
+                }
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
+                    .await?;
                 let receipt = session
                     .mutate_as_with_optional_branch_receipt(
                         branch,
@@ -1495,6 +1505,13 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(
+            write,
+            BranchWrite::Merge {
+                as_commit: true,
+                ..
+            }
+        ))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1598,6 +1615,8 @@ impl GraphClient {
                             Self::open_write_session(binding, base.as_deref(), settings, stderr)
                                 .await?;
                         Self::apply_prefix(&mut session, query_source)?;
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let result = session
                             .branch_merge_as_with_options(
                                 &source,
@@ -1645,6 +1664,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(write, CommitWrite::Drop { .. }))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1706,6 +1726,8 @@ impl GraphClient {
                     .unwrap_or_else(|| "main".to_string());
                 let (commit, outcome) = match write {
                     CommitWrite::Publish { graph_commit_id } => {
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let published = session
                             .publish_commit_as(&graph_commit_id, actor.as_deref())
                             .await
@@ -1791,6 +1813,12 @@ impl GraphClient {
                 )
                 .await?;
                 Self::apply_prefix(&mut session, query_source)?;
+                crate::admission::claim_for_write(
+                    &session,
+                    branch.unwrap_or("main"),
+                    actor.as_deref(),
+                )
+                .await?;
                 let receipt = session
                     .load_csv_as_with_receipt(branch.unwrap_or("main"), &request, actor.as_deref())
                     .await
@@ -1845,6 +1873,15 @@ impl GraphClient {
             } => {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                if crate::admission::explicit_claim() {
+                    let commit = session.get_commit(commit_id).await.engine_write()?;
+                    crate::admission::claim_for_write(
+                        &session,
+                        commit.graph_branch.as_deref().unwrap_or("main"),
+                        actor.as_deref(),
+                    )
+                    .await?;
+                }
                 commit_output(
                     &session
                         .publish_commit_as(commit_id, actor.as_deref())
@@ -2340,6 +2377,7 @@ impl GraphClient {
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&db, "main", actor).await?;
                 let created = db
                     .branch_create_from_as(start, name, actor)
                     .await
@@ -2388,6 +2426,7 @@ impl GraphClient {
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&db, "main", actor).await?;
                 db.branch_delete_as(name, actor).await.engine_write()?;
                 Ok(BranchDeleteOutput {
                     uri: uri.clone(),
@@ -2413,6 +2452,7 @@ impl GraphClient {
         // Dispatch, receipt validation and optional deletion all use the names
         // as given, so refuse one the engine and the server would refuse before
         // any storage or HTTP work: none can then fail after publication.
+        crate::admission::require_publishing(!as_commit && !dry_run)?;
         refuse_noncanonical_branches([Some(source), Some(into)])?;
         let output = match self {
             GraphClient::Remote {
@@ -2471,6 +2511,13 @@ impl GraphClient {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                // Only a named source can publish a retired row on `main`.
+                let claims: &[&str] = if delete_branch && source != "main" {
+                    &[into, "main"]
+                } else {
+                    &[into]
+                };
+                crate::admission::claim_for_writes(&session, claims, actor).await?;
                 let result = session
                     .branch_merge_as_with_options(source, into, actor, as_commit)
                     .await
@@ -2649,6 +2696,7 @@ impl GraphClient {
                 base,
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
+                crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
                 let result = db
                     .apply_schema_as_with_catalog_check(schema_source, actor.as_deref(), validate)
                     .await
@@ -2910,6 +2958,7 @@ impl GraphClient {
             } => {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
                 let cell = blob_write_cell(query);
                 let outcome = match bytes {
                     Some(bytes) => {

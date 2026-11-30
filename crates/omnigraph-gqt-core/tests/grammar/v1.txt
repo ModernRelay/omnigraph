@@ -1,6 +1,6 @@
 gqt format 1
 header keys: issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer
-sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, expect, bind, restart, loop, foreach, endloop, seam
+sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, expect, bind, restart, optimize, loop, foreach, endloop, seam
 expect modes: ok, unordered, ordered, error:, affected:, outcome:, shape, plan, same as v1
 corpus timeout_ms: at most 10000
 rules:

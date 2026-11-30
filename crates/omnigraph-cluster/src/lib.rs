@@ -22,6 +22,8 @@ use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
 pub mod seams;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 
 mod admission;
 mod authorization;
@@ -46,9 +48,9 @@ pub mod lease_protocol {
     pub use crate::state_lock::leased_lock_record;
 }
 pub use admission::{
-    ClusterAdmission, ClusterAdmissionPurpose, OperationsLock, OperationsUpdate,
-    acquire_cluster_admission, acquire_graph_admission, acquire_graph_admission_with_binding,
-    canonical_graph_uri,
+    ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, OperationsLock,
+    OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,
+    acquire_graph_admission_with_binding, canonical_graph_uri,
 };
 pub use authorization::{
     AuthorizedEffect, AuthorizedPlanOutput, IdentityAuthorization, PlanAuthorization,
@@ -101,6 +103,17 @@ fn store_for(config_dir: &Path, storage_root: Option<&str>) -> Result<ClusterSto
         Some(root) => ClusterStore::for_storage_root(root),
         None => Ok(ClusterStore::for_config_dir(config_dir)),
     }
+}
+
+fn store_for_parsed_config(
+    config_dir: &Path,
+    raw: Option<&RawClusterConfig>,
+) -> Result<ClusterStore, Diagnostic> {
+    let root = raw
+        .and_then(|raw| raw.storage.as_deref())
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    store_for(config_dir, root)
 }
 
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
@@ -338,14 +351,14 @@ async fn plan_config_dir_impl(
     } else {
         Vec::new()
     };
-    // The same v2 scope rules govern previews and execution. A refused scope
+    // The same deployment scope rules govern previews and execution. A refused scope
     // is wholly pre-effect; no approval artifact can authorize a removed path.
     let scope_error = prior_state.as_ref().and_then(|state| {
-        if state.version != 2 {
+        if state.version < 2 {
             return Some(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "convert the stopped cluster ledger to v2 before planning deployments",
+                "convert the stopped v1 ledger to v2 for read-only deployment planning",
             ));
         }
         match &bundle {
@@ -353,7 +366,12 @@ async fn plan_config_dir_impl(
             Err(error) => Some(error.clone()),
         }
     });
-    if let Err(error) = annotate_plan_changes(&backend, &mut changes, scope_error.as_ref()) {
+    if let Err(error) = annotate_plan_changes(
+        &backend,
+        prior_state.as_ref(),
+        &mut changes,
+        scope_error.as_ref(),
+    ) {
         diagnostics.push(error);
     }
     if let Some(error) = scope_error {
@@ -363,6 +381,7 @@ async fn plan_config_dir_impl(
     let snapshot = store::StateSnapshot {
         state: prior_state,
         state_cas: prior_cas,
+        version_token: None,
     };
 
     if !has_errors(&diagnostics) {
@@ -434,14 +453,7 @@ async fn plan_config_dir_impl(
 pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -503,14 +515,7 @@ pub async fn force_unlock_config_dir(
 ) -> ForceUnlockOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
+    let backend = match store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()) {
         Ok(backend) => backend,
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -608,12 +613,12 @@ async fn observe_desired(
     } else {
         match backend.read_state(&mut observations).await {
             Ok(snapshot) => match snapshot.state {
-                Some(state) if state.version == 2 => Some(state),
+                Some(state) if state.version >= 2 => Some(state),
                 Some(_) => {
                     diagnostics.push(Diagnostic::error(
                         "ledger_upgrade_required",
                         CLUSTER_STATE_FILE,
-                        "convert the stopped cluster ledger to v2 before observing its graphs",
+                        "convert the stopped v1 ledger to v2 for read-only graph observation",
                     ));
                     None
                 }

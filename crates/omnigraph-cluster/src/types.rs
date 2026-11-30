@@ -187,7 +187,7 @@ pub enum PlanOperation {
 
 /// Expected disposition of a plan change; this is not an execution receipt.
 /// `Derived` is a graph composite that follows its accepted child resources;
-/// `Blocked` means v2 preflight forbids the complete proposed deployment.
+/// `Blocked` means preflight forbids the complete proposed deployment.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyDisposition {
@@ -578,13 +578,38 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
+/// Current writable format: admission stamps and per-creation graph roots.
+pub(crate) const STAMPED_LEDGER_VERSION: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionStamp {
+    pub(crate) lock_id: String,
+    pub(crate) generation: u64,
+}
+
+impl AdmissionStamp {
+    pub(crate) fn first(lock_id: &str) -> Self {
+        Self {
+            lock_id: lock_id.to_owned(),
+            generation: 1,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.generation != 0 && crate::deployment::canonical_ulid(&self.lock_id)
+    }
+}
+
 // Historical audit sections survive explicit v1 conversion as data only.
-// No approval or recovery sidecar authorizes a v2 operation.
+// No approval or recovery sidecar authorizes a deployment operation.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClusterState {
     pub(crate) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission_stamp: Option<AdmissionStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +634,9 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
+    /// Exact canonical roots of the currently applied graph lifetimes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_contracts: Option<BTreeMap<String, omnigraph::db::SchemaContractDigest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +676,20 @@ pub(crate) struct StateResource {
 }
 
 impl ClusterState {
+    pub(crate) fn graph_root(&self, graph: &str) -> Result<&str, Diagnostic> {
+        self.applied_revision
+            .graph_roots
+            .get(graph)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "graph_not_applied",
+                    graph_address(graph),
+                    "no applied graph root for this graph",
+                )
+            })
+    }
+
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }

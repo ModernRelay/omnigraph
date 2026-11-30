@@ -214,7 +214,7 @@ Operation names are those of the shared inventory in
 | `write` | `mutate`, `query invoke` of a stored mutation, `load`, `blob put`, `blob clear`, `commit publish`; a mutation written `as commit` or `as unattached branch` stores its commit on no branch |
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
-| `branch` | `branch create`, `branch delete`, `commit drop`; claiming a branch (embedded engine only) |
+| `branch` | `branch create`, `branch delete`, `commit drop`; the serving claim on `main` and an explicit direct `--claim` |
 | `maintain` | `optimize`, `index build`, `index rebuild`, `upgrade`, `schema upgrade-system-columns` |
 | `reclaim` | `cleanup`; removing a graph from a cluster deployment |
 
