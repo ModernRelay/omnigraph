@@ -136,8 +136,9 @@ absent unless the record explicitly says otherwise.
 A later assertion, timeout, protocol, or process-exit failure rejects the
 repetition. Accepted Settled timing can survive as diagnostic evidence without
 becoming a valid sample. The parent enforces a separate measured-operation
-watchdog and preparation/verification bounds; the authored whole-file GQT
-budget also applies. The operation alone owns the benchmark clock. Parsing,
+watchdog (the workload's `timeout_ms`) and preparation/verification bounds
+(that budget or 300 seconds, whichever is larger); the worker's whole-file
+timer is the three in a row. The operation alone owns the benchmark clock. Parsing,
 building, restore, warm-up, assertions, archival work, and cleanup are excluded.
 
 Embedded dataset construction runs in a bounded child process. The cache builds at its
@@ -952,9 +953,9 @@ server (next section) and puts its record into the store. `report`, which
 reads a store, prints a concurrent record it finds there with its run and,
 per label, every repetition's rate, p50, p99 and conflicts in repetition
 order. It summarizes nothing across repetitions, and its `*_us` columns time
-whole blocks. The supervisor's deadline and the worker's whole-file timeout
-are the workload's `timeout_ms`, both counted past the block's declared
-warmup and duration.
+whole blocks. The supervisor's deadline is the workload's `timeout_ms` counted
+past the block's declared warmup and duration; the worker's whole-file timeout
+is the harness's ceiling around it (`benchmarks/README.md`, The budget).
 
 ### A server per repetition
 

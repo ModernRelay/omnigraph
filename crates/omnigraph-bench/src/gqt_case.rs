@@ -531,8 +531,8 @@ impl PlannedGqt {
 
     /// `budget` for the measured step, counted past what the step takes by
     /// declaration: a measured block's warmup and duration come first, so the
-    /// workload's `timeout_ms` bounds the rest of the file and the block's
-    /// drain, whatever run the command line gave it.
+    /// workload's `timeout_ms` bounds the block's drain, whatever run the
+    /// command line gave it.
     pub fn past_declared_run(&self, budget: std::time::Duration) -> std::time::Duration {
         budget
             + self
