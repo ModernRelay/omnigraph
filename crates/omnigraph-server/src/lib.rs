@@ -4526,7 +4526,7 @@ async fn acquire_server_graph_admission(
         omnigraph_cluster::ClusterAdmissionPurpose::Serve,
     )
     .await
-    .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+    .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
 }
 
 fn expected_server_schema_contract(
@@ -4538,7 +4538,7 @@ fn expected_server_schema_contract(
             owner
                 .expected_serving_schema_contract(uri)
                 .cloned()
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+                .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
         })
         .transpose()
 }
@@ -4577,10 +4577,7 @@ async fn claim_serving_main(
         return Ok(db);
     };
     verify_server_schema_contract(&db, expected)?;
-    let db = owner
-        .bind_graph(db)
-        .await
-        .map_err(|error| eyre!("[{}] {}", error.code, error.message))?;
+    let db = owner.bind_graph(db).await.map_err(ClusterRefusal)?;
     db.claim_branch_writer("main").await?;
     // An earlier publication may have won the version before the claim. The
     // achieved contract must still match the head the new owner will serve.
@@ -4654,13 +4651,11 @@ async fn prepare_multi_graph_state(
         }
     }
     if let Some(owner) = admission.as_ref() {
-        owner
-            .validate_serving()
-            .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+        owner.validate_serving().map_err(ClusterRefusal)?;
         for graph in &graphs {
             owner
                 .validate_serving_graph(&graph.graph_id, &graph.uri)
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+                .map_err(ClusterRefusal)?;
         }
     }
 
@@ -4862,12 +4857,32 @@ struct GraphOpenFailure {
 }
 
 impl GraphOpenFailure {
+    /// Whether this open met a successor: its claim on the graph, or its lock
+    /// or stamp on the cluster. A successor stamps the ledger before it claims
+    /// a graph, so the stamp is what a delayed open sees first.
     fn admission_superseded(&self) -> bool {
         self.cause
             .downcast_ref::<OmniError>()
             .is_some_and(OmniError::is_writer_admission_superseded)
+            || self
+                .cause
+                .downcast_ref::<ClusterRefusal>()
+                .is_some_and(|refusal| operations::displaced(&refusal.0))
     }
 }
+
+/// A cluster refusal carried as an error, so its code reaches the caller that
+/// classifies it. It reads as the refusal always has: `[code] message`.
+#[derive(Debug)]
+struct ClusterRefusal(omnigraph_cluster::Diagnostic);
+
+impl std::fmt::Display for ClusterRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.0.code, self.0.message)
+    }
+}
+
+impl std::error::Error for ClusterRefusal {}
 
 impl std::fmt::Debug for GraphOpenFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

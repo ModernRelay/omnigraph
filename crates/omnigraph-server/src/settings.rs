@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC-005 §D2): graphs at derived roots, stored queries from verified
+/// (RFC-005 §D2): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
@@ -1611,6 +1611,86 @@ mod tests {
     }
 
     /// Every file under `root` with its bytes, including the control objects.
+    /// A successor stamps the ledger before it claims a graph, so the first
+    /// thing a delayed startup meets is the replaced stamp, when it binds its
+    /// first graph. That is the displacement of the whole admission, not one
+    /// graph's open failure: the process closes instead of reporting its
+    /// graphs as blocked.
+    #[tokio::test]
+    async fn replaced_admission_stamp_at_graph_bind_stops_the_whole_startup() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("people.pg"),
+            "node Person {\n  name: String @key\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("cluster.yaml"),
+            "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n  archive:\n    schema: ./people.pg\n",
+        )
+        .unwrap();
+        let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
+        let applied = omnigraph_cluster::apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(
+            matches!(applied, omnigraph_cluster::DeploymentLookup::Complete { ref result } if result.converged),
+            "{applied:?}"
+        );
+        let root = dir.path().to_str().unwrap();
+        let status = omnigraph_cluster::deployment_status(root, None, &caller)
+            .await
+            .unwrap();
+        if let Some(lock_id) = status.lock_id {
+            omnigraph_cluster::force_unlock_storage_root(root, &lock_id)
+                .await
+                .unwrap();
+        }
+
+        let config =
+            super::load_server_settings(Some(&dir.path().to_path_buf()), None, true, false)
+                .await
+                .unwrap();
+        let ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            ..
+        } = config.mode;
+        assert_eq!(graphs.len(), 2);
+        let (state, prepared) = crate::prepare_multi_graph_state(
+            graphs,
+            Vec::new(),
+            server_policy.as_ref(),
+            config_path,
+            config.cluster_admission,
+        )
+        .await
+        .unwrap();
+
+        let ledger_path = dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE);
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        let generation = ledger["admission_stamp"]["generation"].as_u64().unwrap();
+        ledger["admission_stamp"] = serde_json::json!({
+            "lock_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "generation": generation + 1
+        });
+        fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+
+        let owner = state.operations.own_startup().unwrap();
+        let error = crate::finish_graph_startup(state.clone(), prepared, false)
+            .await
+            .unwrap_err();
+        owner.finish();
+        assert!(
+            error.to_string().contains("cluster_admission_superseded"),
+            "{error:#}"
+        );
+        let runtime = state.operations.snapshot();
+        assert!(runtime.closed && runtime.startup_uncertain, "{runtime:?}");
+        assert!(state.routing.registry.list().is_empty());
+    }
+
     fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
