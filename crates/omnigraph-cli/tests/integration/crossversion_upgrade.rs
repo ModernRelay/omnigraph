@@ -1163,7 +1163,7 @@ query revise($body: String) { match { $x: Doc } where $x.slug = "dl-basics"  upd
     let refusal = output_failure(cli().arg("snapshot").arg("--target").arg(&graph));
     let refusal_stderr = String::from_utf8_lossy(&refusal.stderr);
     assert!(
-        refusal_stderr.contains("cluster_graph_root_mismatch"),
+        refusal_stderr.contains("unsupported_state_version"),
         "the CLI must refuse the legacy cluster ledger before opening its graph, got: {refusal_stderr}",
     );
 

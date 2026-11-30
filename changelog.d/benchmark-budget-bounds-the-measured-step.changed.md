@@ -1,0 +1,1 @@
+- `omnigraph-bench` holds the workload's `timeout_ms` to the measured step alone; the store open, setup, verification and client requests run under the harness's ceiling, the budget or 300 s.

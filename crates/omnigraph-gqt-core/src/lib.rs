@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::FutureExt as _;
-use omnigraph::db::{MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
+use omnigraph::db::{
+    MergeOutcome, Omnigraph, OptimizeReport, OptimizeRequest, ReadTarget, SnapshotId,
+};
 use omnigraph::instrumentation::{QueryIoProbes, capture_query_io_probes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{MutationReceipt, Session};
@@ -248,6 +250,7 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Show(_) => "show",
         Step::BranchRead(_) => "branch read",
         Step::Restart { .. } => "restart",
+        Step::Optimize { .. } => "optimize",
         Step::Concurrent(_) => "concurrent",
         Step::ApplySchema(_) => "apply schema",
     }
@@ -277,6 +280,11 @@ pub enum Step {
     Restart {
         ordinal: usize,
     },
+    /// `--- optimize`: the engine's optimize run on `main`, the door the CLI
+    /// verb and the server's recorded operation reach; no body, no expect.
+    Optimize {
+        ordinal: usize,
+    },
     Concurrent(ConcurrentStep),
     ApplySchema(ApplySchemaStep),
 }
@@ -300,7 +308,7 @@ impl Step {
             Self::Settings(s) => s.ordinal,
             Self::Show(s) => s.ordinal,
             Self::BranchRead(s) => s.ordinal,
-            Self::Restart { ordinal } => *ordinal,
+            Self::Restart { ordinal } | Self::Optimize { ordinal } => *ordinal,
             Self::Concurrent(s) => s.ordinal,
             Self::ApplySchema(s) => s.ordinal,
         }
@@ -319,6 +327,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_)
             | Step::ApplySchema(_) => None,
         }
@@ -335,6 +344,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_)
             | Step::ApplySchema(_) => None,
         }
@@ -2361,7 +2371,7 @@ fn complete_decl_step(
 }
 
 /// The section kinds a header may name, for a near miss.
-const SECTION_KINDS: [&str; 20] = [
+const SECTION_KINDS: [&str; 21] = [
     "runner",
     "bench",
     "schema",
@@ -2377,6 +2387,7 @@ const SECTION_KINDS: [&str; 20] = [
     "bind",
     "restart",
     "apply",
+    "optimize",
     "loop",
     "foreach",
     "endloop",
@@ -2937,7 +2948,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         let outcome: Result<(), CaseError> = (|| {
             if matches!(
                 kind,
-                "query" | "mutate" | "load" | "restart" | "concurrent" | "apply"
+                "query" | "mutate" | "load" | "restart" | "optimize" | "concurrent" | "apply"
             ) {
                 source_lines.insert(ordinal + 1, section.header_line + 1);
                 cursor.awaiting_seam_step = false;
@@ -3849,6 +3860,21 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         &mut loops,
                         Step::ApplySchema(ApplySchemaStep { ordinal, source }),
                     );
+                }
+                "optimize" => {
+                    if !rest.is_empty() {
+                        return Err(CaseError::new(
+                            CaseErrorCode::BodyShape,
+                            "`--- optimize` takes no arguments",
+                        )
+                        .fix("write `--- optimize` bare"));
+                    }
+                    if cursor.pending.is_some() {
+                        return Err(missing_previous_expect());
+                    }
+                    refuse_nonempty_body(&section.body, "`--- optimize`")?;
+                    ordinal += 1;
+                    push_step(&mut items, &mut loops, Step::Optimize { ordinal });
                 }
                 "loop" | "foreach" => {
                     if cursor.pending.is_some() {
@@ -6221,6 +6247,49 @@ pub async fn branch_case(
     Ok(())
 }
 
+/// `--- optimize` in process: the CLI verb's call, `optimize_as` on `main`
+/// with the default request, under the operation hooks; a failed run fails
+/// the step, the report is the step's `optimize` record.
+async fn run_optimize_step(
+    observer: &impl Observer,
+    session: &Session,
+    ordinal: usize,
+    binding: Option<(&str, &str)>,
+) -> Result<(), StepFail> {
+    let label = step_label(ordinal, "optimize", binding);
+    let outcome = operation(
+        observer,
+        ordinal,
+        session.db().optimize_as(None, OptimizeRequest::default()),
+    )
+    .await
+    .map_err(|message| StepFail::new(label.clone(), message))?;
+    match outcome {
+        Ok(report) => {
+            observer.record("optimize", || optimize_evidence(&report));
+            Ok(())
+        }
+        Err(error) => {
+            observer.observe_fault(&error);
+            Err(StepFail::new(label, format!("optimize failed: {error}")))
+        }
+    }
+}
+
+/// What an optimize run did, as the step's evidence: the commit it
+/// published, each table's outcome and the adjacency artifact's refresh.
+fn optimize_evidence(report: &OptimizeReport) -> Value {
+    serde_json::json!({
+        "graph_commit_id": report.graph_commit_id,
+        "datasets": report
+            .datasets
+            .iter()
+            .map(|table| serde_json::json!({"type_key": table.type_key, "outcome": table.outcome.as_str()}))
+            .collect::<Vec<_>>(),
+        "artifact": report.artifact.as_str(),
+    })
+}
+
 /// Executes the parsed steps and returns the current session, including any restart replacement.
 pub fn execute_steps<'a, H: ExecutionHost, O: Observer>(
     case: &'a Case,
@@ -6355,6 +6424,9 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                     Step::Concurrent(c) => host.concurrent_step(observer, &session, case, c).await,
                     Step::ApplySchema(a) => {
                         run_apply_schema_step(observer, &session, a, binding).await
+                    }
+                    Step::Optimize { ordinal } => {
+                        run_optimize_step(observer, &session, *ordinal, binding).await
                     }
                     Step::Restart { ordinal } => {
                         generation += 1;
@@ -6521,6 +6593,7 @@ fn expectation_evidence(step: &Step) -> Value {
         Step::BranchRead(r) => read_expect_evidence(&r.expect),
         Step::Restart { .. } => serde_json::json!({"kind": "restart", "storage": "preserved"}),
         Step::ApplySchema(_) => serde_json::json!({"kind": "apply schema", "expectation": "Ok"}),
+        Step::Optimize { .. } => serde_json::json!({"kind": "optimize", "branch": MAIN_BRANCH}),
         Step::Concurrent(c) => serde_json::json!({
             "kind": "concurrent",
             "sessions": c.sessions.iter().map(|s| serde_json::json!({"label": s.label, "branch": s.branch, "kind": s.kind.name(), "expect": format!("{:?}", s.expect)})).collect::<Vec<_>>(),
@@ -6621,6 +6694,7 @@ impl Case {
                 Step::Load(_)
                 | Step::Settings(_)
                 | Step::Restart { .. }
+                | Step::Optimize { .. }
                 | Step::Concurrent(_)
                 | Step::ApplySchema(_) => {}
             }
@@ -6710,6 +6784,7 @@ pub enum StepKind {
     Show,
     BranchRead,
     Restart,
+    Optimize,
     Concurrent,
     ApplySchema,
 }
@@ -6787,6 +6862,7 @@ impl Step {
             | Self::Show(_)
             | Self::BranchRead(_)
             | Self::Restart { .. }
+            | Self::Optimize { .. }
             | Self::Concurrent(_)
             | Self::ApplySchema(_) => false,
         }
@@ -6825,6 +6901,7 @@ impl Step {
             Self::Show(_) => StepKind::Show,
             Self::BranchRead(_) => StepKind::BranchRead,
             Self::Restart { .. } => StepKind::Restart,
+            Self::Optimize { .. } => StepKind::Optimize,
             Self::Concurrent(_) => StepKind::Concurrent,
             Self::ApplySchema(_) => StepKind::ApplySchema,
         }

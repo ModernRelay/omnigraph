@@ -43,8 +43,8 @@ pub struct NotFinishedRun {
 
 impl NotFinishedRun {
     /// `Some` when `error` says the measured step ran past its budget: the
-    /// supervisor's `operation_deadline_exceeded` or the worker's own
-    /// `gqt_budget_exceeded` under the workload's `timeout_ms`,
+    /// supervisor's `operation_deadline_exceeded`, the worker's own
+    /// `gqt_budget_exceeded` (its whole-file stop landing in the step, a backstop),
     /// `worker_measurement_watchdog_exceeded` for a plan with no budget.
     /// Every other failure is `None` and stays a failure of the run.
     pub fn classify(run: &ResolvedRun, error: &RunnerError) -> Option<Self> {
@@ -287,6 +287,13 @@ mod tests {
                 "{code} ended the run before and still does"
             );
         }
+        let whole_file_before_begin =
+            RunnerError::new("gqt_prepare_failed", crate::gqt_runner::WHOLE_FILE_TIMEOUT)
+                .with_repetition(1);
+        assert!(
+            NotFinishedRun::classify(&run, &whole_file_before_begin).is_none(),
+            "the row is keyed on the code, never on the worker's message"
+        );
     }
 
     #[test]

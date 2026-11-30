@@ -1656,7 +1656,7 @@ policies:
     )
     .unwrap();
 
-    // Converge the cluster (creates the empty graph at the derived root),
+    // Converge the cluster (creates the empty graph at its recorded root),
     // then seed it with the same fixture data the local twin holds.
     output_success(
         fixture_cli()

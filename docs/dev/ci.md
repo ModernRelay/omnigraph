@@ -479,7 +479,10 @@ when red (`cache-on-failure`): dependency artifacts are valid
 whatever the test verdict, and a red seed run would otherwise leave every
 pull request cold until `main` is green again.
 
-The active PR-path Rust jobs also install `sccache` through the
+The active PR-path Rust jobs, and the `Bench Binaries` build job (three
+release builds of the lab's binaries, one package per call, where the
+workspace crates `rust-cache` drops were about sixteen minutes of each
+call), also install `sccache` through the
 commit-pinned `mozilla-actions/sccache-action`, with the binary version
 pinned to `v0.16.0`. Each job sets `RUSTC_WRAPPER=sccache` and
 `SCCACHE_GHA_ENABLED=true`. `SCCACHE_GHA_RW_MODE` is `READ_WRITE` on

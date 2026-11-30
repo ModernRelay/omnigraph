@@ -1,0 +1,85 @@
+# issue: none
+# layout: skipped b: with every declared index built before the first step, the optimize has nothing to compact or catch up, publishes no commit and leaves main's head where the branch started, so the merge fast-forwards
+# notes: `--- optimize` publishes a maintenance commit on main, so main's head moves: a branch created before the step and written after it merges back as `merged`, and the merged rows read; a branch created after the step, with no optimize between, still fast-forwards.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    name: String @key
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"name":"start"}}
+{"type":"Person","data":{"name":"middle"}}
+{"type":"Person","data":{"name":"end"}}
+{"edge":"Knows","from":"start","to":"middle"}
+{"edge":"Knows","from":"middle","to":"end"}
+
+--- mutate
+branch create b
+--- expect ok
+
+--- optimize
+
+--- mutate branch: b
+query add_bx() {
+    insert Person { name: "bx" }
+}
+--- expect affected: nodes=1 edges=0
+
+--- mutate branch: b
+query link_bx() {
+    insert Knows { @src: "start", @dst: "bx" }
+}
+--- expect affected: nodes=0 edges=1
+
+--- mutate
+branch merge b into main
+--- expect outcome: merged
+
+--- query
+query edges() {
+    match { $a: Person, $a knows $b }
+    return { $a.name, $b.name }
+}
+--- expect unordered
+{"a.name":"start","b.name":"middle"}
+{"a.name":"middle","b.name":"end"}
+{"a.name":"start","b.name":"bx"}
+--- expect shape
+a.name: String
+b.name: String
+
+--- mutate
+branch create c
+--- expect ok
+
+--- mutate branch: c
+query add_cx() {
+    insert Person { name: "cx" }
+}
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch merge c into main
+--- expect outcome: fast_forward
+
+--- query
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+--- expect unordered
+{"p.name":"start"}
+{"p.name":"middle"}
+{"p.name":"end"}
+{"p.name":"bx"}
+{"p.name":"cx"}
+--- expect shape
+p.name: String

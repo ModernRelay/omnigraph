@@ -3126,7 +3126,7 @@ fn cluster_apply_json_applies_query_and_policy() {
     let state: Value =
         serde_json::from_slice(&fs::read(temp.path().join("__cluster/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["version"], 4);
+    assert_eq!(state["version"], 5);
     assert!(state["admission_stamp"]["generation"].as_u64().unwrap() > 0);
     for resource in ["query.knowledge.find_person", "policy.base"] {
         assert_eq!(

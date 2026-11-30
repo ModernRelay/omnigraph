@@ -296,6 +296,26 @@ scenarios:
   measured_step:
     ordinal: 1
     text: "--- restart\n"
+# The optimize run as the measured operation, on the loaded fixture.
+- id: tiny-optimize
+  fixture: fixtures/tiny_graph.gqt
+  workload: workloads/tiny_optimize.gqt
+  measured_step:
+    ordinal: 1
+    text: "--- optimize\n"
+# The same read as `tiny-read`, on the fixture whose recipe ends in
+# `--- optimize`: the optimized state is the fixture's, never the workload's.
+- id: tiny-read-optimized
+  fixture: fixtures/tiny_graph_optimized.gqt
+  workload: workloads/tiny_read.gqt
+  measured_step:
+    ordinal: 1
+    text: |
+      --- query branch: main
+      query items() {
+          match { $i: Item }
+          return { $i.key as key, $i.val as val }
+      }
 - id: very-long-history-1000-read
   fixture: fixtures/very_long_history_1000.gqt
   workload: workloads/very_long_history_read.gqt
@@ -803,6 +823,8 @@ suites:
   - tiny-mutate
   - tiny-branch
   - tiny-load
+  - tiny-optimize
+  - tiny-read-optimized
   local-regression:
   - very-long-history-32-read
   - very-long-history-32-write

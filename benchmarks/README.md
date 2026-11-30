@@ -82,7 +82,12 @@ select scenario IDs without duplicating their definitions. The `run` list is
 the explicit default selection: the repository selects only `local-fast`.
 Large histories and registered FinBench require explicit selection.
 
-- `fixtures/*.gqt` contains schema, seed and preparation/history steps.
+- `fixtures/*.gqt` contains schema, seed and preparation/history steps. A
+  recipe ending in `--- optimize` is the optimized state of the store the
+  recipe before it loads (`tiny_graph_optimized.gqt` beside `tiny_graph.gqt`),
+  so one workload measures both and a report holds them side by side; the
+  step is part of the recipe's identity, and `check` runs it on the empty
+  graph like every other step.
 - `fixtures/finbench/` keeps a registered graph's logical reference and GQT
   preparation together. The invocation supplies its physical source bundle.
 - `workloads/*.gqt` omits schema/seed and contains optional preparation reads,
@@ -141,22 +146,27 @@ sets are `attribution`, `schedule`, `reset` and `timer`.
 A benchmark's budget is one number, in its workload: the `timeout_ms` of the
 `--- runner` section, the same field a GQT case declares for the corpus
 runner (at most 600000, ten minutes). The harness reads it into the plan's
-`protocol.deadline_seconds` (whole seconds, rounded up) and holds every
-repetition to it twice over: the worker bounds the whole file by it, setup
-steps and verification included, and the supervisor bounds the measured step
-by it from Begin, both counted past a measured block's declared warmup and
-duration. The worker's timer counts from the file's start, so it is the one
-that usually fires; the supervisor's ceiling is the floor under a worker stuck
-outside an await. Every workload declares `timeout_ms` (the parser requires
-it). A catalog names no deadline; one that carries `deadline_seconds` is
-refused as an unknown field.
+`protocol.deadline_seconds` (whole seconds, rounded up) and holds the measured
+step to it, from Begin to Settled, counted past a measured block's declared
+warmup and duration. The phases around the step are not charged to it: the
+fresh process's store open and the setup steps before Begin, and the
+verification reads after Settled, run under the harness's own ceiling, the
+budget past the block's run or 300 seconds, whichever is larger
+(`worker_prepare_timeout` and its siblings are defects, never not-finished
+rows). The worker's own whole-file timer is the three ceilings in a row, built
+from the same whole seconds, so it never fires before the supervisor's. On the
+served and process routes the GQT client's per-request timeout is that ceiling
+too, never the budget, so a request past the budget ends on the supervisor's
+deadline and not on the client. Every workload declares `timeout_ms` (the
+parser requires it). A catalog names no deadline; one that carries
+`deadline_seconds` is refused as an unknown field.
 
 The budget is not a pass or fail line. A scenario whose measured step runs
-past it (`operation_deadline_exceeded` from the supervisor, `gqt_budget_exceeded`
-from the worker's own stop) is recorded as not finished; a setup step that runs
-past it before the measured step begins is a defect, `gqt_prepare_failed`, and
-a verification step past it after the step settled stays a verification
-failure. A scenario past its budget is recorded as not finished: the `--json` summary
+past it (`operation_deadline_exceeded` from the supervisor; `gqt_budget_exceeded`
+is the worker's own stop landing in the step, a backstop) is not finished; a
+setup step is not held to it, and a verification step past the harness's
+ceiling after the step settled stays a verification failure. A scenario past
+its budget is recorded as not finished: the `--json` summary
 carries it under `not_finished` with the budget it ran past, the repetitions
 it completed before with their settled times, and the runner's message, the
 human summary prints `<id> not finished within <N> s (...)` after the runs,
@@ -613,8 +623,8 @@ A successful record requires the selected expectation and explicit following
 verification expectations. Restart alone is not verification. Any failure
 rejects the repetition. After `Settled`, a later assertion/protocol/exit
 failure may retain closed timing as diagnostic evidence, never as a passing
-sample. The budget is measured separately by the parent from Begin and by
-the worker over the whole file, both off the workload's `timeout_ms`. Process containment is required before any
+sample. The budget bounds the measured step from Begin, held by the parent;
+the worker's whole-file timer is the harness's ceiling ([The budget](#the-budget)). Process containment is required before any
 active tree or scratch directory can be removed.
 
 ### Registered FinBench merge

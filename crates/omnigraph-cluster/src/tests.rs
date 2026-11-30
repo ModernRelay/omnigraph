@@ -2873,12 +2873,7 @@ fn offline_deployment_reserves_partial_projection_resource_count() {
         applied_revision: AppliedRevisionState {
             graph_roots: ["a", "z"]
                 .into_iter()
-                .map(|id| {
-                    (
-                        id.into(),
-                        format!("/cluster/graphs/{id}.{}.omni", Ulid::new()),
-                    )
-                })
+                .map(|id| (id.into(), format!("{id}.{}.omni", Ulid::new())))
                 .collect(),
             schema_contracts: Some(
                 ["a", "z"]
@@ -3109,7 +3104,7 @@ async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
         "version": types::STAMPED_LEDGER_VERSION,
         "state_revision": 7,
         "applied_revision": {
-            "graph_roots": {"knowledge": derived_graph_uri(dir.path(),"knowledge")},
+            "graph_roots": {"knowledge": derived_graph_name("knowledge")},
             "resources": {
                 "graph.knowledge": { "digest": "prior-graph" },
                 "schema.knowledge": { "digest": "prior-schema" }
@@ -3210,7 +3205,7 @@ fn write_state_resources(config_dir: &Path, resources: &[(&str, &str)]) {
         .collect();
     let roots: BTreeMap<_, _> = contracts
         .keys()
-        .map(|graph| (graph, derived_graph_uri(config_dir, graph)))
+        .map(|graph| (graph, derived_graph_name(graph)))
         .collect();
     let state_dir = config_dir.join(CLUSTER_STATE_DIR);
     fs::create_dir_all(&state_dir).unwrap();
@@ -3341,12 +3336,17 @@ async fn verification_skips_graph_and_schema_resources() {
 
 // ---- recovery sidecars + sweep (Stage 4A) ----
 
+/// The root name a hand-written fixture ledger records for a graph.
+fn derived_graph_name(graph_id: &str) -> String {
+    format!("{graph_id}.00000000000000000000000000.omni")
+}
+
 fn derived_graph_uri(config_dir: &Path, graph_id: &str) -> String {
     display_path(
         &fs::canonicalize(config_dir)
             .unwrap()
             .join(CLUSTER_GRAPHS_DIR)
-            .join(format!("{graph_id}.00000000000000000000000000.omni")),
+            .join(derived_graph_name(graph_id)),
     )
 }
 

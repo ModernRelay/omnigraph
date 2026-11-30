@@ -96,6 +96,7 @@ BULLETS = {
 # row names one of these.
 COSTS = {
     "cost.exact-lexical-scan": "RFC section 4: the exact lexical scan answers every `match_terms` and `bm25`, and no query reads a full-text index, so a lexical read reads its text column's data files.",
+    "cost.key-string-btree": "RFC section 4, Scalar indexes: a String with `@key` and no `@index` gets a BTREE only, where GQ 2 built it a full-text index, so maintenance that catches a lagging index up rebuilds that BTREE whole too, reading the key column and writing the BTREE's files.",
     "cost.accepted-refusal": "Compatibility, Language: a text GQ 2 refused is accepted, so the step runs a read where GQ 2 refused before reading.",
 }
 

@@ -143,7 +143,8 @@ fn served_refusals(case: &Case, measured: Option<usize>) -> Result<(), String> {
             | Step::Load(_)
             | Step::List(_)
             | Step::Show(_)
-            | Step::BranchRead(_) => {}
+            | Step::BranchRead(_)
+            | Step::Optimize { .. } => {}
         }
     }
     if refused.is_empty() {
@@ -258,6 +259,9 @@ async fn execute_served_inner<H: ExecutionHost, O: Observer>(
                                 .to_string()
                         });
                         Ok(())
+                    }
+                    Step::Optimize { ordinal } => {
+                        optimize(observer, &client, *ordinal, binding).await
                     }
                     Step::Concurrent(block) if block.measured && measured == Some(ordinal) => {
                         host.served_block(target, case, block).await
@@ -481,6 +485,41 @@ impl ServerClient {
     async fn get<Res: DeserializeOwned>(&self, route: &str) -> Result<Result<Res, String>, String> {
         self.send(self.http.get(format!("{}{route}", self.graph_base)))
             .await
+    }
+
+    /// The recorded optimize, the CLI verb's default wait: `POST
+    /// /operations/optimize`, then the record every [`OPERATION_POLL`] until
+    /// its state is terminal; a record the server does not hold is no verdict.
+    async fn optimize(&self, operation_id: &str) -> Result<Result<Value, String>, String> {
+        let submission = serde_json::json!({"operation_id": operation_id});
+        let mut record = match self
+            .post::<_, Value>("/operations/optimize", &submission)
+            .await?
+        {
+            Ok(record) => record,
+            Err(error) => return Ok(Err(error)),
+        };
+        loop {
+            if record["lookup"] == "unknown" {
+                return Err(format!(
+                    "the server holds no record of operation {operation_id}; that proves neither that it ran nor that it did not"
+                ));
+            }
+            let state = record["operation"]["state"].as_str().ok_or_else(|| {
+                format!("operation {operation_id}: the record names no state: {record}")
+            })?;
+            if OPERATION_TERMINAL_STATES.contains(&state) {
+                return Ok(Ok(record));
+            }
+            tokio::time::sleep(OPERATION_POLL).await;
+            record = match self
+                .get::<Value>(&format!("/operations/{operation_id}"))
+                .await?
+            {
+                Ok(record) => record,
+                Err(error) => return Ok(Err(error)),
+            };
+        }
     }
 
     /// The branch's snapshot: every table with the rows its manifest counts.
@@ -937,6 +976,55 @@ pub(crate) fn check_read_expect(
         QueryExpect::Succeeds => outcome
             .map(drop)
             .map_err(|e| fail(format!("{failed}: {e}"))),
+    }
+}
+
+/// How often a served `--- optimize` reads its record while the run is not
+/// terminal, the CLI verb's cadence.
+const OPERATION_POLL: Duration = Duration::from_millis(500);
+
+/// The states a recorded operation ends in; `succeeded` is the step's
+/// success, each other one fails it with the record's reason.
+const OPERATION_TERMINAL_STATES: [&str; 5] = [
+    "succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "unsettled",
+];
+
+/// `--- optimize` against the server: the recorded operation submitted and
+/// waited for; its terminal record is the step's `optimize` evidence.
+async fn optimize(
+    observer: &impl Observer,
+    client: &ServerClient,
+    ordinal: usize,
+    binding: Option<(&str, &str)>,
+) -> Result<(), StepFail> {
+    let label = step_label(ordinal, "optimize", binding);
+    let fail = |message: String| StepFail::new(label.clone(), message);
+    let operation_id = ulid::Ulid::new().to_string();
+    let record = operation(observer, ordinal, client.optimize(&operation_id))
+        .await
+        .map_err(&fail)?
+        .map_err(&fail)?
+        .map_err(|error| fail(format!("optimize failed: {error}")))?;
+    let operation = &record["operation"];
+    observer.record("optimize", || {
+        serde_json::json!({
+            "operation_id": operation_id,
+            "state": operation["state"],
+            "published_commit": operation["published_commit"],
+            "outcome": operation["outcome"],
+        })
+    });
+    match operation["state"].as_str() {
+        Some("succeeded") => Ok(()),
+        Some(state) => Err(fail(format!(
+            "optimize {state}: {}",
+            operation["reason"].as_str().unwrap_or("no reason recorded")
+        ))),
+        None => Err(fail(format!("the record names no state: {record}"))),
     }
 }
 

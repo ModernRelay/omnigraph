@@ -641,18 +641,23 @@ pub(crate) async fn observe_declared_graphs(
     for graph in &desired.graphs {
         let graph_address = graph_address(&graph.id);
         let schema_address = schema_address(&graph.id);
-        let graph_uri = state.applied_revision.graph_roots.get(&graph.id).cloned();
+        let applied = state
+            .applied_revision
+            .graph_roots
+            .contains_key(&graph.id)
+            .then(|| backend.applied_graph_root(state, &graph.id));
         let observed_at = now_rfc3339();
 
-        let exists = match graph_uri.as_deref() {
-            Some(uri) => match backend.validate_managed_graph_root(&graph.id, uri) {
-                Ok(()) => backend
-                    .graph_root_exists(uri)
+        let (graph_uri, exists) = match applied {
+            Some(Ok(uri)) => {
+                let exists = backend
+                    .graph_root_exists(&uri)
                     .await
-                    .map_err(|err| err.to_string()),
-                Err(error) => Err(error.message),
-            },
-            None => Ok(false),
+                    .map_err(|err| err.to_string());
+                (Some(uri), exists)
+            }
+            Some(Err(error)) => (None, Err(error.message)),
+            None => (None, Ok(false)),
         };
         let uri = match (graph_uri.as_deref(), exists) {
             (_, Err(error)) => {

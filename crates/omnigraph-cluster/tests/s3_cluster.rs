@@ -1,4 +1,4 @@
-//! Cluster ledger v4 on object storage: bootstrap, graph creation, catalog
+//! Cluster ledger v5 on object storage: bootstrap, graph creation, catalog
 //! publication, serving snapshots from config and bare storage roots, schema
 //! evolution, exact admission handoff, and exact managed-root graph deletion.
 //!

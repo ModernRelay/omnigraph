@@ -30,8 +30,18 @@ root. Relative assertions resolve against the source directory. Server capture
 checks its authenticated canonical root, and the server independently validates
 canonical identity under its admission. Accepting a graph creation records the
 exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
-Recovery uses that root. The achieved revision keeps it for serving and
-removal. Declaring a removed ID again allocates a fresh root.
+Recovery uses that root. The achieved revision keeps the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+cluster root the ledger is read from, so the ledger records no location for an
+applied graph. That is all it settles about a cluster read from another path:
+a named branch still reads the data it inherited at the path where the branch
+was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+Every outstanding deployment settles only under the canonical root that
+accepted it, whatever it changes: its stored input records that root, and an
+outstanding create or delete records its exact graph root. Storage-owner
+status can inspect a copied ledger. Reconciliation at the copy returns
+`deployment_root_mismatch` with the original root, where the operator checks
+the ID's current status. Declaring a removed ID again allocates a fresh root.
 Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
@@ -90,7 +100,7 @@ scope, response validation and refusal tests.
 | `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
 | `__cluster/operations.json` | The operation record: each admission scope's active operation, unresolved publications, bounded terminal results, the eviction mark and each kind's state per graph |
-| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded in the applied revision |
+| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded by name in the applied revision |
 
 All stored control objects use the shared storage adapter. Filesystem replacement and object-store PUT/CAS details stay below that boundary; higher layers deal in versioned reads, conditional writes, and normalized roots.
 
@@ -142,7 +152,7 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-Fresh apply creates ledger v4 under its bootstrap lock. Each new writer
+Fresh apply creates ledger v5 under its bootstrap lock. Each new writer
 admission records its lock ID and advances the admission generation by a
 conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
@@ -150,7 +160,7 @@ stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
 returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v4. Ordinary serving and writes refuse earlier ledger versions.
+ledger v5. Ordinary serving and writes refuse earlier ledger versions.
 The historical stopped-writer converter handles v1 and v2 and writes v2.
 Unknown versions and `state.lock: false` refuse. There is no offline/online
 mode field or legacy apply, import, refresh or approval executor.

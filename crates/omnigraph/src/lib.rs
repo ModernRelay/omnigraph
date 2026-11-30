@@ -64,7 +64,7 @@ pub use blob::{
 pub use changes::EntityKind;
 pub use omnigraph_compiler::settings;
 pub use session::Session;
-pub use table_store::IndexCoverage;
+pub use table_store::{ExternalSourceProbe, IndexCoverage};
 
 /// Result of one mutation together with the exact commit published by it.
 /// `commit` is absent when the mutation changed no entities and published nothing.

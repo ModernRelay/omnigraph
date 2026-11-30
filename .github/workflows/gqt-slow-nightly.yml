@@ -52,7 +52,7 @@ jobs:
       # holds the two pins equal).
       - name: Build the GQ 2 CLI
         env:
-          GQ_2_SOURCE_COMMIT: ef3d6561e86dee9d1813b430bc15a445c7b3ef32
+          GQ_2_SOURCE_COMMIT: 2b33b492c7550c7ef3d0d629ce5fef14504734f5
         run: |
           set -euo pipefail
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"

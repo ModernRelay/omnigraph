@@ -79,6 +79,15 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a cluster refusal reports that a different exact lock or admission
+/// stamp has replaced this process's own.
+pub(crate) fn displaced(error: &omnigraph_cluster::Diagnostic) -> bool {
+    matches!(
+        error.code.as_str(),
+        "cluster_admission_lost" | "cluster_admission_superseded"
+    )
+}
+
 impl OperationRuntime {
     pub fn new() -> Self {
         Self::default()
@@ -147,10 +156,7 @@ impl OperationRuntime {
     /// A different exact lock or admission stamp displaces all graph handles.
     /// Close admission here even when the caller only observed a control object.
     pub(crate) fn retire_if_displaced(&self, error: &omnigraph_cluster::Diagnostic) -> bool {
-        if matches!(
-            error.code.as_str(),
-            "cluster_admission_lost" | "cluster_admission_superseded"
-        ) {
+        if displaced(error) {
             self.contain();
             true
         } else {

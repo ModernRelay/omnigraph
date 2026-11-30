@@ -622,6 +622,12 @@ in Seams at an explicit step. A step is one of:
   there is no row expect on a mutate step.
 - `--- restart`, body empty: drop the store handle and reopen it from the
   same URI before the next step.
+- `--- optimize`, body empty: run the engine's optimize on `main` before the
+  next step, the run `omnigraph optimize` makes; against a server, the
+  recorded optimize operation submitted and waited for. The run publishes one
+  maintenance commit on `main` when it compacts or catches an index up, so a
+  branch created before the step merges back three-way. No expect follows
+  it: a failed run fails the step, and the steps after it pin what changed.
 - A settings step (a `--- mutate` whose body is a `set ...;` statement) and a
   show step (a `--- query` whose body is `show ...;`) take no `via`: their
   headers stay bare, a `via` on them is refused with the grammar, they
@@ -701,9 +707,10 @@ an empty seed loads nothing, and an empty `expect unordered` or
 `expect ordered` body asserts an empty result, the green state of a
 query-wrongly-returns-rows regression. A bare `--- expect`, and a query
 or mutate step without an expect, are refused: a step whose outcome
-nobody asserts hides regressions. `--- restart` alone carries no expect
-(its assertion is the survival the following steps pin), and an expect
-section after `--- restart` is refused. Unknown section names are
+nobody asserts hides regressions. `--- restart` and `--- optimize` alone
+carry no expect (their assertion is what the following steps pin: the
+survival of a reopen, the state an optimize run leaves), and an expect
+section after either is refused. Unknown section names are
 refused (Compatibility owns the evolution rationale), and a known section
 out of position (a `--- params` not directly following a query or mutate
 section, an `--- expect` with no step to bind to, a second `--- params`
@@ -1179,6 +1186,11 @@ route refuses `--- restart` as `unsupported_capability: restart` until a
 handle-reopen control is qualified. Process restart
 is a distinct step under the sequential server lifecycle steps below; modeled
 server restart belongs to the Deterministic server execution proposal.
+`--- optimize` against the server is the recorded optimize operation
+submitted under the run's token and read until its record is terminal, the
+one step whose served door is an operation record rather than a request's
+answer; it needs the server's operation routes, an applied cluster and an
+actor granted `maintain`.
 Randomized fault discovery remains outside this format extension; a named
 multi-session interleaving is the `--- concurrent` block below.
 
@@ -2285,6 +2297,15 @@ supersedes their implicit execution and ambient-budget rules and assigns the
 complete corpus to the separate configured `GQ Logic Tests` context. Their
 historical command and configuration descriptions are not migration aliases.
 
+- 2026-11-29, the `--- optimize` step: the format admits the engine's
+  optimize run between steps, bare like `--- restart`, with no expect and
+  the steps after it pinning what changed. In process it is
+  `Omnigraph::optimize_as` on `main` with the default request; served, the
+  recorded operation submitted and waited for. Added sentences in §File
+  format, §Execution semantics and §Explicit execution environments; no
+  sentence replaced. First customer: the benchmark lab's optimized
+  fixtures, one recipe per state of the store (loaded, optimized), the
+  same workload on both.
 - 2026-09-28, the `--- concurrent` block: the format admits NAMED
   multi-session interleavings, two to four sessions on the case handle
   under the DST runner with an `order:` line over store requests and
