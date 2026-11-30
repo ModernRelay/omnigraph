@@ -155,23 +155,17 @@ impl ClusterAdmission {
         state: &ClusterState,
     ) -> Result<omnigraph::db::Omnigraph, Diagnostic> {
         self.verify_ledger_stamp(state)?;
-        graph_id_for_root(self.canonical_root(), db.uri(), |graph| {
-            state
-                .applied_revision
-                .graph_roots
-                .get(graph)
-                .map(String::as_str)
-                .or_else(|| {
-                    state
-                        .outstanding
-                        .as_ref()?
-                        .graphs
-                        .get(graph)?
-                        .create
-                        .as_ref()
-                        .map(|create| create.root())
-                })
-        })?;
+        graph_id_for_root(
+            self.canonical_root(),
+            db.uri(),
+            |graph, name, root| match state.applied_revision.graph_roots.get(graph) {
+                Some(applied) => Some(applied == name),
+                None => {
+                    let create = state.outstanding.as_ref()?.graphs.get(graph)?;
+                    Some(create.create.as_ref()?.root() == root)
+                }
+            },
+        )?;
         self.bind_validated_graph(db)
     }
 
@@ -601,15 +595,19 @@ pub(crate) fn admitted_graph_id(
     graph_roots: &BTreeMap<String, String>,
     graph_uri: &str,
 ) -> Result<String, Diagnostic> {
-    graph_id_for_root(canonical_root, graph_uri, |graph| {
-        graph_roots.get(graph).map(String::as_str)
+    graph_id_for_root(canonical_root, graph_uri, |graph, name, _| {
+        graph_roots.get(graph).map(|recorded| recorded == name)
     })
 }
 
-fn graph_id_for_root<'a>(
+/// The graph a URI addresses in this cluster's layout. `recorded` is given
+/// the graph, the root's name under `graphs/` and the canonical root, and
+/// answers whether the ledger records that incarnation, or `None` when it
+/// records none for the graph.
+fn graph_id_for_root(
     canonical_root: &str,
     graph_uri: &str,
-    recorded: impl FnOnce(&str) -> Option<&'a str>,
+    recorded: impl FnOnce(&str, &str, &str) -> Option<bool>,
 ) -> Result<String, Diagnostic> {
     let canonical = canonical_graph_uri(graph_uri)?;
     let mismatch = || {
@@ -619,18 +617,18 @@ fn graph_id_for_root<'a>(
             "graph root differs from the incarnation recorded in the admitted cluster",
         )
     };
-    let graph = canonical
+    let name = canonical
         .strip_prefix(
             canonical_root
                 .trim_start_matches("file://")
                 .trim_end_matches('/'),
         )
         .and_then(|path| path.strip_prefix("/graphs/"))
-        .and_then(crate::graph_id::managed_graph_id)
         .ok_or_else(mismatch)?;
-    match recorded(graph) {
-        Some(root) if root == canonical => Ok(graph.to_string()),
-        Some(_) => Err(mismatch()),
+    let graph = crate::graph_id::managed_graph_id(name).ok_or_else(mismatch)?;
+    match recorded(graph, name, &canonical) {
+        Some(true) => Ok(graph.to_string()),
+        Some(false) => Err(mismatch()),
         None => Err(Diagnostic::error(
             "graph_not_applied",
             format!("graph.{graph}"),
@@ -882,7 +880,7 @@ mod tests {
             state["version"] = json!(version);
             if version == crate::types::STAMPED_LEDGER_VERSION {
                 state["applied_revision"]["graph_roots"] =
-                    json!({"knowledge": dir.path().join(KNOWLEDGE_ROOT).canonicalize().unwrap()});
+                    json!({"knowledge": KNOWLEDGE_ROOT.strip_prefix("graphs/").unwrap()});
             }
             if version >= 3 {
                 state["admission_stamp"] =

@@ -169,8 +169,8 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 ## Current support boundaries
 
 - The server is cluster-only. Serving and writing require ledger v4, which
-  records each writer admission's lock ID and generation and each applied
-  graph's physical root. A new creation of the same graph ID gets a fresh root.
+  records each writer admission's lock ID and generation and the name of each
+  applied graph's root. A new creation of the same graph ID gets a fresh root.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.

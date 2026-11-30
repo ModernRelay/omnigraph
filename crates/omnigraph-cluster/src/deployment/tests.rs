@@ -722,9 +722,13 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
     );
 
     // Losing the ledger removes the authority to adopt or delete either lifetime.
+    let retained = [file_bytes(&knowledge), file_bytes(&second)];
     fs::remove_file(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     assert_bootstrap_refused(dir.path()).await;
-    assert!(knowledge.is_dir() && second.is_dir());
+    assert!(
+        [file_bytes(&knowledge), file_bytes(&second)] == retained,
+        "bootstrap refusal changed a graph whose ledger was lost"
+    );
     assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"foreign");
 
     #[cfg(unix)]
@@ -747,6 +751,86 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
             "bootstrap refusal changed graph files"
         );
     }
+}
+
+/// The achieved revision names each root and records no location, so a
+/// settled cluster is the same cluster wherever its storage is read from: a
+/// restored copy, a renamed directory, a container mount.
+#[tokio::test]
+async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
+    let dir = crate::tests::identity_fixture();
+    bootstrap(dir.path()).await;
+    unlock(dir.path().to_str().unwrap()).await;
+    let applied = graph_state(dir.path(), "knowledge").await;
+    let name = applied_graph_path(dir.path(), "knowledge")
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap()).unwrap();
+    assert_eq!(
+        ledger["applied_revision"]["graph_roots"]["knowledge"],
+        name.to_str().unwrap()
+    );
+    // A location is not a name: the same root spelled in full is refused.
+    let named = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
+    let mut located = ledger.clone();
+    located["applied_revision"]["graph_roots"]["knowledge"] =
+        applied_graph_path(dir.path(), "knowledge")
+            .to_str()
+            .unwrap()
+            .into();
+    fs::write(
+        dir.path().join(CLUSTER_STATE_FILE),
+        serde_json::to_vec(&located).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::resolve_graph_storage_uri(dir.path().to_str().unwrap(), "knowledge")
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_state"
+    );
+    fs::write(dir.path().join(CLUSTER_STATE_FILE), named).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let moved = home.path().join("moved");
+    fs::rename(dir.path(), &moved).unwrap();
+    let root = moved.to_str().unwrap();
+    let knowledge = moved.canonicalize().unwrap().join("graphs").join(&name);
+    assert_eq!(
+        crate::resolve_graph_storage_uri(root, "knowledge")
+            .await
+            .unwrap(),
+        knowledge.to_str().unwrap()
+    );
+    let snapshot = crate::read_serving_snapshot(&moved).await.unwrap();
+    assert!(snapshot.quarantined_graphs.is_empty());
+    assert!(
+        snapshot.diagnostics.is_empty(),
+        "{:?}",
+        snapshot.diagnostics
+    );
+    assert_eq!(snapshot.graphs[0].root, knowledge);
+    assert_eq!(graph_state(&moved, "knowledge").await, applied);
+
+    // A direct writer is admitted at the new root, and a deployment there
+    // keeps the first graph and creates the second beside it.
+    let admission = crate::acquire_graph_admission(
+        knowledge.to_str().unwrap(),
+        crate::ClusterAdmissionPurpose::GraphOperation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    admission.release_after_settlement().await.unwrap();
+    add_second_graph(&moved);
+    bootstrap(&moved).await;
+    assert_eq!(applied_graph_path(&moved, "knowledge"), knowledge);
+    assert_eq!(graph_state(&moved, "knowledge").await.0, applied.0);
+    assert!(applied_graph_path(&moved, "second").starts_with(moved.canonicalize().unwrap()));
+    graph_state(&moved, "second").await;
 }
 
 fn identity(actor: &str) -> DeploymentCaller {

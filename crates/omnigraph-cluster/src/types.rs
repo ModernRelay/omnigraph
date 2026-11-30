@@ -370,7 +370,7 @@ pub(crate) struct RawClusterConfig {
     #[serde(default)]
     pub(crate) metadata: Metadata,
     /// Storage root URI for everything the cluster stores: the state
-    /// ledger, catalog, sidecars, approvals, and derived graph roots.
+    /// ledger, catalog, sidecars, approvals, and graph roots.
     /// Absent ⇒ `file://<config-dir>` (the original layout, byte-compatible).
     /// `s3://bucket/prefix` or `az://container/prefix` puts the whole cluster
     /// on object storage.
@@ -634,7 +634,12 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
-    /// Exact canonical roots of the currently applied graph lifetimes.
+    /// The root of each applied graph lifetime, by its name under `graphs/`
+    /// (`<id>.<incarnation>.omni`). The cluster's own location is not
+    /// recorded: [`ClusterStore::applied_graph_root`] resolves a name under
+    /// the root the ledger is read from.
+    ///
+    /// [`ClusterStore::applied_graph_root`]: crate::store::ClusterStore::applied_graph_root
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,7 +681,7 @@ pub(crate) struct StateResource {
 }
 
 impl ClusterState {
-    pub(crate) fn graph_root(&self, graph: &str) -> Result<&str, Diagnostic> {
+    pub(crate) fn graph_root_name(&self, graph: &str) -> Result<&str, Diagnostic> {
         self.applied_revision
             .graph_roots
             .get(graph)

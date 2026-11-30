@@ -2,14 +2,19 @@
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 
-/// Read the exact current root from the fixture ledger, including while serving is stopped.
+/// Resolve the current root from the name the fixture ledger records,
+/// including while serving is stopped.
 pub fn applied_graph_path(cluster: &Path, graph: &str) -> PathBuf {
     let bytes = std::fs::read(cluster.join("__cluster/state.json")).expect("fixture ledger");
     let state: serde_json::Value = serde_json::from_slice(&bytes).expect("valid fixture ledger");
-    state["applied_revision"]["graph_roots"][graph]
+    let name = state["applied_revision"]["graph_roots"][graph]
         .as_str()
-        .unwrap_or_else(|| panic!("missing applied root for {graph}"))
-        .into()
+        .unwrap_or_else(|| panic!("missing applied root for {graph}"));
+    cluster
+        .canonicalize()
+        .expect("fixture cluster root")
+        .join("graphs")
+        .join(name)
 }
 
 /// Relative names and full contents of every file in a local fixture.

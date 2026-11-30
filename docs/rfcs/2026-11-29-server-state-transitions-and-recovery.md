@@ -495,9 +495,12 @@ can be selected immediately if the offset alone exceeds seven days.
 **The graph root** is recorded in the cluster ledger. On a fresh v4
 cluster, accepting a create allocates `<storage>/graphs/<id>.<incarnation>.omni`
 and persists that exact root before the first graph write. Recovery inspects the
-accepted root, and the achieved revision retains it for serving and removal.
-Removing a graph deletes its recorded root. Declaring the same ID again
-allocates a new incarnation.
+accepted root. The achieved revision retains the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+storage root the ledger is read from: the ledger records the identity of each
+root and never the location of the cluster, so a settled cluster can be
+copied, restored or mounted elsewhere. Removing a graph deletes its recorded
+root. Declaring the same ID again allocates a new incarnation.
 
 A late file from the removed graph then lands under a root nothing opens.
 It cannot block the create, become the new catalog's latest version, or be

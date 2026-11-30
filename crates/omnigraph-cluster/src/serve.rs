@@ -399,12 +399,12 @@ pub struct ClusterGraphLocation {
     /// The cluster root, as [`cluster_root_for_graph_binding`] reports it.
     pub root: String,
     /// The logical graph ID in the physical root's leaf. The applied
-    /// revision records the exact root currently assigned to that ID.
+    /// revision records the name of the root currently assigned to that ID.
     pub graph_id: String,
 }
 
 /// [`cluster_root_for_graph_binding`] with the graph id the layout names,
-/// taken from the same spelling, canonical before lexical, whose root holds
+/// taken from the same spelling, lexical before canonical, whose root holds
 /// the state ledger.
 pub async fn cluster_graph_for_graph_binding(
     binding: &omnigraph_storage::CapturedStorageBinding,
@@ -460,7 +460,17 @@ async fn cluster_graph_impl(
                      or declare the graph in cluster.yaml and run `cluster apply`",
                 )
             };
-            let graph_id = crate::graph_id::managed_graph_id(&leaf).ok_or_else(mismatch)?;
+            let Some(graph_id) = crate::graph_id::managed_graph_id(&leaf) else {
+                // No root this release records has this name. An earlier
+                // ledger names its graphs `<id>.omni`: when the ledger reads
+                // as one, its version refusal says which build operates it.
+                if let Ok(snapshot) = store.read_state(&mut store.observations()).await
+                    && let Some(state) = snapshot.state
+                {
+                    crate::admission::require_current_version(&state)?;
+                }
+                return Err(mismatch());
+            };
             let expected = format!(
                 "{}/graphs/{leaf}",
                 store
@@ -534,7 +544,7 @@ async fn resolve_graph_storage_uri_with_store(
             ),
         ));
     }
-    Ok(backend.applied_graph_root(&state, graph_id)?.to_string())
+    backend.applied_graph_root(&state, graph_id)
 }
 
 /// List the graph ids applied in a cluster's served state (sorted). Reads the
@@ -746,8 +756,7 @@ async fn read_snapshot_impl(
                 state.applied_revision.graph_roots.entry(graph.clone())
             {
                 slot.insert(
-                    backend
-                        .new_managed_graph_root(&graph)
+                    ClusterStore::new_managed_graph_root_name(&graph)
                         .map_err(|error| vec![error])?,
                 );
             }
@@ -1064,7 +1073,7 @@ mod tests {
 
     #[test]
     fn graph_layout_gating_does_no_io_for_non_cluster_shapes() {
-        // Only `<root>/graphs/<id>.omni` matches; everything else is None.
+        // Only `<root>/graphs/<leaf>.omni` matches; everything else is None.
         let pair = |root: &str, id: &str| Some((root.to_string(), id.to_string()));
         assert_eq!(
             cluster_graph_of_layout("/graphs/kb.01K00000000000000000000025.omni"),

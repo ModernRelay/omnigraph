@@ -30,8 +30,13 @@ root. Relative assertions resolve against the source directory. Server capture
 checks its authenticated canonical root, and the server independently validates
 canonical identity under its admission. Accepting a graph creation records the
 exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
-Recovery uses that root. The achieved revision keeps it for serving and
-removal. Declaring a removed ID again allocates a fresh root.
+Recovery uses that root. The achieved revision keeps the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+cluster root the ledger is read from. It records no location, so a settled
+cluster keeps its graphs when its storage is copied, restored or mounted
+elsewhere. An outstanding create or delete records its exact root and settles
+only under the root that accepted it. Declaring a removed ID again allocates a
+fresh root.
 Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
@@ -90,7 +95,7 @@ scope, response validation and refusal tests.
 | `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
 | `__cluster/operations.json` | The operation record: each admission scope's active operation, unresolved publications, bounded terminal results, the eviction mark and each kind's state per graph |
-| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded in the applied revision |
+| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded by name in the applied revision |
 
 All stored control objects use the shared storage adapter. Filesystem replacement and object-store PUT/CAS details stay below that boundary; higher layers deal in versioned reads, conditional writes, and normalized roots.
 
