@@ -187,7 +187,6 @@ that changes no entities returns `"commit": null`. On every target `load --json`
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
-Verified conditional mismatches exit 4, embedded or served, when nothing else in the command ran.
 
 ### Conditional mutations
 
@@ -199,9 +198,9 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 
 `--if-commit` runs the mutation only while the target branch is still at that
 commit. Any intervening commit on the branch invalidates the condition, even
-when it changed unrelated data. A mismatch has no effect and exits with code
-4, against a server or embedded; JSON output includes `precondition_failure` with `expected` and optional
-`actual` commit ids. Re-read and decide again instead of retrying blindly.
+when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
+If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
+JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
 
 ## Storage upgrade
 

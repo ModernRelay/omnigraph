@@ -125,6 +125,15 @@ impl WriterEpochHolders {
         }
     }
 
+    /// Record the claim of `epoch` that landed on `native` as `version`. An
+    /// entry recorded while the claim ran stands when it is the newer one: a
+    /// later claim on this chain, or a claim on a later incarnation of the
+    /// name. `held_before` is the entry this process held when the claim's
+    /// attempt began its load. The claim's put landed on the rows that load
+    /// read, so the claim follows that entry whatever the two epochs are: on
+    /// one chain the epoch only rises, and a root created again or restored
+    /// starts below what `main`, which has no native name, held before.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_claim(
         &self,
         key: &HolderKey,
@@ -133,10 +142,13 @@ impl WriterEpochHolders {
         epoch: u64,
         version: u64,
         claim_order: u64,
+        held_before: Option<u64>,
     ) {
         let mut held = self.lock();
         if held.get(key).is_some_and(|entry| {
-            if entry.native.as_deref() == native {
+            if Some(entry.claim_order) == held_before {
+                false
+            } else if entry.native.as_deref() == native {
                 (entry.admission, entry.epoch) >= (admission, epoch)
             } else {
                 entry.claim_order > claim_order

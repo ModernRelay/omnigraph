@@ -552,7 +552,13 @@ async fn run_resolved(
         let publishes = command_outcome::kind(&cli) == Some(command_outcome::CommandKind::Write)
             || matches!(
                 cli.command,
-                Command::Optimize(_) | Command::Index { .. } | Command::RebuildFullTextIndexes(_)
+                Command::Optimize(_)
+                    | Command::Index { .. }
+                    | Command::RebuildFullTextIndexes(_)
+                    | Command::Schema {
+                        command: SchemaCommand::UpgradeSystemColumns { check: false, .. },
+                        ..
+                    }
             );
         let drops_commit = matches!(
             cli.command,
