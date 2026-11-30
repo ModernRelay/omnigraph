@@ -15,7 +15,7 @@ use super::commit_graph::{
 #[cfg(any(test, feature = "failpoints"))]
 use super::manifest::DatasetUpdate;
 use super::manifest::{
-    BranchRecords, CapturedManifestProbe, CommitBuffer, ExpectedTableVersions,
+    BranchRecords, CapturedManifestProbe, ClaimPublication, CommitBuffer, ExpectedTableVersions,
     GenesisManifestAttempt, GraphHeadExpectation, HistoryRecord, HistoryReleaseBytes,
     LineageIntent, ManifestChange, ManifestCoordinator, ManifestIncarnation, ManifestInitError,
     PublishPrecondition, RefreshOutcome, SchemaContractRow, UnattachedCommit, UnattachedIntent,
@@ -1204,7 +1204,7 @@ impl GraphCoordinator {
 
     /// Claim this coordinator's branch for the process, on the incarnation
     /// this view captured when it opened.
-    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<u64> {
+    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
         self.manifest.claim_writer_epoch().await
     }
 

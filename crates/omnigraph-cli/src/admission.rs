@@ -9,7 +9,7 @@ use omnigraph::storage::{CapturedStorageBinding, storage_for_binding};
 use omnigraph_cluster::{ClusterAdmission, DirectGraphAdmissions};
 use tokio::sync::Mutex;
 
-use crate::command_outcome::EngineWrite;
+use crate::command_outcome::{EngineWrite, PriorWrite, record_prior_write};
 
 #[derive(Default)]
 struct CommandAdmission {
@@ -52,18 +52,66 @@ pub(crate) async fn claim_for_write(
     branch: &str,
     actor: Option<&str>,
 ) -> Result<()> {
-    if explicit_claim() {
-        if db.writer_admission().is_some() && branch != "main" {
+    claim_for_writes(db, &[branch], actor).await
+}
+
+/// Under `--claim`, claim each branch a publication of the command moves, in
+/// the order given. A cluster graph takes a claim on `main` only, since no
+/// command or route takes over one of its named branches: a named branch
+/// beside `main` is left as it is, and a command that publishes on named
+/// branches alone has nothing to claim and is refused.
+pub(crate) async fn claim_for_writes(
+    db: &omnigraph::db::Omnigraph,
+    branches: &[&str],
+    actor: Option<&str>,
+) -> Result<()> {
+    if !explicit_claim() {
+        return Ok(());
+    }
+    let mut targets = Vec::with_capacity(branches.len());
+    for branch in branches {
+        if !targets.contains(branch) {
+            targets.push(*branch);
+        }
+    }
+    if db.writer_admission().is_some() {
+        if let Some(branch) = targets.first().filter(|_| !targets.contains(&"main")) {
             return Err(eyre!(
                 "explicit takeover of managed branch '{branch}' is unavailable; --claim on a cluster graph currently supports main"
             ));
         }
-        db.claim_branch_writer_as(branch, actor)
+        targets.retain(|branch| *branch == "main");
+    }
+    for branch in targets {
+        let (_, publication) = db
+            .claim_branch_writer_with_outcome_as(branch, actor)
             .await
             .engine_write()?;
-        crate::command_outcome::storage_wrote();
+        if publication == omnigraph::db::ClaimPublication::Published {
+            record_prior_write(PriorWrite::PublishedClaim);
+        }
     }
     Ok(())
+}
+
+/// Under `--claim`, claim the branch a direct load publishes on first: `main`
+/// when the load forks its destination, whose branch row is a publication on
+/// `main`, and the destination otherwise. The forked branch starts at epoch 0
+/// and takes no claim.
+pub(crate) async fn claim_for_load(
+    db: &omnigraph::db::Omnigraph,
+    branch: &str,
+    from: Option<&str>,
+    actor: Option<&str>,
+) -> Result<()> {
+    if !explicit_claim() {
+        return Ok(());
+    }
+    let target = db
+        .load_claim_branch(branch, from, actor)
+        .await
+        .engine_write()?;
+    claim_for_write(db, target, actor).await
 }
 
 /// The storage an embedded command opens its graph with: the captured
@@ -96,7 +144,7 @@ pub(crate) async fn embedded_storage(
             // no longer says that the command took no effect.
             let marker = clone_marker(binding.uri());
             if !storage_for_binding(binding)?.exists(&marker).await? {
-                crate::command_outcome::storage_wrote();
+                record_prior_write(PriorWrite::StorageSetup);
             }
             Ok(omnigraph::storage::storage_read_through(base, binding.uri()).await?)
         }

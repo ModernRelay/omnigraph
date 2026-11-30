@@ -294,11 +294,19 @@ pub struct PublishOutcome {
     pub branch_rows: Arc<crate::BranchRows>,
 }
 
+/// Whether this claim wrote a manifest version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimPublication {
+    Published,
+    AlreadyHeld,
+}
+
 /// What a writer epoch claim established.
 #[derive(Debug)]
 pub struct WriterEpochClaim {
     /// The epoch this process holds for the branch from here on.
     pub epoch: u64,
+    pub publication: ClaimPublication,
     /// The version the claim wrote, or the one it loaded when this process
     /// already held the branch.
     pub published: PublishOutcome,
@@ -308,6 +316,17 @@ pub struct WriterEpochClaim {
 pub trait ManifestBatchPublisher: Send + Sync {
     /// The cluster generation captured by this publisher, when managed.
     fn writer_admission(&self) -> Option<u64> {
+        None
+    }
+
+    /// This publisher asserting the cluster admission `generation` on the
+    /// native tree `native`, with the image and the holders it has. `None`
+    /// from a publisher that binds no admission.
+    fn bound_to_admission(
+        &self,
+        _native: Option<&str>,
+        _generation: u64,
+    ) -> Option<Arc<dyn ManifestBatchPublisher>> {
         None
     }
 
@@ -1573,6 +1592,31 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
         self.admission
     }
 
+    fn bound_to_admission(
+        &self,
+        native: Option<&str>,
+        generation: u64,
+    ) -> Option<Arc<dyn ManifestBatchPublisher>> {
+        // The image moves: a coordinator binds before it shares its publisher,
+        // so nothing else reads it here, and the first publish under the
+        // admission rereads none of the rows the open read.
+        let image = self
+            .published_rows
+            .lock()
+            .expect("published rows cache lock poisoned")
+            .take();
+        Some(Arc::new(Self {
+            root_uri: self.root_uri.clone(),
+            branch: self.branch.clone(),
+            control_session: Arc::clone(&self.control_session),
+            published_rows: Mutex::new(image),
+            holders: Arc::clone(&self.holders),
+            holder_key: self.holder_key.clone(),
+            admission: Some(generation),
+            captured_native: native.map(str::to_owned),
+        }))
+    }
+
     fn cached_rows(&self, dataset: &Dataset) -> Option<RecordBatch> {
         self.published_rows
             .lock()
@@ -2369,12 +2413,15 @@ struct ClaimIntent {
 enum PreparedClaim {
     /// This process holds the rows' epoch, so the claim writes nothing.
     Held(WriterEpochClaim),
-    /// `rows`, holding the row at `read + 1`, go in as the version after `dataset`.
+    /// `rows`, holding the row at `read + 1`, go in as the version after
+    /// `dataset`. `held_before` is the claim this process held on the branch
+    /// when the attempt began its load.
     Put {
         dataset: Dataset,
         rows: ManifestRows,
         read: u64,
         known_state: ManifestState,
+        held_before: Option<u64>,
     },
 }
 
@@ -2447,6 +2494,7 @@ impl GraphNamespacePublisher {
             let known_state = rows.state(version, native.as_deref())?;
             return Ok(PreparedClaim::Held(WriterEpochClaim {
                 epoch: current,
+                publication: ClaimPublication::AlreadyHeld,
                 published: Self::control_fact_outcome(dataset, rows, known_state),
             }));
         }
@@ -2465,6 +2513,7 @@ impl GraphNamespacePublisher {
             rows,
             read,
             known_state,
+            held_before: before_load,
         })
     }
 
@@ -2478,6 +2527,7 @@ impl GraphNamespacePublisher {
         mut rows: ManifestRows,
         read: u64,
         mut known_state: ManifestState,
+        held_before: Option<u64>,
     ) -> Result<WriterEpochClaim> {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
@@ -2500,9 +2550,11 @@ impl GraphNamespacePublisher {
             epoch,
             known_state.version,
             claim.local_order,
+            held_before,
         );
         Ok(WriterEpochClaim {
             epoch,
+            publication: ClaimPublication::Published,
             published: Self::control_fact_outcome(landed, rows, known_state),
         })
     }
@@ -2574,8 +2626,9 @@ impl GraphNamespacePublisher {
                     rows,
                     read,
                     known_state,
+                    held_before,
                 }) => {
-                    self.put_claim(claim, dataset, rows, read, known_state)
+                    self.put_claim(claim, dataset, rows, read, known_state, held_before)
                         .await
                 }
                 Err(err) => Err(err),
@@ -2610,9 +2663,10 @@ impl GraphNamespacePublisher {
                 rows,
                 read,
                 known_state,
+                held_before,
             } => {
                 between.await;
-                self.put_claim(&claim, dataset, rows, read, known_state)
+                self.put_claim(&claim, dataset, rows, read, known_state, held_before)
                     .await
             }
         };
