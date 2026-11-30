@@ -2260,6 +2260,8 @@ pub async fn cleanup_all_datasets(
         ));
     }
 
+    let cutoff = options.cutoff(crate::dst_clock::now_utc)?;
+    db.coordinator.load_full().check_main_writer().await?;
     let _export_exclusion = db.reserve_export_destructive_control()?;
     db.ensure_schema_state_valid().await?;
     fail(&CLEANUP_PRE_GATES)?;
@@ -2290,7 +2292,14 @@ pub async fn cleanup_all_datasets(
 
     db.revalidate_write_txn(&authority_txn).await?;
 
-    cleanup_detached_only(db, &options, &graph_branches, &table_tasks).await
+    cleanup_detached_only(
+        db,
+        options.keep_versions,
+        cutoff,
+        &graph_branches,
+        &table_tasks,
+    )
+    .await
 }
 
 /// The detached-only `cleanup` (RFC "Detached-only tables"): plan the collector
@@ -2298,13 +2307,15 @@ pub async fn cleanup_all_datasets(
 /// an unfinished trace keeps its table whole and its row says why.
 async fn cleanup_detached_only(
     db: &Omnigraph,
-    options: &CleanupPolicyOptions,
+    keep_versions: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
     graph_branches: &[Option<String>],
     table_tasks: &[(String, String)],
 ) -> Result<Vec<DatasetCleanupStats>> {
-    let before_timestamp = options.cutoff(crate::dst_clock::now_utc)?;
-    let native_plan = prepare_native_fork_reconciliation(db, before_timestamp).await?;
-    let plan = super::collector::plan_collection(db, options, graph_branches).await?;
+    let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
+    let plan = super::collector::plan_collection(db, keep_versions, cutoff, graph_branches).await?;
+    // A takeover during read-only inventory must stop even an empty sweep.
+    db.coordinator.load_full().check_main_writer().await?;
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
         .iter()
@@ -3269,15 +3280,7 @@ async fn reconcile_orphaned_branches_under_control_gates(
 ) -> Result<BranchReconcileStats> {
     let frozen = prepare_native_fork_reconciliation(db, before_timestamp).await?;
     let branches = cleanup_graph_branches(db).await?;
-    let plan = super::collector::plan_collection(
-        db,
-        &CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        &branches,
-    )
-    .await?;
+    let plan = super::collector::plan_collection(db, Some(1), None, &branches).await?;
     reconcile_frozen_native_forks(db, frozen, &plan).await
 }
 

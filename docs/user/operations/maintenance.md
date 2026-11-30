@@ -228,11 +228,14 @@ graph; it does not enumerate candidates:
 omnigraph cleanup --keep 10 --older-than 7d --target ./graph.omni
 ```
 
-Run the reviewed policy with `--confirm`:
+Run the reviewed policy with `--confirm`. On a stopped cluster with a claimed `main`, add `--claim` and use an actor allowed both `branch_claim` and `reclaim`:
 
 ```bash
 omnigraph cleanup --keep 10 --older-than 7d --confirm --target ./graph.omni
+omnigraph cleanup --target ./cluster-root --graph knowledge --keep 10 --confirm --claim
 ```
+
+Cleanup checks the current claim before inventory and again before deletion. A displaced writer receives `writer_fenced` even on an empty sweep. If the claim succeeds and `reclaim` is denied, the claim persists. With `--json`, the refusal reports `effects: partial` and exits 2. Retry with both permissions and `--claim`. Keep other writers stopped until cleanup finishes because a later takeover can overlap deletes already in flight.
 
 At least one retention option is required:
 

@@ -3721,6 +3721,18 @@ fn labeled_cost_rows_of<S>(root: String, scenario: &S, labels: &[&str]) -> Strin
 where
     S: omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage, Output = ()>,
 {
+    measured_cost_rows(root, scenario, labels.iter().map(|&label| (label, "l.get")))
+}
+
+/// Each pair names the physical storage verb that proves its label ran.
+fn measured_cost_rows<'a, S>(
+    root: String,
+    scenario: &S,
+    meters: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String
+where
+    S: omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage, Output = ()>,
+{
     omnigraph_dst::lance_faults::install();
     let environment = omnigraph_dst::memory::MemoryEnvironment::new(
         root,
@@ -3734,15 +3746,15 @@ where
     run.cleanup.unwrap().unwrap();
     run.result.unwrap().unwrap();
     let mut rows = String::new();
-    for label in labels {
-        let mut physical_reads = 0;
+    for (label, meter) in meters {
+        let mut calls = 0;
         for line in table.lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
-            if fields[0] != *label {
+            if fields[0] != label {
                 continue;
             }
-            if fields[1] == "l.get" {
-                physical_reads = fields[2]
+            if fields[1] == meter {
+                calls = fields[2]
                     .strip_prefix("calls=")
                     .unwrap()
                     .parse::<u64>()
@@ -3751,10 +3763,7 @@ where
             rows.push_str(line);
             rows.push('\n');
         }
-        assert!(
-            physical_reads > 0,
-            "{label} must reach the physical read meter: {table}"
-        );
+        assert!(calls > 0, "{label} must reach the {meter} meter: {table}");
     }
     rows
 }
@@ -3964,8 +3973,8 @@ fn branch_write_cost_rows(replay: &str) -> String {
     )
 }
 
-/// The first claim of `main` on a reopened handle: one `__manifest` version
-/// and no data-table call.
+/// The first claim of `main` on a reopened handle, the managed owner's held
+/// status, and the cost of refusing cleanup on a different handle.
 fn writer_claim_cost_rows(replay: &str) -> String {
     struct WriterClaimCost {
         admission: Option<u64>,
@@ -4012,6 +4021,44 @@ fn writer_claim_cost_rows(replay: &str) -> String {
                 assert_eq!(main.name, "main");
                 assert_eq!(main.writer_epoch, 1);
                 assert!(main.held);
+
+                // Isolate the authority check from the cost of opening the graph.
+                omnigraph_dst::cost::set_label("_cleanup_setup");
+                let unadmitted =
+                    Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                        .await
+                        .unwrap();
+                omnigraph_dst::cost::set_label("FencedCleanup");
+                let refused = unadmitted
+                    .cleanup_as(
+                        omnigraph::db::CleanupPolicyOptions {
+                            keep_versions: Some(1),
+                            older_than: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect_err("an unadmitted cleanup must refuse before its first delete");
+                let omnigraph::error::OmniError::Manifest(error) =
+                    refused.into_completion_evidence().0
+                else {
+                    panic!("expected a manifest refusal");
+                };
+                assert!(
+                    matches!(
+                        error.details,
+                        Some(
+                            omnigraph::error::ManifestConflictDetails::WriterAdmissionSuperseded {
+                                current: 1,
+                                admission: None,
+                                current_admission: 1,
+                                ..
+                            }
+                        )
+                    ),
+                    "{error:?}"
+                );
+                omnigraph_dst::cost::set_label("_writer_claim_verify");
             }
         }
     }
@@ -4021,10 +4068,14 @@ fn writer_claim_cost_rows(replay: &str) -> String {
         &WriterClaimCost { admission: None },
         "WriterClaim",
     );
-    rows.push_str(&labeled_cost_rows_of(
+    rows.push_str(&measured_cost_rows(
         format!("shared-memory://dst-managed-claim-cost-{replay}"),
         &WriterClaimCost { admission: Some(1) },
-        &["ManagedWriterClaim", "ManagedBranchHeld"],
+        [
+            ("ManagedWriterClaim", "l.get"),
+            ("ManagedBranchHeld", "l.get"),
+            ("FencedCleanup", "l.list"),
+        ],
     ));
     rows
 }

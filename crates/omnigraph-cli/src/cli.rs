@@ -60,7 +60,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) stats: Option<std::path::PathBuf>,
 
-    /// Claim the destination branch for this direct write before publishing.
+    /// Claim the destination branch before a direct publication, or main before confirmed cleanup.
     /// On a cluster graph this requires the cluster writer admission and branch_claim.
     #[arg(long, global = true)]
     pub(crate) claim: bool,

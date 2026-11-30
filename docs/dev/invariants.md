@@ -194,8 +194,10 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 - Schema apply retains its main-only, single-live-branch restriction and
   process-local gate ordering. Its contract and table references publish
   together; the removed file-installation protocol supplies no distributed
-  lock. Branch creation/deletion and cleanup retain their existing
-  single-writer-process control boundary.
+  lock. Branch creation/deletion and cleanup require a single writing process.
+  Cleanup checks its writer authority against the current `main` head before
+  inventory and again before sweeping. A later takeover can overlap deletes already authorized by
+  this check.
 - The writer epoch fences publications that move a branch's head, on a branch
   some process claimed ([writes](writes.md#writer-epoch)). A serving cluster
   admission claims each graph's `main` before opening it to writes. Its
