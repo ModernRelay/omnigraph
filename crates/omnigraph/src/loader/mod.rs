@@ -594,6 +594,19 @@ impl Omnigraph {
         // cheap trailing identity-marker fence); the only second full validation
         // is the required pre-effect recheck under gates. Per-table resolution
         // performs no additional contract reads.
+        // A graph batch source over the source budget is refused here, before
+        // the fork below or any staging (#1612): the source's length alone
+        // decides it, and the fork publishes on its own, so a refusal raised
+        // after it would follow a publication the caller never asked for.
+        if let LoadInputShape::StrictGraphBatch(source_max_bytes) = input_shape
+            && data.len() as u64 > source_max_bytes
+        {
+            return Err(OmniError::resource_limit(
+                GRAPH_BATCH_SOURCE_BYTES_RESOURCE,
+                source_max_bytes,
+                data.len() as u64,
+            ));
+        }
         // Fork-if-missing only when a base branch was explicitly given.
         // `requested == None` is `main`, which always exists.
         let mut branch_created = false;
@@ -767,17 +780,9 @@ async fn load_jsonl_data(
     let input = match input_shape {
         LoadInputShape::LoaderCompatible => LoadAttemptInput::LoaderCompatible,
         LoadInputShape::StrictGraphBatch(source_max_bytes) => {
-            // A graph batch source over the source budget is refused before
-            // any of it is parsed (#1612): without this check the refusal
-            // could only come from a later budget, after the whole source
-            // had been read into row values.
-            if data.len() as u64 > source_max_bytes {
-                return Err(OmniError::resource_limit(
-                    GRAPH_BATCH_SOURCE_BYTES_RESOURCE,
-                    source_max_bytes,
-                    data.len() as u64,
-                ));
-            }
+            // An over-budget source was already refused in `load_as_inner`,
+            // before the fork or any staging (#1612); the budget rides along
+            // for the streamed reader's cap in `parse_strict_graph_rows`.
             LoadAttemptInput::StrictGraphBatch(source_max_bytes)
         }
         LoadInputShape::Csv(request, source_max_bytes, handle) => {
@@ -1969,7 +1974,7 @@ fn parse_strict_graph_rows<R: BufRead>(
     // A streamed source is held to the same budget while it is read: the
     // reader stops serving once the budget is crossed, and the crossing is
     // refused before the line that crossed it is parsed (#1612). A sized
-    // source is refused earlier, in `load_jsonl_data`.
+    // source is refused earlier, in `load_as_inner`.
     let mut reader = SourceBudgetReader::new(reader, keyed_input_budget.source_max_bytes);
 
     while let Some(frame) = read_bounded_graph_batch_line(&mut reader, GRAPH_BATCH_MAX_LINE_BYTES)?
@@ -5190,6 +5195,51 @@ node Doc {
             "nothing more is served once the budget is crossed"
         );
         assert_eq!(cursor.position(), 10, "the rest of the source stays unread");
+    }
+
+    /// Issue #1612: on the forking path — a load onto a missing branch with
+    /// a base — the same refusal precedes the fork, whose publication the
+    /// load would otherwise leave behind: the destination branch is not
+    /// created, the manifest does not move, and the error is the typed
+    /// refusal itself, not one marked as following a publication.
+    #[tokio::test]
+    async fn graph_batch_source_over_budget_refuses_before_forking_issue_1612() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = Session::from_defaults(
+            Arc::new(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap()),
+            SessionSettings::default()
+                .with("load_source_max_bytes", "256")
+                .unwrap(),
+        );
+        let before = db.snapshot().await.graph_manifest_version();
+        let over = format!("this is not a graph row\n{}", "x".repeat(256));
+        let error = db
+            .load_graph_batch_as_with_receipt(
+                "feature",
+                Some("main"),
+                &over,
+                LoadMode::Append,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OmniError::ResourceLimitExceeded { ref resource, limit: 256, actual }
+                    if resource == "graph_batch_source_bytes" && actual == over.len() as u64
+            ),
+            "an over-budget source must be refused before the fork, got {error:?}"
+        );
+        assert!(
+            !db.branch_list()
+                .await
+                .unwrap()
+                .contains(&"feature".to_string()),
+            "a refused load must not create its destination branch"
+        );
+        assert_eq!(db.snapshot().await.graph_manifest_version(), before);
     }
 
     #[tokio::test]

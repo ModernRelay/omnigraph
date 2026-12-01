@@ -183,6 +183,18 @@ fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::Requ
         .body(data)
 }
 
+/// The `load_source_max_bytes` an embedded session opened with `settings`
+/// will carry: the environment's defaults with the `--set` values applied,
+/// exactly as the session open computes them. `None` when either step fails;
+/// the session open then reports the failure as it does today.
+fn effective_load_source_max_bytes(settings: &[(SettingId, SettingValue)]) -> Option<u64> {
+    let (mut effective, _sources) = omnigraph::settings::from_env().ok()?;
+    for (id, value) in settings {
+        effective.set(*id, value).ok()?;
+    }
+    Some(effective.load_source_max_bytes())
+}
+
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     if error.downcast_ref::<reqwest::Error>().is_some() {
         eyre!("Blob server request failed")
@@ -1354,6 +1366,23 @@ impl GraphClient {
                 base,
             } => {
                 refuse_noncanonical_branches([Some(branch), from])?;
+                // An over-budget source is refused from its length alone,
+                // before the file is read (#1612): the engine's own check
+                // runs only after the read, and the read is the cost the
+                // budget exists to avoid.
+                if let Ok(metadata) = std::fs::metadata(data)
+                    && let Some(limit) = effective_load_source_max_bytes(settings)
+                    && metadata.len() > limit
+                {
+                    return Err(
+                        EngineWriteError(omnigraph::error::OmniError::resource_limit(
+                            omnigraph::loader::GRAPH_BATCH_SOURCE_BYTES_RESOURCE,
+                            limit,
+                            metadata.len(),
+                        ))
+                        .into(),
+                    );
+                }
                 let data = std::fs::read_to_string(data)?;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;

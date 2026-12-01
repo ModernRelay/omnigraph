@@ -6653,6 +6653,62 @@ fn cli_fails_for_missing_schema_or_data_file() {
 }
 
 #[test]
+fn cli_load_refuses_over_budget_data_before_reading_it_issue_1612() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let before = parse_stdout_json(&output_success(
+        cli()
+            .args(["commit", "list"])
+            .arg("--target")
+            .arg(&graph)
+            .arg("--json"),
+    ));
+    // Over the budget and not UTF-8: reading the file would fail as invalid
+    // UTF-8, so the resource-limit refusal proves the CLI judged the file
+    // from its length alone and never read it (#1612).
+    let data = temp.path().join("over-budget.jsonl");
+    let mut bytes = vec![0xff; 300];
+    bytes.push(b'\n');
+    fs::write(&data, &bytes).unwrap();
+
+    let output = output_failure(
+        cli()
+            .arg("load")
+            .arg("--mode")
+            .arg("append")
+            .arg("--data")
+            .arg(&data)
+            .arg("--set")
+            .arg("load_source_max_bytes=256")
+            .arg("--json")
+            .arg("--target")
+            .arg(&graph),
+    );
+    let refused = parse_stdout_json(&output);
+    let message = refused["error"].as_str().unwrap();
+    assert!(
+        message.contains("resource limit exceeded for graph_batch_source_bytes"),
+        "{refused}"
+    );
+    assert!(message.contains("load_source_max_bytes"), "{refused}");
+    assert!(message.contains("load csv"), "{refused}");
+    assert_eq!(
+        refused["disposition"],
+        json!({"effects":"none", "action":"fix"}),
+        "{refused}"
+    );
+    let after = parse_stdout_json(&output_success(
+        cli()
+            .args(["commit", "list"])
+            .arg("--target")
+            .arg(&graph)
+            .arg("--json"),
+    ));
+    assert_eq!(after, before, "a refused load must not publish");
+}
+
+#[test]
 fn cli_fails_for_invalid_merge_requests() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());

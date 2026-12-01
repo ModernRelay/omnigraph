@@ -311,6 +311,19 @@ pub const INDEX_BUILD_COMMAND: &str = "omnigraph index build --target <target> -
 pub const FULL_TEXT_REBUILD_COMMAND: &str =
     "omnigraph index rebuild --kind full-text --target <target> --branch <branch>";
 
+/// Render a resource-limit refusal. The graph batch source budget
+/// (`graph_batch_source_bytes`, the engine's
+/// `GRAPH_BATCH_SOURCE_BYTES_RESOURCE`) also names its setting and the bulk
+/// path, so the refusal itself says how to load a larger source.
+pub fn format_resource_limit(resource: &str, limit: u64, actual: u64) -> String {
+    let refusal = format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}");
+    if resource == "graph_batch_source_bytes" {
+        format!("{refusal}; raise load_source_max_bytes or use load csv for larger sources")
+    } else {
+        refusal
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum OmniError {
     /// Operation-local completion evidence. Composing callers must discard
@@ -376,7 +389,7 @@ pub enum OmniError {
     /// A write was rejected before publication because its bounded
     /// physical plan would exceed an explicit safety ceiling. This is a
     /// retryable input-shaping error, not a partial-success signal.
-    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}")]
+    #[error("{}", format_resource_limit(resource, *limit, *actual))]
     ResourceLimitExceeded {
         resource: String,
         limit: u64,
@@ -3001,5 +3014,21 @@ mod tests {
                 "{shared}"
             );
         }
+    }
+
+    /// Issue #1612: a graph batch source's resource-limit refusal names the
+    /// setting that budgets it and the CSV bulk path for larger sources;
+    /// every other resource keeps the plain rendering its callers match on.
+    #[test]
+    fn resource_limit_message_names_the_graph_batch_budget_and_bulk_path() {
+        assert_eq!(
+            OmniError::resource_limit("graph_batch_source_bytes", 256, 300).to_string(),
+            "resource limit exceeded for graph_batch_source_bytes: actual 300, limit 256; \
+             raise load_source_max_bytes or use load csv for larger sources"
+        );
+        assert_eq!(
+            OmniError::resource_limit("csv_source_bytes", 16, 23).to_string(),
+            "resource limit exceeded for csv_source_bytes: actual 23, limit 16"
+        );
     }
 }

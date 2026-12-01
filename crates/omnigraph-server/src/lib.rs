@@ -74,7 +74,10 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use omnigraph::db::{Omnigraph, ReadTarget};
-use omnigraph::error::{BranchStartRefusal, ManifestConflictDetails, ManifestErrorKind, OmniError};
+use omnigraph::error::{
+    BranchStartRefusal, ManifestConflictDetails, ManifestErrorKind, OmniError,
+    format_resource_limit,
+};
 use omnigraph::storage::normalize_root_uri;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::json_params_to_param_map;
@@ -1819,7 +1822,7 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                format_resource_limit(&resource, limit, actual),
                 api::ResourceLimitOutput {
                     resource,
                     limit,
