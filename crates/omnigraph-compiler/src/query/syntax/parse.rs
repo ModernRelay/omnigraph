@@ -4554,7 +4554,7 @@ fn comparison(pair: Pair<Rule>) -> R<Expr> {
             Rule::regex_rec => Err(refusal_note(
                 input,
                 Q014,
-                "`=~` is not GQ; the string registry rows are `contains`, `starts_with` and `match_text`",
+                "`=~` is not GQ; the string registry rows are `contains` and `starts_with`, and a lexical search is `match_terms`",
                 span,
                 format!("contains({left_source}, \"…\")"),
             )),

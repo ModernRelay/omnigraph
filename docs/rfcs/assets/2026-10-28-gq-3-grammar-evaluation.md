@@ -4048,7 +4048,8 @@ one-spelling test of §14 reversed that on 2026-10-30. Four rules remain.
    arithmetic-minus rule. The arrow forms stay in the grammar as a recognizer
    only: `$p -worksAt-> $c`, `$c <-worksAt- $p` and `$a -knows- $b` are parse
    errors whose fix prints the triple in the written order.
-2. **Both written orders of a directed triple stay legal, and the formatter
+2. *Superseded: the RFC refuses the written-incoming order (`T82`) with the
+   swapped triple as its fix.* **Both written orders of a directed triple stay legal, and the formatter
    writes the schema's.** `$c: Company worksAt $p` typechecks today as the
    incoming orientation, and the corpus writes it (issue 659's cases). The
    first draft of this section made it `T5` with a swap as the fix,
@@ -4126,18 +4127,18 @@ Every pair of forms in GQ 3 that could mean the same thing, and the ruling.
 | Pair | Same meaning? | Ruling |
 |---|---|---|
 | `$a knows $b` and a reversed arrow `$b <-knows- $a` | Yes, exactly | Grammar: the triple only; every arrow form is a parse error with the triple as its fix (§13.3) |
-| `$p worksAt $c` and `$c worksAt $p` under `Person -> Company` | Yes: the schema fixes the orientation, and the type checker resolves both | Both parse and typecheck, as in edition 2; `queries fmt` writes the schema's order and lint names it. Refusing one order was the first draft's `T5` swap, a hidden break |
+| `$p worksAt $c` and `$c worksAt $p` under `Person -> Company` | Yes: the schema fixes the orientation, and the type checker resolves both | Both parse; the type checker refuses the incoming order (`T82`) with the swapped triple as its fix (the RFC's ruling; this row first kept both, as edition 2 did) |
 | `$a knows $b` (triple) and `$a -knows-> $b` | Yes, and the arrowhead adds nothing | Grammar: triple only, decided 2026-10-30 (§13.3); the first draft had chosen the arrow |
 | `x contains y` and `contains(x, y)` | Yes | Grammar: the call only; already in the RFC |
 | `rrf(a, b, 60)` and `rrf(a, b, k: 60)` | Yes | Grammar: named option only; already in the RFC |
-| `exists { P }` and `count { P } > 0`; `not { P }` and `count { P } = 0` | Yes | The grammar cannot forbid the count form without forbidding `count { } > 2`. Formatter: `omnigraph queries fmt` (the rewriter's second job) canonicalises the two thresholds to `exists`/`not`, and lint names it. The grammar keeps `exists` because GQL has only `EXISTS` and the planner's semi-join is the honest plan |
+| `exists { P }` and `count { P } > 0`; `not { P }` and `count { P } = 0` | Yes | The grammar cannot forbid the count form without forbidding `count { } > 2`. `count { P } > 0` is lint `L203`, whose fix is `exists`; `count { P } = 0` and `>= 1` are `L205` and `L204`, the author's choice, since a count compared with a number is not a test of existence; `not { P }` is refused (`Q012`) with `not exists { P }` as its fix. The grammar keeps `exists` because GQL has only `EXISTS` and the planner's semi-join is the honest plan |
 | `$x.@type = "Person"` and `$x is Person` (polymorphism RFC) | Yes, once `is` exists | The polymorphism RFC owns `is`; the formatter canonicalises the string comparison to it, so one way survives the addition |
 | `$x: Interface` and a wildcard `$x: *` | Yes | Grammar: no wildcard; §12.3's type-variable binding is the discovery form and it is not a respelling (it binds the type) |
-| `return { $a.slug, $a.name }` and `return { $a { slug, name } }` | No: flat columns versus one nested object | Both stay; different result shapes |
+| `return { $a.slug, $a.name }` and `return { $a { slug, name } }` | No: flat columns versus one nested object | The nested form is not in GQ 3 (the RFC's ruling) |
 | `$e.@src` and the left variable of the pattern | No under rule 13.3.4: `@src` reports stored orientation, the pattern's end is the written one | Both stay |
 | `limit 10` and `limit $k` | No: a literal and a parameter | Both stay |
 | `count(distinct $x)` and `return distinct` | No: a column's domain versus the row set | Both stay |
-| `having { }` and a filter in `match` | No: above and below the aggregate | Both stay |
+| `having { }` and a filter in `match` | No: above and below the aggregate | `having` is removed; a `where` after `from { … }` filters grouped rows (the RFC's ruling) |
 | `optional { }` and a `view` bound with an outer join | No: `view` has no outer-join form | One way |
 | `@if_commit($head)` and the request's precondition field | Same fact, two surfaces | The annotation is the declaration; the request field is its transport. The writes RFC should say the field is derived from the annotation, never a second source |
 | positional and named call arguments | No: one argument has one form, positional if required, named if an option | Rule for the registry: a function declares which; a caller cannot choose |

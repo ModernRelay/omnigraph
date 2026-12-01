@@ -191,9 +191,8 @@ view_decl     = { kw_view ~ ident ~ param_list ~ annotation* ~ "{" ~ (read_body 
 query_decl = { kw_query ~ ident ~ param_list ~ annotation* ~ (as_commit_clause | as_unattached_clause)? ~ "{" ~ (read_body ~ &"}" | mutation_body ~ &"}" | swapped_read_rec) ~ "}" }
 param_list = { "(" ~ (param_item ~ ("," ~ param_item)*)? ~ ")" }
 param_item = _{ param | param_untyped_rec }
-// Section 7 writes `type_ref_or_kind` and `literal`, which it does not
-// define; the parameter kinds are a later change, so the type is `type_ref`
-// and the default a literal.
+// The parameter kinds are a later change, so the type is `type_ref` and
+// the default a literal.
 param = { variable ~ ":" ~ type_ref ~ ("=" ~ param_default)? }
 param_default = { neg_sign? ~ literal }
 neg_sign = { "-" }
