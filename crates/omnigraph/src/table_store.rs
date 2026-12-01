@@ -25,12 +25,14 @@ use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use lance::Dataset;
 use lance::blob::BlobArrayBuilder;
+use lance::dataset::index::DatasetIndexRemapperOptions;
+use lance::dataset::optimize::IndexRemapperOptions;
 use lance::dataset::optimize::{
     CompactionMetrics, CompactionOptions, CompactionPlan, TaskData, plan_compaction,
 };
 use lance::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream, Scanner};
 use lance::dataset::transaction::{
-    Operation, RewriteGroup, Transaction, TransactionBuilder, UpdateMode,
+    Operation, RewriteGroup, RewrittenIndex, Transaction, TransactionBuilder, UpdateMode,
 };
 use lance::dataset::write::merge_insert::inserted_rows::{KeyExistenceFilterBuilder, KeyValue};
 use lance::dataset::write::merge_insert::{
@@ -43,6 +45,7 @@ use lance::dataset::{
 use lance::datatypes::Schema as LanceSchema;
 use lance::index::DatasetIndexExt;
 use lance::index::scalar::IndexDetails;
+use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
 use lance_core::{
     datatypes::BlobHandling,
     utils::{
@@ -3468,6 +3471,28 @@ impl TableStore {
         Ok(!Self::foldable_index_lag(ds).await?.is_empty())
     }
 
+    /// Whether Lance will remap any address-domain segment covered by the
+    /// selected rewrite groups. The row ceiling charges the table before
+    /// staging any fragment or replacement index files.
+    pub(crate) async fn compaction_remaps_index(ds: &Dataset, source: &[Fragment]) -> Result<bool> {
+        if source.is_empty() {
+            return Ok(false);
+        }
+        Ok(ds
+            .load_indices()
+            .await
+            .map_err(OmniError::storage)?
+            .iter()
+            .any(|index| {
+                !is_system_index(index)
+                    && index.supports_eager_remap()
+                    && index
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_none_or(|bitmap| source.iter().any(|f| bitmap.contains(f.id as u32)))
+            }))
+    }
+
     /// The partition count a fold keeps for a vector index: the count Lance
     /// reports for the index's segments. For an index that holds rows, a
     /// statistics read that fails or names no positive count is an error,
@@ -4628,14 +4653,12 @@ impl TableStore {
             KeyedWriteSemantics::KnownPresentUpdate | KeyedWriteSemantics::KnownPresentColumnPatch
         );
         if !update_only {
-            // Lance's scalar-index v1 route omits the inserted-row key filter.
-            // Every insertion-capable path therefore forces v2 and validates
-            // the exact-id filter below. Update-only staging may use v1 because
-            // DoNothing closes the insertion action and affected_rows owns OCC.
+            // The upsert cost model chose the full-table key join for this
+            // batch. An indexed merge reads every source column of its tail.
             builder.use_index(false);
         }
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
-            // Patch `id` and the source's columns into the fragments holding
+            // Patch the non-key source columns into the fragments holding
             // the matched rows; the columns the source omits are neither read
             // nor written. Lance refuses the mode, rather than falling back,
             // when the source covers every column or carries a Blob.
@@ -4651,9 +4674,7 @@ impl TableStore {
             .map_err(OmniError::lance_stream)?;
 
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
-            let mut uncommitted = uncommitted;
             validate_known_present_column_patch(&uncommitted, merged_rows, context)?;
-            keep_key_index_coverage(&mut uncommitted.transaction, id_field_id, context)?;
             let stats = uncommitted.stats.clone();
             crate::instrumentation::record_stage_known_present_update(merged_rows);
             return Ok((staged_column_patch_result(uncommitted, context)?, stats));
@@ -5231,9 +5252,8 @@ impl TableStore {
     /// plan a run measured against its ceilings is the one it executes; a
     /// plan of another version is refused. The new fragments take ids above
     /// the base's high-water mark, so the commit needs no `ReserveFragments`
-    /// (whose replay would not conflict with its twin). A stable-row-id
-    /// rewrite carries every index's coverage over to the new fragments when
-    /// Lance applies it. `None` when the plan has no task. Every task of a
+    /// (whose replay would not conflict with its twin). Its native address
+    /// remap and replacement index files are staged in that same transaction. `None` when the plan has no task. Every task of a
     /// Blob table is sized before any executes, so a sizing refusal leaves no
     /// rewritten file behind. The tasks run side by side, each holding one
     /// permit of `limit` ([`MaintenanceBudget`]), the run's budget of heavy
@@ -5303,6 +5323,22 @@ impl TableStore {
         if plan.num_tasks() == 0 {
             return Ok(None);
         }
+        if !ds.manifest().uses_stable_row_ids() {
+            return Err(OmniError::manifest_internal(format!(
+                "{}: graph compaction requires stable row IDs",
+                ds.uri()
+            )));
+        }
+        if plan.tasks.iter().any(|task| {
+            !matches!(
+                task.kind,
+                lance::dataset::optimize::CompactionTaskKind::RewriteFragments
+            )
+        }) {
+            return Err(OmniError::manifest_internal(
+                "graph compaction requires fragment rewrite tasks",
+            ));
+        }
         let has_blob_columns = ds.schema().fields_pre_order().any(|field| field.is_blob());
         let mut tasks = plan.compaction_tasks().collect::<Vec<_>>();
         if has_blob_columns {
@@ -5342,12 +5378,7 @@ impl TableStore {
             .into_iter()
             .map(|(_, result)| result)
             .collect::<Vec<_>>();
-        if results.iter().any(|result| result.row_addrs.is_some()) {
-            return Err(OmniError::manifest_internal(format!(
-                "compaction of {} produced an address-style rewrite; graph tables use stable row ids",
-                ds.uri()
-            )));
-        }
+        let mut remap_inputs = Vec::new();
         let mut next_id = ds.manifest().max_fragment_id().map_or(0, |id| id + 1);
         let mut metrics = CompactionMetrics::default();
         let mut groups = Vec::with_capacity(results.len());
@@ -5360,6 +5391,40 @@ impl TableStore {
                 fragment.id = next_id;
                 next_id += 1;
             }
+            if let Some(addresses) = &result.row_addrs {
+                let address_width = |id: u64| {
+                    u32::try_from(id).map_err(|_| {
+                        OmniError::manifest_internal("compaction exceeds Lance row-address range")
+                    })
+                };
+                let new_frags = fresh
+                    .iter()
+                    .map(|f| {
+                        let rows = f.physical_rows.ok_or_else(|| {
+                            OmniError::manifest_internal(
+                                "compacted fragment is missing its physical row count",
+                            )
+                        })?;
+                        Ok((address_width(f.id)?, address_width(rows as u64)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                remap_inputs.push(GroupInput {
+                    rewritten_old_row_addrs: roaring::RoaringTreemap::deserialize_from(
+                        addresses.as_slice(),
+                    )
+                    .map_err(|error| {
+                        OmniError::manifest_internal(format!(
+                            "invalid compaction row addresses: {error}"
+                        ))
+                    })?,
+                    old_frag_ids: result
+                        .original_fragments
+                        .iter()
+                        .map(|f| address_width(f.id))
+                        .collect::<Result<Vec<_>>>()?,
+                    new_frags,
+                });
+            }
             removed_fragment_ids.extend(result.original_fragments.iter().map(|f| f.id));
             new_fragments.extend(fresh.iter().cloned());
             groups.push(RewriteGroup {
@@ -5367,11 +5432,46 @@ impl TableStore {
                 new_fragments: fresh,
             });
         }
+        // Lance 15's address-domain indices must move their entries to the
+        // detached rewrite's assigned fragment IDs. Its remapper writes the
+        // replacement index files without publishing. Stable-ID indices keep
+        // their native fragment-coverage update in the same Rewrite.
+        let rewritten_indices = if remap_inputs.is_empty() {
+            Vec::new()
+        } else {
+            limit
+                .run(async {
+                    let remapper = DatasetIndexRemapperOptions::default()
+                        .create_remapper(ds)
+                        .await
+                        .map_err(OmniError::storage)?
+                        .ok_or_else(|| {
+                            OmniError::manifest_internal(
+                                "compaction returned row addresses without an index remapper",
+                            )
+                        })?;
+                    let remap = RowAddrRemap::compact(remap_inputs).map_err(OmniError::storage)?;
+                    Ok(remapper
+                        .remap_indices_with_context(remap, &removed_fragment_ids, &groups)
+                        .await
+                        .map_err(OmniError::storage)?
+                        .into_iter()
+                        .map(|index| RewrittenIndex {
+                            old_id: index.old_id,
+                            new_id: index.new_id,
+                            new_index_details: index.index_details,
+                            new_index_version: index.index_version,
+                            new_index_files: index.files,
+                        })
+                        .collect())
+                })
+                .await?
+        };
         let transaction = Transaction::new(
             ds.version().version,
             Operation::Rewrite {
                 groups,
-                rewritten_indices: Vec::new(),
+                rewritten_indices,
                 frag_reuse_index: None,
             },
             None,
@@ -5889,7 +5989,8 @@ impl TableStore {
     /// remains. Renames and drops stage first, as `Operation::Project`
     /// (Lance's own rename and drop); additions follow, as `Operation::Merge`
     /// over `ds`'s unchanged fragments (Lance's own all-null add). Lance
-    /// refuses a Merge that renames a field, so a table with both kinds
+    /// refuses a Merge that moves a field ID onto an occupied sibling name,
+    /// so a table with both kinds
     /// commits the Project detached and stages the Merge against that
     /// version: at most two commits. `ds` must have the columns the previous
     /// step left (the planned base first), or the step refuses. Neither step
@@ -8609,10 +8710,12 @@ fn validate_known_present_column_patch(
             update_mode,
             inserted_rows_filter,
             updated_fragment_offsets,
+            fields_modified,
             ..
         } if removed_fragment_ids.is_empty()
             && new_fragments.is_empty()
             && !updated_fragments.is_empty()
+            && !fields_modified.is_empty()
             && update_mode == &Some(UpdateMode::RewriteColumns)
             && inserted_rows_filter.is_none()
             && updated_fragment_offsets.is_some() =>
@@ -8623,47 +8726,6 @@ fn validate_known_present_column_patch(
             "{context}: known-present column patch did not stage an in-place RewriteColumns Update"
         ))),
     }
-}
-
-/// Keep the `id` index's coverage of the fragments a column patch touched.
-///
-/// Lance writes every source column into the patch, the join key included,
-/// and lists it in `fields_modified`, which withdraws each touched fragment
-/// from every index over the key (lance 13.0.0 `select_write_sink`: the patch
-/// "would reproduce the key column byte for byte"). The values are byte for
-/// byte the ones the index holds, since the join matched them exactly, and a
-/// patch moves no row, so each row keeps its stable row id: the index entries
-/// stay exact. Removing the key from `fields_modified` keeps the coverage;
-/// the patch's other columns stay listed, so an index over them is withdrawn
-/// as Lance decides. `lance_surface_guards.rs` pins both halves.
-fn keep_key_index_coverage(
-    transaction: &mut Transaction,
-    id_field_id: i32,
-    context: &'static str,
-) -> Result<()> {
-    let Operation::Update {
-        fields_modified, ..
-    } = &mut transaction.operation
-    else {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: a column patch is not an Update"
-        )));
-    };
-    let key = u32::try_from(id_field_id).map_err(|_| {
-        OmniError::manifest_internal(format!("{context}: negative id field id {id_field_id}"))
-    })?;
-    if !fields_modified.contains(&key) {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: the column patch does not list the id field {key} it wrote"
-        )));
-    }
-    fields_modified.retain(|field| *field != key);
-    if fields_modified.is_empty() {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: the column patch modified no column besides the id"
-        )));
-    }
-    Ok(())
 }
 
 /// The staged packet of a column patch: the patched fragments replace their

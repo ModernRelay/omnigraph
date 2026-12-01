@@ -1666,12 +1666,8 @@ async fn prepare_optimize_table(
         .iter()
         .flat_map(|task| task.fragments.iter().cloned())
         .collect::<Vec<_>>();
-    // The lag measured here is complete: a stable-row-id rewrite carries every
-    // row-id-domain index's coverage to the new fragments (Lance 13's
-    // `manifest_build.rs`; only zone-map, Bloom and FM indexes report row
-    // addresses, and the engine builds none, and only a data overlay newer
-    // than an index drops a fragment from it, and no engine writer creates
-    // one), so compaction alone causes no fold after it.
+    // Staged compaction remaps address-domain indices in its Rewrite.
+    // Row-ID-domain coverage follows stable IDs without a separate fold.
     let will_index = needs_reindex || index_work.needs_commit;
     let source_bytes = match measure_plan(snapshot.dataset(), &source, will_index, limits).await? {
         Ok(source_bytes) => source_bytes,
@@ -1759,7 +1755,7 @@ async fn measure_plan(
         }
     }
     if let Some(ceiling) = ceilings.index_rows
-        && index_work
+        && (index_work || TableStore::compaction_remaps_index(ds, source).await?)
     {
         let rows = ds.count_rows(None).await.map_err(|error| {
             OmniError::storage_context("optimize: count the rows an index would cover", error)
@@ -1915,12 +1911,8 @@ async fn apply_optimize_table_effects(
         links += 1;
         fail(&OPTIMIZE_POST_TABLE_EFFECT)?;
     }
-    // Fold every index whose coverage lags (appended fragments) as a detached
-    // rebuild chained on the rewrite, then build the declared indexes the
-    // table lacks. The rewrite itself leaves none lagging: Lance 13 carries a
-    // row-id-domain index's coverage to the new fragments, the engine builds
-    // no address-domain index, and no engine writer creates the data overlays
-    // that would also drop coverage.
+    // Fold lagging indices as a detached rebuild chained on the rewrite,
+    // then build the declared indices the table lacks.
     let mut pending_indexes = work.pending_indexes;
     let mut skipped_folds = Vec::new();
     let fold = stage_fold_link(

@@ -630,8 +630,8 @@ commit as one detached `Operation::Project` of the table's pin, the surviving
 columns keeping their field ids, metadata and indexes; added nullable columns
 commit as a detached `Operation::Merge` over the unchanged fragments, with
 field ids above every id the data files reference, which fragments that lack
-them read as null. Lance refuses a Merge that renames a field, so a table with
-both kinds chains the Merge on the Project, and the pin names the tip; either
+them read as null. Tables with both kinds chain the Merge on the Project,
+which can also rename a field onto a name another field vacates. The pin names the tip; either
 way the table publishes one logical version past its published version. No
 data file is written and no row or Blob payload is read, so the apply's memory
 and I/O do not grow with the rows or payload bytes the table stores; they
@@ -926,12 +926,8 @@ that adds a delta segment over a patched fragment must treat the fragment as
 moved, excluding the older segments' entries for it, or the stale entries pass
 the coverage mask.
 
-The join key is rewritten byte for byte, and Lance lists it in
-`fields_modified`, which would withdraw each touched fragment from the `id`
-index. The adapter removes it (`keep_key_index_coverage`): the values and
-stable row ids the index holds are unchanged. Every other index on an
-unpatched column keeps its coverage of the touched fragments, unlike a row
-rewrite, whose new fragment no index covers. A patch carries no inserted-row
+Lance writes the assigned columns and lists them in `fields_modified`. The
+join key stays in its existing file, and the key index keeps its coverage. A patch carries no inserted-row
 filter and no insertion-absence certificate; the branch merge's pure-insert
 proof treats it as an ordinary update. The change feed derives an adjacent
 patch commit by row identity (`candidate_scan::interval_candidate_plan`)

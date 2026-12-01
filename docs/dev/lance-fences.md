@@ -78,8 +78,8 @@ restriction at the bump whose stamp is the commit's own version.
 
 ### KNN result order
 
-Lance 13 V2 row-stream payload hydration preserves ordering metadata, which
-`WorkMemory` uses to merge parallel results in rank order. Supported graph
+Lance 15 preserves rank through parallel V2 row-stream payload hydration.
+Its scanner merges those streams in distance order before returning them. Supported graph
 writers, including the supported upgrade sources, select V2_2.
 
 **Owners:** `lance_surface_guards.rs::flat_knn_v2_late_payload_preserves_order`,
@@ -119,19 +119,15 @@ flat kNN), ranked exactly; one counter alone does not.
 
 ### Full-text eligibility placement
 
-Lance scores fragments no full-text segment covers flat, counting documents and
-tokens over the rows its prefilter admits (`plan_flat_match_query`), so a
-prefilter changes those rows' BM25 scores; `prefilter(false)` scores the whole
-corpus and refines afterwards. A bm25 scan therefore filters before scoring only
-under the plan's recorded full coverage (`Eligibility::BeforeScoring`) and runs
-the postfilter otherwise. Coverage is the union of the column's inverted
-segments' fragment bitmaps, so an untrained segment (the analyzer declaration,
-an empty bitmap) adds none: a column with no postings is partial. Drop the
-placement rule at the bump whose flat tail scores from filter-independent
-statistics.
+With Lance 15, indexed and uncovered rows retain their BM25 scores under both
+prefilter and postfilter for ordinary term queries. The indexed and flat paths
+share corpus statistics. Omnigraph continues to filter before scoring under the
+plan's recorded full coverage (`Eligibility::BeforeScoring`) and to postfilter
+otherwise. Coverage is the union of the column's inverted segments' fragment
+bitmaps. An untrained analyzer declaration has an empty bitmap.
 
 **Owners:**
-`lance_surface_guards.rs::fts_prefilter_changes_unindexed_scores_and_postfilter_keeps_them`,
+`lance_surface_guards.rs::fts_prefilter_and_postfilter_preserve_scores_on_unindexed_rows`,
 `cases/v2/bm25_score_ignores_a_filter_over_an_unindexed_fragment.gqt`
 
 ### Full-text analyzer
@@ -302,10 +298,9 @@ Schema apply changes an existing table's columns without writing a data file
 `Operation::Project` over the same field ids (Lance's own `alter_columns` rename
 and `drop_columns`); additions commit as `Operation::Merge` over the unchanged
 fragments with nullable fields whose ids exceed `Manifest::max_field_id`
-(Lance's own all-null `add_columns`). Lance 13 validates detached commits too,
-and its `merge_schema_valid` refuses a Merge that moves a field id to another
-path, so a table with renames or drops and additions chains the Merge on the
-Project. Lance 13 reads a field that no data file of a fragment holds as null
+(Lance's own all-null `add_columns`). Lance 15 permits a Merge rename to a
+free sibling name and rejects an exchange of existing field IDs. Tables with
+both renames or drops and additions chain the Merge on the Project. Lance 13 reads a field that no data file of a fragment holds as null
 (`NullReader`) and skips a data file holding no projected field; Project drops a
 data file whose every field is dropped; `retain_relevant_indices` keeps each
 index whose fields survive, with its fragment bitmap, and removes an index on a
@@ -416,39 +411,31 @@ instrument (not an active test)
 
 Indexes are derived. Appends leave an uncovered tail, and reads must combine
 indexed and scan paths until explicit reconciliation. A stable-row-id rewrite
-carries every row-id-domain index's coverage to the new fragments
-(`manifest_build.rs`, `recalculate_fragment_bitmap`); only an index whose
-`results_are_row_addrs` (zone map, Bloom filter, FM), which the engine never
-builds, loses the rewritten fragments, and an index older than a fragment's data
-overlay loses that fragment too (`prune_overlay_stale_fields_from_indices`),
-which no engine writer creates (`forbidden_apis.rs` refuses an
-`Operation::DataOverlay` literal in engine sources; recheck at each bump that no
-public Lance write API commits one), so optimize's compaction causes no fold
-after it and its index-rows ceiling measures the lag the plan shows.
+carries row-ID-domain coverage to the new fragments. An address-domain index
+such as a newly built BTREE requires an address remap. Staged compaction feeds
+Lance’s compact old-to-new address map to its native index remapper and
+publishes the returned replacement index files in the same detached Rewrite.
+A raw Rewrite without the replacement drops address-domain coverage.
+
 
 **Owners:** `integration/scalar_indexes.rs`, `search.rs`,
 `integration/maintenance.rs`
 
 ### Index segments
 
-Lance masks a logical index's results by the union of its segments' fragment
-coverage. On a stable-row-ID table an update keeps the row ID and moves the row
-to a new fragment; once a delta segment covers that fragment, the older
-segment's entry for the row passes the mask, so full-text search returns the row
-for a term it no longer holds (twice for a term both versions hold) and a BTREE
-equality returns it for its old value. Lance applies per-segment ownership to
-vector search only (lance#7371, lance#8351); the full-text and scalar paths are
-reported as lance#9817. Omnigraph never adds a delta segment: `stage_index_fold`
-rebuilds a lagging index whole and the full-text rebuild replaces every segment.
-An untrained full-text segment (an empty fragment bitmap) carries its analyzer
-to every row it does not cover, with rows and scores equal to a full build; with
-no segment, Lance's flat path tokenizes with a bare `SimpleTokenizer`. Drop the
-whole-rebuild rule at the bump whose scalar and full-text search apply segment
-ownership.
+Lance 15 uses segment ownership for full-text and B-tree queries on stable
+row IDs. After an update moves a row to a new fragment, an appended index
+segment supplies its new values. Queries for the old value miss the row, and a
+term present in both versions yields it once. Omnigraph continues to rebuild
+lagging indexes from rows. Full-text rebuilds replace every segment with a
+certified one.
+
+An untrained full-text segment carries its analyzer to uncovered rows. With
+the default analyzer, the tested rows and scores match a full build. Without
+an index declaration Lance's flat path uses a bare `SimpleTokenizer`.
 
 **Owners:**
-`lance_surface_guards.rs::index_delta_segment_serves_stale_entries_of_an_updated_row`
-(goes red at that bump),
+`lance_surface_guards.rs::index_delta_segments_mask_obsolete_entries_of_an_updated_row`,
 `lance_surface_guards.rs::fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover`
 
 ### Untrainable vector columns
@@ -475,23 +462,13 @@ variant or the training rule.
 
 An `update` may stage `MergeInsertWriteMode::RewriteColumns`
 (`KeyedWriteSemantics::KnownPresentColumnPatch`,
-[writes](writes.md#column-patch-updates)). Lance 13 accepts it only for a
-matched-rows update whose source omits a column, carries a column besides the
-key and carries no Blob (`select_write_sink`); it attaches one data file per
-touched fragment holding every source column for all of that fragment's rows,
-tombstones (`-2`) their older copies, keeps every other data file, Blob sidecar,
-row id and fragment id, and restamps exactly the patched offsets with the read
-version plus one (`updated_fragment_offsets`, re-stamped by `build_manifest`
-against the manifest the commit reads, so a detached commit stamps its read
-version plus one). Lance writes the join key into the patch and lists it in
-`fields_modified`, which withdraws each touched fragment from every index over
-the key; the engine removes the key from `fields_modified` (the values and row
-ids the index holds are unchanged), so only indexes over patched columns lose
-coverage. The patch file takes the dataset's storage format (V2_2). Lance's
-planner does not select a fragment for tombstoned bytes alone, so the old copies
-stay until the fragment is otherwise compacted; a column patch carries no
-inserted-row filter. Drop `keep_key_index_coverage` at the bump whose patch
-omits the key or no longer lists it (requested upstream as lance#10781).
+[writes](writes.md#column-patch-updates)). Lance 15 accepts it for a matched-rows
+update whose source omits a column, carries an assignment besides the key and
+carries no Blob. It attaches one data file per touched fragment containing the
+assigned columns, tombstones their older copies and keeps the other data files,
+Blob sidecars, row IDs and fragment IDs. It restamps only the patched offsets.
+Both the file and `fields_modified` omit the join key, so the key index keeps
+its coverage. The patch uses V2_2 and carries no inserted-row filter.
 
 **Owners:**
 `lance_surface_guards.rs::column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264`,
@@ -585,9 +562,12 @@ to obtain one complete object version in one request. Lance 15's
 `Branches::get` no longer probes existence first. A ref written before
 identifiers existed still goes through Lance's reader, which derives its
 synthetic identifier.
-`branch_control::read_branch_refs` rereads a torn read (`Arrow`, `CorruptFile`)
-or a raced delete (`NotFound`), at most three reads in all, around the listed
-reads that still go through Lance (`list_branches`) and the exact reads above.
+A complete graph inventory lists the ref paths recursively, then reads each
+listed object. If a read returns `NotFound` or the contents fail to parse, it
+retries the whole inventory up to three total attempts. A disappeared ref
+drops out of the next listing. An object still listed but unreadable at the
+bound produces an error. Lance 15's native `list_branches` silently omits an
+entry that returned `NotFound`.
 Resolving a logical branch name (`branch_control::resolve_live_native_branch`)
 lists `_refs/branches/` once and reads only that branch's own incarnations, so
 another branch's retirement rewrite, or its malformed retirement record, no
@@ -597,10 +577,9 @@ Below format 18, operations that require a complete inventory, including
 logical enumeration and cleanup, still read every active ref; maintenance and
 historical resolution also read retirement archives. At or above format 18,
 logical resolution and enumeration read the entries on `main`. Lance uses
-the corresponding immutable ref to check out the resolved native name. Delete the retry arm and un-ignore the guard at the
-bump whose `from_path` reads a ref in one `get`.
+the corresponding immutable ref to check out the resolved native name. Recheck the native read guard when `from_path` reads a ref in one `get`.
 
-**Owners:** `branch_control.rs` stale-head tests (they go red at that bump),
+**Owners:** `branch_control.rs` exact-read and inventory-retry tests,
 `lance_surface_guards.rs::branch_ref_read_survives_concurrent_metadata_rewrite`
 (run with `--ignored`)
 

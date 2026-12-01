@@ -40,7 +40,7 @@ branch, for the actor the bearer token resolves to.
 A per-table ceiling is checked before any of that table's work starts. The
 fragment, row, byte and blob ceilings are measured from the table's compaction
 plan; `_MAX_INDEX_ROWS` counts the table's live rows, and only when the table
-has index work. A table over one is `deferred` with reason `resource_limit`:
+has index work. This includes remapping a covered address-based index such as a BTREE when compaction moves its rows. A table over one is `deferred` with reason `resource_limit`:
 the run does not compact it, rebuild its lagging indexes or rewrite its dropped
 properties, and goes on to the next table. This does not move the resume
 position (`resume_at`), so every later run defers that table again until a

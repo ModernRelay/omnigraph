@@ -5708,6 +5708,7 @@ dependencies = [
  "prost",
  "regex",
  "reqwest 0.12.28",
+ "roaring",
  "serde",
  "serde_json",
  "serial_test",
