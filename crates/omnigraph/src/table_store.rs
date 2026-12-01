@@ -3314,14 +3314,9 @@ impl TableStore {
         let mut session_config = SessionConfig::new()
             .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes(memory_limit))
             .with_spill_compression(SPILL_COMPRESSION);
-        // An unset width takes the Lance compute pool's size, the number the
-        // process CPU budget derives (`cpu_budget::Apply::Follows`), not
-        // DataFusion's own default of every core.
-        session_config = session_config.with_target_partitions(
-            options
-                .target_partition
-                .unwrap_or_else(lance_core::utils::tokio::get_num_compute_intensive_cpus),
-        );
+        if let Some(target_partitions) = options.target_partition {
+            session_config = session_config.with_target_partitions(target_partitions);
+        }
         let runtime = RuntimeEnvBuilder::new()
             .with_disk_manager_builder(
                 DiskManagerBuilder::default().with_max_temp_directory_size(scratch_limit),

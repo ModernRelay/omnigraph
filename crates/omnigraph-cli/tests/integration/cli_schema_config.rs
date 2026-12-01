@@ -106,7 +106,6 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
         serde_json::json!({
             "cpu_threads": 3,
             "allowance": {"threads": 3, "source": "configured"},
-            "compute_permits": 3,
             "pools": [
                 {"pool": "tokio_workers", "threads": 3, "source": "budget"},
                 {"pool": "lance_cpu", "threads": 1, "source": "budget"},
@@ -125,10 +124,6 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
     let output = output_success(pool_free_cli().args(["version", "--json"]));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(json["cpu_budget"].get("cpu_threads").is_none());
-    assert!(
-        json["cpu_budget"].get("compute_permits").is_none(),
-        "no budget, no CPU limit"
-    );
     // The allowance is the host's or the container's, never `configured`.
     let source = json["cpu_budget"]["allowance"]["source"].as_str().unwrap();
     assert!(["host", "container"].contains(&source), "{source}");

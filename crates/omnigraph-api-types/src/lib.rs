@@ -2412,19 +2412,16 @@ pub struct HealthOutput {
 
 /// The process CPU budget a process reports: the `cpu_threads` setting, the
 /// CPUs the process may use and who chose them, and the size of every pool
-/// derived from the budget. The derivation lives in
+/// derived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in
 /// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CpuBudgetOutput {
     /// The `cpu_threads` setting; absent when no budget is set, in which case
-    /// every pool keeps its own default and admission has no CPU limit.
+    /// every pool keeps its own default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_threads: Option<u64>,
     /// The CPUs this process may use.
     pub allowance: CpuAllowanceOutput,
-    /// Compute-heavy operations a server admits at once; absent when unlimited.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compute_permits: Option<u64>,
     pub pools: Vec<CpuPoolOutput>,
 }
 
@@ -2488,6 +2485,11 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
+    /// The `compute_inflight_max` setting: how many compute operations (read
+    /// queries, mutations, loads, merges) the server runs at once; absent when
+    /// unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_inflight_max: Option<u64>,
     /// The process CPU budget and the pool sizes derived from it. Absent when
     /// the host embedding the server did not install one.
     #[serde(skip_serializing_if = "Option::is_none")]

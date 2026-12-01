@@ -32,7 +32,6 @@ fn install_sizes_the_pools_lance_and_tokio_read_and_the_runtime_issue_1608() {
 
     // The installed budget is the process's, reported once and for all.
     assert!(std::ptr::eq(cpu_budget::installed().unwrap(), installed));
-    assert_eq!(installed.compute_permits, Some(3));
     assert_eq!(installed.threads(Pool::TokioWorkers), Some(3));
     assert!(
         installed

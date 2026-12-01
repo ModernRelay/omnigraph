@@ -42,6 +42,25 @@ impl SettingScope {
     }
 }
 
+/// When a setting's value is read: for each operation, or once when the
+/// process starts. A start-only setting is the process's own configuration: a
+/// per-command value would show in `show` without ever being in force, so
+/// every per-command door refuses it ([`SettingId::refuse_per_command`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAt {
+    Operation,
+    Start,
+}
+
+impl ReadAt {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadAt::Operation => "operation",
+            ReadAt::Start => "start",
+        }
+    }
+}
+
 /// One row of the settings definition.
 #[derive(Debug)]
 pub struct SettingSpec {
@@ -50,6 +69,8 @@ pub struct SettingSpec {
     /// The default in GQ spelling, the `default` column of `show`.
     pub default: &'static str,
     pub scope: SettingScope,
+    /// When the value is read; the one place that says so.
+    pub read: ReadAt,
     /// The environment variable the process doors read the default from.
     pub env: &'static str,
     /// What the setting chooses, the sentence the user docs table and the
@@ -63,6 +84,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["v2"]),
         default: "v2",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_ENGINE",
         doc: "the engine a read query runs on; `v2`, the plan runner, is the one value; this setting does not change change-feed or merge execution",
     },
@@ -71,6 +93,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["auto", "force_prefilter", "force_postfilter"]),
         default: "auto",
         scope: SettingScope::Process,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_RRF_PLAN",
         doc: "the reciprocal rank fusion plan on a traversal-constrained `nearest`, for diagnosis",
     },
@@ -79,6 +102,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["off", "on", "verify"]),
         default: "on",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_MERGE_LINEAGE",
         doc: "how a merge finds the entities it classifies: the full-scan walk, the lineage path, or both compared",
     },
@@ -87,6 +111,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Enum(&["off", "on", "verify"]),
         default: "on",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_CHANGE_LINEAGE",
         doc: "how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared",
     },
@@ -95,6 +120,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Integer { min: 0, max: None },
         default: "20",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_ANN_NPROBES",
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
@@ -106,8 +132,21 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         },
         default: "0",
         scope: SettingScope::Process,
+        read: ReadAt::Start,
         env: "OMNIGRAPH_CPU_THREADS",
-        doc: "the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from, and the number of compute-heavy operations a server admits at once; reported by `/readyz` and `version --json`; `0` sets no budget, every pool keeps its own default and admission has no CPU limit",
+        doc: "the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from; `0` sets no budget and every pool keeps its own default; read once when the process starts; admission is `compute_inflight_max`",
+    },
+    SettingSpec {
+        name: "compute_inflight_max",
+        kind: SettingKind::Integer {
+            min: 0,
+            max: Some(4096),
+        },
+        default: "0",
+        scope: SettingScope::Process,
+        read: ReadAt::Start,
+        env: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+        doc: "how many compute operations a server runs at once: read queries, mutations, loads and merges; one more is refused with 429; `0` is unlimited; read once when the server starts; a count of operations, not of cores, and not per actor",
     },
     SettingSpec {
         name: "stage_write_concurrency",
@@ -117,6 +156,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         },
         default: "8",
         scope: SettingScope::Process,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_CONCURRENCY",
         doc: "the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many)",
     },
@@ -128,6 +168,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         },
         default: "1000000",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_TRAVERSAL_WORK_LIMIT",
         doc: "the finite work budget shared by edge selections in one query; exhaustion terminates the query with an error",
     },
@@ -136,6 +177,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Integer { min: 1, max: None },
         default: "33554432",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_WRITE_MAX_BYTES",
         doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
     },
@@ -144,6 +186,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Integer { min: 1, max: None },
         default: "33554432",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
         doc: "the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission",
     },
@@ -152,6 +195,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Integer { min: 1, max: None },
         default: "157286400",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_QUERY_MEMORY_BYTES",
         doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
     },
@@ -163,6 +207,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         },
         default: "262144",
         scope: SettingScope::Request,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_HISTORY_RELEASE_BYTES",
         doc: "the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of this session whose buffer and head reach it closes a history block and the publish after it writes the block under `__history`; query results never change, only where settled commits are stored and how many requests a publish makes",
     },
@@ -171,6 +216,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         kind: SettingKind::Text,
         default: "",
         scope: SettingScope::Process,
+        read: ReadAt::Operation,
         env: "OMNIGRAPH_EXPLAIN_DUMP_DIR",
         doc: "the directory each finished explain document is written into, one `<operation>_<logical_hash>.explain.json` per planned operation; empty disables the write",
     },
@@ -185,6 +231,7 @@ pub enum SettingId {
     ChangeLineage,
     AnnNprobes,
     CpuThreads,
+    ComputeInflightMax,
     StageWriteConcurrency,
     TraversalWorkLimit,
     WriteMaxBytes,
@@ -203,6 +250,7 @@ impl SettingId {
         SettingId::ChangeLineage,
         SettingId::AnnNprobes,
         SettingId::CpuThreads,
+        SettingId::ComputeInflightMax,
         SettingId::StageWriteConcurrency,
         SettingId::TraversalWorkLimit,
         SettingId::WriteMaxBytes,
@@ -252,6 +300,21 @@ impl SettingId {
         }
     }
 
+    /// The `read` rule: a setting read only when the process starts may be
+    /// given by the environment, never per command. The one check every
+    /// per-command door applies: a `set` line, a `--set` flag, a request, a
+    /// session.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionSettingsError::ReadAtStart`] for a start-only setting.
+    pub fn refuse_per_command(self) -> Result<(), SessionSettingsError> {
+        match self.spec().read {
+            ReadAt::Operation => Ok(()),
+            ReadAt::Start => Err(SessionSettingsError::ReadAtStart { setting: self }),
+        }
+    }
+
     /// The pair a `name=value` spelling denotes, the name resolved and the
     /// value validated against the row before either is returned: the one
     /// door a `--set` flag or a `set=` query parameter goes through.
@@ -265,6 +328,7 @@ impl SettingId {
         value: &str,
     ) -> Result<(SettingId, SettingValue), SessionSettingsError> {
         let id = SettingId::parse(name)?;
+        id.refuse_per_command()?;
         let value = SettingValue::from_spelling(value);
         SessionSettings::default().set(id, &value)?;
         Ok((id, value))
@@ -435,6 +499,7 @@ pub struct SessionSettings {
     change_lineage: ChangeLineage,
     ann_nprobes: Option<usize>,
     cpu_threads: Option<std::num::NonZeroUsize>,
+    compute_inflight_max: Option<std::num::NonZeroU32>,
     stage_write_concurrency: usize,
     traversal_work_limit: u64,
     write_max_bytes: u64,
@@ -456,6 +521,7 @@ impl Default for SessionSettings {
             change_lineage: ChangeLineage::On,
             ann_nprobes: None,
             cpu_threads: None,
+            compute_inflight_max: None,
             stage_write_concurrency: 1,
             traversal_work_limit: 1,
             write_max_bytes: 1,
@@ -529,6 +595,11 @@ impl SessionSettings {
                     .ok()
                     .and_then(std::num::NonZeroUsize::new);
             }
+            SettingId::ComputeInflightMax => {
+                let cap = parse_integer(id, value)?;
+                self.compute_inflight_max =
+                    u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
+            }
             SettingId::TraversalWorkLimit => {
                 self.traversal_work_limit = u64::try_from(parse_integer(id, value)?)
                     .expect("invariant: the row's range is 1..=i64::MAX");
@@ -569,6 +640,7 @@ impl SessionSettings {
             SettingId::ChangeLineage => self.change_lineage = from.change_lineage,
             SettingId::AnnNprobes => self.ann_nprobes = from.ann_nprobes,
             SettingId::CpuThreads => self.cpu_threads = from.cpu_threads,
+            SettingId::ComputeInflightMax => self.compute_inflight_max = from.compute_inflight_max,
             SettingId::TraversalWorkLimit => self.traversal_work_limit = from.traversal_work_limit,
             SettingId::StageWriteConcurrency => {
                 self.stage_write_concurrency = from.stage_write_concurrency;
@@ -598,6 +670,9 @@ impl SessionSettings {
             SettingId::ChangeLineage => self.change_lineage.as_str().to_string(),
             SettingId::AnnNprobes => self.ann_nprobes.unwrap_or(0).to_string(),
             SettingId::CpuThreads => self.cpu_threads.map_or(0, |n| n.get()).to_string(),
+            SettingId::ComputeInflightMax => {
+                self.compute_inflight_max.map_or(0, |n| n.get()).to_string()
+            }
             SettingId::StageWriteConcurrency => self.stage_write_concurrency.to_string(),
             SettingId::TraversalWorkLimit => self.traversal_work_limit.to_string(),
             SettingId::WriteMaxBytes => self.write_max_bytes.to_string(),
@@ -651,6 +726,12 @@ impl SessionSettings {
     /// The probe cap; `None` is no cap (spelled `0`).
     pub fn ann_nprobes(&self) -> Option<usize> {
         self.ann_nprobes
+    }
+
+    /// Compute operations a server runs at once; `None` is unlimited (spelled
+    /// `0`).
+    pub fn compute_inflight_max(&self) -> Option<std::num::NonZeroU32> {
+        self.compute_inflight_max
     }
 
     /// The process CPU budget; `None` is no budget (spelled `0`).
@@ -832,6 +913,11 @@ pub enum SessionSettingsError {
         setting.name()
     )]
     ProcessScope { setting: SettingId },
+    #[error(
+        "setting `{}` is read once when the process starts; set `{}` in its environment and restart, it cannot be set per command",
+        setting.name(), setting.spec().env
+    )]
+    ReadAtStart { setting: SettingId },
     #[error("{variable}: {message}")]
     Environment {
         variable: &'static str,

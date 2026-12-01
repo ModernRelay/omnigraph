@@ -15231,7 +15231,7 @@
       },
       "CpuBudgetOutput": {
         "type": "object",
-        "description": "The process CPU budget a process reports: the `cpu_threads` setting, the\nCPUs the process may use and who chose them, and the size of every pool\nderived from the budget. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
+        "description": "The process CPU budget a process reports: the `cpu_threads` setting, the\nCPUs the process may use and who chose them, and the size of every pool\nderived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
         "required": [
           "allowance",
           "pools"
@@ -15241,22 +15241,13 @@
             "$ref": "#/components/schemas/CpuAllowanceOutput",
             "description": "The CPUs this process may use."
           },
-          "compute_permits": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Compute-heavy operations a server admits at once; absent when unlimited.",
-            "minimum": 0
-          },
           "cpu_threads": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int64",
-            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default and admission has no CPU limit.",
+            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default.",
             "minimum": 0
           },
           "pools": {
@@ -16967,6 +16958,15 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
+          },
+          "compute_inflight_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `compute_inflight_max` setting: how many compute operations (read\nqueries, mutations, loads, merges) the server runs at once; absent when\nunlimited.",
+            "minimum": 0
           },
           "cpu_budget": {
             "oneOf": [

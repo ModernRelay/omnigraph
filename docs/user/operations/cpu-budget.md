@@ -1,41 +1,46 @@
 # CPU budget
 
 A process runs several thread pools: the Tokio runtime, Lance's compute pool,
-Rayon's pool, the scan partitions of a query and the widths of `optimize` and
-`load`. Each sizes itself to the core count, and nothing limits how many
-requests run at once, so a busy server can use far more cores than a person
-expects, and several graphs on one machine can saturate it.
+Rayon's pool and the widths of `optimize` and `load`. Each sizes itself to the
+core count, so together they can use more threads than a host should give one
+process, and several graphs on one machine can saturate it.
 
 One setting, [`cpu_threads`](../queries/settings.md) (`OMNIGRAPH_CPU_THREADS`),
-is the process CPU budget. It does two things:
-
-- It **sizes the pools**. The server and the CLI size the Tokio runtime, Lance's
-  compute pool, Rayon, the scan partitions and the maintenance and load widths
-  from it, in one place, before starting.
-- It **admits work**. A server runs at most `cpu_threads` compute-heavy
-  operations at once: a read query, a mutation, a load or a branch merge. One
-  more is refused at once with HTTP 429 and `process CPU budget exhausted`, with
-  no effect and no queue; the client retries. A cheap request (a branch list, a
-  health check) needs no permit. One scan runs on about one core, so the budget
-  keeps a server near that many cores.
+is the process CPU budget. It **sizes the pools**, in one place, before the
+process starts: the Tokio runtime, Lance's compute pool, Rayon, the scan
+partitions and the maintenance and load widths. The server and the CLI do it
+first in `main`.
 
 ```bash
 OMNIGRAPH_CPU_THREADS=4 omnigraph-server --cluster ./company-brain
 ```
 
+`cpu_threads` is read once, when the process starts. A `--set` flag, a `set`
+line or a request naming it is refused at every door; set the variable and
+restart.
+
+**It bounds threads, not cores.** Cores follow how many operations run at once,
+and the pools only set how much each one can use. To bound how many operations
+run at once, set [`compute_inflight_max`](compute-admission.md).
+
 ## The default
 
-The default, `0`, sets no budget. Every pool keeps its own default and the
-server admits work as before. The CPUs the process may use are still reported:
-the host's online CPUs, or fewer when a container CPU quota or an affinity mask
-limits them (the count honours cgroup limits). The report names which.
+The default, `0`, sets no budget. Every pool keeps its own default. The CPUs the
+process may use are still reported: the host's online CPUs, or fewer when a
+container CPU quota or an affinity mask limits them. The report names which. A
+fractional quota is rounded down in this count and up by Lance, so Lance can
+start one thread more than the report implies; the pool sizes the report shows
+are the ones Lance reports back.
+
+An unset budget now also validates the pool variables at startup (below): a
+variable that was ignored before can refuse startup.
 
 ## See what it chose
 
 - The `cpu_budget` object of `GET /readyz` and of `omnigraph version --json`:
   the setting, the allowance and who chose it (`configured`, `container` or
-  `host`), the number of compute permits, and each pool's size and source
-  (`budget`, `environment` or `default`).
+  `host`), and each pool's size and source (`budget`, `environment` or
+  `default`).
 - The `process CPU budget` line the server logs at startup.
 
 The derivation of each pool is the table `POOLS` in
@@ -46,32 +51,34 @@ The derivation of each pool is the table `POOLS` in
 Lance's I/O width (`LANCE_IO_THREADS`) is how many requests one scan keeps in
 flight against storage, not a core count. A local disk and an object store want
 different values, so Lance chooses by store and the budget does not derive it.
-Set `LANCE_IO_THREADS` yourself to change it; a value that is not an integer is
-refused at startup.
+Set `LANCE_IO_THREADS` yourself to change it.
 
-## Overrides
+## Pool variables are validated, and may lower a pool
 
-A pool variable (`RAYON_NUM_THREADS`, `LANCE_CPU_THREADS`,
+At startup, with or without a budget, each pool variable (`RAYON_NUM_THREADS`,
+`LANCE_CPU_THREADS`, `LANCE_IO_THREADS`, `LANCE_IO_CORE_RESERVATION`,
 `TOKIO_WORKER_THREADS`, `OMNIGRAPH_MAINTENANCE_CONCURRENCY` and
-`OMNIGRAPH_LOAD_CONCURRENCY`) may lower that pool under a budget. A value above
-the budget is refused at startup, naming the variable. With or without a budget,
-a pool variable that is not an integer is refused at startup with its name; it
-never crashes the process later.
+`OMNIGRAPH_LOAD_CONCURRENCY`) must be an integer in the range its library
+accepts. A value outside it refuses startup, naming the variable, where the
+library would panic later or, for Rayon and the maintenance width, silently use
+its default.
+
+Under a budget a pool variable may lower its pool and never raise it. The
+comparison uses what the library does with the value: Rayon reads
+`RAYON_NUM_THREADS=0` as every CPU the host offers, so `0` is a raise under a
+budget below the host's count and is refused.
 
 ## What it does not bound
 
-- **Each process on its own.** Three servers with a budget of 4 may use 12 cores.
-  To bound several processes together, limit them with the container's or the
-  service's CPU quota; the allowance then follows it.
-- **Maintenance and export.** `optimize`, index builds and `export` take no
-  compute permit; they run as the recorded operations and the export transport
-  already bound them, and their parallelism follows the pool sizes.
+- **Operations in flight.** That is `compute_inflight_max`.
+- **Each process on its own.** Three servers with a budget of 4 may use 12
+  threads. To bound several processes together, limit them with the container's
+  or the service's CPU quota; the allowance then follows it.
 - **An embedding program.** The pools are sized by whoever starts the process.
-  The server and the CLI do it in `main`. A program that embeds the engine
-  calls `omnigraph::cpu_budget::resolve` and `install` before it starts a thread
-  or uses Lance, because Lance fixes its pool sizes at first use; `install`
-  refuses with `PoolFixed` if the pool already exists with another size. The
-  engine does not limit how many calls an embedder makes at once.
+  The server and the CLI do it in `main`. A program that embeds the engine calls
+  `omnigraph::cpu_budget::resolve` and `install` before it starts a thread or
+  uses Lance, because Lance fixes its pool sizes at first use; `install` refuses
+  with `PoolFixed` if the pool already exists with another size.
 
 `scripts/measure-cpu-budget.py` measures the threads and cores a server uses
-under concurrent clients, with and without a budget.
+under concurrent clients.
