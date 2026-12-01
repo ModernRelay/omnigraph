@@ -124,7 +124,7 @@ impl CapturedManifestProbe {
             .checkout_version(Ref::Version(None, None))
             .await
             .map_err(OmniError::storage)?;
-        CleanupRelease::read(&main)
+        CleanupRelease::read(&main).await
     }
 
     pub fn dataset(&self) -> &Dataset {

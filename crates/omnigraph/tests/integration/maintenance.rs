@@ -3978,6 +3978,69 @@ async fn cleanup_refuses_an_oversized_native_tag_inventory_before_authorizing_is
     assert_eq!(detached_versions(&person).await, before);
 }
 
+/// An unreadable completed decision cannot authorize the sweep, including
+/// when another ordinary graph publication inherited its descriptor.
+#[tokio::test]
+async fn cleanup_refuses_a_missing_or_corrupt_release_body_before_deletion_issue_1589() {
+    use lance::dataset::transaction::{Operation, Transaction};
+
+    for (body, refusal) in [(None, "body missing"), (Some("{}"), "body digest mismatch")] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        db.cleanup_as(keep_one(), None).await.unwrap();
+        add_person_fragments(&db).await;
+        let person = node_table_uri(&db, "Person").await;
+        let before = detached_versions(&person).await;
+        assert!(
+            before.len() > 1,
+            "the sweep has historical data it could remove"
+        );
+        let uri = dir.path().join("__manifest");
+        let uri = uri.to_str().unwrap();
+        let main = Dataset::open(uri).await.unwrap();
+        let version = main.version().version + 1;
+        // Preserve the graph rows. Forge an otherwise well-formed completed
+        // descriptor at the next version but drop or damage its transaction body.
+        let key = "omnigraph.cleanup_release";
+        let descriptor = &main.config()[key];
+        let encoded: serde_json::Value = serde_json::from_str(descriptor).unwrap();
+        let prior = encoded["completed"]["version"].as_u64().unwrap();
+        let descriptor = descriptor.replace(
+            &format!(r#""version":{prior}"#),
+            &format!(r#""version":{version}"#),
+        );
+        let mut transaction = Transaction::new(
+            version - 1,
+            Operation::Overwrite {
+                fragments: main.fragments().to_vec(),
+                schema: main.schema().clone(),
+                config_upsert_values: Some([(key.to_owned(), descriptor)].into()),
+                initial_bases: None,
+            },
+            None,
+        );
+        transaction.transaction_properties = body.map(|bytes| {
+            Arc::new(
+                [(
+                    "omnigraph.cleanup_release.body".to_owned(),
+                    bytes.to_owned(),
+                )]
+                .into(),
+            )
+        });
+        lance::dataset::CommitBuilder::new(Arc::new(main))
+            .with_max_retries(0)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+        assert_eq!(detached_versions(&person).await, before);
+    }
+}
+
 /// The collector reports linear versions above the last linear version on
 /// the table's row and keeps them; the pin and the rows stay as they were.
 #[tokio::test]

@@ -249,7 +249,7 @@ pub(super) struct ReleaseInventory {
 }
 
 impl ReleaseInventory {
-    fn capture(main: &CollectorBranch) -> Result<Option<Self>> {
+    async fn capture(main: &CollectorBranch) -> Result<Option<Self>> {
         let dataset = main.dataset();
         if crate::db::manifest::migrations::guard_stamp(dataset)?
             < crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP
@@ -263,11 +263,8 @@ impl ReleaseInventory {
                 .live()
                 .map(|branch| branch.native.clone())
                 .collect(),
-            previous: CleanupRelease::read(dataset)?,
-            roots: ReleaseRoots {
-                retired: branches.retired().map(str::to_owned).collect(),
-                ..ReleaseRoots::default()
-            },
+            previous: CleanupRelease::read(dataset).await?,
+            roots: ReleaseRoots::at_registry(&branches),
             pins: BTreeMap::new(),
         }))
     }
@@ -1320,7 +1317,7 @@ pub(crate) async fn plan_collection(
     let mut tables = TableLocations::new();
     let mut table_tags = HashMap::new();
     let main = open_inventory_branch(db, None).await?;
-    report.release = ReleaseInventory::capture(&main)?;
+    report.release = ReleaseInventory::capture(&main).await?;
     let tags = ManifestTagInventory::capture(main.dataset()).await?;
     let mut unattached_reader =
         crate::db::manifest::UnattachedInventoryReader::new(&tags, db.root_uri());

@@ -1450,8 +1450,9 @@ impl GraphNamespacePublisher {
         dataset: Dataset,
         rows: &ManifestRows,
         entries: HashMap<String, String>,
+        properties: Option<Arc<HashMap<String, String>>>,
     ) -> std::result::Result<Dataset, PublishAttemptFailure> {
-        self.merge_through(commit::overwrite_config(dataset, rows, entries))
+        self.merge_through(commit::overwrite_config(dataset, rows, entries, properties))
             .await
     }
 
@@ -2690,6 +2691,7 @@ pub struct RowIntent {
     attempt_id: String,
     kind: RowKind,
     entries: RowEntries,
+    properties: Option<Arc<HashMap<String, String>>>,
     /// The native chain a tombstone ends, the lifetime its delete resolved.
     chain: Option<String>,
 }
@@ -2716,7 +2718,8 @@ pub struct RowAttempt<'a> {
     pub version: u64,
 }
 
-type EntriesOf = Box<dyn Fn(&RowAttempt<'_>) -> Result<Vec<(String, String)>> + Send + Sync>;
+type EntriesOf =
+    Box<dyn Fn(&RowAttempt<'_>, &Dataset) -> Result<Vec<(String, String)>> + Send + Sync>;
 
 enum RowEntries {
     Fixed(Vec<(String, String)>),
@@ -2729,30 +2732,50 @@ impl RowIntent {
         version: u64,
         successor: &crate::cleanup_release::CleanupRelease,
     ) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
         let attempt_id = successor.identity()?.to_owned();
         let successor = successor.clone();
-        let entry = (
-            crate::cleanup_release::RELEASE_KEY.to_owned(),
-            successor.encode()?,
-        );
+        let target = version
+            .checked_add(1)
+            .ok_or_else(|| OmniError::manifest_conflict("cleanup release version overflow"))?;
+        let body = successor.encode()?;
+        let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
         Ok(Self {
             attempt_id,
             kind: RowKind::CleanupRelease,
             chain: None,
-            entries: RowEntries::PerAttempt(Box::new(move |loaded| {
+            properties: Some(Arc::new(
+                [(crate::cleanup_release::BODY_KEY.to_owned(), body)].into(),
+            )),
+            entries: RowEntries::PerAttempt(Box::new(move |loaded, main| {
                 // Readback after a lost acknowledgement is conclusive at the
                 // attempted version. Later versions require a new root capture.
-                if !(loaded.version == version && loaded.release == &predecessor
-                    || version.checked_add(1) == Some(loaded.version)
-                        && loaded.release == &successor)
-                {
-                    return Err(OmniError::manifest_read_set_changed(
-                        "cleanup_release",
-                        Some(version.to_string()),
-                        Some(loaded.version.to_string()),
-                    ));
+                let key = crate::cleanup_release::RELEASE_KEY;
+                let expected = successor.descriptor(main, target, &digest)?;
+                if loaded.version == version && loaded.release == &predecessor {
+                    let value = if loaded.release == &successor {
+                        main.config().get(key).cloned().ok_or_else(|| {
+                            OmniError::manifest_internal(
+                                "a prepared release must have a descriptor",
+                            )
+                        })?
+                    } else {
+                        expected
+                    };
+                    return Ok(vec![(key.to_owned(), value)]);
                 }
-                Ok(vec![entry.clone()])
+                if loaded.version == target
+                    && loaded.release == &successor
+                    && main.config().get(key) == Some(&expected)
+                {
+                    return Ok(vec![(key.to_owned(), expected)]);
+                }
+                Err(OmniError::manifest_read_set_changed(
+                    "cleanup_release",
+                    Some(version.to_string()),
+                    Some(loaded.version.to_string()),
+                ))
             })),
         })
     }
@@ -2766,7 +2789,8 @@ impl RowIntent {
         Self {
             attempt_id,
             kind: RowKind::Branch,
-            entries: RowEntries::PerAttempt(Box::new(move |attempt| {
+            properties: None,
+            entries: RowEntries::PerAttempt(Box::new(move |attempt, _| {
                 Ok(vec![row_of(attempt)?.entry()])
             })),
             chain: None,
@@ -2779,6 +2803,7 @@ impl RowIntent {
         Self {
             attempt_id,
             kind: RowKind::Retired,
+            properties: None,
             entries: RowEntries::Fixed(vec![retired_entry(native)]),
             chain: None,
         }
@@ -2790,6 +2815,7 @@ impl RowIntent {
         Self {
             attempt_id: row.attempt_id.clone(),
             kind: RowKind::Tombstone,
+            properties: None,
             entries: RowEntries::Fixed(vec![row.entry()]),
             chain: Some(native.to_string()),
         }
@@ -2830,15 +2856,22 @@ impl RowIntent {
     }
 
     /// The entries of one attempt over the rows it loaded at `version`.
-    fn entries_for(&self, rows: &ManifestRows, dataset: &Dataset) -> Result<Vec<(String, String)>> {
+    async fn entries_for(
+        &self,
+        rows: &ManifestRows,
+        dataset: &Dataset,
+    ) -> Result<Vec<(String, String)>> {
         match &self.entries {
             RowEntries::Fixed(entries) => Ok(entries.clone()),
-            RowEntries::PerAttempt(build) => build(&RowAttempt {
-                release: &crate::cleanup_release::CleanupRelease::read(dataset)?,
-                branch_rows: &rows.branch_rows,
-                schema_contract: rows.schema_contract_head.as_ref(),
-                version: dataset.version().version,
-            }),
+            RowEntries::PerAttempt(build) => build(
+                &RowAttempt {
+                    release: &crate::cleanup_release::CleanupRelease::read(dataset).await?,
+                    branch_rows: &rows.branch_rows,
+                    schema_contract: rows.schema_contract_head.as_ref(),
+                    version: dataset.version().version,
+                },
+                dataset,
+            ),
         }
     }
 
@@ -2923,7 +2956,7 @@ impl GraphNamespacePublisher {
             before_load,
         )?;
         let version = dataset.version().version;
-        let entries = intent.entries_for(&rows, &dataset)?;
+        let entries = intent.entries_for(&rows, &dataset).await?;
         if intent.settled_by(&entries, &dataset.manifest().config) {
             let known_state = rows.state(version, native.as_deref())?;
             return Ok(PreparedRow::Settled(Self::control_fact_outcome(
@@ -2960,7 +2993,10 @@ impl GraphNamespacePublisher {
             self.holders.settle_claim_version(key, order, None);
         }
         let upserts = entries.iter().cloned().collect();
-        let landed = match self.merge_config(dataset.clone(), &rows, upserts).await {
+        let landed = match self
+            .merge_config(dataset.clone(), &rows, upserts, intent.properties.clone())
+            .await
+        {
             Ok(landed) => landed,
             Err(failure) => {
                 self.read_back_row(intent, &entries, &dataset, failure)
@@ -3012,7 +3048,15 @@ impl GraphNamespacePublisher {
         };
         let landed = entries_landed_in(entries, &attempted.manifest().config);
         match settle_unanswered(landed, after_ack) {
-            UnansweredPublication::Landed => Ok(attempted),
+            UnansweredPublication::Landed => {
+                if intent.kind == RowKind::CleanupRelease
+                    && let Err(error) =
+                        crate::cleanup_release::CleanupRelease::read(&attempted).await
+                {
+                    return in_doubt(&error);
+                }
+                Ok(attempted)
+            }
             UnansweredPublication::InDoubt => {
                 in_doubt(&"the acknowledged version holds another publication")
             }

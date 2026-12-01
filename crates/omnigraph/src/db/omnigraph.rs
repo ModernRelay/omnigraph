@@ -4432,18 +4432,13 @@ impl Omnigraph {
                 let point =
                     super::manifest::cleanup_release::ReleaseSnapshot::from_lineage(&record.commit)
                         .map_err(OmniError::before_effect)?;
-                let source = source_coord.captured_manifest_probe();
-                let check_release = || async {
-                    source
-                        .current_cleanup_release()
-                        .await?
-                        .check_completed_snapshot(&point, None)
-                };
-                check_release().await.map_err(OmniError::before_effect)?;
                 if let Err(error) = self.prove_commit_start(&source_coord, &record).await {
-                    // A concurrent release can remove the bytes we just probed.
-                    // Only the durable release proves that this was reclamation.
-                    check_release().await.map_err(OmniError::before_effect)?;
+                    // A failed physical probe needs the latest completed decision
+                    // to distinguish reclaimed data from a damaged retained pin.
+                    // A successful probe goes straight to the registration CAS,
+                    // which checks the release against every attempted main head.
+                    source_coord.captured_manifest_probe().current_cleanup_release().await.map_err(OmniError::before_effect)?
+                        .check_completed_snapshot(&point, None).map_err(OmniError::before_effect)?;
                     return Err(error.before_effect());
                 }
                 source_coord

@@ -17682,7 +17682,9 @@ async fn v18_a_branch_row_publishes_one_version_holding_only_its_entry() {
 /// authority and data, and an acknowledged transition can be recognized on retry.
 #[tokio::test]
 async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_issue_1589() {
-    use crate::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
+    use crate::cleanup_release::{
+        BODY_KEY, CleanupRelease, RELEASE_KEY, ReleaseRoots, ReleaseSnapshot,
+    };
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     ManifestCoordinator::init(uri, &build_test_catalog())
@@ -17690,7 +17692,7 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         .unwrap();
     let main = open_manifest_dataset(uri, None).await.unwrap();
     let publisher = publisher_in(uri, None, &Arc::default());
-    let initial = CleanupRelease::read(&main).unwrap();
+    let initial = CleanupRelease::read(&main).await.unwrap();
     let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
     let roots = ReleaseRoots {
         floors: [(head.native.clone(), head.clone())].into(),
@@ -17712,7 +17714,21 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         rejected.to_string().contains("cleanup_release"),
         "{rejected}"
     );
-    assert_eq!(CleanupRelease::read(&competing.dataset).unwrap(), initial);
+    assert_eq!(
+        CleanupRelease::read(&competing.dataset).await.unwrap(),
+        initial
+    );
+    let registry = crate::BranchRows::decode(competing.dataset.manifest()).unwrap();
+    let roots = ReleaseRoots {
+        floors: [(head.native.clone(), head.clone())].into(),
+        ..ReleaseRoots::at_registry(&registry)
+    };
+    let preparation = initial
+        .prepare(
+            roots,
+            registry.live().map(|row| row.native.clone()).collect(),
+        )
+        .unwrap();
     // The native PUT lands and loses its response. The exact release identity
     // in the attempted version settles the operation without a second version.
     let fault = ManifestRequestFault::new(ManifestFault::LostAcknowledgement);
@@ -17740,8 +17756,18 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         prepared
     );
     let reloaded = open_manifest_dataset(uri, None).await.unwrap();
-    let observed = CleanupRelease::read(&reloaded).unwrap();
+    let observed = CleanupRelease::read(&reloaded).await.unwrap();
     assert_eq!(observed, preparation);
+    let prep_record = reloaded
+        .read_transaction_by_version(prepared)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prep_record.transaction_properties.as_ref().unwrap()[BODY_KEY],
+        preparation.encode().unwrap()
+    );
+    assert!(!reloaded.config()[RELEASE_KEY].contains(&head.commit));
     let completed = observed.complete(Default::default()).unwrap();
     let finished = observed
         .cas(&publisher, prepared, &completed)
@@ -17749,7 +17775,17 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         .unwrap();
     assert_eq!(finished, prepared + 1);
     let latest = open_manifest_dataset(uri, None).await.unwrap();
-    assert_eq!(CleanupRelease::read(&latest).unwrap(), completed);
+    assert_eq!(CleanupRelease::read(&latest).await.unwrap(), completed);
+    let completion_record = latest
+        .read_transaction_by_version(finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        completion_record.transaction_properties.as_ref().unwrap()[BODY_KEY],
+        completed.encode().unwrap()
+    );
+    assert_ne!(reloaded.config()[RELEASE_KEY], latest.config()[RELEASE_KEY]);
     assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
     assert_eq!(data_files(&latest), data_files(&main));
     assert_eq!(
@@ -17770,7 +17806,25 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
         head
     );
-    assert_eq!(CleanupRelease::read(&next.dataset).unwrap(), completed);
+    assert_eq!(
+        CleanupRelease::read(&next.dataset).await.unwrap(),
+        completed
+    );
+    assert_eq!(
+        next.dataset.config()[RELEASE_KEY],
+        latest.config()[RELEASE_KEY]
+    );
+    assert!(
+        next.dataset
+            .read_transaction_by_version(next.dataset.version().version)
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY_KEY)),
+        "ordinary main publications inherit the descriptor only"
+    );
     assert!(
         observed
             .cas(&publisher, prepared, &completed)
@@ -17792,7 +17846,7 @@ async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
     super::migrations::set_stamp_for_test(&mut main, super::migrations::IN_PLACE_UPGRADE_TARGET)
         .await
         .unwrap();
-    let current = CleanupRelease::read(&main).unwrap();
+    let current = CleanupRelease::read(&main).await.unwrap();
     let version = main.version().version;
     let prepared = current
         .prepare(Default::default(), Default::default())
@@ -17813,7 +17867,7 @@ async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
     );
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     assert_eq!(latest.version().version, version);
-    assert_eq!(CleanupRelease::read(&latest).unwrap(), current);
+    assert_eq!(CleanupRelease::read(&latest).await.unwrap(), current);
 }
 
 /// A row below the branch-row stamp is refused naming the upgrade, and the

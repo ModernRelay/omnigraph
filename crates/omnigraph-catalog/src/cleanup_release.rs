@@ -6,18 +6,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use lance::Dataset;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::commit_graph::GraphCommit;
 use crate::error::{OmniError, Result};
 use crate::migrations::CLEANUP_RELEASE_STAMP;
 use crate::publisher::{ManifestBatchPublisher, RowIntent};
-use crate::{GraphLineageRow, MAIN_BRANCH_HEAD_KEY};
+use crate::{BranchRows, GraphLineageRow, MAIN_BRANCH_HEAD_KEY};
 
-/// The maximum serialized release, including both sides of a preparation.
-/// One bounded config entry travels with each subsequent manifest version.
+/// The maximum serialized decision or proposal in one release publication.
 pub const MAX_CLEANUP_RELEASE_BYTES: usize = 1024 * 1024;
 pub(crate) const RELEASE_KEY: &str = "omnigraph.cleanup_release";
+pub(crate) const BODY_KEY: &str = "omnigraph.cleanup_release.body";
 
 /// The producing native branch lifetime and its exact graph-content publication.
 /// Control-only versions of the same head have the same coordinate here.
@@ -108,64 +109,101 @@ impl ReleaseSnapshot {
     }
 }
 
-/// Floors apply within a single native lifetime. Exact fork and merge bases
-/// survive below a floor. A newly created lifetime has no floor yet; retirement
-/// is permanent even after cleanup drops its branch row.
+/// A floor's map key already identifies its native lifetime.
+mod floor_map {
+    use super::ReleaseSnapshot;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Point<C> {
+        commit: C,
+        version: u64,
+    }
+
+    pub fn serialize<S: Serializer>(
+        floors: &BTreeMap<String, ReleaseSnapshot>, serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(floors.len()))?;
+        for (native, floor) in floors {
+            map.serialize_entry(native, &Point { commit: &floor.commit, version: floor.version })?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<String, ReleaseSnapshot>, D::Error> {
+        let points = BTreeMap::<String, Point<String>>::deserialize(deserializer)?;
+        Ok(points.into_iter().map(|(native, point)| {
+            (native.clone(), ReleaseSnapshot { native, commit: point.commit, version: point.version })
+        }).collect())
+    }
+}
+
+/// Floors apply within one native lifetime. The registry at the publication
+/// supplies the live lifetimes. Later registrations remain eligible until
+/// a subsequent cleanup closes them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRoots {
+    #[serde(with = "floor_map")]
     pub floors: BTreeMap<String, ReleaseSnapshot>,
     pub bases: BTreeSet<ReleaseSnapshot>,
-    pub retired: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) eligible: BTreeSet<String>,
 }
 
 impl ReleaseRoots {
+    pub fn at_registry(rows: &crate::BranchRows) -> Self {
+        Self { eligible: rows.live().map(|row| row.native.clone()).collect(), ..Self::default() }
+    }
+
+    pub(crate) fn observe_registrations(&mut self, cut: &crate::BranchRows, current: &crate::BranchRows) {
+        // Native lifetime IDs never repeat. A registration known now but
+        // wholly absent at the cut was created later. Include even a newly
+        // retired registration so an already admitted merge nonce can be
+        // inventoried by the first cleanup of that lifetime.
+        self.eligible = cut.live().map(|row| row.native.clone()).collect();
+        self.eligible.extend(current.live().map(|row| row.native.as_str()).chain(current.retired())
+            .filter(|native| cut.branch(native).is_none() && !cut.is_retired(native))
+            .map(str::to_owned));
+    }
+
+    fn lifetime_open(&self, native: &str) -> bool {
+        native == MAIN_BRANCH_HEAD_KEY || self.eligible.contains(native)
+    }
+
+    fn covered_by_floor(&self, at: &ReleaseSnapshot) -> bool {
+        self.floors.get(&at.native).is_some_and(|floor| at.version > floor.version || at == floor)
+    }
+
     pub fn independently_retains(&self, at: &ReleaseSnapshot) -> bool {
-        self.bases.contains(at)
-            || (!self.retired.contains(&at.native)
-                && self
-                    .floors
-                    .get(&at.native)
-                    .is_none_or(|floor| at.version > floor.version || at == floor))
+        self.bases.contains(at) || (self.lifetime_open(&at.native)
+            && (!self.floors.contains_key(&at.native) || self.covered_by_floor(at)))
     }
 
     fn validate(&self) -> Result<()> {
         for (native, floor) in &self.floors {
-            if native != &floor.native || self.retired.contains(native) {
-                return Err(OmniError::manifest_conflict(
-                    "invalid lifetime for a cleanup release floor",
-                ));
+            if native != &floor.native || !self.lifetime_open(native) {
+                return Err(OmniError::manifest_conflict("invalid lifetime for a cleanup release floor"));
             }
             floor.validate()?;
         }
         for base in &self.bases {
             base.validate()?;
         }
-        for native in &self.retired {
-            if native == MAIN_BRANCH_HEAD_KEY
-                || lance::dataset::refs::check_valid_branch(native).is_err()
-            {
-                return Err(OmniError::manifest_conflict(
-                    "invalid retired lifetime in cleanup release",
-                ));
-            }
-        }
         Ok(())
     }
 
     fn advance_from(&mut self, previous: &Self) -> Result<()> {
         // A less aggressive cleanup policy cannot re-admit released history.
-        self.retired.extend(previous.retired.iter().cloned());
-        self.floors
-            .retain(|native, _| !self.retired.contains(native));
         for (native, old) in &previous.floors {
-            if self.retired.contains(native) {
+            if !self.lifetime_open(native) {
                 continue;
             }
-            let floor = self
-                .floors
-                .entry(native.clone())
-                .or_insert_with(|| old.clone());
+            let floor = self.floors.entry(native.clone()).or_insert_with(|| old.clone());
             if floor.version == old.version && floor != old {
                 return Err(OmniError::manifest_conflict(
                     "cleanup floors disagree on a commit at the same native version",
@@ -177,12 +215,17 @@ impl ReleaseRoots {
         }
         for base in &self.bases {
             if !previous.independently_retains(base) {
-                return Err(OmniError::SnapshotReleased {
-                    graph_commit_id: base.commit.clone(),
-                });
+                return Err(OmniError::SnapshotReleased { graph_commit_id: base.commit.clone() });
             }
         }
         self.validate()
+    }
+
+    fn remove_covered_bases(&mut self) {
+        // Compute coverage only after the previous floor has been applied:
+        // a lower candidate floor could hide a still-independent fork base.
+        self.bases.retain(|base| !self.floors.get(&base.native).is_some_and(|floor|
+            base.version > floor.version || base == floor));
     }
 }
 
@@ -205,7 +248,7 @@ impl ReleaseDecision {
     /// Check the publishing coordinate a native merge-input pin records before
     /// opening its files. A possible match still requires checking its commit.
     pub fn may_retain_pin_at(&self, native: &str, version: u64, name: &str) -> bool {
-        (!self.roots.retired.contains(native)
+        (self.roots.lifetime_open(native)
             && self
                 .roots
                 .floors
@@ -229,27 +272,166 @@ impl ReleaseDecision {
 #[serde(deny_unknown_fields)]
 pub struct ReleasePreparation {
     roots: ReleaseRoots,
-    live: BTreeSet<String>,
+    /// Includes even live branches with an inherited head and bases already
+    /// covered by a floor. A changed capture must restart pin inventory.
+    inventory_sha256: String,
 }
 
 impl ReleasePreparation {
     fn validate(&self) -> Result<()> {
         self.roots.validate()?;
-        if self.live.iter().any(|native| {
-            self.roots.retired.contains(native)
-                || (native != MAIN_BRANCH_HEAD_KEY
-                    && lance::dataset::refs::check_valid_branch(native).is_err())
-        }) {
-            return Err(OmniError::manifest_conflict(
-                "invalid live lifetime in cleanup preparation",
-            ));
+        if self.inventory_sha256.len() != 64 || !self.inventory_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+            return Err(OmniError::manifest_conflict("invalid cleanup inventory digest"));
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Main inherits only this descriptor. The version it names owns the body on
+/// its native transaction. A preparation references a completed publication
+/// directly, even when it supersedes an abandoned preparation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum ReleaseHead {
+    Completed(ReleaseRef),
+    Preparing {
+        current: ReleaseRef,
+        completed: Option<ReleaseRef>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReleaseRef {
+    version: u64,
+    id: String,
+    sha256: String,
+}
+
+impl ReleaseHead {
+    fn current(&self) -> &ReleaseRef {
+        match self {
+            Self::Completed(current) | Self::Preparing { current, .. } => current,
+        }
+    }
+
+    fn completed(&self) -> Option<&ReleaseRef> {
+        match self {
+            Self::Completed(current) => Some(current),
+            Self::Preparing { completed, .. } => completed.as_ref(),
+        }
+    }
+
+    fn read(main: &Dataset) -> Result<Option<Self>> {
+        if main.manifest().branch.is_some() {
+            return Err(OmniError::manifest_internal(
+                "a cleanup release must be read from main",
+            ));
+        }
+        let Some(raw) = main.manifest().config.get(RELEASE_KEY) else {
+            return Ok(None);
+        };
+        CleanupRelease::require_stamp(crate::migrations::guard_stamp(main)?)?;
+        // Fixed-size IDs, hashes and integer versions bound this independently
+        // of the number of floors, bases and pins.
+        if raw.len() > 512 {
+            return Err(OmniError::manifest_conflict(
+                "oversized cleanup release descriptor",
+            ));
+        }
+        let head: Self = decode_canonical(raw)?;
+        let current = head.current();
+        for reference in std::iter::once(current).chain(head.completed()) {
+            if reference.version == 0
+                || reference.version > main.version().version
+                || omnigraph_core::graph_commit_id::canonical_ulid(&reference.id).is_none()
+                || reference.sha256.len() != 64
+                || !reference
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(OmniError::manifest_conflict(
+                    "invalid cleanup release reference",
+                ));
+            }
+        }
+        if let Self::Preparing {
+            completed: Some(previous),
+            ..
+        } = &head
+            && previous.version >= current.version
+        {
+            return Err(OmniError::manifest_conflict(
+                "cleanup preparation must reference an earlier completion",
+            ));
+        }
+        Ok(Some(head))
+    }
+
+    async fn body<T: DeserializeOwned + Serialize>(
+        &self,
+        main: &Dataset,
+        current_rows: &BranchRows,
+        roots: fn(&mut T) -> &mut ReleaseRoots,
+    ) -> Result<T> {
+        let reference = self.current();
+        let historical;
+        let cut_rows;
+        let (cut, rows) = if main.version().version == reference.version {
+            (main, current_rows)
+        } else {
+            historical = main
+                .checkout_version(reference.version)
+                .await
+                .map_err(OmniError::storage)?;
+            cut_rows = BranchRows::decode(historical.manifest())?;
+            (&historical, &cut_rows)
+        };
+        let tx = cut
+            .read_transaction_by_version(reference.version)
+            .await
+            .map_err(OmniError::storage)?
+            .ok_or_else(|| OmniError::manifest_conflict("cleanup release transaction missing"))?;
+        // Compare to the descriptor actually published at this exact version,
+        // including the predecessor and the phase. A copied or altered head
+        // cannot substitute another valid transaction's retention decision.
+        let lance::dataset::transaction::Operation::Overwrite {
+            config_upsert_values: Some(config),
+            ..
+        } = &tx.operation
+        else {
+            return Err(OmniError::manifest_conflict(
+                "invalid cleanup release transaction",
+            ));
+        };
+        if tx.read_version.checked_add(1) != Some(reference.version)
+            || config.get(RELEASE_KEY) != Some(&encode_bounded(self)?)
+        {
+            return Err(OmniError::manifest_conflict(
+                "cleanup release transaction does not match its descriptor",
+            ));
+        }
+        let bytes = tx
+            .transaction_properties
+            .as_ref()
+            .and_then(|p| p.get(BODY_KEY))
+            .ok_or_else(|| OmniError::manifest_conflict("cleanup release body missing"))?;
+        if bytes.len() > MAX_CLEANUP_RELEASE_BYTES {
+            return Err(too_large(bytes.len()));
+        }
+        if format!("{:x}", Sha256::digest(bytes.as_bytes())) != reference.sha256 {
+            return Err(OmniError::manifest_conflict(
+                "cleanup release body digest mismatch",
+            ));
+        }
+        let mut body = decode_canonical(bytes)?;
+        roots(&mut body).observe_registrations(rows, current_rows);
+        Ok(body)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupRelease {
     /// One identity per preparation, retained by its completion.
     id: Option<String>,
@@ -260,28 +442,40 @@ pub struct CleanupRelease {
 impl CleanupRelease {
     /// Decode the supplied version of main. An absent entry on a fresh graph
     /// is the initial decision with no reclaimed history.
-    pub fn read(main: &Dataset) -> Result<Self> {
-        if main.manifest().branch.is_some() {
-            return Err(OmniError::manifest_internal(
-                "a cleanup release must be read from main",
-            ));
-        }
-        let Some(raw) = main.manifest().config.get(RELEASE_KEY) else {
+    pub async fn read(main: &Dataset) -> Result<Self> {
+        let Some(head) = ReleaseHead::read(main)? else {
             return Ok(Self::default());
         };
-        Self::require_stamp(crate::migrations::guard_stamp(main)?)?;
-        if raw.len() > MAX_CLEANUP_RELEASE_BYTES {
-            return Err(too_large(raw.len()));
-        }
-        let release: Self = serde_json::from_str(raw).map_err(|error| {
-            OmniError::manifest_conflict(format!("invalid cleanup release: {error}"))
-        })?;
-        release.identity()?;
-        if release.completed.is_none() && release.preparing.is_none() {
-            return Err(OmniError::manifest_conflict(
-                "cleanup release has no decision",
-            ));
-        }
+        let current_rows = BranchRows::decode(main.manifest())?;
+        let decision_roots: fn(&mut ReleaseDecision) -> &mut ReleaseRoots = |body| &mut body.roots;
+        let id = Some(head.current().id.clone());
+        let (completed, preparing) = match &head {
+            ReleaseHead::Completed(_) => (
+                Some(head.body(main, &current_rows, decision_roots).await?),
+                None,
+            ),
+            ReleaseHead::Preparing { completed, .. } => {
+                let proposal = head
+                    .body(main, &current_rows, |body: &mut ReleasePreparation| {
+                        &mut body.roots
+                    })
+                    .await?;
+                let previous = match completed {
+                    None => None,
+                    Some(previous) => Some(
+                        ReleaseHead::Completed(previous.clone())
+                            .body(main, &current_rows, decision_roots)
+                            .await?,
+                    ),
+                };
+                (previous, Some(proposal))
+            }
+        };
+        let release = Self {
+            id,
+            completed,
+            preparing,
+        };
         if let Some(completed) = &release.completed {
             completed.roots.validate()?;
             validate_pins(&completed.pins)?;
@@ -297,11 +491,6 @@ impl CleanupRelease {
                     ));
                 }
             }
-        }
-        // There is one canonical encoding. In particular a duplicate map key
-        // must not silently discard a retained root during serde decoding.
-        if release.encode()? != *raw {
-            return Err(OmniError::manifest_conflict("noncanonical cleanup release"));
         }
         Ok(release)
     }
@@ -370,6 +559,7 @@ impl CleanupRelease {
         if let Some(previous) = &self.completed {
             roots.advance_from(&previous.roots)?;
         }
+        roots.remove_covered_bases();
         Ok(roots)
     }
 
@@ -391,9 +581,12 @@ impl CleanupRelease {
     }
 
     pub fn prepare(&self, roots: ReleaseRoots, live: BTreeSet<String>) -> Result<Self> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &(&roots, live))
+            .map_err(|error| OmniError::manifest_internal(format!("encoding cleanup inventory: {error}")))?;
         let proposal = ReleasePreparation {
             roots: self.advance_roots(roots)?,
-            live,
+            inventory_sha256: format!("{:x}", digest.finalize()),
         };
         proposal.validate()?;
         if self.preparing.as_ref() == Some(&proposal) {
@@ -493,34 +686,76 @@ impl CleanupRelease {
             })
     }
 
-    pub(crate) fn encode(&self) -> Result<String> {
-        // Enforce the byte budget while serializing. The decoded decision can
-        // be large even when each individual exception is small.
-        #[derive(Default)]
-        struct Limited {
-            bytes: Vec<u8>,
-            attempted: usize,
-        }
-        impl Write for Limited {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.attempted = self.bytes.len().saturating_add(buf.len());
-                if self.attempted > MAX_CLEANUP_RELEASE_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::FileTooLarge,
-                        "cleanup release",
-                    ));
-                }
-                self.bytes.extend_from_slice(buf);
-                Ok(buf.len())
+    /// Build this publication's inherited descriptor from the loaded main.
+    /// In a replacement preparation only the earlier completion remains in force.
+    pub(crate) fn descriptor(&self, main: &Dataset, version: u64, sha256: &str) -> Result<String> {
+        let current = ReleaseRef {
+            id: self.identity()?.to_owned(),
+            version,
+            sha256: sha256.to_owned(),
+        };
+        let head = if self.preparing.is_some() {
+            ReleaseHead::Preparing {
+                current,
+                completed: ReleaseHead::read(main)?.and_then(|head| head.completed().cloned()),
             }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut out = Limited::default();
-        serde_json::to_writer(&mut out, self).map_err(|_| too_large(out.attempted))?;
-        Ok(String::from_utf8(out.bytes).expect("JSON is UTF-8"))
+        } else {
+            ReleaseHead::Completed(current)
+        };
+        encode_bounded(&head)
     }
+
+    pub(crate) fn encode(&self) -> Result<String> {
+        if let Some(proposal) = &self.preparing {
+            encode_bounded(proposal)
+        } else {
+            encode_bounded(
+                self.completed.as_ref().ok_or_else(|| {
+                    OmniError::manifest_conflict("cleanup release has no decision")
+                })?,
+            )
+        }
+    }
+}
+
+fn decode_canonical<T: DeserializeOwned + Serialize>(raw: &str) -> Result<T> {
+    let decoded = serde_json::from_str(raw).map_err(|error| {
+        OmniError::manifest_conflict(format!("invalid cleanup release: {error}"))
+    })?;
+    // In particular a duplicate map key must not silently discard a retained root.
+    if encode_bounded(&decoded)? != raw {
+        return Err(OmniError::manifest_conflict("noncanonical cleanup release"));
+    }
+    Ok(decoded)
+}
+
+fn encode_bounded<T: Serialize>(value: &T) -> Result<String> {
+    // Enforce the byte budget while serializing. The decoded decision can
+    // be large even when each individual exception is small.
+    #[derive(Default)]
+    struct Limited {
+        bytes: Vec<u8>,
+        attempted: usize,
+    }
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.attempted = self.bytes.len().saturating_add(buf.len());
+            if self.attempted > MAX_CLEANUP_RELEASE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "cleanup release",
+                ));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Limited::default();
+    serde_json::to_writer(&mut out, value).map_err(|_| too_large(out.attempted))?;
+    Ok(String::from_utf8(out.bytes).expect("JSON is UTF-8"))
 }
 
 fn validate_pins(pins: &BTreeMap<String, ReleaseSnapshot>) -> Result<()> {
@@ -596,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn resuming_a_large_completed_release_needs_no_preparation_space() {
+    fn a_large_completed_release_can_be_replaced_by_another_bounded_proposal() {
         let roots = ReleaseRoots {
             bases: (1..=9_000)
                 .map(|version| ReleaseSnapshot {
@@ -617,8 +852,9 @@ mod tests {
         let mut changed = roots;
         changed.bases.pop_first();
         assert!(!completed.unchanged(&changed, &Default::default()).unwrap());
-        assert!(matches!(completed.prepare(changed, Default::default()),
-            Err(OmniError::ResourceLimitExceeded { resource, .. }) if resource == "cleanup_release_bytes"));
+        let replacement = completed.prepare(changed, Default::default()).unwrap();
+        assert!(replacement.encode().unwrap().len() > MAX_CLEANUP_RELEASE_BYTES / 2);
+        assert!(replacement.complete(Default::default()).is_ok());
     }
 
     #[test]
@@ -645,24 +881,54 @@ mod tests {
     }
 
     #[test]
-    fn release_counts_encoded_bytes_and_keeps_retired_lifetimes_distinct() {
-        let retired = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        let replacement = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAW";
-        let roots = ReleaseRoots {
-            retired: [retired.to_owned()].into(),
+    fn covered_bases_are_removed_after_clamping_to_the_completed_floor() {
+        let roots = |floor| ReleaseRoots {
+            floors: [("main".into(), snapshot("main", floor))].into(),
+            bases: [snapshot("main", 4), snapshot("main", 8)].into(),
             ..Default::default()
         };
         let completed = CleanupRelease::default()
-            .prepare(roots, Default::default())
-            .unwrap()
-            .complete(Default::default())
-            .unwrap();
-        assert!(!completed.independently_retains(&snapshot(retired, 77)));
-        assert!(completed.independently_retains(&snapshot(replacement, 77)));
-        let repeat = completed
-            .prepare(ReleaseRoots::default(), Default::default())
-            .unwrap();
-        assert!(!repeat.independently_retains(&snapshot(retired, 77)));
+            .prepare(roots(6), Default::default()).unwrap()
+            .complete(Default::default()).unwrap();
+        let previous = completed.completed.as_ref().unwrap();
+        assert_eq!(previous.roots.bases, [snapshot("main", 4)].into());
+        let advanced = completed.advance_roots(roots(2)).unwrap();
+        assert_eq!(advanced.floors["main"], snapshot("main", 6));
+        assert_eq!(advanced.bases, previous.roots.bases);
+        let wire = serde_json::to_value(&advanced).unwrap();
+        assert!(wire["floors"]["main"].get("native").is_none());
+        assert_eq!(serde_json::from_value::<ReleaseRoots>(wire).unwrap(), advanced);
+        // Removing a raw but covered base changes the in-progress inventory.
+        let prepared = completed.prepare(roots(6), Default::default()).unwrap();
+        let mut changed = roots(6);
+        changed.bases.remove(&snapshot("main", 8));
+        assert_ne!(prepared.id, prepared.prepare(changed, Default::default()).unwrap().id);
+    }
+
+    #[test]
+    fn release_counts_encoded_bytes_and_keeps_retired_lifetimes_distinct() {
+        let retired = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let replacement = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let rows = |names: &[&str]| {
+            let entries: Vec<_> = names.iter().map(|native| crate::branch_rows::retired_entry(native)).collect();
+            crate::BranchRows::from_entries(None, entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap()
+        };
+        let cut = rows(&[retired]);
+        let current = rows(&[replacement]);
+        let mut previous = ReleaseRoots::at_registry(&cut);
+        previous.observe_registrations(&cut, &current);
+        assert!(!previous.independently_retains(&snapshot(retired, 77)));
+        // The replacement was created and retired after the cut. Its nonce
+        // may still qualify for the next release's exact pin inventory.
+        assert!(previous.independently_retains(&snapshot(replacement, 77)));
+        let mut next = ReleaseRoots::at_registry(&current);
+        next.advance_from(&previous).unwrap();
+        assert!(!next.independently_retains(&snapshot(replacement, 77)));
+        next.observe_registrations(&current, &crate::BranchRows::default());
+        assert!(!next.independently_retains(&snapshot(retired, 77)));
+        assert!(!next.independently_retains(&snapshot(replacement, 77)));
+        let wire = serde_json::to_string(&next).unwrap();
+        assert!(!wire.contains("feature") && !wire.contains("retired"));
         let large = ReleaseSnapshot {
             commit: "\"".repeat(MAX_CLEANUP_RELEASE_BYTES / 2),
             ..snapshot("main", 1)

@@ -306,7 +306,7 @@ managed graph, both checks also verify the admission generation. A collector
 that loses its claim during inventory returns `writer_fenced`. Individual
 file and tag deletes and the removal of a retired branch's entry from
 `main`'s config map carry no epoch assertion. A takeover after the final
-check can therefore overlap those effects. On v20, cleanup first records its proposed retention roots on `main`, validates the inventory again, and publishes the completed release. Fork and merge admission honor that decision even while the old files are still physically present. A successor resumes a prepared release by validating it again. After completion it can resume the sweep directly.
+check can therefore overlap those effects. On v20, cleanup first records its proposed retention roots on `main`, validates the inventory again, and publishes the completed release. Fork and merge admission honor that decision even while the old files are still physically present. A successor resumes a prepared release by validating it again. After completion it can resume the sweep directly. Main’s config carries a short descriptor. Each release publication stores its own bounded body in the native transaction. A preparation also points directly to the preceding completion. Recovery reads at most two exact main versions and checks the publication identity, phase and body digest before relying on either decision.
 
 Detached candidate versions (an unpublished commit or an unattached snapshot
 before publication) carry the row and assert nothing. Other writes outside
