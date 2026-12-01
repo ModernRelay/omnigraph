@@ -65,8 +65,9 @@ use diff::{ResourceKind, compute_blast_radius, resource_kind};
 pub use graph_id::{GRAPH_ID_MAX_LEN, graph_id_violation};
 pub use graph_read::GraphReadAuthority;
 pub use operations::{
-    AdmissionRefusal, AdmissionScope, Admitted, CLUSTER_OPERATIONS_FILE, KindStates,
-    MAX_OPERATION_BYTES, MAX_OUTCOME_DETAIL_BYTES, MAX_TABLE_OUTCOMES, MAX_TERMINAL_OPERATIONS,
+    AdmissionRefusal, AdmissionScope, Admitted, CLUSTER_OPERATIONS_FILE, CancellationOutcome,
+    CancellationRequest, KindStates, MAX_CANCELLATION_ACTOR_BYTES, MAX_OPERATION_BYTES,
+    MAX_OUTCOME_DETAIL_BYTES, MAX_TABLE_OUTCOMES, MAX_TERMINAL_OPERATIONS,
     MAX_TERMINAL_OPERATIONS_BYTES, MAX_UNRESOLVED_OPERATIONS, Operation, OperationKind,
     OperationOutcome, OperationRecord, OperationRequest, OperationState, OperationTimings,
     OperationWrite, OptimizeOptions, OptimizeOutcome, OptimizeState, Resolution,
