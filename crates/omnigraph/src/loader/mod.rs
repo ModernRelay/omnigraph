@@ -425,6 +425,9 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
+        // The one source rule: refused from its length, before the parser or
+        // any attempt state exists.
+        check_load_source_len(data.len() as u64, self.settings().load_source_max_bytes())?;
         self.load_input_as(
             branch,
             base,
@@ -471,6 +474,9 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
+        // The one source rule: refused from its length, before the parser or
+        // any attempt state exists.
+        check_load_source_len(data.len() as u64, self.settings().load_source_max_bytes())?;
         self.load_input_as(
             branch,
             base,
@@ -645,7 +651,7 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadResult> {
-        let data = std::fs::read_to_string(path).map_err(OmniError::Io)?;
+        let data = self.read_load_source_file(path)?;
         self.load_as(branch, base, &data, mode, actor_id).await
     }
 
@@ -657,10 +663,44 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
-        let data = std::fs::read_to_string(path).map_err(OmniError::Io)?;
+        let data = self.read_load_source_file(path)?;
         self.load_as_with_receipt(branch, base, &data, mode, actor_id)
             .await
     }
+
+    /// Read a JSONL source file for a load under the one source rule: its
+    /// length, from file metadata, is checked against `load_source_max_bytes`
+    /// before a byte is read, and the read itself stops one byte past the
+    /// limit, so a file that grows between the check and the read is still
+    /// refused without being held whole.
+    pub fn read_load_source_file(&self, path: &str) -> Result<String> {
+        use std::io::Read;
+        let limit = self.settings().load_source_max_bytes();
+        let file = std::fs::File::open(path).map_err(OmniError::Io)?;
+        check_load_source_len(file.metadata().map_err(OmniError::Io)?.len(), limit)?;
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(OmniError::Io)?;
+        check_load_source_len(bytes.len() as u64, limit)?;
+        String::from_utf8(bytes).map_err(|error| {
+            OmniError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.utf8_error(),
+            ))
+        })
+    }
+}
+
+/// Refuse a load source of `len` bytes over `limit`, the session's
+/// `load_source_max_bytes`. Every door that reads a JSONL source calls this
+/// before it parses; the refusal is `resource_limit` with the resource
+/// `load_source_bytes`, whose text names the setting and the CSV bulk path.
+pub fn check_load_source_len(len: u64, limit: u64) -> Result<()> {
+    if len > limit {
+        return Err(OmniError::load_source_over_budget(limit, len));
+    }
+    Ok(())
 }
 
 impl Omnigraph {

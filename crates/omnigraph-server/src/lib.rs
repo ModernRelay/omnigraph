@@ -1820,7 +1820,10 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                format!(
+                    "resource limit exceeded for {resource}: actual {actual}, limit {limit}{}",
+                    omnigraph::error::resource_limit_origin(&resource)
+                ),
                 api::ResourceLimitOutput {
                     resource,
                     limit,

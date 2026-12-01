@@ -248,6 +248,24 @@ fetching, workload admission reserves the request's `load_source_max_bytes`
 budgets, so a raised setting must still fit the server's own limits. This reservation lasts until the write
 settles, including when the HTTP caller disconnects.
 
+## The JSONL source bound
+
+A JSONL source (`omnigraph load`, `POST /load`, `POST /load/ndjson` and the MCP
+`load` tool) is held in memory and parsed whole, so its length is bounded by the
+same [`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB)
+that bounds a `load csv` object, and the bound is checked before the source is
+read or parsed, at every door: the CLI reads the file's length from its
+metadata first, the server checks the declared `Content-Length` before it polls
+the body and the running total while it collects it, and the engine checks the
+length of an in-memory source before it creates any attempt state. A source over
+the bound is refused with `resource_limit` (HTTP 413, resource
+`load_source_bytes`, `effects: none`). The message names the setting, its
+environment variable `OMNIGRAPH_LOAD_SOURCE_MAX_BYTES` and the way past it:
+split the input, or load a CSV object with `load csv "<uri>" into <type> mode
+overwrite`, which reads the source in partitions. A served load can raise the
+setting only up to its server's ceiling, and the HTTP routes also keep a fixed
+32 MiB request-body ceiling.
+
 ## Limits and conflicts
 
 Insert/update mutations and incremental keyed loads are bounded to 8,192
