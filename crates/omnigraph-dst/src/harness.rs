@@ -6455,13 +6455,21 @@ impl UniverseScenario<RustResources> for Scenario {
                             }
                         }
                         let mut retry_effect = RetryEffect::None;
+                        let mut retry_saw_branch = false;
                         if format!("{err:?}").contains(ACK_LOSS_MARKER)
                             && sc.faults.as_ref().is_some_and(|p| p.client_retry)
                         {
                             client_retries += 1;
                             let retry = Box::pin(exec_world_op(&db, &wop)).await;
+                            // A lost acknowledgement may follow the create's
+                            // branch-row CAS. Reconciliation below must prove
+                            // the exact branch that the retry reports exists.
+                            retry_saw_branch = matches!((&wop, &retry),
+                                (WorldOp::BranchCreate { name }, Err(OmniError::BranchExists { branch, live }))
+                                if branch == name && live == name);
                             if let Err(retry_err) = &retry
                                 && !(matches!(retry_err, OmniError::RecoveryRequired { .. })
+                                    || retry_saw_branch
                                     || is_legal_rejection(
                                         retry_err,
                                         &world,
@@ -6519,6 +6527,21 @@ impl UniverseScenario<RustResources> for Scenario {
                                 }
                                 if let Some(f) = &failing {
                                     f.resume();
+                                }
+                                if retry_saw_branch
+                                    && !matches!(
+                                        outcome,
+                                        ReconcileOutcome::Registered | ReconcileOutcome::Applied
+                                    )
+                                {
+                                    detectors::violation(
+                                        DET_ACK_LOSS,
+                                        i,
+                                        format!(
+                                            "retry reported an existing branch for {wop:?} and reopen observed {outcome:?}"
+                                        ),
+                                        "the branch exists after a duplicate-create refusal",
+                                    );
                                 }
                                 outcome.apply(&mut world, &wop);
                                 Some((outcome, channel, "fault"))

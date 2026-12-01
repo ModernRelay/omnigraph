@@ -92,7 +92,7 @@ impl ExpectedTableVersionRecord {
 #[serde(deny_unknown_fields)]
 pub struct UnpublishedMergeInputs {
     pub source_branch: String,
-    /// The source's native ref at capture, `None` for main.
+    /// The native ref that published the source head, `None` for main.
     pub source_native: Option<String>,
     /// The source `__manifest` version the held records are read from.
     pub source_manifest_version: u64,

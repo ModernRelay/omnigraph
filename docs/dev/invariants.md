@@ -205,7 +205,7 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   publications on `main`, and the tombstone on the branch's chain asserts no
   epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
   of a retired row's entry carry no epoch assertion, so a later takeover
-  can overlap the sweep. `optimize`'s configuration commit, the stamp-only
+  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit, the stamp-only
   route of `omnigraph upgrade`, and below format 18 the ref metadata and ref
   deletes are not fenced. The process that holds its handle's bound branch
   reads it, and opens and revalidates its writes on

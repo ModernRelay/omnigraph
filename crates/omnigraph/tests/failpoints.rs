@@ -378,6 +378,20 @@ fn rfc023_external_writer_process() {
                         .await
                         .expect_err("the fault after the tombstone is the delete's error");
                 }
+                "crash_during_cleanup" => {
+                    struct ExitProcess;
+                    impl omnigraph::seams::Behavior for ExitProcess {}
+                    impl omnigraph::seams::Decide for ExitProcess {
+                        fn decide(&self, _: &'static str) -> omnigraph::seams::Decision {
+                            std::process::exit(0)
+                        }
+                    }
+                    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
+                    let seam = catalog::decide(&payload).expect("cleanup crash boundary");
+                    let _crash = seam.install(Arc::new(ExitProcess));
+                    let outcome = db.cleanup_as(keep_one(), None).await;
+                    panic!("cleanup missed {payload}: {outcome:?}");
+                }
                 "branch_create_from" => {
                     let (source, name) = payload.split_once('=').expect("<source>=<name>");
                     db.branch_create_from(ReadTarget::branch(source), name)
@@ -526,14 +540,9 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     );
 }
 
-/// Cleanup deletes a swept table version's files before its manifest, so a
-/// run stopped between the two leaves a manifest that still opens over
-/// objects that are gone. A branch cannot start at a commit pinning such a
-/// version: a start probes every object of each pin its source head does not
-/// hold, and refuses the commit as not retained before any effect. The
-/// cleanup retry removes that manifest, and the start stays refused, now
-/// because the version no longer opens; a start at the retained head works
-/// throughout.
+/// A sweep interrupted between data deletion and manifest deletion still
+/// leaves a completed release. A historical fork gets the same refusal
+/// before and after the successor finishes deletion.
 #[tokio::test]
 #[serial]
 async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
@@ -583,12 +592,9 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
         assert!(
             matches!(
                 refused.into_completion_evidence().0,
-                OmniError::BranchStartRefused {
-                    reason: omnigraph::error::BranchStartRefusal::NotRetained { table_key, .. },
-                    ..
-                } if table_key == "node:Person"
+                OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == eve
             ),
-            "the refusal names the emptied table"
+            "the refusal names the released commit"
         );
     };
     assert_not_retained(
@@ -13391,18 +13397,47 @@ async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
     merge.abort();
     parked.release();
     assert!(merge.await.unwrap_err().is_cancelled());
-    db.load(
-        "source",
-        r#"{"type":"Person","data":{"name":"p","age":3}}"#,
-        LoadMode::Merge,
+    // A second invocation has the same inputs and witness, but its PUTs do
+    // not reach storage until after cleanup records the first one's nonces.
+    let delayed = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    let captured_commit = branch_head_commit_id(dir.path(), "source").await.unwrap();
+    let before_puts =
+        helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_MERGE_PRE_INPUT_TAGS);
+    let late = tokio::spawn(async move { delayed.branch_merge("source", "target").await });
+    before_puts.wait_until_reached().await;
+    let collected = second_process(
+        &uri,
+        "collector_advance_merge_source",
+        r#"{"type":"Person","data":{"name":"other","age":3}}"#,
     )
-    .await
-    .unwrap();
-    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
-    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    .await;
+    before_puts.release();
+    collected.unwrap();
+    let refused = late
+        .await
+        .unwrap()
+        .unwrap_err()
+        .into_completion_evidence()
+        .0;
+    assert!(
+        matches!(&refused, OmniError::SnapshotReleased { graph_commit_id }
+            if graph_commit_id == &captured_commit),
+        "{refused:?}",
+    );
+    assert_eq!(
+        native
+            .tags()
+            .list()
+            .await
+            .unwrap()
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>(),
+        tags.keys().collect::<std::collections::BTreeSet<_>>(),
+        "the delayed invocation releases only its own tags",
+    );
     assert!(
         captured_path.is_file(),
-        "unchanged target witness retains cancelled merge inputs"
+        "the recorded nonce keeps its exact input on disk"
     );
     db.load(
         "target",
@@ -13463,6 +13498,94 @@ async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
         helpers::count_rows_branch(&reopened, "target", "node:Person").await,
         2
     );
+}
+
+/// A successor inventories a prepared release again. A completed release lets
+/// it resume the same sweep without publishing another retention decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_resumes_a_durable_release_after_process_loss_issue_1589() {
+    for (crash_at, publications) in [
+        ("cleanup.post_release_preparation", 1_u64),
+        ("cleanup.post_release_completion", 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::init_and_load(&dir).await;
+        insert_person(&db, "main", "before").await;
+        let obsolete = pinned_version(&db, "main", "node:Person").await;
+        insert_person(&db, "main", "after").await;
+        let expected_rows = helpers::count_rows_branch(&db, "main", "node:Person").await;
+        let table = node_table_uri(&db, "Person").await;
+        let pins = detached_versions(&table).await;
+        assert!(pins.contains(&obsolete));
+        let head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+        let manifest = format!("{uri}/__manifest");
+        let version = || async {
+            helpers::open_dataset_head_exact(&manifest, None)
+                .await
+                .version()
+                .version
+        };
+        let before = version().await;
+        second_process(uri, "crash_during_cleanup", crash_at)
+            .await
+            .unwrap();
+        assert_eq!(version().await, before + 1 + publications, "{crash_at}");
+        let state = omnigraph_catalog::cleanup_release::CleanupRelease::read(
+            &helpers::open_dataset_head_exact(&manifest, None).await,
+        )
+        .unwrap();
+        assert_eq!(state.preparing.is_some(), publications == 1, "{crash_at}");
+        assert_eq!(state.completed.is_some(), publications == 2, "{crash_at}");
+        assert_eq!(detached_versions(&table).await, pins, "{crash_at}");
+
+        let files = helpers::files_under(dir.path());
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert_eq!(writer_fenced(error).2, 2);
+        assert_eq!(helpers::files_under(dir.path()), files);
+        drop(db);
+        let successor = helpers::session(Omnigraph::open(uri).await.unwrap());
+        assert_eq!(successor.claim_branch_writer("main").await.unwrap(), 3);
+        let resumed_at = version().await;
+        if state.preparing.is_some() {
+            let _scenario = FailScenario::setup();
+            let _fail = catalog::CLEANUP_COLLECTOR_POST_SNAPSHOT.fire_once_at(1);
+            successor
+                .cleanup_as(keep_one(), None)
+                .await
+                .expect_err("an interrupted inventory cannot finish a prepared release");
+            assert_eq!(version().await, resumed_at);
+            assert_eq!(detached_versions(&table).await, pins);
+        }
+        let rows = successor.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        assert!(
+            !detached_versions(&table).await.contains(&obsolete),
+            "{crash_at}"
+        );
+        assert_eq!(
+            version().await,
+            resumed_at + (2 - publications),
+            "{crash_at}"
+        );
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "main").await.unwrap(),
+            head
+        );
+        assert_eq!(
+            helpers::count_rows_branch(&successor, "main", "node:Person").await,
+            expected_rows
+        );
+        let swept_version = version().await;
+        successor.cleanup_as(keep_one(), None).await.unwrap();
+        assert_eq!(
+            version().await,
+            swept_version,
+            "unchanged release at {crash_at}"
+        );
+    }
 }
 
 /// Manifest trees first observed after a collector's root cut belong to the
@@ -14868,6 +14991,69 @@ async fn branch_row_not_ready_branch_keeps_its_fork_point_a_root() {
         "with the row retired the pin is swept: {:?}",
         plan.sweep
     );
+}
+
+/// The row of a historical fork is already visible while its tree is being
+/// cloned. A release in that window protects the base the new branch will
+/// select with another live branch, just as it would once the tree exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("source").await.unwrap();
+    db.branch_create("target").await.unwrap();
+    insert_person(&db, "target", "target-only").await;
+    insert_person(&db, "source", "first").await;
+    let base = branch_head_commit_id(dir.path(), "source").await.unwrap();
+    let fork_point = db
+        .branch_merge("source", "target")
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    insert_person(&db, "source", "second").await;
+    db.branch_merge("source", "target").await.unwrap();
+
+    let create = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let row = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CREATE_POST_ROW);
+    let fork = tokio::spawn(async move {
+        create
+            .branch_create_from(
+                ReadTarget::snapshot(SnapshotId::new(fork_point.graph_commit_id)),
+                "fork",
+            )
+            .await
+    });
+    row.wait_until_reached().await;
+    let collected = second_process(
+        uri,
+        "collector_advance_merge_source",
+        r#"{"type":"Person","data":{"name":"third","age":3}}"#,
+    )
+    .await;
+    row.release();
+    collected.unwrap();
+    fork.await.unwrap().unwrap();
+
+    let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
+    assert_eq!(
+        reopened
+            .merge_base("source", "fork")
+            .await
+            .unwrap()
+            .merge_base
+            .graph_commit_id,
+        base
+    );
+    for result in [
+        reopened.branch_merge_dry_run("source", "fork").await,
+        reopened.branch_merge("source", "fork").await,
+    ] {
+        assert_eq!(result.unwrap().outcome, omnigraph::db::MergeOutcome::Merged);
+    }
 }
 
 /// A not-ready row has no tree to stamp: `upgrade` and `upgrade --check`

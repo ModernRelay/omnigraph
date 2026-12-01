@@ -16,6 +16,7 @@ pub(crate) use omnigraph_core::{
 };
 pub mod branch_detail;
 pub mod branch_rows;
+pub mod cleanup_release;
 pub mod commit_graph;
 
 mod commit;
@@ -1347,19 +1348,13 @@ impl CollectorBranch {
             .io_parallelism();
         futures::stream::iter(versions.iter().copied())
             .map(|version| async move {
-                let read = self
-                    .dataset
-                    .checkout_version(version)
-                    .await
-                    .map_err(OmniError::storage)?
-                    .version();
-                if read.version != version {
-                    return Err(OmniError::manifest_internal(format!(
-                        "__manifest version {version} holds a manifest of version {}",
-                        read.version
-                    )));
-                }
-                Ok(read)
+                let dataset = retention::open_exact_manifest_version(
+                    &self.dataset,
+                    self.dataset.manifest().branch.as_deref(),
+                    version,
+                )
+                .await?;
+                Ok(dataset.version())
             })
             .buffered(concurrency.max(1))
             .try_collect()
@@ -1394,11 +1389,12 @@ impl CollectorBranch {
         let branch = self.branch.as_deref();
         // The opened branch checks the version out itself: no reopen from the
         // root, and the version belongs to the incarnation this run holds.
-        let dataset = self
-            .dataset
-            .checkout_version(version)
-            .await
-            .map_err(OmniError::storage)?;
+        let dataset = retention::open_exact_manifest_version(
+            &self.dataset,
+            self.dataset.manifest().branch.as_deref(),
+            version,
+        )
+        .await?;
         let state = graph::version_state(
             &self.root_uri,
             &dataset,
@@ -1655,7 +1651,7 @@ enum ForkPoint {
     Fixed {
         version: u64,
         contract: Option<SchemaContractHead>,
-        commit: String,
+        snapshot: cleanup_release::ReleaseSnapshot,
     },
 }
 
@@ -1691,11 +1687,19 @@ impl CreateRow {
             ForkPoint::Fixed {
                 version,
                 contract,
-                commit,
+                snapshot,
             } => {
+                attempt.release.check_snapshot(snapshot, None)?;
+                if attempt.release.preparing.is_some() {
+                    return Err(OmniError::manifest_read_set_changed(
+                        "cleanup_release",
+                        Some("completed".to_string()),
+                        Some("preparing".to_string()),
+                    ));
+                }
                 if attempt.schema_contract != contract.as_ref() {
                     return Err(OmniError::branch_start_refused(
-                        commit.clone(),
+                        snapshot.commit.clone(),
                         crate::error::BranchStartRefusal::SchemaChanged,
                     ));
                 }
@@ -3219,7 +3223,7 @@ impl ManifestCoordinator {
                 Some(_) => ForkPoint::Fixed {
                     version,
                     contract: self.known_state.schema_contract.clone(),
-                    commit: self.head().graph_commit_id.clone(),
+                    snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
                 },
             };
             return self.create_branch_by_row(source, fork, name, binding).await;
@@ -3276,7 +3280,7 @@ impl ManifestCoordinator {
             let fork = ForkPoint::Fixed {
                 version,
                 contract: rows.schema_contract_head.clone(),
-                commit: graph_commit_id.to_string(),
+                snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
             };
             return self
                 .create_branch_by_row(dataset, fork, name, binding)

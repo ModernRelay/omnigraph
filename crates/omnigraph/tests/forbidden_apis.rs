@@ -197,6 +197,7 @@ enum WriteProtocol {
     TestOnly,
     Bootstrap,
     ReadOnlyAccess,
+    CleanupReleaseDecision,
     ReadTaskCancellation,
 }
 
@@ -211,6 +212,9 @@ impl WriteProtocol {
             Self::TestOnly => "test/failpoint-only".into(),
             Self::Bootstrap => "bootstrap".into(),
             Self::ReadOnlyAccess => "read-only raw snapshot access".into(),
+            Self::CleanupReleaseDecision => {
+                "compute and validate a cleanup release in memory".into()
+            }
             Self::ReadTaskCancellation => {
                 "cancel a queued Tokio read worker; no storage effect".into()
             }
@@ -225,6 +229,9 @@ const SCHEMA_V9: WriteProtocol =
 const SYSTEM_COLUMNS_V9: WriteProtocol =
     WriteProtocol::Exact("system-column upgrade: detached renames and schema contract in one CAS");
 const MERGE_V9: WriteProtocol = WriteProtocol::Exact("BranchMerge v9");
+const CLEANUP_RELEASE_CAS: WriteProtocol = WriteProtocol::Exact(
+    "publish the cleanup preparation or completion under the captured main version, predecessor release and writer epoch",
+);
 const INDICES_V9: WriteProtocol = WriteProtocol::Exact("EnsureIndices v9");
 const OPTIMIZE_V9: WriteProtocol =
     WriteProtocol::Exact("Optimize (RFC 0067 detached rewrite and exact pin CAS)");
@@ -685,6 +692,12 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
 ];
 
 const LOW_LEVEL_WRITE_SURFACES: &[(&str, &str, &str, WriteProtocol)] = &[
+    (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
+        "publish_cleanup_release",
+        CLEANUP_RELEASE_CAS,
+    ),
     (
         "db/graph_coordinator.rs",
         "GraphCoordinator",
@@ -1185,7 +1198,7 @@ durable_calls! {
     ("db/omnigraph/system_column_upgrade.rs", ".commit_changes_with_intent_and_expected(", 1, SYSTEM_COLUMNS_V9),
     ("db/omnigraph/system_column_upgrade.rs", ".dataset()", 1, SYSTEM_COLUMNS_V9),
     ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached merge chain")),
-    ("exec/merge.rs", ".dataset()", 5, WriteProtocol::Exact("RFC 0067 detached merge chain, and the held source coordinates a merge `as commit` records")),
+    ("exec/merge.rs", ".dataset()", 2, WriteProtocol::Composed("record deleted IDs against the held table snapshot and bind merge-input tags to the captured manifest store")),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_create_exact(", 1, SCHEMA_V9),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("detached metadata-only schema evolution + #721 promotion fragment rewrite + incompatible original-empty-table retry")),
     ("db/omnigraph/table_ops.rs", ".commit_staged(", 1, WriteProtocol::Composed("shared merge/Optimize index tail")),
@@ -1225,9 +1238,14 @@ durable_calls! {
     ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only archive of the exact legacy retirement record")),
     ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink an unregistered, unprotected native ref after collection of its tree")),
     ("omnigraph-core/branch_control.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
-    ("omnigraph-catalog/retention.rs", ".tags(", 3, WriteProtocol::Composed("nonce-owned merge input tag creation and immutable collector tag inventories")),
+    ("omnigraph-catalog/retention.rs", ".tags(", 2, WriteProtocol::Composed("create a nonce-owned merge-input tag or list existing native tags on a pre-release graph")),
+    ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
+    ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
+    ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
+    ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
+    ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
-    ("db/omnigraph/optimize.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/optimize.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/optimize.rs", ".delete(", 1, WriteProtocol::PhysicalOnly),
     ("db/omnigraph/collector.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-core/branch_control.rs", ".force_delete_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
@@ -1254,7 +1272,7 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 19, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 22, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: freed files, then the published manifests no retained `__manifest` version pins (links before tips) and the dead stagings; an interrupted pass is re-swept by the next")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
     // The sixth accessor reports deferred FTS coverage from an immutable
@@ -1293,6 +1311,8 @@ const DURABLE_PRIMITIVES: &[&str] = &[
     ".commit_updates_with_actor_with_expected(",
     ".commit_updates_with_actor(",
     ".publish_with_precondition(",
+    ".publish_rows(",
+    ".cas(",
     ".publish(",
     ".write_text_if_absent(",
     ".write_text_if_match(",
@@ -2733,7 +2753,7 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "omnigraph-catalog/retention.rs",
         ".delete(",
         1,
-        "releases nonce-owned merge-input tags, never recreated",
+        "releases one attempt's unique merge-input nonce. A replayed PUT cannot restore eligibility for an ungranted released input",
     ),
     (
         "omnigraph-catalog/unattached.rs",

@@ -4070,7 +4070,7 @@ async fn stamps_11_and_12_are_refused_by_open_read_and_publish() {
             let message = error.to_string();
             assert!(
                 message.contains(&format!("internal schema v{stamp}"))
-                    && message.contains("reads only v14 to v19")
+                    && message.contains("reads only v14 to v20")
                     && !message.contains("omnigraph upgrade"),
                 "{what} of a stamp {stamp} manifest: {message}"
             );
@@ -12118,7 +12118,7 @@ async fn legacy_census_of_a_stamp_9_root_records_every_commit_under_the_root_con
     let mut converted = history.head(None).unwrap().schema().metadata.clone();
     converted.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, batch) =
         super::legacy::conversion_batch(root, &session, &census.heads[0].record, converted)
@@ -12130,13 +12130,11 @@ async fn legacy_census_of_a_stamp_9_root_records_every_commit_under_the_root_con
 }
 
 /// `validate` owns protocol 6 from each of the three source formats to the
-/// stamp this binary writes and no other route: not from a served stamp, not
-/// to the served floor.
+/// in-place upgrade target. Neither a served source nor the fresh graph
+/// format is a conversion route.
 #[test]
 fn migrations_intent_validates_every_source_format_and_no_other_route() {
-    use super::migrations::{
-        INTERNAL_MANIFEST_SCHEMA_VERSION, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-    };
+    use super::migrations::{IN_PLACE_UPGRADE_TARGET, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION};
     let route = |protocol, source_format, target_format| {
         super::migrations::UpgradeIntent {
             protocol,
@@ -12147,25 +12145,22 @@ fn migrations_intent_validates_every_source_format_and_no_other_route() {
         .validate()
     };
     for source_format in super::migrations::UPGRADE_SOURCE_FORMATS {
-        route(6, source_format, INTERNAL_MANIFEST_SCHEMA_VERSION).unwrap();
+        route(6, source_format, IN_PLACE_UPGRADE_TARGET).unwrap();
     }
     for (protocol, source_format, target_format) in [
-        (6, 10, INTERNAL_MANIFEST_SCHEMA_VERSION),
-        (6, 12, INTERNAL_MANIFEST_SCHEMA_VERSION),
-        (5, 9, INTERNAL_MANIFEST_SCHEMA_VERSION),
+        (6, 10, IN_PLACE_UPGRADE_TARGET),
+        (6, 12, IN_PLACE_UPGRADE_TARGET),
+        (5, 9, IN_PLACE_UPGRADE_TARGET),
         (6, 9, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION),
         (6, 9, 13),
+        (6, 9, super::migrations::CLEANUP_RELEASE_STAMP),
         (
             6,
             MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
+            IN_PLACE_UPGRADE_TARGET,
         ),
         (6, 13, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION),
-        (
-            6,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
-        ),
+        (6, IN_PLACE_UPGRADE_TARGET, IN_PLACE_UPGRADE_TARGET),
     ] {
         let error = route(protocol, source_format, target_format).unwrap_err();
         assert!(
@@ -12550,14 +12545,14 @@ async fn legacy_census_derives_writers_tables_and_heads_and_plans_deterministica
         assert!(
             stale.to_string().contains(&format!(
                 "conversion rows are written under stamp {}",
-                super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION
+                super::migrations::IN_PLACE_UPGRADE_TARGET
             )),
             "{stale}"
         );
         let mut converted = metadata.clone();
         converted.insert(
             super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-            super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+            super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
         );
         let (schema, batch) = super::legacy::conversion_batch(root, &session, record, converted)
             .await
@@ -13329,7 +13324,7 @@ async fn legacy_census_records_a_contractless_head_under_the_contract_its_forks_
     let mut metadata = history.head(Some(&fork)).unwrap().schema().metadata.clone();
     metadata.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, batch) = super::legacy::conversion_batch(root, &session, &forked.record, metadata)
         .await
@@ -13912,7 +13907,7 @@ async fn legacy_record_at_resolves_a_version_by_writer_parent_walk_and_fence() {
 /// the conversion under the pending key is read only by the fenced reader.
 #[tokio::test]
 async fn legacy_versions_of_an_upgraded_root_are_served_from_their_records() {
-    for target in [14, super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION] {
+    for target in [14, super::migrations::IN_PLACE_UPGRADE_TARGET] {
         assert_legacy_versions_of_an_upgraded_root(target).await;
     }
 }
@@ -14003,7 +13998,7 @@ async fn assert_legacy_versions_of_an_upgraded_root(target: u32) {
     let mut writer_metadata = metadata.clone();
     writer_metadata.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, rows) = super::legacy::conversion_batch(root, &session, &c4, writer_metadata)
         .await
@@ -14182,7 +14177,7 @@ async fn assert_legacy_versions_of_an_upgraded_root(target: u32) {
         feature_metadata.remove(UPGRADE_PENDING_KEY);
         feature_metadata.insert(
             super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-            INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+            super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
         );
         let (_, feature_rows) =
             super::legacy::conversion_batch(root, &session, &f4, feature_metadata.clone())
@@ -14328,7 +14323,7 @@ async fn stamps_13_is_refused_by_open_read_and_publish_naming_the_upgrade() {
         .to_string();
     for clause in [
         "internal schema v13",
-        "reads only v14 to v19",
+        "reads only v14 to v20",
         "For a standalone root, stop all readers, writers and maintenance",
         "run `omnigraph upgrade <graph> --check` and then `omnigraph upgrade <graph>`",
         "A cluster-managed graph has no in-place route yet: with a main development build from \
@@ -14395,7 +14390,7 @@ fn migrations_intent(version: u64) -> super::migrations::UpgradeIntent {
         protocol: 6,
         attempt: legacy_id(9),
         source_format: 13,
-        target_format: super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION,
+        target_format: super::migrations::IN_PLACE_UPGRADE_TARGET,
         graph_identity: "domain".to_string(),
         branches: vec![
             SourceBranch {
@@ -14429,7 +14424,11 @@ async fn migrations_root(dir: &tempfile::TempDir) -> Dataset {
     ManifestCoordinator::init(uri, &build_test_catalog())
         .await
         .unwrap();
-    open_manifest_dataset(uri, None).await.unwrap()
+    let mut dataset = open_manifest_dataset(uri, None).await.unwrap();
+    super::migrations::set_stamp_for_test(&mut dataset, super::migrations::IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
+    dataset
 }
 
 async fn migrations_set(dataset: &mut Dataset, key: &str, value: &str) -> u64 {
@@ -14441,7 +14440,7 @@ async fn migrations_set(dataset: &mut Dataset, key: &str, value: &str) -> u64 {
 }
 
 /// The intent round-trips through the pending key byte for byte, and
-/// `intent_from` owns only protocol 6 from 13 to the stamp this binary writes
+/// `intent_from` owns only protocol 6 from 13 to the in-place upgrade target
 /// with a contract, a plan under a known layout and one main pinned last.
 #[tokio::test]
 async fn migrations_intent_round_trips_and_refuses_what_this_build_cannot_own() {
@@ -17679,6 +17678,144 @@ async fn v18_a_branch_row_publishes_one_version_holding_only_its_entry() {
     );
 }
 
+/// A release consumes the exact validated main version, preserves branch
+/// authority and data, and an acknowledged transition can be recognized on retry.
+#[tokio::test]
+async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_issue_1589() {
+    use crate::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let main = open_manifest_dataset(uri, None).await.unwrap();
+    let publisher = publisher_in(uri, None, &Arc::default());
+    let initial = CleanupRelease::read(&main).unwrap();
+    let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
+    let roots = ReleaseRoots {
+        floors: [(head.native.clone(), head.clone())].into(),
+        ..Default::default()
+    };
+    let preparation = initial.prepare(roots, Default::default()).unwrap();
+    let version = main.version().version;
+    let row = probe_branch_row(PROBE_NATIVE, version);
+    let competing = publisher
+        .publish_rows(&fixed_row_intent(&row))
+        .await
+        .unwrap();
+    let version_after_fork = competing.dataset.version().version;
+    let rejected = initial
+        .cas(&publisher, version, &preparation)
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("cleanup_release"),
+        "{rejected}"
+    );
+    assert_eq!(CleanupRelease::read(&competing.dataset).unwrap(), initial);
+    // The native PUT lands and loses its response. The exact release identity
+    // in the attempted version settles the operation without a second version.
+    let fault = ManifestRequestFault::new(ManifestFault::LostAcknowledgement);
+    let prepared = crate::instrumentation::with_query_io_probes(
+        crate::instrumentation::QueryIoProbes {
+            manifest_wrapper: Some(Arc::new(fault.clone())),
+            ..Default::default()
+        },
+        initial.cas(&publisher, version_after_fork, &preparation),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fault
+            .manifest_puts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(prepared, version_after_fork + 1);
+    assert_eq!(
+        initial
+            .cas(&publisher, version_after_fork, &preparation)
+            .await
+            .unwrap(),
+        prepared
+    );
+    let reloaded = open_manifest_dataset(uri, None).await.unwrap();
+    let observed = CleanupRelease::read(&reloaded).unwrap();
+    assert_eq!(observed, preparation);
+    let completed = observed.complete(Default::default()).unwrap();
+    let finished = observed
+        .cas(&publisher, prepared, &completed)
+        .await
+        .unwrap();
+    assert_eq!(finished, prepared + 1);
+    let latest = open_manifest_dataset(uri, None).await.unwrap();
+    assert_eq!(CleanupRelease::read(&latest).unwrap(), completed);
+    assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
+    assert_eq!(data_files(&latest), data_files(&main));
+    assert_eq!(
+        crate::BranchRows::decode(latest.manifest())
+            .unwrap()
+            .branch(&row.native),
+        Some(&row)
+    );
+    assert_eq!(
+        observed
+            .cas(&publisher, prepared, &completed)
+            .await
+            .unwrap(),
+        finished
+    );
+    let next = publish_a_commit(&publisher, None).await.unwrap();
+    assert_ne!(
+        ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
+        head
+    );
+    assert_eq!(CleanupRelease::read(&next.dataset).unwrap(), completed);
+    assert!(
+        observed
+            .cas(&publisher, prepared, &completed)
+            .await
+            .unwrap_err()
+            .is_read_set_changed()
+    );
+}
+
+#[tokio::test]
+async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
+    use crate::cleanup_release::CleanupRelease;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let mut main = open_manifest_dataset(uri, None).await.unwrap();
+    super::migrations::set_stamp_for_test(&mut main, super::migrations::IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
+    let current = CleanupRelease::read(&main).unwrap();
+    let version = main.version().version;
+    let prepared = current
+        .prepare(Default::default(), Default::default())
+        .unwrap();
+    let refused = current
+        .cas(
+            &publisher_in(uri, None, &Arc::default()),
+            version,
+            &prepared,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("require a fresh graph at format v20"),
+        "{refused}"
+    );
+    let latest = open_manifest_dataset(uri, None).await.unwrap();
+    assert_eq!(latest.version().version, version);
+    assert_eq!(CleanupRelease::read(&latest).unwrap(), current);
+}
+
 /// A row below the branch-row stamp is refused naming the upgrade, and the
 /// version does not move.
 #[tokio::test]
@@ -18294,6 +18431,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let empty = BranchRows::default();
     let first = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &empty,
             schema_contract: None,
             version: 7,
@@ -18311,6 +18449,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let landed = branch_rows_of(&[first.entry()]);
     let again = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &landed,
             schema_contract: None,
             version: 9,
@@ -18325,6 +18464,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let taken = branch_rows_of(&[other.entry()]);
     let refused = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &taken,
             schema_contract: None,
             version: 9,
@@ -18346,6 +18486,7 @@ fn v18_a_create_attempt_over_its_retired_row_is_refused_as_deleted() {
     let retired = branch_rows_of(&[crate::branch_rows::retired_entry(PROBE_NATIVE)]);
     let refused = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &retired,
             schema_contract: None,
             version: 9,
@@ -18371,11 +18512,16 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
     let create = probe_create(ForkPoint::Fixed {
         version: 5,
         contract: Some(forked.clone()),
-        commit: "commit-at-5".to_string(),
+        snapshot: cleanup_release::ReleaseSnapshot {
+            native: "main".to_string(),
+            commit: "commit-at-5".to_string(),
+            version: 5,
+        },
     });
     let rows = BranchRows::default();
     let row = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &rows,
             schema_contract: Some(&forked),
             version: 9,
@@ -18386,6 +18532,7 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
     for loaded in [Some(&moved), None] {
         let refused = create
             .row_for(&RowAttempt {
+                release: &Default::default(),
                 branch_rows: &rows,
                 schema_contract: loaded,
                 version: 9,
@@ -18402,6 +18549,65 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
             "{refused:?}"
         );
     }
+}
+
+/// A historical fork checks the release over the very main version on which
+/// it puts the row. A retry can lose its original eligibility.
+#[test]
+fn a_historical_fork_rechecks_cleanup_on_its_row_attempt_issue_1589() {
+    use cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
+    let point = |version| ReleaseSnapshot {
+        native: "main".to_owned(),
+        commit: format!("commit-{version}"),
+        version,
+    };
+    let create = probe_create(ForkPoint::Fixed {
+        version: 5,
+        contract: None,
+        snapshot: point(5),
+    });
+    let rows = BranchRows::default();
+    let attempt = |release| {
+        create.row_for(&RowAttempt {
+            release,
+            branch_rows: &rows,
+            schema_contract: None,
+            version: 9,
+        })
+    };
+    let initial = CleanupRelease::default();
+    let first = attempt(&initial).unwrap();
+    let prepared = initial
+        .prepare(
+            ReleaseRoots {
+                floors: [("main".to_owned(), point(6))].into(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+    assert!(
+        matches!(attempt(&prepared), Err(OmniError::Manifest(ManifestError {
+        details: Some(ManifestConflictDetails::ReadSetChanged { member, .. }), ..
+    })) if member == "cleanup_release")
+    );
+    let completed = prepared.complete(Default::default()).unwrap();
+    assert!(
+        matches!(attempt(&completed), Err(OmniError::SnapshotReleased { graph_commit_id })
+                     if graph_commit_id == "commit-5")
+    );
+    let landed = branch_rows_of(&[first.entry()]);
+    assert_eq!(
+        create
+            .row_for(&RowAttempt {
+                release: &completed,
+                branch_rows: &landed,
+                schema_contract: None,
+                version: 11,
+            })
+            .unwrap(),
+        first
+    );
 }
 
 /// A branch whose row is retired after the listing read main and before the

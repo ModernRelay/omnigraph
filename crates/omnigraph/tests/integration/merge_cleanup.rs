@@ -3,7 +3,8 @@
 use crate::helpers;
 
 use omnigraph::Session;
-use omnigraph::db::{MergeOutcome, Omnigraph};
+use omnigraph::db::{CleanupPolicyOptions, MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
+use omnigraph::error::OmniError;
 use omnigraph::loader::LoadMode;
 
 use crate::helpers::collector::keep_one;
@@ -59,6 +60,46 @@ async fn repeated_merge_keeps_its_selected_base_through_cleanup() {
             "merge {age} must retain changes from both branches",
         );
     }
+
+    // The previous merge protects the exact source it imported below the
+    // floor. A missing manifest for that base is damage, even after cleanup.
+    let base_pin = helpers::pinned_version(&db, "source", "node:Person").await;
+    set_age(&db, "source", "p", 4).await;
+    set_age(&db, "target", "q", 4).await;
+    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    let table = helpers::collector::table_uri(&db, "Person").await;
+    std::fs::remove_file(
+        std::path::Path::new(&table).join(format!("_versions/d{base_pin}.manifest")),
+    )
+    .unwrap();
+    let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let head = reopened
+        .list_commits(Some("target"))
+        .await
+        .unwrap()
+        .remove(0);
+    for result in [
+        reopened.branch_merge_dry_run("source", "target").await,
+        reopened.branch_merge("source", "target").await,
+    ] {
+        let error = result.unwrap_err().into_completion_evidence().0;
+        assert!(
+            !matches!(
+                error,
+                OmniError::SnapshotReleased { .. } | OmniError::HistoricalVersionReclaimed { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains(&base_pin.to_string()),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        reopened.list_commits(Some("target")).await.unwrap()[0],
+        head
+    );
 }
 
 /// A fork and a fast-forward retain their common base on its original
@@ -165,4 +206,97 @@ async fn imported_merge_base_survives_owner_retirement_and_recreation() {
             );
         }
     }
+}
+
+/// A historical fork can select an earlier merge base that was already released.
+/// Keep the fork live through the next sweep to prove both decisions persist.
+#[tokio::test]
+async fn a_retained_fork_cannot_restore_a_released_merge_base_issue_1589() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(uri, "node Person {\n    name: String @key\n    age: I32\n}")
+            .await
+            .unwrap(),
+    );
+    let db = helpers::with_setting(&db, "history_release_bytes", "1024");
+    set_age(&db, "main", "p", 0).await;
+    set_age(&db, "main", "q", 0).await;
+    db.branch_create("feature").await.unwrap();
+    set_age(&db, "feature", "q", 1).await;
+    set_age(&db, "main", "p", 1).await;
+    let released = db.list_commits(Some("main")).await.unwrap().remove(0);
+    let first = db
+        .branch_merge("main", "feature")
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    set_age(&db, "main", "p", 2).await;
+    db.branch_merge("main", "feature").await.unwrap();
+    set_age(&db, "main", "p", 3).await;
+
+    let keep_two = CleanupPolicyOptions {
+        keep_versions: Some(2),
+        older_than: None,
+    };
+    let rows = db.cleanup_as(keep_two.clone(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    let fork = db
+        .branch_create_from(
+            ReadTarget::snapshot(SnapshotId::new(&first.graph_commit_id)),
+            "fork",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork.from_commit_id, first.graph_commit_id);
+    assert_eq!(
+        db.merge_base("main", "fork")
+            .await
+            .unwrap()
+            .merge_base
+            .graph_commit_id,
+        released.graph_commit_id,
+    );
+
+    let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let reopened = helpers::with_setting(&reopened, "history_release_bytes", "1024");
+    for age in 1..=5 {
+        set_age(&reopened, "main", "other", age).await;
+    }
+    let block = omnigraph_core::graph_commit_id::parse_history_block_id(&released.graph_commit_id)
+        .unwrap()
+        .unwrap()
+        .block;
+    let archived = dir
+        .path()
+        .join("__history")
+        .join("blocks")
+        .join(block.to_string());
+    assert!(
+        archived.is_dir(),
+        "the selected base must have reached immutable history"
+    );
+
+    for result in [
+        reopened.branch_merge_dry_run("main", "fork").await,
+        reopened.branch_merge("main", "fork").await,
+    ] {
+        let error = result.unwrap_err().into_completion_evidence().0;
+        assert!(
+            matches!(&error, OmniError::SnapshotReleased { graph_commit_id }
+            if *graph_commit_id == released.graph_commit_id),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        reopened.list_commits(Some("fork")).await.unwrap()[0].graph_commit_id,
+        first.graph_commit_id
+    );
+    let rows = reopened.cleanup_as(keep_two, None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    assert!(
+        rows.iter().any(|row| row.old_versions_removed > 0),
+        "{rows:?}"
+    );
 }

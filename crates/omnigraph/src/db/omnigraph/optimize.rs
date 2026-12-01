@@ -2310,9 +2310,26 @@ async fn cleanup_detached_only(
     table_tasks: &[(String, String)],
 ) -> Result<Vec<DatasetCleanupStats>> {
     let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
-    let plan = super::collector::plan_collection(db, keep_versions, cutoff, graph_branches).await?;
-    // Recheck after inventory even when the sweep is empty.
-    db.coordinator.load_full().check_main_writer().await?;
+    let plan =
+        super::collector::authorize_collection(db, keep_versions, cutoff, graph_branches).await?;
+    if plan.release.is_some() && plan.tables.iter().any(|table| !table.errors.is_empty()) {
+        let mut errors = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for table in &plan.tables {
+            errors
+                .entry(table.table_key.clone())
+                .or_default()
+                .extend_from_slice(&table.errors);
+        }
+        return Ok(errors.into_iter().map(|(type_key, errors)| DatasetCleanupStats {
+            type_key,
+            error: Some(if errors.is_empty() {
+                "cleanup did not sweep because another table's retained roots could not be verified".to_string()
+            } else {
+                format!("the collector's trace did not finish: {}", errors.join("; "))
+            }),
+            ..DatasetCleanupStats::default()
+        }).collect());
+    }
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
         .iter()
@@ -2654,18 +2671,33 @@ async fn manifest_tree_inventory(
         .await
         .map_err(OmniError::storage)?;
     let rows = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
+    let incarnations_only = crate::db::manifest::migrations::guard_stamp(&dataset)?
+        >= crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP;
+    let can_remove_tree = |native: &str| {
+        !incarnations_only
+            || crate::branch_names::split_native_branch_name(native)
+                .1
+                .is_some()
+    };
+    // An unregistered bare prefix can acquire a valid descendant between
+    // release and deletion. A fresh graph only owns incarnation-named trees,
+    // and no legal logical name can nest under such a path.
+    trees.retain(|native| can_remove_tree(native));
     for candidates in listed {
         let row_named = candidates
             .iter()
             .rev()
             .find(|native| rows.branch(native).is_some() || rows.is_retired(native));
-        trees.extend(row_named.or(candidates.first()).cloned());
+        trees.extend(
+            row_named
+                .filter(|native| can_remove_tree(native))
+                .or_else(|| candidates.iter().find(|native| can_remove_tree(native)))
+                .cloned(),
+        );
     }
-    let tagged = dataset
-        .tags()
-        .list()
-        .await
-        .map_err(OmniError::storage)?
+    let tagged = crate::db::manifest::retention::ManifestTagInventory::capture(&dataset)
+        .await?
+        .tags
         .into_values()
         .filter_map(|tag| tag.branch)
         .collect();

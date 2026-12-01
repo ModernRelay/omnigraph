@@ -37,11 +37,11 @@ use crate::db::manifest::legacy::{
     RootContractSource, SourceRole, Stamp13Source,
 };
 use crate::db::manifest::migrations::{
-    INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY, MAX_BRANCHES, MAX_INTENT_BYTES,
-    MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION, SourceBranch, SourceLock, UPGRADE_PENDING_KEY,
-    UPGRADE_PROTOCOL, UPGRADE_RECEIPT_KEY, UPGRADE_SOURCE_FORMATS, UpgradeIntent,
-    UpgradeSchemaContract, UpgradeSource, branch_completed, fence_operation, guard_stamp,
-    intent_from, read_stamp, receipt, recovery_guidance, stamp_rows_operation,
+    IN_PLACE_UPGRADE_TARGET, INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY,
+    MAX_BRANCHES, MAX_INTENT_BYTES, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION, SourceBranch,
+    SourceLock, UPGRADE_PENDING_KEY, UPGRADE_PROTOCOL, UPGRADE_RECEIPT_KEY, UPGRADE_SOURCE_FORMATS,
+    UpgradeIntent, UpgradeSchemaContract, UpgradeSource, branch_completed, fence_operation,
+    guard_stamp, intent_from, read_stamp, receipt, recovery_guidance, stamp_rows_operation,
 };
 use crate::db::manifest::retention::{RetiredManifestBranches, retired_manifest_branch_inventory};
 use crate::db::manifest::state::{SchemaContractRow, TablePin, TableState, read_converted_state};
@@ -68,7 +68,7 @@ const ROOT_CONTRACT_RELEASE: &str = "omnigraph 0.11.x";
 /// The name of the route from `source`, as a report carries it.
 fn handler(source: UpgradeSource) -> String {
     format!(
-        "history-lance-files-v{}-to-v{INTERNAL_MANIFEST_SCHEMA_VERSION}",
+        "history-lance-files-v{}-to-v{IN_PLACE_UPGRADE_TARGET}",
         source.stamp()
     )
 }
@@ -81,7 +81,7 @@ fn handler_or_unrouted(routed: Option<UpgradeSource>) -> String {
 /// The name of the stamp-only route a served lower stamp takes, as a report
 /// carries it.
 fn stamp_handler() -> String {
-    format!("stamp-v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION}-to-v{INTERNAL_MANIFEST_SCHEMA_VERSION}")
+    format!("stamp-v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION}-to-v{IN_PLACE_UPGRADE_TARGET}")
 }
 
 /// The rows one head of `__manifest` may hold.
@@ -302,9 +302,7 @@ impl UpgradeReport {
             location,
             graph_identity: None,
             observed_format: None,
-            target_format: options
-                .to_format
-                .unwrap_or(INTERNAL_MANIFEST_SCHEMA_VERSION),
+            target_format: options.to_format.unwrap_or(IN_PLACE_UPGRADE_TARGET),
             target_defaulted: options.to_format.is_none(),
             route: Vec::new(),
             completed_handlers: Vec::new(),
@@ -551,15 +549,26 @@ async fn run(
         );
         return Ok(());
     }
-    if report.target_format != INTERNAL_MANIFEST_SCHEMA_VERSION {
+    if report.observed_format == Some(INTERNAL_MANIFEST_SCHEMA_VERSION) && pending.is_none() {
+        if options.to_format.is_none() || report.target_format == INTERNAL_MANIFEST_SCHEMA_VERSION {
+            report.target_format = INTERNAL_MANIFEST_SCHEMA_VERSION;
+            report.outcome = UpgradeOutcome::AlreadyCurrent;
+        } else {
+            report.finding("unsupported_target", format!(
+                "this graph already uses v{INTERNAL_MANIFEST_SCHEMA_VERSION}; it accepts only that target"
+            ));
+        }
+        return Ok(());
+    }
+    if report.target_format != IN_PLACE_UPGRADE_TARGET {
         let [oldest, older, newest] = UPGRADE_SOURCE_FORMATS;
         report.finding(
             "unsupported_target",
             format!(
                 "this binary converts storage formats v{oldest}, v{older} and v{newest} to \
-                 v{INTERNAL_MANIFEST_SCHEMA_VERSION}, stamps \
-                 v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION} to v{INTERNAL_MANIFEST_SCHEMA_VERSION} \
-                 and serves both; `--to-format` accepts {INTERNAL_MANIFEST_SCHEMA_VERSION} only"
+                 v{IN_PLACE_UPGRADE_TARGET}, stamps \
+                 v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION} to v{IN_PLACE_UPGRADE_TARGET} \
+                 in place; create a fresh graph to use v{INTERNAL_MANIFEST_SCHEMA_VERSION}"
             ),
         );
         return Ok(());
@@ -782,7 +791,7 @@ async fn run(
                 protocol: UPGRADE_PROTOCOL,
                 attempt,
                 source_format: source.stamp(),
-                target_format: INTERNAL_MANIFEST_SCHEMA_VERSION,
+                target_format: IN_PLACE_UPGRADE_TARGET,
                 graph_identity: contract.head.schema_identity_domain.clone(),
                 branches,
                 retire,
@@ -1543,7 +1552,7 @@ fn verify_source_head(
         )));
     }
     let stamp = match fenced {
-        true => INTERNAL_MANIFEST_SCHEMA_VERSION,
+        true => IN_PLACE_UPGRADE_TARGET,
         false => source.stamp(),
     };
     if read_stamp(dataset) != Some(stamp) {
@@ -2000,7 +2009,7 @@ async fn stamp_live_refs(
     let mut behind = Vec::new();
     for branch in &refs {
         let dataset = open_with_session(root, branch.native.as_deref(), &session).await?;
-        if read_stamp(&dataset).is_some_and(|stamp| stamp < INTERNAL_MANIFEST_SCHEMA_VERSION) {
+        if read_stamp(&dataset).is_some_and(|stamp| stamp < IN_PLACE_UPGRADE_TARGET) {
             behind.push((branch, dataset));
         }
     }
@@ -2030,7 +2039,7 @@ async fn stamp_live_refs(
             None => rows.take().unwrap_or_default(),
             Some(_) => Vec::new(),
         };
-        publish_stamp(dataset, INTERNAL_MANIFEST_SCHEMA_VERSION, rows).await?;
+        publish_stamp(dataset, IN_PLACE_UPGRADE_TARGET, rows).await?;
         report.last_durable_completed_boundary =
             Some(format!("stamped:{}", named(branch.native.as_deref())));
     }

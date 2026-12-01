@@ -2181,7 +2181,7 @@ fn storage_upgrade_preserves_history(
     let temp = tempdir().unwrap();
     let graph = temp.path().join("standalone.omni");
     let uri = graph.to_str().unwrap();
-    let current = omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION;
+    let current = 19; // The existing in-place history conversion target.
     let [schema, data, queries] = journey_fixture(temp.path());
     let query_path = queries.to_str().unwrap();
     let first = born_with.as_ref().map_or(old, |born| born.binary);

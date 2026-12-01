@@ -1217,6 +1217,21 @@ impl GraphCoordinator {
             .map_err(OmniError::before_effect)
     }
 
+    /// Publish the collector's control decision on the exact version of main
+    /// whose roots it captured, using the same writer authority as ordinary
+    /// main-row publications.
+    pub(crate) async fn publish_cleanup_release(
+        &self,
+        current: &super::manifest::cleanup_release::CleanupRelease,
+        version: u64,
+        next: &super::manifest::cleanup_release::CleanupRelease,
+    ) -> Result<()> {
+        current
+            .cas(self.manifest.main_publisher().as_ref(), version, next)
+            .await?;
+        Ok(())
+    }
+
     /// Mint a [`LineageIntent`] for the next commit on the current branch: a
     /// fresh intent nonce (stable across CAS retries) and a timestamp. The returned
     /// publication carries the actual addressed graph commit ID.
