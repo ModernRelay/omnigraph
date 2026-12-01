@@ -535,6 +535,19 @@ reuse. A reader can distinguish a released snapshot from damage to one the
 release protects. Floors only advance. Once a completed release excludes a
 snapshot, a later release cannot add it back, even if its files still open.
 
+A release stores its proposal or completed decision on that publication's
+native Lance transaction. Main carries a descriptor with the phase, version,
+preparation identity and body digest. A preparation also names the exact
+previous completion. Reading the current decision takes at most two immutable
+publications. Ordinary versions and branch clones inherit only the descriptor.
+The graph registry at each publication identifies the live incarnations. A
+registration that appears after the release stays eligible until the next
+cleanup evaluates it. Once both publications have forgotten a retired lifetime,
+only an explicit retained base or nonce can protect its history. The release
+stores each floor under its incarnation and stores only bases outside the floor's
+range. A preparation also fingerprints the complete capture so a change to a
+covered base or to an unwritten branch restarts pin inventory.
+
 **Ordering a release with tag creation.** Each merge already creates native
 tags for its exact inputs, including a three-way merge's base. These writes
 can outlive their creator. The collector therefore uses two conditional
@@ -1071,11 +1084,9 @@ RFC's field, not this one's. The support boundary in the invariants and
 - **The order of a branch delete.** Whether the deleter claims the branch,
   publishes the retired row on `main` and only then tombstones, so that the
   delete follows a fenced decision. The branch-row RFC's maintainers decide.
-- **Encoding and cost of the release.** Choose a bounded representation on
-  `main` for per-incarnation floors, independently retained snapshots and
-  nonce-specific exceptions. Measure tag inventory and the two control
-  writes under the expected branch and merge workload before accepting the
-  storage format.
+- **Encoding and cost of the release.** The representation and byte bounds are specified in rule 3. Track the cost
+  of tag inventory and the two control writes under the expected branch and
+  merge workload in the storage-cost golden.
 - **The orphan sweep's assumption about time.** Whether to remove it, by a
   check the writer makes before its commit or by a published sweep cutoff.
 - **Late files under a retired root.** Whether to add the scan that reports

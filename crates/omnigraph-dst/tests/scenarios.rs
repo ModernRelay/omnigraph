@@ -4252,6 +4252,12 @@ fn writer_claim_cost_rows(replay: &str) -> String {
                         "{label}: {rows:?}"
                     );
                 }
+                omnigraph_dst::cost::set_label("_historical_fork_setup");
+                let retained = db.resolve_snapshot("main").await.unwrap();
+                omnigraph_dst::cost::set_label("ForkFromRetainedCommit");
+                db.branch_create_from(retained, "from-retained")
+                    .await
+                    .unwrap();
                 omnigraph_dst::cost::set_label("_writer_claim_verify");
             }
         }
@@ -4271,6 +4277,7 @@ fn writer_claim_cost_rows(replay: &str) -> String {
             ("FencedCleanup", "l.list"),
             ("CleanupReleaseChanged", "l.put"),
             ("CleanupReleaseUnchanged", "l.list"),
+            ("ForkFromRetainedCommit", "l.put"),
         ],
     ));
     rows

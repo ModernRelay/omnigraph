@@ -242,7 +242,6 @@ pub struct CollectorReport {
 #[derive(Debug, Clone)]
 pub(super) struct ReleaseInventory {
     version: u64,
-    live: BTreeSet<String>,
     previous: CleanupRelease,
     roots: ReleaseRoots,
     pins: BTreeMap<String, ReleaseSnapshot>,
@@ -259,10 +258,6 @@ impl ReleaseInventory {
         let branches = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
         Ok(Some(Self {
             version: main.head_version(),
-            live: branches
-                .live()
-                .map(|branch| branch.native.clone())
-                .collect(),
             previous: CleanupRelease::read(dataset).await?,
             roots: ReleaseRoots::at_registry(&branches),
             pins: BTreeMap::new(),
@@ -982,8 +977,8 @@ async fn released_versions(
             .previous
             .completed
             .as_ref()
-            .and_then(|completed| completed.roots.floors.get(native))
-            .map_or(0, |snapshot| snapshot.version);
+            .and_then(|completed| completed.roots.floor_version(native))
+            .unwrap_or(0);
         floor = floor.max(previous_floor);
         if let Some(cutoff) = cutoff {
             let undecided: Vec<_> = publications
@@ -1006,10 +1001,7 @@ async fn released_versions(
                 "the completed floor of '{native}' is absent from its publication chain"
             ))
         })?;
-        release
-            .roots
-            .floors
-            .insert(native.to_owned(), exact.clone());
+        release.roots.set_floor(exact.clone());
         retained.extend(publications.range(floor..).map(|(version, _)| *version));
     }
     let listed: BTreeSet<_> = versions.iter().copied().collect();
@@ -1690,7 +1682,7 @@ pub(super) async fn authorize_collection(
             if previous.unchanged(&inventory.roots, &inventory.pins)? {
                 return Ok(plan);
             }
-            let prepared = previous.prepare(inventory.roots.clone(), inventory.live.clone())?;
+            let prepared = previous.prepare(inventory.roots.clone())?;
             let finishing = previous == &prepared;
             let next = if finishing {
                 prepared.complete(inventory.pins.clone())?

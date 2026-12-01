@@ -109,36 +109,30 @@ impl ReleaseSnapshot {
     }
 }
 
-/// A floor's map key already identifies its native lifetime.
-mod floor_map {
-    use super::ReleaseSnapshot;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
-    use std::collections::BTreeMap;
+/// The range is keyed by the native lifetime. Its first version must match
+/// the exact commit at the boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseFloor {
+    commit: String,
+    version: u64,
+}
 
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Point<C> {
-        commit: C,
-        version: u64,
+impl ReleaseFloor {
+    fn covers(&self, at: &ReleaseSnapshot) -> bool {
+        at.version > self.version || (at.version == self.version && at.commit == self.commit)
     }
+}
 
-    pub fn serialize<S: Serializer>(
-        floors: &BTreeMap<String, ReleaseSnapshot>, serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(floors.len()))?;
-        for (native, floor) in floors {
-            map.serialize_entry(native, &Point { commit: &floor.commit, version: floor.version })?;
-        }
-        map.end()
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<BTreeMap<String, ReleaseSnapshot>, D::Error> {
-        let points = BTreeMap::<String, Point<String>>::deserialize(deserializer)?;
-        Ok(points.into_iter().map(|(native, point)| {
-            (native.clone(), ReleaseSnapshot { native, commit: point.commit, version: point.version })
-        }).collect())
+impl ReleaseSnapshot {
+    pub(crate) fn into_floor(self) -> (String, ReleaseFloor) {
+        (
+            self.native,
+            ReleaseFloor {
+                commit: self.commit,
+                version: self.version,
+            },
+        )
     }
 }
 
@@ -148,8 +142,7 @@ mod floor_map {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRoots {
-    #[serde(with = "floor_map")]
-    pub floors: BTreeMap<String, ReleaseSnapshot>,
+    pub(crate) floors: BTreeMap<String, ReleaseFloor>,
     pub bases: BTreeSet<ReleaseSnapshot>,
     #[serde(skip)]
     pub(crate) eligible: BTreeSet<String>,
@@ -157,39 +150,66 @@ pub struct ReleaseRoots {
 
 impl ReleaseRoots {
     pub fn at_registry(rows: &crate::BranchRows) -> Self {
-        Self { eligible: rows.live().map(|row| row.native.clone()).collect(), ..Self::default() }
+        Self {
+            eligible: rows.live().map(|row| row.native.clone()).collect(),
+            ..Self::default()
+        }
     }
 
-    pub(crate) fn observe_registrations(&mut self, cut: &crate::BranchRows, current: &crate::BranchRows) {
+    pub(crate) fn observe_registrations(
+        &mut self,
+        cut: &crate::BranchRows,
+        current: &crate::BranchRows,
+    ) {
         // Native lifetime IDs never repeat. A registration known now but
         // wholly absent at the cut was created later. Include even a newly
         // retired registration so an already admitted merge nonce can be
         // inventoried by the first cleanup of that lifetime.
         self.eligible = cut.live().map(|row| row.native.clone()).collect();
-        self.eligible.extend(current.live().map(|row| row.native.as_str()).chain(current.retired())
-            .filter(|native| cut.branch(native).is_none() && !cut.is_retired(native))
-            .map(str::to_owned));
+        self.eligible.extend(
+            current
+                .live()
+                .map(|row| row.native.as_str())
+                .chain(current.retired())
+                .filter(|native| cut.branch(native).is_none() && !cut.is_retired(native))
+                .map(str::to_owned),
+        );
     }
 
     fn lifetime_open(&self, native: &str) -> bool {
         native == MAIN_BRANCH_HEAD_KEY || self.eligible.contains(native)
     }
 
-    fn covered_by_floor(&self, at: &ReleaseSnapshot) -> bool {
-        self.floors.get(&at.native).is_some_and(|floor| at.version > floor.version || at == floor)
+    pub fn set_floor(&mut self, at: ReleaseSnapshot) {
+        let (native, floor) = at.into_floor();
+        self.floors.insert(native, floor);
+    }
+
+    pub fn floor_version(&self, native: &str) -> Option<u64> {
+        self.floors.get(native).map(|floor| floor.version)
     }
 
     pub fn independently_retains(&self, at: &ReleaseSnapshot) -> bool {
-        self.bases.contains(at) || (self.lifetime_open(&at.native)
-            && (!self.floors.contains_key(&at.native) || self.covered_by_floor(at)))
+        self.bases.contains(at)
+            || (self.lifetime_open(&at.native)
+                && self
+                    .floors
+                    .get(&at.native)
+                    .is_none_or(|floor| floor.covers(at)))
     }
 
     fn validate(&self) -> Result<()> {
         for (native, floor) in &self.floors {
-            if native != &floor.native || !self.lifetime_open(native) {
-                return Err(OmniError::manifest_conflict("invalid lifetime for a cleanup release floor"));
+            if !self.lifetime_open(native)
+                || floor.commit.is_empty()
+                || floor.version == 0
+                || (native != MAIN_BRANCH_HEAD_KEY
+                    && lance::dataset::refs::check_valid_branch(native).is_err())
+            {
+                return Err(OmniError::manifest_conflict(
+                    "invalid cleanup release floor",
+                ));
             }
-            floor.validate()?;
         }
         for base in &self.bases {
             base.validate()?;
@@ -203,7 +223,10 @@ impl ReleaseRoots {
             if !self.lifetime_open(native) {
                 continue;
             }
-            let floor = self.floors.entry(native.clone()).or_insert_with(|| old.clone());
+            let floor = self
+                .floors
+                .entry(native.clone())
+                .or_insert_with(|| old.clone());
             if floor.version == old.version && floor != old {
                 return Err(OmniError::manifest_conflict(
                     "cleanup floors disagree on a commit at the same native version",
@@ -215,7 +238,9 @@ impl ReleaseRoots {
         }
         for base in &self.bases {
             if !previous.independently_retains(base) {
-                return Err(OmniError::SnapshotReleased { graph_commit_id: base.commit.clone() });
+                return Err(OmniError::SnapshotReleased {
+                    graph_commit_id: base.commit.clone(),
+                });
             }
         }
         self.validate()
@@ -224,8 +249,12 @@ impl ReleaseRoots {
     fn remove_covered_bases(&mut self) {
         // Compute coverage only after the previous floor has been applied:
         // a lower candidate floor could hide a still-independent fork base.
-        self.bases.retain(|base| !self.floors.get(&base.native).is_some_and(|floor|
-            base.version > floor.version || base == floor));
+        self.bases.retain(|base| {
+            !self
+                .floors
+                .get(&base.native)
+                .is_some_and(|floor| floor.covers(base))
+        });
     }
 }
 
@@ -280,8 +309,15 @@ pub struct ReleasePreparation {
 impl ReleasePreparation {
     fn validate(&self) -> Result<()> {
         self.roots.validate()?;
-        if self.inventory_sha256.len() != 64 || !self.inventory_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-            return Err(OmniError::manifest_conflict("invalid cleanup inventory digest"));
+        if self.inventory_sha256.len() != 64
+            || !self
+                .inventory_sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(OmniError::manifest_conflict(
+                "invalid cleanup inventory digest",
+            ));
         }
         Ok(())
     }
@@ -389,7 +425,7 @@ impl ReleaseHead {
             (&historical, &cut_rows)
         };
         let tx = cut
-            .read_transaction_by_version(reference.version)
+            .read_transaction()
             .await
             .map_err(OmniError::storage)?
             .ok_or_else(|| OmniError::manifest_conflict("cleanup release transaction missing"))?;
@@ -580,10 +616,11 @@ impl CleanupRelease {
         Ok(roots == previous.roots && self.pin_exceptions(&roots, pins.clone())? == previous.pins)
     }
 
-    pub fn prepare(&self, roots: ReleaseRoots, live: BTreeSet<String>) -> Result<Self> {
+    pub fn prepare(&self, roots: ReleaseRoots) -> Result<Self> {
         let mut digest = Sha256::new();
-        serde_json::to_writer(&mut digest, &(&roots, live))
-            .map_err(|error| OmniError::manifest_internal(format!("encoding cleanup inventory: {error}")))?;
+        serde_json::to_writer(&mut digest, &(&roots, &roots.eligible)).map_err(|error| {
+            OmniError::manifest_internal(format!("encoding cleanup inventory: {error}"))
+        })?;
         let proposal = ReleasePreparation {
             roots: self.advance_roots(roots)?,
             inventory_sha256: format!("{:x}", digest.finalize()),
@@ -800,12 +837,10 @@ mod tests {
             "f".repeat(64)
         );
         let roots = ReleaseRoots {
-            floors: [("main".into(), floor.clone())].into(),
+            floors: [floor.clone().into_floor()].into(),
             ..Default::default()
         };
-        let first = CleanupRelease::default()
-            .prepare(roots.clone(), Default::default())
-            .unwrap();
+        let first = CleanupRelease::default().prepare(roots.clone()).unwrap();
         assert!(first.check_snapshot(&old, Some(&tag)).is_err());
         let completed = first.complete([(tag.clone(), old.clone())].into()).unwrap();
         assert!(completed.check_snapshot(&old, Some(&tag)).is_ok());
@@ -818,11 +853,11 @@ mod tests {
         let mut promoted = roots;
         promoted.bases.insert(old.clone());
         assert!(matches!(
-            completed.prepare(promoted, Default::default()),
+            completed.prepare(promoted),
             Err(OmniError::SnapshotReleased { .. })
         ));
         let next = completed
-            .prepare(ReleaseRoots::default(), Default::default())
+            .prepare(ReleaseRoots::default())
             .unwrap()
             .complete(Default::default())
             .unwrap();
@@ -843,7 +878,7 @@ mod tests {
             ..Default::default()
         };
         let completed = CleanupRelease::default()
-            .prepare(roots.clone(), Default::default())
+            .prepare(roots.clone())
             .unwrap()
             .complete(Default::default())
             .unwrap();
@@ -852,7 +887,7 @@ mod tests {
         let mut changed = roots;
         changed.bases.pop_first();
         assert!(!completed.unchanged(&changed, &Default::default()).unwrap());
-        let replacement = completed.prepare(changed, Default::default()).unwrap();
+        let replacement = completed.prepare(changed).unwrap();
         assert!(replacement.encode().unwrap().len() > MAX_CLEANUP_RELEASE_BYTES / 2);
         assert!(replacement.complete(Default::default()).is_ok());
     }
@@ -861,48 +896,64 @@ mod tests {
     fn changed_live_inventory_requires_a_new_preparation_even_with_the_same_roots() {
         let left = "feature-1".to_owned();
         let right = "feature-2".to_owned();
+        let left_roots = ReleaseRoots {
+            eligible: [left.clone()].into(),
+            ..Default::default()
+        };
         let first = CleanupRelease::default()
-            .prepare(ReleaseRoots::default(), [left.clone()].into())
+            .prepare(left_roots.clone())
             .unwrap();
-        assert_eq!(
-            first
-                .prepare(ReleaseRoots::default(), [left.clone()].into())
-                .unwrap(),
-            first
-        );
-        let second = first
-            .prepare(ReleaseRoots::default(), [left, right].into())
-            .unwrap();
+        assert_eq!(first.prepare(left_roots).unwrap(), first);
+        let both = ReleaseRoots {
+            eligible: [left, right].into(),
+            ..Default::default()
+        };
+        let second = first.prepare(both).unwrap();
         assert_ne!(first.id, second.id);
+        // The registry in each publication reconstructs the different live
+        // lifetimes. Neither body needs a copy of the registry.
         assert_eq!(
-            first.complete(Default::default()).unwrap().completed,
-            second.complete(Default::default()).unwrap().completed
+            first
+                .complete(Default::default())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            second
+                .complete(Default::default())
+                .unwrap()
+                .encode()
+                .unwrap()
         );
     }
 
     #[test]
     fn covered_bases_are_removed_after_clamping_to_the_completed_floor() {
         let roots = |floor| ReleaseRoots {
-            floors: [("main".into(), snapshot("main", floor))].into(),
+            floors: [snapshot("main", floor).into_floor()].into(),
             bases: [snapshot("main", 4), snapshot("main", 8)].into(),
             ..Default::default()
         };
         let completed = CleanupRelease::default()
-            .prepare(roots(6), Default::default()).unwrap()
-            .complete(Default::default()).unwrap();
+            .prepare(roots(6))
+            .unwrap()
+            .complete(Default::default())
+            .unwrap();
         let previous = completed.completed.as_ref().unwrap();
         assert_eq!(previous.roots.bases, [snapshot("main", 4)].into());
         let advanced = completed.advance_roots(roots(2)).unwrap();
-        assert_eq!(advanced.floors["main"], snapshot("main", 6));
+        assert_eq!(advanced.floors["main"], snapshot("main", 6).into_floor().1);
         assert_eq!(advanced.bases, previous.roots.bases);
         let wire = serde_json::to_value(&advanced).unwrap();
         assert!(wire["floors"]["main"].get("native").is_none());
-        assert_eq!(serde_json::from_value::<ReleaseRoots>(wire).unwrap(), advanced);
+        assert_eq!(
+            serde_json::from_value::<ReleaseRoots>(wire).unwrap(),
+            advanced
+        );
         // Removing a raw but covered base changes the in-progress inventory.
-        let prepared = completed.prepare(roots(6), Default::default()).unwrap();
+        let prepared = completed.prepare(roots(6)).unwrap();
         let mut changed = roots(6);
         changed.bases.remove(&snapshot("main", 8));
-        assert_ne!(prepared.id, prepared.prepare(changed, Default::default()).unwrap().id);
+        assert_ne!(prepared.id, prepared.prepare(changed).unwrap().id);
     }
 
     #[test]
@@ -910,8 +961,15 @@ mod tests {
         let retired = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAV";
         let replacement = "feature.01ARZ3NDEKTSV4RRFFQ69G5FAW";
         let rows = |names: &[&str]| {
-            let entries: Vec<_> = names.iter().map(|native| crate::branch_rows::retired_entry(native)).collect();
-            crate::BranchRows::from_entries(None, entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))).unwrap()
+            let entries: Vec<_> = names
+                .iter()
+                .map(|native| crate::branch_rows::retired_entry(native))
+                .collect();
+            crate::BranchRows::from_entries(
+                None,
+                entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .unwrap()
         };
         let cut = rows(&[retired]);
         let current = rows(&[replacement]);
@@ -937,9 +995,7 @@ mod tests {
             bases: [large].into(),
             ..Default::default()
         };
-        let refusal = CleanupRelease::default()
-            .prepare(too_large, Default::default())
-            .unwrap_err();
+        let refusal = CleanupRelease::default().prepare(too_large).unwrap_err();
         assert!(
             matches!(refusal, OmniError::ResourceLimitExceeded { resource, limit, actual }
             if resource == "cleanup_release_bytes" && limit == MAX_CLEANUP_RELEASE_BYTES as u64 && actual > limit)

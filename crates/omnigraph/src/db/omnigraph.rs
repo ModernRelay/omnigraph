@@ -4437,8 +4437,13 @@ impl Omnigraph {
                     // to distinguish reclaimed data from a damaged retained pin.
                     // A successful probe goes straight to the registration CAS,
                     // which checks the release against every attempted main head.
-                    source_coord.captured_manifest_probe().current_cleanup_release().await.map_err(OmniError::before_effect)?
-                        .check_completed_snapshot(&point, None).map_err(OmniError::before_effect)?;
+                    source_coord
+                        .captured_manifest_probe()
+                        .current_cleanup_release()
+                        .await
+                        .map_err(OmniError::before_effect)?
+                        .check_completed_snapshot(&point, None)
+                        .map_err(OmniError::before_effect)?;
                     return Err(error.before_effect());
                 }
                 source_coord

@@ -196,7 +196,11 @@ native refs remain available to Lance.
   branch's writer-epoch row. Ordinary publications
   preserve an existing v18 graph's format. Serving a cluster graph requires
   the v19 claim. A standalone claim can still use the v17 epoch row.
-- v20 records cleanup preparation and completion in the catalog on `main`. Only a fresh graph starts at v20.
+- v20 records cleanup preparation and completion on `main`. The inherited
+  catalog entry identifies the exact publication, its phase and its body
+  digest. Each immutable release transaction owns one bounded proposal or
+  completed decision. Its registry supplies the live native branch lifetimes.
+  Only a fresh graph starts at v20.
 - the unreleased v7–v19 stamps of the rejected MemWAL experiment never shipped
   and are not supported migration inputs. Reuse of a numeric stamp by another
   design (RFC 0062, RFC 0042 or RFC 0040) does not make an experimental graph

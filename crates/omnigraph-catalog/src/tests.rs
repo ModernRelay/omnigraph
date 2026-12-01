@@ -17695,10 +17695,10 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     let initial = CleanupRelease::read(&main).await.unwrap();
     let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
     let roots = ReleaseRoots {
-        floors: [(head.native.clone(), head.clone())].into(),
+        floors: [head.clone().into_floor()].into(),
         ..Default::default()
     };
-    let preparation = initial.prepare(roots, Default::default()).unwrap();
+    let preparation = initial.prepare(roots).unwrap();
     let version = main.version().version;
     let row = probe_branch_row(PROBE_NATIVE, version);
     let competing = publisher
@@ -17720,15 +17720,10 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     );
     let registry = crate::BranchRows::decode(competing.dataset.manifest()).unwrap();
     let roots = ReleaseRoots {
-        floors: [(head.native.clone(), head.clone())].into(),
+        floors: [head.clone().into_floor()].into(),
         ..ReleaseRoots::at_registry(&registry)
     };
-    let preparation = initial
-        .prepare(
-            roots,
-            registry.live().map(|row| row.native.clone()).collect(),
-        )
-        .unwrap();
+    let preparation = initial.prepare(roots).unwrap();
     // The native PUT lands and loses its response. The exact release identity
     // in the attempted version settles the operation without a second version.
     let fault = ManifestRequestFault::new(ManifestFault::LostAcknowledgement);
@@ -17848,9 +17843,7 @@ async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
         .unwrap();
     let current = CleanupRelease::read(&main).await.unwrap();
     let version = main.version().version;
-    let prepared = current
-        .prepare(Default::default(), Default::default())
-        .unwrap();
+    let prepared = current.prepare(Default::default()).unwrap();
     let refused = current
         .cas(
             &publisher_in(uri, None, &Arc::default()),
@@ -18632,13 +18625,10 @@ fn a_historical_fork_rechecks_cleanup_on_its_row_attempt_issue_1589() {
     let initial = CleanupRelease::default();
     let first = attempt(&initial).unwrap();
     let prepared = initial
-        .prepare(
-            ReleaseRoots {
-                floors: [("main".to_owned(), point(6))].into(),
-                ..Default::default()
-            },
-            Default::default(),
-        )
+        .prepare(ReleaseRoots {
+            floors: [point(6).into_floor()].into(),
+            ..Default::default()
+        })
         .unwrap();
     assert!(
         matches!(attempt(&prepared), Err(OmniError::Manifest(ManifestError {
