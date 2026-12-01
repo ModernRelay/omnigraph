@@ -249,7 +249,7 @@ query around($h: String) {
 needs a bound.
 
 ```gq
-// edition 3
+// edition 3, stage Rec
 query reachable($from: String) {
   match {
     from union(
@@ -728,12 +728,24 @@ query similar_fast($q: Vector(3)) {
 
 Both editions declare a write with `query`; the body's shape makes it one.
 
-**Insert a node and a keyed edge.** Unchanged.
+**Insert a node and an edge between keys.** Edition 3 assigns an edge's
+endpoints as `@src` and `@dst`, where edition 2 wrote `from` and `to`. A keyed
+`insert` on an existing key fails with `key_conflict` in edition 3, where
+edition 2 replaced the row; `replace` keeps that meaning.
 
 ```gq
+// edition 2
 query hire($h: String, $slug: String) {
   insert Person { handle: $h, name: $h }
   insert WorksAt { from: $h, to: $slug }
+}
+```
+
+```gq
+// edition 3
+query hire($h: String, $slug: String) {
+  insert Person { handle: $h, name: $h }
+  insert WorksAt { @src: $h, @dst: $slug }
 }
 ```
 
