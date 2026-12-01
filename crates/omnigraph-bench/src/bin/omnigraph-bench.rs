@@ -1720,6 +1720,7 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 product: None,
                 product_commit: None,
                 server_product: None,
+                content_verified: Default::default(),
             };
             if let Some(file) = file {
                 return run_suite_execution(&file, case.as_deref(), options, archive, json).await;
@@ -2564,6 +2565,7 @@ async fn run_at(
             )
         })
         .collect();
+    let content_verified = omnigraph_bench::store::ContentVerified::default();
     let options_for = |target: &AtOutput| RunOptions {
         dataset_cache: Some(dataset_cache.clone()),
         no_build,
@@ -2574,6 +2576,7 @@ async fn run_at(
         product: Some(target.product.path.clone()),
         product_commit: Some(target.commit.clone()),
         server_product: server_product.clone(),
+        content_verified: content_verified.clone(),
         ..Default::default()
     };
     let selected = match select_runs(&suite, None) {

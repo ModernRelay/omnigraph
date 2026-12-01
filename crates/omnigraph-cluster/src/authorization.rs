@@ -526,7 +526,7 @@ pub(crate) async fn authorize_candidate(
             })
             .collect::<BTreeSet<_>>();
         for graph in affected_graphs {
-            let root = backend.applied_graph_root(state, &graph)?;
+            let root = &backend.applied_graph_root(state, &graph)?;
             if !captured.resources.contains_key(&graph_address(&graph))
                 && !backend.graph_root_exists(root).await.map_err(|error| {
                     refusal(
