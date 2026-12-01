@@ -58,6 +58,8 @@ use crate::environment::LocalEnvironmentEvidence;
 #[cfg(test)]
 use crate::environment::verify_local_environment;
 #[cfg(test)]
+use crate::executable::Executable;
+#[cfg(test)]
 use crate::fixture_worker::supervise_fixture_build;
 use crate::gqt_protocol::{
     WorkerBuildV1, digest_worker_executable, open_and_digest_worker_executable,
@@ -1674,7 +1676,7 @@ async fn execute_owned_run(
                 )
             })?;
             let handoff = supervise_fixture_build(
-                &executable.executable,
+                &Executable::at(&executable.executable),
                 &run.case,
                 &active_root,
                 &template_root,
@@ -2338,7 +2340,7 @@ fn run_supervised_repetitions(
             ));
         }
         let result = supervise_repetition(SupervisionInput {
-            worker_executable: worker.executable.clone(),
+            worker_executable: Executable::at(&worker.executable),
             expected_worker_executable_sha256: worker.executable_sha256.clone(),
             expected_machine: attested_machine.clone(),
             fixture_manifest_sha256: fixture_stamp.manifest_sha256.clone(),

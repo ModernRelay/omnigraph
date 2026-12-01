@@ -1296,6 +1296,7 @@ async fn an_owned_server_record_round_trips_projects_and_refuses_what_it_does_no
 #[cfg(unix)]
 mod process {
     use super::*;
+    use crate::executable::Executable;
     use crate::gqt_server_process::{
         LISTEN_ADDR_PREFIX, ServerDeadlines, ServerProcess, apply_cluster, write_cluster_config,
     };
@@ -1311,8 +1312,8 @@ mod process {
         )
     }
 
-    fn sidecar(script: &Path, suffix: &str) -> String {
-        let mut path = script.as_os_str().to_owned();
+    fn sidecar(script: &Executable, suffix: &str) -> String {
+        let mut path = script.name().as_os_str().to_owned();
         path.push(format!(".{suffix}"));
         std::fs::read_to_string(path).unwrap()
     }
@@ -1320,7 +1321,7 @@ mod process {
     type Started = (
         std::sync::MutexGuard<'static, ()>,
         tempfile::TempDir,
-        PathBuf,
+        Executable,
         RunnerResult<ServerProcess>,
     );
 
@@ -1779,7 +1780,7 @@ mod process {
         environment.push(("OMNIGRAPH_HOME".to_string(), home.display().to_string()));
         let deadlines = ServerDeadlines::default();
         apply_cluster(
-            &product,
+            &Executable::at(&product),
             &config,
             root,
             &actors[STEPS],
@@ -1792,7 +1793,7 @@ mod process {
         let built = crate::gqt_runner::inspect_product(&product, None, &environment)
             .unwrap_or_else(|error| panic!("{error}"));
         let process = ServerProcess::start(
-            &server,
+            &Executable::at(&server),
             built.source_commit.as_deref(),
             root,
             &actor_tokens,
