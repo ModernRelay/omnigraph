@@ -27,6 +27,7 @@ pub mod dataset_worker;
 pub mod discovery;
 pub mod driver;
 pub mod environment;
+mod executable;
 pub mod export;
 pub mod fixture_reference;
 #[doc(hidden)]

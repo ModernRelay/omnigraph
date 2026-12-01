@@ -3270,11 +3270,30 @@ fn applied_knowledge_cluster() -> tempfile::TempDir {
 
 #[test]
 fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
-    let temp = applied_knowledge_cluster();
+    let temp = converged_policy_cluster(
+        "knowledge",
+        Some(
+            r#"version: 1
+groups:
+  operators: [act-operator, act-cluster-test]
+  claimers: [act-claim-only, act-cluster-test]
+rules:
+  - id: operators-maintain
+    allow:
+      actors: { group: operators }
+      actions: [schema_apply, maintain, reclaim]
+  - id: claimers-claim
+    allow:
+      actors: { group: claimers }
+      actions: [branch_claim]
+      target_branch_scope: any
+"#,
+        ),
+        None,
+    );
     let graph = applied_graph_path(temp.path(), "knowledge");
     let before = manifest_dataset_version(&graph);
-    // The applied policy grants maintain to this actor, but only grants
-    // branch_create among the branch actions.
+    // Maintenance permission alone grants neither operation a claim.
     let denied = output_failure(
         cli()
             .args(["index", "build", "--claim", "--target"])
@@ -3284,6 +3303,59 @@ fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
     let message = String::from_utf8_lossy(&denied.stderr);
     assert!(message.contains("branch_claim"), "{denied:?}");
     assert_eq!(manifest_dataset_version(&graph), before);
+    unlock_cluster_fixture(temp.path());
+
+    let cleanup = |actor: &str| {
+        let mut cmd = cli();
+        cmd.args(["cleanup", "--confirm", "--keep", "1", "--target"])
+            .arg(temp.path())
+            .args(["--graph", "knowledge", "--as", actor]);
+        cmd
+    };
+    let denied = output_failure(cleanup("act-operator").arg("--claim"));
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("branch_claim"),
+        "{denied:?}"
+    );
+    assert_eq!(manifest_dataset_version(&graph), before);
+    unlock_cluster_fixture(temp.path());
+
+    // The takeover has already published when the engine checks reclaim.
+    let denied = output_failure(cleanup("act-claim-only").args(["--claim", "--json"]));
+    assert_eq!(denied.status.code(), Some(2), "{denied:?}");
+    let refusal = parse_stdout_json(&denied);
+    assert_eq!(refusal["code"], "forbidden", "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("reclaim"),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["disposition"],
+        serde_json::json!({"effects": "partial", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), before + 1);
+    unlock_cluster_fixture(temp.path());
+
+    let success = output_success(cleanup("act-cluster-test").args(["--claim", "--json"]));
+    let result = parse_stdout_json(&success);
+    let datasets = result["datasets"].as_array().unwrap();
+    assert!(
+        !datasets.is_empty() && datasets.iter().all(|row| row["error"].is_null()),
+        "{result}"
+    );
+    assert_eq!(manifest_dataset_version(&graph), before + 2);
+    unlock_cluster_fixture(temp.path());
+
+    let stale = output_failure(cleanup("act-cluster-test").arg("--json"));
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let refusal = parse_stdout_json(&stale);
+    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+    assert_eq!(refusal["writer_fenced"], serde_json::json!({"current": 2}));
+    assert_eq!(
+        refusal["disposition"],
+        serde_json::json!({"effects": "none", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), before + 2);
 }
 
 /// On a cluster graph `--claim` is a claim of `main`. A direct load that
@@ -3557,10 +3629,22 @@ async fn root_admission_blocks_cli_write_and_native_control_doors() {
         ],
     ] {
         let output = output_failure(cli().args(&args).arg("--target").arg(&graph).arg("--yes"));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
-            "{args:?}: {output:?}"
-        );
+        if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            assert!(
+                refusal["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("state_lock_held"),
+                "{refusal}"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
+                "{args:?}: {output:?}"
+            );
+        }
     }
     assert!(!graph.join("__clone").exists());
     assert_eq!(
