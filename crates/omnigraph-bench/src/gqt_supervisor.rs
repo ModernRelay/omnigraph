@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::executable::Executable;
 use crate::gqt_case::BoundGqt as ValidatedCase;
 use crate::gqt_runner::GqtRepObservation as RepObservation;
 
@@ -44,7 +45,7 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SupervisionInput {
-    pub worker_executable: PathBuf,
+    pub worker_executable: Executable,
     pub expected_worker_executable_sha256: String,
     /// The first worker establishes this identity. Later workers must report
     /// it exactly before the supervisor sends Begin.
@@ -106,7 +107,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
     crate::gqt_protocol::write_frame(&mut std::io::sink(), &request)
         .map_err(|e| RunnerError::new("worker_protocol_error", e.to_string()))?;
     let measurement_watchdog = measurement_watchdog(&input);
-    let mut command = Command::new(&input.worker_executable);
+    let mut command = input.worker_executable.command();
     configure_benchmark_worker_environment(&mut command, &input.worker_scratch_root);
     command
         .arg("__gqt-worker-v2")
@@ -119,7 +120,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             "worker_spawn_failed",
             format!(
                 "could not spawn repetition worker {}: {error}",
-                input.worker_executable.display()
+                input.worker_executable.path().display()
             ),
         )
         .with_repetition(input.repetition)
@@ -1269,6 +1270,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -1276,7 +1279,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -1487,5 +1490,40 @@ mod ceiling_tests {
                 "timeout_ms {ms}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod process_group_tests {
+    use super::*;
+
+    pub(crate) fn assert_unreaped_process_group_is_not_gone(
+        wait_for_gone: fn(i32, Duration) -> Result<bool, String>,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("exit 0").stdout(Stdio::piped());
+        configure_child_process_group(&mut command);
+        let mut exited_child = command.spawn().unwrap();
+        let process_group = i32::try_from(exited_child.id()).unwrap();
+        let mut output_until_exit = Vec::new();
+        exited_child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output_until_exit)
+            .unwrap();
+
+        assert_eq!(
+            wait_for_gone(process_group, PROCESS_GROUP_POLL * 5),
+            Ok(false),
+            "an exited child that nobody reaped still holds its group"
+        );
+        exited_child.wait().unwrap();
+        assert_eq!(wait_for_gone(process_group, REAP_DEADLINE), Ok(true));
+    }
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        assert_unreaped_process_group_is_not_gone(wait_for_process_group_gone);
     }
 }
