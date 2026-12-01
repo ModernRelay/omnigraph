@@ -3,6 +3,7 @@
 //! over it on a loopback port of its own, and its stop, which reaps it for
 //! its peak resident set. Nothing here is inside a measured interval.
 
+use crate::executable::Executable;
 use crate::gqt_runner::{block_on_own_thread, output_within};
 use crate::gqt_supervisor::wait4_nonblocking;
 use crate::runner::{RunnerError, RunnerResult};
@@ -121,8 +122,8 @@ fn stop_failed(message: String) -> RunnerError {
     RunnerError::new("server_stop_failed", message)
 }
 
-fn child_command(program: &Path, environment: &[(String, String)]) -> Command {
-    let mut command = Command::new(program);
+fn child_command(program: &Executable, environment: &[(String, String)]) -> Command {
+    let mut command = program.command();
     command
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)));
@@ -142,7 +143,7 @@ pub(crate) fn cluster_uri(root: &Path) -> RunnerResult<String> {
 /// under `environment` alone. The apply must converge and release its
 /// admission; a lock it leaves is named and never broken here.
 pub(crate) fn apply_cluster(
-    product: &Path,
+    product: &Executable,
     config: &Path,
     root: &ServerRoot,
     actor: &str,
@@ -159,7 +160,7 @@ pub(crate) fn apply_cluster(
     let output = output_within(command, deadline).map_err(|e| {
         apply_failed(format!(
             "could not run `{} cluster apply`: {e}",
-            product.display()
+            product.path().display()
         ))
     })?;
     let receipt: serde_json::Value =
@@ -170,7 +171,7 @@ pub(crate) fn apply_cluster(
     {
         return Err(apply_failed(format!(
             "`{} cluster apply` onto {root} exited {} without a converged receipt; stdout: {}; stderr: {}",
-            product.display(),
+            product.path().display(),
             output.status,
             String::from_utf8_lossy(&output.stdout).trim(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -202,7 +203,7 @@ pub(crate) fn apply_cluster(
 /// admission is released. An object store keeps the lock's key after a
 /// release, so the key being there says nothing.
 fn reported_lock(
-    product: &Path,
+    product: &Executable,
     root: &ServerRoot,
     environment: &[(String, String)],
     deadline: Duration,
@@ -215,7 +216,7 @@ fn reported_lock(
     let output = output_within(command, deadline).map_err(|e| {
         apply_failed(format!(
             "could not run `{} cluster status`: {e}",
-            product.display()
+            product.path().display()
         ))
     })?;
     let status: serde_json::Value =
@@ -225,7 +226,7 @@ fn reported_lock(
         Some(serde_json::Value::String(lock)) if output.status.success() => Ok(Some(lock.clone())),
         _ => Err(apply_failed(format!(
             "`{} cluster status` of {root} exited {} without a lock reading; stdout: {}; stderr: {}",
-            product.display(),
+            product.path().display(),
             output.status,
             String::from_utf8_lossy(&output.stdout).trim(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -256,7 +257,7 @@ impl ServerProcess {
     /// picks, `tokens` its actor-to-token map, and waits until `GET /readyz`
     /// reports no graph loading. A server of another commit is then refused.
     pub(crate) fn start(
-        binary: &Path,
+        binary: &Executable,
         product_commit: Option<&str>,
         root: &ServerRoot,
         tokens: &[(String, String)],
@@ -293,9 +294,9 @@ impl ServerProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr));
-        let mut child = command
-            .spawn()
-            .map_err(|e| start_failed(format!("could not spawn {}: {e}", binary.display())))?;
+        let mut child = command.spawn().map_err(|e| {
+            start_failed(format!("could not spawn {}: {e}", binary.path().display()))
+        })?;
         let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
         let piped = child.stdout.take();
         let (address, listening) = mpsc::channel();
@@ -323,8 +324,8 @@ impl ServerProcess {
             logs: files,
             reaped: false,
         };
-        server.await_ready(&listening, binary, deadline)?;
-        server.check_build(binary, product_commit)?;
+        server.await_ready(&listening, binary.path(), deadline)?;
+        server.check_build(binary.path(), product_commit)?;
         Ok(server)
     }
 
