@@ -52,8 +52,10 @@ const FACTOR: u64 = 2;
 /// How much a scan's requests must grow from `N` to `8 * N` for `N` to
 /// be large enough to tell a flat index path from a scan.
 const SCAN_GROWTH: u64 = 4;
-/// The smaller frontier of (iii); the larger is four times it.
-const FRONTIER: u64 = 1_024;
+/// The smaller frontier of (iii); the larger is four times it. Both keep
+/// the destination table above `HASH_JOIN_RATIO` (16) rows per frontier
+/// row, so the planner reads it by `id_lookup` at either.
+const FRONTIER: u64 = 512;
 
 /// The per-pull-request generated count; the nightly test runs `NIGHTLY`.
 const CASES: u32 = 4;
@@ -467,9 +469,9 @@ fn generated_index_paths_are_cheaper_than_their_scans_at_nightly_breadth() {
     run_generated(NIGHTLY);
 }
 
-/// (iii): a destination with no `__id` index, read by `id_lookup` under a
-/// pool too small for the hash join's build, at 65,536 rows in sixteen
-/// fragments: its requests do not multiply with the frontier.
+/// (iii): a destination with no `__id` index, read by `id_lookup` (65,536
+/// rows in 128 fragments, more than `HASH_JOIN_RATIO` rows per frontier row
+/// at both frontiers): its requests do not multiply with the frontier.
 #[cfg(tokio_unstable)]
 #[test]
 fn an_id_lookup_without_an_index_does_not_multiply_its_reads_with_the_frontier_issue_1432() {

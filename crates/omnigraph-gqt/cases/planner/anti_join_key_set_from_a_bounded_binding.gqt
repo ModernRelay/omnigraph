@@ -4,12 +4,11 @@
 # notes: one of its own nodes by an equality runs once from that binding (`key_set`): the
 # notes: excluded source's touchpoints, then their identities. Count, sum and bound-edge blocks
 # notes: keep each outer row by its key's matches. A plain equality bounds a binding too (one
-# notes: row in 100 of its table), so `never_forked` runs from the fork touchpoints, and the same
-# notes: pricing leaves `not_through_the_web` correlated: its outer chain estimates one starred
-# notes: touchpoint, so one probe from it beats the key set. A block that reads another outer
-# notes: binding stays `correlated`. A block holding a term that can fail stays `correlated`:
-# notes: run from the key it would evaluate the term on rows no outer row reaches. Rows agree
-# notes: either way.
+# notes: row in 100 of its table), so `never_forked` runs from the fork touchpoints, and
+# notes: `not_through_the_web` runs from the key set too: one probe from its outer chain
+# notes: estimates 11 rows against the key set's 10. A block that reads another outer binding
+# notes: stays `correlated`. A block holding a term that can fail stays `correlated`: run from
+# notes: the key it would evaluate the term on rows no outer row reaches. Rows agree either way.
 
 --- runner
 timeout_ms: 10000
@@ -224,7 +223,7 @@ x.slug: String
 repos: I64
 
 --- expect plan
-anti join $x: correlated
+anti join $x: key_set
 
 --- query
 query never_forked($channel: String) {
