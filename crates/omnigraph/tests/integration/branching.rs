@@ -298,11 +298,85 @@ async fn a_root_whose_path_has_a_question_mark_is_refused_before_any_write_issue
         Ok(_) => panic!("init accepted a root holding '?'"),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains("path without ?, # or %"), "{error}");
+    assert!(error.contains("holds '?'"), "{error}");
     assert!(
         fs::read_dir(dir.path()).unwrap().next().is_none(),
         "nothing is written for a refused root"
     );
+}
+
+/// Issue #1538: every file of a graph, its branch's included, stays under its
+/// root, whatever the root's spelling holds, and a copy of the root reads the
+/// branch. Lance (13.0.0) opens an empty directory at the percent-encoded
+/// spelling beside a root whose name the URL path encoding escapes (`#`, `%`,
+/// a space, non-ASCII, `[`, `^`, ...): no file lands there, so those roots are
+/// accepted; that directory is the only thing allowed outside.
+#[tokio::test]
+async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_issue_1538() {
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    for name in [
+        "plain",
+        "with space",
+        "h#x",
+        "p%x",
+        "p%25x",
+        "p%3Fx",
+        "caf\u{e9}",
+        "br[ack]ets",
+        "a^b`c{d}e|f",
+        "a+b&c=d;e,f",
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(name).join("graph");
+        let uri = root.to_str().unwrap();
+        let main = init_and_load_at(uri, TEST_SCHEMA).await;
+        main.branch_create("feature").await.unwrap();
+        mutate_branch(
+            &main,
+            "feature",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+        drop(main);
+
+        let mut outside = Vec::new();
+        files(parent.path(), &mut outside);
+        outside.retain(|path| !path.starts_with(parent.path().join(name)));
+        assert!(
+            outside.is_empty(),
+            "{name}: files written outside the root: {outside:?}"
+        );
+
+        let copy = tempfile::tempdir().unwrap();
+        let moved = copy.path().join("graph");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&root)
+            .arg(&moved)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let reopened = Omnigraph::open(moved.to_str().unwrap()).await.unwrap();
+        let branches = reopened.branch_list().await.unwrap();
+        assert!(
+            branches.iter().any(|branch| branch == "feature"),
+            "{name}: {branches:?}"
+        );
+        let snapshot = snapshot_branch(&reopened, "feature").await.unwrap();
+        assert!(snapshot.dataset("node:Person").is_some(), "{name}");
+    }
 }
 
 /// The newest commit `list_commits` reports for `branch`.

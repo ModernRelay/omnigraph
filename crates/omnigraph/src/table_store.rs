@@ -657,7 +657,7 @@ fn resolved_data_file_key<'a>(
     dataset: &'a Dataset,
     base_id: Option<u32>,
     path: &'a str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
         Some(base_id) => dataset
@@ -666,15 +666,20 @@ fn resolved_data_file_key<'a>(
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
-    Some((scheme_free_root(root), path))
+    Some((local_location(root), path))
 }
 
 /// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
 /// by a stored base path compares equal; a non-file scheme stays as it is.
-fn scheme_free_root(root: &str) -> &str {
-    root.strip_prefix("file://")
-        .unwrap_or(root)
-        .trim_end_matches('/')
+fn local_location(root: &str) -> String {
+    let is_local = matches!(
+        crate::storage::storage_kind_for_uri(root),
+        Ok(crate::storage::StorageKind::Local)
+    );
+    match crate::storage::LocalRoot::parse_as_written(root) {
+        Ok(local) if is_local => local.as_storage_str().to_owned(),
+        _ => root.trim_end_matches('/').to_owned(),
+    }
 }
 
 /// Whether two fragment incarnations hold byte-identical row data: same
