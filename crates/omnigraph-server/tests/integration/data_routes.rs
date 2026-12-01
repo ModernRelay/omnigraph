@@ -4575,6 +4575,7 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
+            show_row("cpu_threads", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",
