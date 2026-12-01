@@ -18222,12 +18222,37 @@ async fn v18_a_row_with_no_tree_opens_as_not_ready_and_is_retired_by_a_delete() 
         "{refused:?}"
     );
 
+    let registered = open_manifest_dataset(uri, None).await.unwrap();
+    assert!(
+        super::unpublished::resolve_recorded_target(
+            &registered,
+            "candidate",
+            Some("feature"),
+            Some(&row.native)
+        )
+        .await
+        .is_err(),
+        "a live registration with an unreadable native address cannot expire its proposal"
+    );
+
     let mut main = ManifestCoordinator::open(uri).await.unwrap();
     main.delete_branch("feature").await.unwrap();
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     let rows = BranchRows::decode(latest.manifest()).unwrap();
     assert!(rows.is_retired(&row.native));
     assert_eq!(rows.by_logical("feature"), None);
+    assert!(
+        super::unpublished::resolve_recorded_target(
+            &latest,
+            "candidate",
+            Some("feature"),
+            Some(&row.native)
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "the retired registration is decisive"
+    );
 }
 
 /// The create of `feature` from main at `fork`, as it stands before its
