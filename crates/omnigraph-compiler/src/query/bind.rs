@@ -16,7 +16,7 @@ use std::collections::hash_map::Entry;
 use crate::ir::{IRParam, ParamMap};
 use crate::query::value::{Literal, NOW_PARAM_NAME};
 use crate::types::{
-    ExprType, PropType, ScalarType, check_date_literal, check_datetime_literal, date_literal_days,
+    ExprType, PropType, ScalarType, check_datetime_literal, date_literal_days,
     datetime_literal_millis,
 };
 
@@ -75,8 +75,8 @@ impl BoundParams {
 
 /// Bind `supplied` to `declared`, with `now()` bound to `now`. A supplied
 /// value under `now()`'s reserved name is refused. A supplied name no
-/// declaration names is kept as given, after its date spellings are checked.
-/// The error is the refusal's message, naming the parameter.
+/// declaration names is kept as given and not judged: no read can refer to
+/// it. The error is the refusal's message, naming the parameter.
 pub fn bind(
     declared: &[Declaration<'_>],
     supplied: &ParamMap,
@@ -100,9 +100,6 @@ pub fn bind(
         ));
     }
     values.insert(NOW_PARAM_NAME.to_string(), now);
-    for (name, value) in &values {
-        dates(value).map_err(|error| format!("param '{name}': {error}"))?;
-    }
     for declaration in declared {
         let value = &values[declaration.name];
         let canonical = bind_value(value, &declaration.ty, &declaration.spelling)
@@ -110,17 +107,6 @@ pub fn bind(
         values.insert(declaration.name.to_string(), canonical);
     }
     Ok(BoundParams(values))
-}
-
-/// Every date and datetime spelling inside `literal` is one the language
-/// accepts.
-fn dates(literal: &Literal) -> Result<(), String> {
-    match literal {
-        Literal::Date(value) => check_date_literal(value),
-        Literal::DateTime(value) => check_datetime_literal(value),
-        Literal::List(items) => items.iter().try_for_each(dates),
-        _ => Ok(()),
-    }
 }
 
 /// `value` at type `ty` (spelled `spelling`, without `?`): its canonical
@@ -373,6 +359,25 @@ mod tests {
             Err("parameter 'c' not provided".to_string())
         );
         let reserved = ParamMap::from([(NOW_PARAM_NAME.to_string(), now.clone())]);
-        assert!(bind(&[], &reserved, now).is_err());
+        assert!(bind(&[], &reserved, now.clone()).is_err());
+    }
+
+    /// An argument no declaration names is kept as given and not judged,
+    /// whatever it holds: a `Date` with a time of day and a `DateTime` finer
+    /// than a millisecond bind no differently from a misspelled one.
+    #[test]
+    fn an_undeclared_argument_is_kept_and_not_judged() {
+        let now = Literal::DateTime("2026-01-01T00:00:00Z".into());
+        for written in [
+            Literal::Date("2024-02-29T12:30:00Z".into()),
+            Literal::DateTime("2024-02-29T12:30:00.123456Z".into()),
+            Literal::DateTime("noon".into()),
+            Literal::List(vec![Literal::Date("2024-02-29 00:00:00".into())]),
+        ] {
+            let supplied = ParamMap::from([("undeclared".to_string(), written.clone())]);
+            let bound = bind(&[], &supplied, now.clone())
+                .unwrap_or_else(|error| panic!("{written:?}: {error}"));
+            assert_eq!(bound.get("undeclared"), Some(&written));
+        }
     }
 }
