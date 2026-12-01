@@ -1,5 +1,6 @@
-//! Law 1: the engine equals the reference interpreter (the GQ 3 RFC,
-//! section 10), over generated schemas, graphs and well-typed reads.
+//! Law 1 of `docs/dev/test-ownership.md` (Generated laws): the engine
+//! equals the reference interpreter (the GQ 3 RFC, One IR), over generated
+//! schemas, graphs and well-typed reads.
 //!
 //! The generator (`omnigraph_compiler::arbitrary`) draws a schema of one to
 //! three node types and up to three edges, a graph over it (shared keys
