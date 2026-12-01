@@ -1208,6 +1208,15 @@ impl GraphCoordinator {
         self.manifest.claim_writer_epoch().await
     }
 
+    /// Check this handle's writer authority before cleanup starts any sweep.
+    pub(crate) async fn check_main_writer(&self) -> Result<()> {
+        self.manifest
+            .main_publisher()
+            .refuse_if_fenced()
+            .await
+            .map_err(OmniError::before_effect)
+    }
+
     /// Mint a [`LineageIntent`] for the next commit on the current branch: a
     /// fresh intent nonce (stable across CAS retries) and a timestamp. The returned
     /// publication carries the actual addressed graph commit ID.

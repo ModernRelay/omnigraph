@@ -853,7 +853,18 @@ trailing `ran <side>` (`hash join $e ran id_lookup`, `mode indexed_scan ran
 csr`): the side of the node's declared switch the run took, read from the
 execution report of the same run (the last attempt of the node's row, joined
 to the explain row by the node's `id`); it fails when the run recorded no
-side on that node or another side. A `scan <Type>[ as $var]: ranked
+side on that node or another side. A `scan <Type>[ as $var]: sent <=
+<n>` line claims the work the selected scans did: the rows each sent in the
+run, summed over its attempts, read from the same execution report by the
+node's `id`, at most `n` (an attempt that never polled the scan sent no
+rows, so `sent <= 0` holds for a scan the run skipped); it fails when a
+scan sent more, when the run
+recorded no row count on it, or when the scan was not drained or the run did
+not say (a consumer that stopped early leaves a floor, not a count). A line
+that fails is the step's failure, which no `expect` form pins, so the failing
+directions live in the crate's unit test. It is the one line that
+sees a scan reading a whole type for an answer that needed a few rows, which
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
