@@ -4032,6 +4032,11 @@ async fn cleanup_release_does_not_copy_retired_history_into_branch_versions_issu
             "feature's inherited base is covered by the main floor"
         );
         assert!(!raw.contains("task-") && body["roots"].get("retired").is_none());
+        eprintln!(
+            "cleanup release: {} descriptor bytes, {} decision bytes",
+            latest.config()[HEAD].len(),
+            raw.len()
+        );
         sizes.push(raw.len());
     }
     assert_eq!(
