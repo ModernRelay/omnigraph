@@ -9856,9 +9856,12 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
     let opens = probes.internal_open_count.clone();
     crate::instrumentation::with_query_io_probes(probes, async {
         let session = crate::lance_access::control_session();
+        // Lance 15 reads the pinned manifest and its projected data fragment.
+        // Named opens also read the physical ref. Resolving the logical name
+        // from the root adds the latest main manifest and its version hint.
         for (branch, version, requests, lists) in [
-            (None, main_read, (1, 0, 1), 0),
-            (Some("feature"), feature_read, (2, 0, 1), 0),
+            (None, main_read, (4, 0, 1), 0),
+            (Some("feature"), feature_read, (8, 1, 5), 0),
         ] {
             manifest.drain();
             manifest.drain_lists();
@@ -9883,7 +9886,10 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
             );
         }
 
-        for (branch, version) in [(None, main_read), (Some("feature"), feature_read)] {
+        for (branch, version, requests) in [
+            (None, main_read, (4, 0, 1)),
+            (Some("feature"), feature_read, (6, 0, 3)),
+        ] {
             let held =
                 ManifestCoordinator::collector_branch_under_control_gates(root, branch, &session)
                     .await
@@ -9905,7 +9911,7 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
                     manifest.drain_lists(),
                     opens.load(Ordering::Relaxed)
                 ),
-                ((1, 0, 1), 0, 0),
+                (requests, 0, 0),
                 "the collector reads {branch:?} at {version} through its held branch"
             );
         }
