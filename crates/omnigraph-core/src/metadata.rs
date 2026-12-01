@@ -340,7 +340,7 @@ impl TableVersionMetadata {
 pub fn object_store_path_from_uri(uri: &str) -> Result<String> {
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            if uri.starts_with("file://") {
+            if omnigraph_storage::names_local_path(uri) && uri.starts_with("file://") {
                 Ok(omnigraph_storage::LocalRoot::parse_as_written(uri)?
                     .as_storage_str()
                     .to_owned())

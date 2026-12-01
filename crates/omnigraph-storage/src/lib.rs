@@ -2937,6 +2937,17 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 }
 
+/// Whether `uri` names a directory of the local filesystem: a path, a `file://`
+/// URI or a Windows drive path. A scheme the build classifies as local but
+/// serves from elsewhere (DST's `shared-memory://`) is opaque, so no
+/// [`LocalRoot`] reads it.
+pub fn names_local_path(uri: &str) -> bool {
+    matches!(storage_kind_for_uri(uri), Ok(StorageKind::Local))
+        && (uri.starts_with(FILE_SCHEME_PREFIX)
+            || !has_uri_scheme(uri)
+            || is_windows_drive_path(uri))
+}
+
 pub fn storage_kind_for_uri(uri: &str) -> Result<StorageKind> {
     // `shared-memory://` is the DST harness's in-memory scheme (Lance's
     // shared-memory provider). Classified Local: universes need Local
@@ -3122,6 +3133,9 @@ pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
             } else {
                 format!("{}/{}", root, relative_path)
             }
+        }
+        Ok(_) if !names_local_path(root_uri) => {
+            format!("{}/{}", trim_trailing_slashes(root_uri), relative_path)
         }
         Ok(_) => LocalRoot::parse_as_written(root_uri)
             .and_then(|root| root.join(relative_path))

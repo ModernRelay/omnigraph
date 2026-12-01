@@ -672,12 +672,8 @@ fn resolved_data_file_key<'a>(
 /// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
 /// by a stored base path compares equal; a non-file scheme stays as it is.
 fn local_location(root: &str) -> String {
-    let is_local = matches!(
-        crate::storage::storage_kind_for_uri(root),
-        Ok(crate::storage::StorageKind::Local)
-    );
     match crate::storage::LocalRoot::parse_as_written(root) {
-        Ok(local) if is_local => local.as_storage_str().to_owned(),
+        Ok(local) if omnigraph_storage::names_local_path(root) => local.as_storage_str().to_owned(),
         _ => root.trim_end_matches('/').to_owned(),
     }
 }
