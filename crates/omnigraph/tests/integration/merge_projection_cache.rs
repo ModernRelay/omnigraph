@@ -121,12 +121,10 @@ fn repeated_merge_reuses_local_projection_and_refreshes_foreign() {
                 "local projection reuse: manifest_reads={} manifest_read_bytes={}",
                 io.manifest_reads, io.manifest_read_bytes,
             );
-            // Keep a fixed ground-truth request ceiling alongside the
-            // structural physical-take guard above. The ceiling leaves room
-            // for Lance metadata layout changes without allowing a hidden
-            // full coordinator reopen to multiply the measured reads.
+            // The two checks of the current cleanup release bracket the pin
+            // writes, adding six native metadata reads to each merge.
             assert!(
-                io.manifest_reads <= 32,
+                io.manifest_reads <= 37,
                 "local projection reuse used {} manifest object reads; hidden full scans must not ride the measured path",
                 io.manifest_reads,
             );
@@ -149,11 +147,10 @@ fn repeated_merge_reuses_local_projection_and_refreshes_foreign() {
                  replaced is the parent of the new head, so `__history` is not read",
             );
             assert!(foreign_io.manifest_reads > 0 && foreign_io.manifest_read_bytes > 0);
-            // Lance 15 reads the native identity when it opens the foreign
-            // head and checks that handle. This fixture uses 46 metadata reads
-            // for the refresh, against 31 on the held projection above.
+            // Opening and checking the foreign head accounts for 15 more
+            // metadata reads than reusing the held local projection.
             assert!(
-                foreign_io.manifest_reads <= 46,
+                foreign_io.manifest_reads <= 52,
                 "foreign-source merge input protection and projection refresh used {} manifest reads",
                 foreign_io.manifest_reads,
             );
