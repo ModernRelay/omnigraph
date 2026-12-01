@@ -1,5 +1,7 @@
 # issue: none
-# notes: The hash-join fixture with unreachable destinations must use id_lookup and preserve search membership and pair multiplicity.
+# notes: The hash-join fixture with unreachable destinations (136 docs against a frontier
+# notes: of 8, above 16 rows per frontier row) must use id_lookup and preserve search
+# notes: membership and pair multiplicity.
 
 --- runner
 timeout_ms: 10000
@@ -90,6 +92,76 @@ edge Links: Source -> Doc
 {"type":"Doc","data":{"slug":"z57","body":"filler","summary":"filler","state":"closed"}}
 {"type":"Doc","data":{"slug":"z58","body":"filler","summary":"filler","state":"closed"}}
 {"type":"Doc","data":{"slug":"z59","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z60","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z61","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z62","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z63","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z64","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z65","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z66","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z67","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z68","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z69","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z70","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z71","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z72","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z73","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z74","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z75","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z76","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z77","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z78","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z79","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z80","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z81","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z82","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z83","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z84","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z85","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z86","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z87","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z88","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z89","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z90","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z91","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z92","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z93","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z94","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z95","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z96","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z97","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z98","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z99","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z100","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z101","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z102","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z103","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z104","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z105","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z106","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z107","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z108","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z109","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z110","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z111","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z112","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z113","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z114","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z115","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z116","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z117","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z118","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z119","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z120","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z121","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z122","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z123","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z124","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z125","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z126","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z127","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z128","body":"filler","summary":"filler","state":"closed"}}
+{"type":"Doc","data":{"slug":"z129","body":"filler","summary":"filler","state":"closed"}}
 {"edge":"Links","from":"s1","to":"a"}
 {"edge":"Links","from":"s1","to":"b"}
 {"edge":"Links","from":"s2","to":"a"}
