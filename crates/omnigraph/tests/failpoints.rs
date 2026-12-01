@@ -440,19 +440,24 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     let db = helpers::init_and_load(&dir).await;
     let before_commits = db.list_commits(Some("main")).await.unwrap().len();
 
-    {
-        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
-        db.branch_create("feature")
-            .await
-            .expect_err("a fault after the row is the create's error");
+    for interrupt in [
+        || catalog::BRANCH_CREATE_POST_ROW.fire_always(),
+        || catalog::BRANCH_CREATE_POST_REF.fire_always(),
+    ] {
+        {
+            let _fp = interrupt();
+            db.branch_create("feature")
+                .await
+                .expect_err("a fault before the tree is the create's error");
+        }
+        assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+        let again = db.branch_create("feature").await.unwrap_err();
+        assert!(again.to_string().contains("already exists"), "{again}");
+        let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
+        assert!(read.to_string().contains("is not ready"), "{read}");
+        db.branch_delete("feature").await.unwrap();
+        assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     }
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
-    let again = db.branch_create("feature").await.unwrap_err();
-    assert!(again.to_string().contains("already exists"), "{again}");
-    let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
-    assert!(read.to_string().contains("is not ready"), "{read}");
-    db.branch_delete("feature").await.unwrap();
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
 
     {
         let _fp = catalog::BRANCH_CREATE_POST_TREE.fire_always();
@@ -11396,6 +11401,7 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
             Driver::BranchCreate,
         ),
         ("branch_create.post_native", Driver::BranchCreate),
+        ("branch_create.post_ref", Driver::BranchCreate),
         ("branch_create.post_row", Driver::BranchCreate),
         ("branch_create.post_tree", Driver::BranchCreate),
         ("branch_delete.post_table_gates", Driver::BranchDelete),

@@ -921,11 +921,7 @@ fn human_report_lines(
             count("census_reads"),
             count("census_cells")
         ),
-        format!(
-            "rows: {} written, refs: {} unlinked",
-            count("rows_written"),
-            count("refs_unlinked")
-        ),
+        format!("rows: {} written", count("rows_written")),
     ]
 }
 
@@ -1716,13 +1712,13 @@ query nullable_vectors() {
         assert_ok(&format!("{} {}", binary.display(), args.join(" ")), &output);
         output
     };
-    let rows = |binary: &Path, selector: &str, value: &str, name: &str| {
+    let query = |binary: &Path, selector: &str, value: &str, name: &str| {
         let params = match name {
             "vectors" => r#"{"q":[0.1,0.2,0.3,0.4]}"#,
             "terms" => r#"{"term":"ORGANISM"}"#,
             _ => "{}",
         };
-        let response = support::parse_stdout_json(&run(
+        run_old(
             binary,
             &[
                 "query",
@@ -1737,11 +1733,24 @@ query nullable_vectors() {
                 params,
                 "--json",
             ],
-        ));
+        )
+    };
+    let rows = |binary: &Path, selector: &str, value: &str, name: &str| {
+        let output = query(binary, selector, value, name);
+        assert_ok(name, &output);
+        let response = support::parse_stdout_json(&output);
         if name == "nullable_vectors" {
             assert_eq!(response["columns"], json!(["v.name", "v.embedding"]));
         }
         response["rows"].clone()
+    };
+    let requires_rebuild = |binary: &Path, selector: &str, value: &str| {
+        let output = query(binary, selector, value, "terms");
+        let refusal = refusal_text(&output);
+        assert!(
+            !output.status.success() && refusal.contains("index analyzer generation differs"),
+            "{selector} {value}: expected incompatible analyzer refusal, got {output:?}"
+        );
     };
     let export = |binary: &Path, branch: &str| {
         let args = if binary == old {
@@ -1874,7 +1883,7 @@ query nullable_vectors() {
         assert!(docs.has_unindexed_fragments().await.unwrap());
     });
     const BRANCHES: [&str; 2] = ["main", "review"];
-    const QUERIES: [&str; 5] = ["docs", "edges", "vectors", "terms", "nullable_vectors"];
+    const QUERIES: [&str; 4] = ["docs", "edges", "vectors", "nullable_vectors"];
     let exports = BRANCHES.map(|branch| export(&old, branch));
     let histories = BRANCHES.map(|branch| history(&old, branch));
     let heads: [String; 2] = std::array::from_fn(|index| {
@@ -1890,11 +1899,12 @@ query nullable_vectors() {
             .to_owned()
     });
     let answers = BRANCHES.map(|branch| QUERIES.map(|name| rows(&old, "--branch", branch, name)));
+    let old_terms = BRANCHES.map(|branch| rows(&old, "--branch", branch, "terms"));
     assert_eq!(
-        answers[0][3],
+        old_terms[0],
         json!([{"d.slug":"ml-intro"}, {"d.slug":"old-tail"}])
     );
-    assert_eq!(answers[1][3], json!([{"d.slug":"ml-intro"}]));
+    assert_eq!(old_terms[1], json!([{"d.slug":"ml-intro"}]));
     let certificates: Vec<_> = before
         .iter()
         .filter(|(path, _)| {
@@ -1922,10 +1932,12 @@ query nullable_vectors() {
             certificate["index_uuid"].as_str().unwrap()
         );
     }
-    // Each process is a cold reader. All UUIDs and certificate bytes must stay
-    // unchanged: accepting an old artifact cannot be disguised by rebuilding.
+    // Each cold read preserves all predecessor artifacts. Old postings and
+    // untrained index declarations both require an explicit source-row rebuild.
     for (index, branch) in BRANCHES.into_iter().enumerate() {
         assert_eq!(export(&current, branch), exports[index]);
+        requires_rebuild(&current, "--branch", branch);
+        requires_rebuild(&current, "--snapshot", &heads[index]);
         for (query_index, name) in QUERIES.into_iter().enumerate() {
             assert_eq!(
                 rows(&current, "--branch", branch, name),
@@ -1940,10 +1952,7 @@ query nullable_vectors() {
             assert_lists_commit(&history(&current, branch), commit);
         }
     }
-    assert_eq!(
-        rows(&current, "--snapshot", &untrained_head, "terms"),
-        untrained_terms
-    );
+    requires_rebuild(&current, "--snapshot", &untrained_head);
     assert_eq!(
         graph_files(&graph),
         before,
@@ -1993,7 +2002,7 @@ query nullable_vectors() {
         let certificate: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(
             certificate["analyzer_generation"],
-            "lance11.0.0-frostem1.20260821.3-v1"
+            omnigraph::FTS_ANALYZER_GENERATION
         );
     }
     run(&current, &["optimize", "--target", uri]);
@@ -2012,7 +2021,7 @@ query nullable_vectors() {
             .unwrap();
         assert_eq!(
             manifest.manifest().writer_version.as_ref().unwrap().version,
-            "13.0.0"
+            "15.0.0"
         );
     });
     assert_eq!(
@@ -2032,10 +2041,18 @@ query nullable_vectors() {
             format!("base64:{payload}")
         );
     }
-    // Qualified rollback reads actual candidate data and index writes, including
-    // all-null nullable outer vectors, rather than only reopening old files.
+    // Each generation can search its own postings. An explicit rebuild on main
+    // leaves review and historical snapshots bound to their old analyzer.
+    requires_rebuild(&old, "--branch", "main");
+    requires_rebuild(&current, "--branch", "review");
+    assert_eq!(rows(&old, "--branch", "review", "terms"), old_terms[1]);
     for (index, branch) in BRANCHES.into_iter().enumerate() {
         assert_eq!(export(&old, branch), export(&current, branch));
+        assert_eq!(
+            rows(&old, "--snapshot", &heads[index], "terms"),
+            old_terms[index]
+        );
+        requires_rebuild(&current, "--snapshot", &heads[index]);
         for (query_index, name) in QUERIES.into_iter().enumerate() {
             assert_eq!(
                 rows(&old, "--branch", branch, name),
@@ -2052,12 +2069,11 @@ query nullable_vectors() {
             assert_lists_commit(&history(&old, branch), commit);
         }
     }
-    for binary in [&old, &current] {
-        assert_eq!(
-            rows(binary, "--snapshot", &untrained_head, "terms"),
-            untrained_terms
-        );
-    }
+    assert_eq!(
+        rows(&old, "--snapshot", &untrained_head, "terms"),
+        untrained_terms
+    );
+    requires_rebuild(&current, "--snapshot", &untrained_head);
     // No backup command exists: reuse the owner's offline whole-root byte-copy
     // restore at the original path, including native refs and index artifacts.
     fs::remove_dir_all(&graph).unwrap();
@@ -2067,6 +2083,8 @@ query nullable_vectors() {
         fs::write(destination, bytes).unwrap();
     }
     for (index, branch) in BRANCHES.into_iter().enumerate() {
+        assert_eq!(rows(&old, "--branch", branch, "terms"), old_terms[index]);
+        requires_rebuild(&current, "--branch", branch);
         for binary in [&old, &current] {
             assert_eq!(export(binary, branch), exports[index]);
             for (query_index, name) in QUERIES.into_iter().enumerate() {
@@ -2535,10 +2553,7 @@ fn storage_upgrade_preserves_history(
     let boundary = upgraded["last_durable_completed_boundary"]
         .as_str()
         .unwrap();
-    assert!(
-        boundary.starts_with("unlinked:ref '") && boundary.ends_with('\''),
-        "the route ends on the last ref file it unlinked after activation: {boundary}"
-    );
+    assert_eq!(boundary, "activated");
     assert_eq!(upgraded["findings"], serde_json::json!([]));
     assert!(upgraded["recovery"].is_null(), "{upgraded}");
     assert_eq!(
@@ -2551,14 +2566,22 @@ fn storage_upgrade_preserves_history(
         "{:?}",
         after.keys().collect::<Vec<_>>()
     );
-    let refs_left: Vec<_> = after
-        .keys()
-        .filter(|path| path.starts_with("__manifest/_refs/branches"))
-        .collect();
-    assert!(
-        refs_left.is_empty(),
-        "the upgrade unlinks every ref file: {refs_left:?}"
-    );
+    let registered_refs = before
+        .iter()
+        .filter(|(path, _)| {
+            path.starts_with("__manifest/_refs/branches")
+                && JOURNEY_LIVE_BRANCHES[1..].iter().any(|name| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(name)
+                })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(registered_refs.len(), JOURNEY_LIVE_BRANCHES.len() - 1);
+    for (path, bytes) in registered_refs {
+        assert_eq!(after.get(path), Some(bytes), "live native address {path:?}");
+    }
     if let Some(predecessor_schema) = predecessor_schema {
         for object in ROOT_SCHEMA_OBJECTS.map(Path::new) {
             assert_eq!(

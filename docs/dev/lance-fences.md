@@ -1,7 +1,7 @@
 # Lance compatibility fences
 
 **Audience:** engine and storage contributors changing a Lance-shaped behavior
-**Authority:** Omnigraph's current deltas over stock Lance 13.0.0; the required
+**Authority:** Omnigraph's current deltas over stock Lance 15.0.0; the required
 upstream reading is in [lance.md](lance.md)
 
 Each fence names a Lance behavior that Omnigraph depends on, works around or
@@ -151,9 +151,10 @@ builds postings where no segment covers a fragment.
 
 ### Full-text compatibility
 
-Certified Lance 11 full-text indexes retain their analyzer compatibility under
-Lance 13. Uncertified or incompatible indexes still require an explicit rebuild
-before search.
+Lance 15 retains English negation in the default full-text analyzer. A query
+for `not` finds a document containing “not once seen” in both indexed and
+uncovered rows. The previous analyzer discarded that term. A live branch with
+an older analyzer certificate needs an explicit rebuild before full-text search.
 
 Every full-text segment used by a query must carry Omnigraph's artifact-scoped
 analyzer certificate. The certificate is bound to the immutable UUID, index
@@ -556,30 +557,34 @@ At or above format 18 the branch set is `main`'s catalog: one config entry of
 `main`'s `__manifest` per branch, keyed `omnigraph.branch.<native name>` and
 decoded by `BranchRows`; a retired branch keeps its key with the value `-`.
 Logical enumeration (`live_named_branches`) reads `main`'s live entries with no
-ref listing. Deletion publishes an `omnigraph.tombstone` entry on the branch's
+ref listing. Creation projects the accepted row's exact identifier and fork
+point into an immutable Lance ref at its native name, then commits the
+shallow clone. Lance 15 checks that ref on checkout and publication.
+Deletion publishes an `omnigraph.tombstone` entry on the branch's
 own `__manifest`, whose readers `refuse_tombstoned` then refuses with
 `branch_deleted`, then rewrites the branch's entry on `main` as retired;
 nothing is archived and no ref is unlinked. Cleanup removes the tree of a
 retired branch that no live entry names, no tag names and no kept tree's
 `base_paths` reach, then removes the retired entry from `main`'s config,
-deferring it to a later run when that publication fails, and unlinks any ref
-file the upgrade left under `_refs/branches/`. Lance tags still pin a branch's
-tree: cleanup keeps a tagged tree and its retired entry.
+deferring it to a later run when that publication fails. Cleanup unlinks each
+reclaimed tree's ref and keeps the ref of every retained tree, including a
+retired branch that holds a protected merge base.
 
 **Owners:** `integration/branching.rs`, `branch_control.rs` tests,
 `integration/merge_cleanup.rs`
 
 ### Branch ref reads
 
-Stock Lance 13 reads a ref as `head` then `get_range(0..size)`, so a
+Lance 15 reads a ref as `head` then `get_range(0..size)`, so a
 `replace_metadata` landing between the two calls serves a prefix of the
 rewritten object and the read fails to parse instead of returning either
 version. The engine reads an exact ref (`branch_control::get_branch_contents`,
 `get_branch_identifier`, `dataset_branch_identifier` and each candidate of
 `resolve_live_native_branch`) with one whole-object `get` (`read_ref_contents`)
-instead of Lance's `exists`, `head` and `get_range`, so that read cannot be torn
-and costs one request instead of three; a ref written before identifiers existed
-still goes through Lance's reader, which derives its synthetic identifier.
+to obtain one complete object version in one request. Lance 15's
+`Branches::get` no longer probes existence first. A ref written before
+identifiers existed still goes through Lance's reader, which derives its
+synthetic identifier.
 `branch_control::read_branch_refs` rereads a torn read (`Arrow`, `CorruptFile`)
 or a raced delete (`NotFound`), at most three reads in all, around the listed
 reads that still go through Lance (`list_branches`) and the exact reads above.
@@ -590,10 +595,9 @@ longer fails a branch open or a held-ref re-resolve; fresh creation narrows cont
 ancestor and descendant names.
 Below format 18, operations that require a complete inventory, including
 logical enumeration and cleanup, still read every active ref; maintenance and
-historical resolution also read retirement archives. At or above format 18 no
-branch resolution or enumeration reads a ref: a branch opens by its entry's
-native name on `main`, and cleanup's only ref operation unlinks the ref files
-the upgrade left. Delete the retry arm and un-ignore the guard at the
+historical resolution also read retirement archives. At or above format 18,
+logical resolution and enumeration read the entries on `main`. Lance uses
+the corresponding immutable ref to check out the resolved native name. Delete the retry arm and un-ignore the guard at the
 bump whose `from_path` reads a ref in one `get`.
 
 **Owners:** `branch_control.rs` stale-head tests (they go red at that bump),
@@ -602,17 +606,12 @@ bump whose `from_path` reads a ref in one `get`.
 
 ### Cleanup
 
-Stock `cleanup_old_versions` is never called on a graph table. Lance 13 does not
-trace detached manifests, and since lance#8944 it lists `data/` through
-`max(retained-manifest floor, now − 7 days)`, making old files referenced only
-by detached versions eligible for deletion while their manifests remain. The
-native guard puts the attached v1 manifest before the detached file, and the
-file before the seven-day cutoff, so only the seven-day rule can sweep the file.
-Files shared with retained attached versions stay protected; a recent detached
-snapshot can still lose an old file it inherits. An external Lance cleanup of
-graph tables or `__manifest`, whose proposals and unattached snapshots are
-detached versions, can therefore make retained snapshots, including the current
-graph, unreadable. The engine collector discovers canonical registrations,
+Lance 15's `cleanup_old_versions` retains every detached manifest and the
+files it references, including an old file inherited by a later detached
+version. It can sweep aged files left by uncommitted writes. Lance applies
+retention within a dataset. The graph decides which published and staged
+table versions can be reclaimed across datasets.
+The engine collector discovers canonical registrations,
 including tombstoned table lifetimes. Roots include retained graph snapshots,
 selected merge bases, exact tagged graph snapshots and exact tagged table
 versions. It marks base and overlay data files, deletion files, index
@@ -648,15 +647,15 @@ listings for this age check occur only during cleanup with an explicit age
 policy.
 
 **Owners:**
-`lance_surface_guards.rs::stock_cleanup_sweeps_a_week_old_detached_data_file_lance_13`
-(the stock sweep; goes red at the bump that traces detached manifests),
+`lance_surface_guards.rs::stock_cleanup_retains_detached_versions_and_their_aged_files`
+(detached reader protection and the aged orphan sweep),
 `forbidden_apis.rs` (`cleanup_old_versions(` is deny-listed in engine sources),
 `integration/maintenance.rs`, `collector.rs` tests, the DST collector oracle,
 `integration/merge_cleanup.rs`, `integration/branching.rs`
 
 ### Bound branch create
 
-A Lance 13 `CommitBuilder` handed no session runs on `Session::default()`, a
+A Lance 15 `CommitBuilder` handed no session runs on `Session::default()`, a
 fresh registry of Lance's own providers: for a URI destination, the existence
 probe of the new location (`DatasetBuilder::load`, a `_versions/` listing) and
 the dataset the commit returns build their clients there. That registry knows
@@ -667,20 +666,18 @@ DST build, a simulated S3 bucket, whose name it would build a real client for
 an opened dataset's own, or one named beside a URI. A branch's tree at or above
 format 18 (`lance_clone::create_branch_tree`) commits on its source's session.
 
-Lance 13 `Dataset::create_branch`, which the ref protocol below format 18 still
-calls (`lance_clone::create_branch`), hands its `CommitBuilder` the dataset's
-object store and store parameters but not its session, and the ref it writes
-next (`Branches::create`) is not public. Its commit writes through the
-dataset's store, but its probe opens on the default session. A bound handle's
-datasets carry no provider options (its registry supplies them), so
-`lance_clone::create_branch` passes the captured binding's options as those
-parameters; without them the probe reaches the ambient provider configuration.
-The probe still runs outside the storage IO scope, and a graph below format 18
-on a simulated bucket cannot create a branch. Drop the parameters, and close
-both gaps, at the bump whose `create_branch` passes the dataset's session.
+Lance 15's `Dataset::create_branch` reserves the native ref before cloning.
+Its clone builder receives the source object store and store parameters, but
+uses the default session. The ref protocol below format 18 calls this method
+with the captured binding's provider options. Its existence probe still runs
+outside the graph's storage I/O scope, so a graph below format 18 on a
+simulated bucket cannot create a branch. At or above format 18 the accepted
+catalog registration owns the choice of source, and the engine installs the
+matching ref and clones on the source session. Revisit the bound clone when
+Lance's native clone passes that session.
 
 **Owners:**
-`lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session_lance_13`
+`lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session`
 (goes red at that bump), `bound_storage.rs` (S3-configured decoy),
 `issue_1541_branch_operations_on_a_simulated_bucket.gqt`
 

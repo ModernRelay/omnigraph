@@ -15,6 +15,7 @@ omnigraph_seams::catalog! {
     crate::changes::enumerate::CHANGE_FEED_PRE_TABLE_OPEN,
     crate::db::graph_coordinator::GRAPH_PUBLISH_AFTER_MANIFEST_COMMIT,
     crate::db::graph_coordinator::GRAPH_PUBLISH_BEFORE_COMMIT_APPEND,
+    crate::db::manifest::BRANCH_CREATE_POST_REF,
     crate::db::manifest::BRANCH_CREATE_POST_ROW,
     crate::db::manifest::BRANCH_CREATE_POST_TREE,
     crate::db::manifest::BRANCH_DELETE_PRE_TOMBSTONE,

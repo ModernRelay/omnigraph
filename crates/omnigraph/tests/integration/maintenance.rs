@@ -4418,6 +4418,23 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         tree.join("_versions").is_dir(),
         "test setup: the create wrote the tree"
     );
+    let native_ref = manifest_uri
+        .join("_refs/branches")
+        .join(format!("{native}.json"));
+    // A materialized tree without its Lance identity must survive a delete.
+    // An interrupted create with no tree is recoverable by delete instead.
+    let bytes = std::fs::read(&native_ref).unwrap();
+    std::fs::remove_file(&native_ref).unwrap();
+    let error = db.branch_delete("feature").await.unwrap_err();
+    assert!(!error.to_string().contains("is not ready"), "{error}");
+    assert!(tree.join("_versions").is_dir());
+    assert_eq!(
+        helpers::native_ref_for(&manifest, "feature")
+            .await
+            .as_deref(),
+        Some(native.as_str())
+    );
+    std::fs::write(&native_ref, bytes).unwrap();
     db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4431,7 +4448,10 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
             .any(|retired| retired == native),
         "the delete retires the row"
     );
-    assert!(tree.exists(), "the tree stays until cleanup");
+    assert!(
+        tree.exists() && native_ref.exists(),
+        "the retired tree stays addressable until cleanup"
+    );
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     let manifest_row = rows
@@ -4445,11 +4465,11 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
             manifest_row.branch_entries_deferred,
             manifest_row.ref_files_unlinked,
         ),
-        (1, 1, 0, 0)
+        (1, 1, 0, 1)
     );
     assert!(
-        !tree.exists(),
-        "no live row names the tree: it is reclaimed"
+        !tree.exists() && !native_ref.exists(),
+        "cleanup reclaims the tree and its Lance identity"
     );
     assert_eq!(
         helpers::branch_rows(&manifest).await.retired().count(),

@@ -133,11 +133,7 @@ fn write_human(report: &omnigraph::db::UpgradeReport, writer: &mut dyn Write) ->
         "census: {} reads, {} cells",
         work.census_reads, work.census_cells
     )?;
-    writeln!(
-        writer,
-        "rows: {} written, refs: {} unlinked",
-        work.rows_written, work.refs_unlinked
-    )?;
+    writeln!(writer, "rows: {} written", work.rows_written)?;
     for finding in &report.findings {
         writeln!(writer, "{}: {}", finding.code, finding.message)?;
     }

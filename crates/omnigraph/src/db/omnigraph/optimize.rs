@@ -1772,8 +1772,8 @@ async fn measure_plan(
 }
 
 /// The bytes of `source`'s data, overlay and deletion files: a data file's
-/// recorded size, or a HEAD of the file when none is recorded, and a HEAD of
-/// each deletion file, which records no size in Lance 13. Each file resolves
+/// recorded size, or a HEAD when none is recorded. Inline deletion vectors
+/// contribute their encoded size; external deletion files require a HEAD. Each file resolves
 /// through the collector's base rule. The recorded sizes are summed first,
 /// since they cost no request; the HEADs then run side by side, as many as
 /// the table's object store allows (`io_parallelism`), and are counted in
@@ -1806,8 +1806,13 @@ async fn source_file_bytes(
             }
         }
         if let Some(deletion) = &fragment.deletion_file {
-            unsized_files
-                .push(super::collector::deletion_file_location(ds, fragment.id, deletion).await?);
+            if let Some(bytes) = &deletion.inline {
+                total = total.saturating_add(bytes.len() as u64);
+            } else {
+                unsized_files.push(
+                    super::collector::deletion_file_location(ds, fragment.id, deletion).await?,
+                );
+            }
         }
     }
     if unsized_files.is_empty() {
@@ -2649,6 +2654,9 @@ async fn manifest_tree_inventory(
             }
         };
     }
+    // A ref follows its registration. Snapshot every candidate key before
+    // reloading main so a concurrently created branch cannot lose its ref.
+    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     dataset
         .checkout_latest()
         .await
@@ -2669,7 +2677,6 @@ async fn manifest_tree_inventory(
         .into_values()
         .filter_map(|tag| tag.branch)
         .collect();
-    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     Ok(Some(ManifestTreeInventory {
         trees,
         live: rows.live().cloned().collect(),
@@ -2828,6 +2835,9 @@ async fn collect_manifest_trees(
         }
     }
     for name in &inventory.ref_files {
+        if retained.contains(name) || (inventory.trees.contains(name) && !removed.contains(name)) {
+            continue;
+        }
         match crate::branch_control::unlink_branch_ref(&dataset, name).await {
             Ok(()) => stats.ref_files_unlinked += 1,
             Err(error) => stats

@@ -89,8 +89,8 @@ after review. Live branches keep the history they depend on from `cleanup`.
 
 ## Branch names
 
-A new branch name holds letters and digits (`é` too), `.`, `-`, `_` and `/`, in
-non-empty segments, with no `..` or final `.`; create refuses others by name.
+A new branch name holds letters, digits (`é` too), `.`, `-`, `_` and `/` in non-empty segments. A `.` segment, `..` anywhere and a trailing `.` are refused.
+The encoded native name can take 211 bytes including its lifetime suffix, allowing up to 184 ASCII letters or digits.
 Live names must not be path prefixes of one another (`review`, `review/alice`);
 `main` is reserved. Deleting a parent keeps its descendants. A segment ending in
 `.` and 26 upper-case letters and digits is reserved; `release.1.2` is fine.

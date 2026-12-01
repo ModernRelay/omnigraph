@@ -1,8 +1,8 @@
 //! Crash classification for Lance's public native branch controls.
 //!
-//! Graph retirement archives exact native authority before unlinking its active
-//! ref. Native trees remain available until dependency-aware cleanup. Controls remain serialized by
-//! OmniGraph's single-writer-process schema, branch, and table gates.
+//! Catalog registrations supply the immutable native identity of a graph branch.
+//! Its ref and tree remain addressable until dependency-aware cleanup. On
+//! pre-registration formats the active ref is archived during retirement.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -93,10 +93,9 @@ pub async fn get_branch_contents(dataset: &Dataset, branch: &str) -> lance::Resu
 }
 
 /// Read one ref object in a single GET. Lance's `BranchContents::from_path`
-/// heads the object for its size and then reads that range, and
-/// `Branches::get` heads it once more for existence: three requests, and the
-/// head/range pair can observe a rewrite between them (the torn read the
-/// retry boundary above absorbs). One GET returns one whole object version.
+/// heads the object for its size, then reads that range. A rewrite between
+/// the two requests can produce a partial record. One GET returns one whole
+/// object version.
 /// A ref written before identifiers existed falls back to Lance's reader,
 /// which derives its private synthetic identifier.
 pub(crate) async fn read_ref_contents(
@@ -457,6 +456,56 @@ fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
         && left.create_at == right.create_at
         && left.manifest_size == right.manifest_size
         && left.metadata == right.metadata
+}
+
+/// Install the Lance address of a graph branch from the registration that won
+/// main's CAS. Lance's native reservation chooses a new identifier of its own;
+/// retrying this projection instead preserves the exact accepted lifetime.
+pub async fn install_branch_ref(
+    source: &Dataset,
+    native: &str,
+    parent_version: u64,
+    identifier: &BranchIdentifier,
+    created_at: u64,
+) -> lance::Result<()> {
+    if source.version().version != parent_version {
+        return Err(lance::Error::invalid_input(
+            "branch source differs from its registered version",
+        ));
+    }
+    let store = source.object_store(None).await?;
+    let manifest = source.manifest_location();
+    let size = match manifest.size {
+        Some(size) => size,
+        None => store.size(&manifest.path).await?,
+    };
+    let contents = BranchContents {
+        identifier: identifier.clone(),
+        parent_branch: source.manifest().branch.clone(),
+        parent_version,
+        create_at: created_at,
+        manifest_size: usize::try_from(size).map_err(|_| {
+            lance::Error::invalid_input("branch source manifest size exceeds usize")
+        })?,
+        metadata: HashMap::new(),
+    };
+    let path = branch_contents_path(&source.branch_location().find_main()?.path, native);
+    if let Err(error) = store
+        .put_if_absent(&path, serde_json::to_vec(&contents)?.into())
+        .await
+    {
+        match get_branch_contents(source, native).await {
+            Ok(found) if same_branch_contents(&found, &contents) => {}
+            Ok(_) => {
+                return Err(lance::Error::RefConflict {
+                    message: format!("branch ref '{native}' differs from its catalog registration"),
+                });
+            }
+            Err(lance::Error::RefNotFound { .. }) => return Err(error.into()),
+            Err(read_error) => return Err(read_error),
+        }
+    }
+    Ok(())
 }
 
 /// Archive before unlinking: a crash leaves either retired authority or its
@@ -1556,6 +1605,36 @@ mod tests {
             "a candidate reclaimed between the listing and its read is skipped, not an error"
         );
         assert_eq!(vanish.injected_failures(), 1);
+    }
+
+    /// Replaying a lost create-only receipt can adopt exactly the projection
+    /// of the row that already landed, without overwriting a differing ref.
+    #[tokio::test]
+    async fn replay_branch_ref_requires_the_original_catalog_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = test_dataset(&dir).await;
+        let version = source.version().version;
+        let id = BranchIdentifier::new(&BranchIdentifier::main(), version);
+        let created_at = 100;
+        let name = "feature";
+        install_branch_ref(&source, name, version, &id, created_at)
+            .await
+            .unwrap();
+        let original = get_branch_contents(&source, name).await.unwrap();
+        install_branch_ref(&source, name, version, &id, created_at)
+            .await
+            .unwrap();
+        let other_id = BranchIdentifier::new(&BranchIdentifier::main(), version);
+        for (id, time) in [(&other_id, created_at), (&id, created_at + 1)] {
+            let error = install_branch_ref(&source, name, version, id, time)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, lance::Error::RefConflict { .. }), "{error}");
+        }
+        assert!(same_branch_contents(
+            &original,
+            &get_branch_contents(&source, name).await.unwrap()
+        ));
     }
 
     /// Relevant damaged refs fail authority reads; unrelated refs do not.

@@ -1305,6 +1305,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             new_fragments,
             fields_modified,
             compacted_sstables,
+            mem_wal_dir_id,
             fields_for_preserving_frag_bitmap,
             update_mode,
             inserted_rows_filter,
@@ -1315,6 +1316,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             assert!(!new_fragments.is_empty());
             assert!(fields_modified.is_empty());
             assert!(compacted_sstables.is_empty());
+            assert!(mem_wal_dir_id.is_none());
             assert_eq!(fields_for_preserving_frag_bitmap, &expected_field_ids);
             assert_eq!(
                 update_mode,

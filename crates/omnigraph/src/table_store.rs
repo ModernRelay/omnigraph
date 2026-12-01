@@ -17,6 +17,7 @@ use datafusion::execution::{
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream,
     coalesce_partitions::CoalescePartitionsExec,
+    execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
     sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
     stream::RecordBatchStreamAdapter,
 };
@@ -183,7 +184,10 @@ pub(crate) fn cap_sort_inputs_and_merge_partitions(
                         )) as Arc<dyn ExecutionPlan>
                     })
                     .collect();
-                Ok(Transformed::yes(node.with_new_children(children)?))
+                Ok(Transformed::yes(node.replace_children(
+                    children,
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?))
             } else {
                 Ok(Transformed::no(node))
             }
@@ -454,12 +458,14 @@ fn mark_ordered_scan_resource_error(
     input_batch_limit: u64,
 ) -> DataFusionError {
     let message = error.to_string();
-    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
-        let (resource, limit) = if is_scratch_exhaustion(&error) {
-            ("ordered_scan_scratch_bytes", scratch_limit)
-        } else {
-            ("ordered_scan_memory_bytes", memory_limit)
-        };
+    let refused = if is_scratch_exhaustion(&error) {
+        Some(("ordered_scan_scratch_bytes", scratch_limit))
+    } else if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        Some(("ordered_scan_memory_bytes", memory_limit))
+    } else {
+        None
+    };
+    if let Some((resource, limit)) = refused {
         return OmniError::resource_limit(resource, limit, limit.saturating_add(1))
             .into_datafusion_external();
     }
@@ -742,24 +748,14 @@ fn data_file_identical(
         }
 }
 
-/// Whether two deletion-file references name the same physical deletion file.
-/// `(read_version, id, file_type, base_id)` pins the uniquely-named file; a
-/// false negative only costs two deletion-vector reads whose content diff
-/// comes back empty (superset-safe).
+/// Equal deletion descriptors refer to identical masks, whether Lance stores
+/// them in the manifest or in a file. Different descriptors are compared by
+/// reading their masks.
 pub(crate) fn deletion_file_identical(
     base_meta: &lance_table::format::Fragment,
     side_meta: &lance_table::format::Fragment,
 ) -> bool {
-    match (&base_meta.deletion_file, &side_meta.deletion_file) {
-        (None, None) => true,
-        (Some(base_file), Some(side_file)) => {
-            base_file.read_version == side_file.read_version
-                && base_file.id == side_file.id
-                && base_file.file_type == side_file.file_type
-                && base_file.base_id == side_file.base_id
-        }
-        _ => false,
-    }
+    base_meta.deletion_file == side_meta.deletion_file
 }
 
 pub(crate) async fn fragment_deletion_vector(
@@ -971,6 +967,7 @@ pub(crate) fn certified_insert_absence_rows(
         new_fragments,
         fields_modified,
         compacted_sstables,
+        mem_wal_dir_id,
         fields_for_preserving_frag_bitmap,
         update_mode,
         inserted_rows_filter,
@@ -984,6 +981,7 @@ pub(crate) fn certified_insert_absence_rows(
         || new_fragments.is_empty()
         || !fields_modified.is_empty()
         || !compacted_sstables.is_empty()
+        || mem_wal_dir_id.is_some()
         || fields_for_preserving_frag_bitmap != expected_schema_preorder_ids
         || update_mode != &Some(UpdateMode::RewriteRows)
         || updated_fragment_offsets.is_some()
@@ -3331,7 +3329,9 @@ impl TableStore {
         let session = SessionContext::new_with_config_rt(session_config, runtime);
         let mut state = session.state();
         if let Some(batch_size) = options.batch_size {
-            state.config_mut().options_mut().execution.batch_size = batch_size;
+            state.config_mut().options_mut().execution.batch_size =
+                datafusion::common::config::ConfigNonZeroUsize::try_new(batch_size)
+                    .map_err(OmniError::datafusion_internal)?;
         }
         let stream = plan
             .execute(0, state.task_ctx())
@@ -4372,6 +4372,7 @@ impl TableStore {
             new_fragments: transaction_fragments.clone(),
             fields_modified: Vec::new(),
             compacted_sstables: Vec::new(),
+            mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap,
             update_mode: Some(UpdateMode::RewriteRows),
             inserted_rows_filter: Some(inserted_rows_filter),
@@ -5217,9 +5218,8 @@ impl TableStore {
             .collect::<HashSet<_>>();
         for fragment in ds.manifest.fragments.iter() {
             if fragment_holds_dropped_column(fragment, &live) && skip.insert(fragment.id) {
-                plan.tasks.push(TaskData {
-                    fragments: vec![fragment.clone()],
-                });
+                plan.tasks
+                    .push(TaskData::rewrite_fragments(vec![fragment.clone()]));
             }
         }
         Ok(plan)
@@ -5283,9 +5283,7 @@ impl TableStore {
                         ds.manifest.version
                     ))
                 })?;
-            tasks.push(TaskData {
-                fragments: vec![fragment.clone()],
-            });
+            tasks.push(TaskData::rewrite_fragments(vec![fragment.clone()]));
         }
         let plan = CompactionPlan {
             tasks,

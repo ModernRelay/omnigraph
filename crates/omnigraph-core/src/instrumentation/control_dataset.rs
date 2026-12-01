@@ -129,6 +129,7 @@ mod tests {
             size: Some(1024),
             naming_scheme: ManifestNamingScheme::V1,
             e_tag: Some("original".to_string()),
+            last_modified: None,
             identity: None,
         };
         assert!(same_location(&held, &held));

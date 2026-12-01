@@ -406,8 +406,9 @@ publishes keep it; this journey calls no `upgrade`. The predecessor builds full-
 nullable outer vectors, an uncovered search tail, branches and history. Cold
 candidate reads must leave its whole root unchanged, including index UUIDs and
 analyzer certificates. Candidate writes, an explicit full-text rebuild, optimize and cleanup are followed by
-predecessor reads of the new state and retained snapshots, including an old
-untrained analyzer declaration and newly built candidate postings. Finally the test
+reads of the new state and retained snapshots. Each analyzer generation reads
+its own full-text postings and refuses the other generation, including an old
+untrained declaration on the candidate and rebuilt postings on the predecessor. Finally the test
 restores its offline whole-root byte-copy backup at the original path and reads
 it with both binaries. This qualifies those exercised shapes, not arbitrary
 external Lance datasets or every possible downgrade.

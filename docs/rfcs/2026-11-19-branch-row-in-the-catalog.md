@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - azimafroozeh
 created: 2026-11-19
-updated: 2026-11-20
+updated: 2026-12-02
 discussion: null
 supersedes: []
 superseded_by: []
@@ -20,6 +20,27 @@ blocked_on:
 > A term set in ***bold italics*** is being defined at that exact spot.
 
 > 2026-11-19: the stamp this RFC takes is provisional until its order with the RFC and the PR in `blocked_on` is settled.
+
+## Lance 15 implementation amendment
+
+The catalog row on `main` decides logical branch existence. Lance 15 requires
+a native ref for checkout and publication, including exact-version checkout.
+After the registration CAS, creation projects its native name, identifier and
+fork point into Lance's `BranchContents` with create-if-absent, then creates
+the shallow clone. Readback can settle an uncertain PUT only by proving the
+same contents. The catalog row retains its fork point throughout both writes.
+After a crash before the clone, `branch delete` retires the not-ready row.
+
+On logical retirement, the physical ref stays readable alongside the tree.
+Cleanup captures the ref and tree candidates before reading the current
+catalog and keeps the addresses of live branches, retained bases and their
+required ancestors. After reclamation it unlinks the old incarnation's ref.
+A re-created logical name gets its own disjoint ref and tree. The offline
+stamp route preserves existing refs.
+
+This amends the ref-less storage mechanism and its request counts described
+below. Contract: keeps E1, E2, E4 and `branch:1`. The catalog remains the
+single graph authority for registration and retirement.
 
 ## Summary
 

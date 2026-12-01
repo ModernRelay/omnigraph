@@ -215,11 +215,8 @@ pub async fn create_branch(
         .await
 }
 
-/// The tree of `native` as a shallow clone of `source` at `source_version`,
-/// and nothing else: the commit Lance's `create_branch` makes before it
-/// writes the branch's ref file, for a store whose branch set is the rows on
-/// main (RFC "Branch existence in the catalog" §Create). The clone context
-/// serves the new tree's manifest requests as [`create_branch`]'s does.
+/// Materialize the accepted catalog registration at its exact fork point.
+/// The caller has installed the native ref naming this same registration.
 pub async fn create_branch_tree(
     source: &Dataset,
     native: &str,
@@ -666,6 +663,7 @@ mod tests {
                 size: Some(128),
                 naming_scheme: ManifestNamingScheme::V1,
                 e_tag: Some("1a-2b-3c".to_string()),
+                last_modified: None,
                 identity: Some("configured latest".to_string()),
             })
         }
@@ -712,6 +710,7 @@ mod tests {
                 size: Some(128),
                 naming_scheme: ManifestNamingScheme::V1,
                 e_tag: before.map(str::to_string),
+                last_modified: None,
                 identity: Some("retained record".to_string()),
             };
             let mut expected = location.clone();
@@ -810,6 +809,7 @@ mod tests {
                     size: None,
                     naming_scheme,
                     e_tag: None,
+                    last_modified: None,
                     identity: None,
                 }),
                 Answer::Held => Err(CommitError::CommitConflict),

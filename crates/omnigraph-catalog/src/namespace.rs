@@ -447,14 +447,7 @@ impl LanceNamespace for StagedTableNamespace {
             .await
             .map_err(|e| namespace_internal_error(e.to_string()))?;
         let version_info = self
-            .to_table_version(
-                &ds,
-                &lance::dataset::Version {
-                    version: ds.version().version,
-                    timestamp: ds.version().timestamp,
-                    metadata: ds.version().metadata,
-                },
-            )
+            .to_table_version(&ds, &ds.version())
             .map_err(|e| namespace_internal_error(e.to_string()))?;
         Ok(DescribeTableVersionResponse::new(version_info))
     }

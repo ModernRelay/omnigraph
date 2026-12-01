@@ -28,7 +28,9 @@ use crate::branch_control::retire_branch_recoverably;
 use crate::branch_names::{ensure_logical_branch_name, logical_branch_name};
 use crate::db::legacy_sidecars::pending_legacy_sidecars;
 use crate::db::manifest::history::{self, HistoryRecord, LegacyDirectory, LegacyLayout};
-use crate::db::manifest::layout::open_manifest_dataset_native_with_session;
+use crate::db::manifest::layout::{
+    checkout_manifest_branch, open_manifest_dataset_native_with_session,
+};
 use crate::db::manifest::legacy::{
     self, CensusError, CensusHead, CensusInput, CensusRef, HeadScan, LegacyCensus,
     LegacyManifestSource, LegacyPlan, MAX_CENSUS_CELLS, MAX_CENSUS_SNAPSHOT_BYTES,
@@ -182,8 +184,6 @@ pub struct UpgradeWork {
     /// ref the source held, on the route that raises main to the branch-row
     /// stamp.
     pub rows_written: u64,
-    /// The ref files unlinked once the rows are the branch set.
-    pub refs_unlinked: u64,
 }
 
 impl UpgradeWork {
@@ -205,7 +205,6 @@ impl UpgradeWork {
             legacy_bytes: counts.legacy_bytes,
             table_opens: 0,
             rows_written: 0,
-            refs_unlinked: 0,
         }
     }
 
@@ -794,11 +793,6 @@ async fn run(
             if options.check {
                 let main = open_with_session(root, None, &session).await?;
                 report.work.rows_written = rows_of_refs(&main, &intent.attempt).await?.len() as u64;
-                report.work.refs_unlinked = crate::branch_control::branch_ref_names(&main)
-                    .await?
-                    .into_iter()
-                    .filter(|native| !intent.retire.iter().any(|lock| lock.native == *native))
-                    .count() as u64;
                 report.outcome = UpgradeOutcome::CheckPassed;
                 return Ok(());
             }
@@ -899,8 +893,6 @@ async fn run(
     publish_activation(main, rows).await?;
     report.last_durable_completed_boundary = Some("activated".into());
     fail(&UPGRADE_AFTER_ACTIVATION)?;
-    let main = open_with_session(root, None, &session).await?;
-    unlink_refs(&main, report).await?;
     report.outcome = UpgradeOutcome::Completed;
     report.completed_handlers.push(handler(source));
     Ok(())
@@ -1389,7 +1381,13 @@ async fn stamp_inventory(
     let rows = BranchRows::decode(main.manifest())?;
     let mut branches = Vec::with_capacity(rows.live_count() + 1);
     for row in rows.live() {
-        let head = match main.checkout_branch(&row.native).await {
+        let head = match checkout_manifest_branch(
+            main,
+            &row.native,
+            crate::instrumentation::VersionResolution::Latest,
+        )
+        .await
+        {
             Ok(head) => head,
             Err(lance::Error::NotFound { .. }) => continue,
             Err(error) => return Err(OmniError::storage(error)),
@@ -1430,19 +1428,6 @@ async fn rows_of_refs(main: &Dataset, attempt: &str) -> Result<Vec<(String, Stri
     retired.sort();
     rows.extend(retired.iter().map(|native| retired_entry(native)));
     Ok(rows)
-}
-
-/// Unlink every ref file under `_refs/branches/`, counting each into the
-/// report; the boundary names the last.
-async fn unlink_refs(main: &Dataset, report: &mut UpgradeReport) -> Result<()> {
-    let mut names = crate::branch_control::branch_ref_names(main).await?;
-    names.sort();
-    for native in names {
-        crate::branch_control::unlink_branch_ref(main, &native).await?;
-        report.work.refs_unlinked += 1;
-        report.last_durable_completed_boundary = Some(format!("unlinked:ref '{native}'"));
-    }
-    Ok(())
 }
 
 /// The logical name two of `branches` carry, whose rows no open would decode.
@@ -1965,7 +1950,8 @@ async fn fence_main_with_session(
 
 /// The stamp-only route (RFC "Unpublished graph commits"; RFC "Branch existence
 /// in the catalog" §Upgrade): a metadata commit per branch stamped below the
-/// binary's, main first with the rows of every ref, then every ref file unlinked.
+/// binary's, main first with the rows of every ref. Lance keeps using each
+/// native ref to address its manifest tree.
 async fn stamp_live_refs(
     root: &str,
     main: &Dataset,
@@ -1978,7 +1964,6 @@ async fn stamp_live_refs(
     let attempt = crate::branch_names::mint_incarnation();
     let (mut refs, rows) = stamp_inventory(main, &attempt).await?;
     refs.rotate_right(1);
-    let unlink = crate::branch_control::branch_ref_names(main).await?;
     let mut behind = Vec::new();
     for branch in &refs {
         let dataset = open_with_session(root, branch.native.as_deref(), &session).await?;
@@ -1986,7 +1971,7 @@ async fn stamp_live_refs(
             behind.push((branch, dataset));
         }
     }
-    if behind.is_empty() && unlink.is_empty() {
+    if behind.is_empty() {
         report.outcome = UpgradeOutcome::AlreadyCurrent;
         return Ok(());
     }
@@ -2004,7 +1989,6 @@ async fn stamp_live_refs(
     let mut rows = main_behind.then_some(rows);
     report.work.rows_written = rows.as_ref().map_or(0, |rows| rows.len() as u64);
     if options.check {
-        report.work.refs_unlinked = unlink.len() as u64;
         report.outcome = UpgradeOutcome::CheckPassed;
         return Ok(());
     }
@@ -2017,7 +2001,6 @@ async fn stamp_live_refs(
         report.last_durable_completed_boundary =
             Some(format!("stamped:{}", named(branch.native.as_deref())));
     }
-    unlink_refs(main, report).await?;
     report.completed_handlers.push(stamp_handler());
     report.outcome = UpgradeOutcome::Completed;
     Ok(())
