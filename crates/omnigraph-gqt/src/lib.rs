@@ -113,26 +113,28 @@ impl ExecutionHost for GqtHost {
                 Err(e) => return Ok(Err(ReferenceRefusal::Input(e))),
             };
             let params = params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            Ok(omnigraph_reference::Graph::from_export(&catalog, &export)
-                .and_then(|graph| {
+            let answer =
+                omnigraph_reference::Graph::from_export(&catalog, &export).and_then(|graph| {
                     omnigraph_reference::Interpreter::new(&catalog, &graph, &params)
                         .run(read)
                         .map(|(rows, _)| rows)
-                })
-                .map_err(|refusal| match refusal {
-                    omnigraph_reference::Refusal::Runtime(code, message) => {
-                        ReferenceRefusal::Runtime {
-                            code: code.to_string(),
-                            message,
-                        }
-                    }
-                    omnigraph_reference::Refusal::Input(message) => {
-                        ReferenceRefusal::Input(message)
-                    }
-                    omnigraph_reference::Refusal::Unsupported(what) => {
-                        ReferenceRefusal::Unsupported(what)
-                    }
-                }))
+                });
+            // A defect of the reference is no answer to compare: the case
+            // fails with it.
+            if let Err(omnigraph_reference::Refusal::Internal(what)) = &answer {
+                return Err(format!("the reference interpreter failed: {what}"));
+            }
+            Ok(answer.map_err(|refusal| match refusal {
+                omnigraph_reference::Refusal::Runtime(code, message) => ReferenceRefusal::Runtime {
+                    code: code.to_string(),
+                    message,
+                },
+                omnigraph_reference::Refusal::Input(message) => ReferenceRefusal::Input(message),
+                omnigraph_reference::Refusal::Unsupported(what) => {
+                    ReferenceRefusal::Unsupported(what)
+                }
+                omnigraph_reference::Refusal::Internal(_) => unreachable!("returned above"),
+            }))
         }
         .boxed()
     }

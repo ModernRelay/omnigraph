@@ -139,13 +139,23 @@ fn fold_extremum(
     {
         return Ok(());
     }
+    // A block column holds one type, and a NaN was skipped above, so every
+    // pair compares; one that does not is a defect, never a value to skip.
     let ordering = extremum
         .as_ref()
-        .and_then(|current| match (current, &value) {
-            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => a.partial_cmp(b),
-            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => a.partial_cmp(b),
-            _ => current.partial_cmp(&value),
-        });
+        .map(|current| {
+            match (current, &value) {
+                (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => a.partial_cmp(b),
+                (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => a.partial_cmp(b),
+                _ => current.partial_cmp(&value),
+            }
+            .ok_or_else(|| {
+                OmniError::manifest_internal(format!(
+                    "a block extremum compared {current:?} with {value:?}, of two types"
+                ))
+            })
+        })
+        .transpose()?;
     if extremum.is_none() || ordering == Some(replace) {
         *extremum = Some(value);
     }

@@ -569,6 +569,9 @@ fn run_audited(
                 "totality: a checked read the interpreter does not evaluate: {what}"
             ));
         }
+        Err(Refusal::Internal(what)) => {
+            return Err(format!("totality: the interpreter failed: {what}"));
+        }
         Err(e) => Err(e),
     };
     Ok((rows, audit))

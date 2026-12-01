@@ -48,6 +48,9 @@ pub enum Refusal {
     Runtime(&'static str, String),
     /// The export or a parameter could not be read.
     Input(String),
+    /// A defect in the interpreter, never an answer: a state the type
+    /// checker rules out, such as two values of different types compared.
+    Internal(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -58,6 +61,7 @@ impl std::fmt::Display for Refusal {
             }
             Self::Runtime(code, what) => write!(f, "{code}: {what}"),
             Self::Input(what) => write!(f, "{what}"),
+            Self::Internal(what) => write!(f, "internal error: {what}"),
         }
     }
 }
@@ -146,31 +150,66 @@ fn exact_sum(values: &[Value]) -> f64 {
     }
 }
 
-/// The fixed total value order (the GQ 3 RFC, section 2): by kind, numbers
-/// by value, and null after every value, as a list element too; two floats
-/// by the total order, so `-0.0` sorts before `0.0`. An order key places its
-/// nulls by `cmp_key`; the tie rule falls back on this order.
+/// A value's type in the fixed value order; `None` for null, which belongs
+/// to every type.
+fn kind(v: &Value) -> Option<u8> {
+    Some(match v {
+        Value::Bool(_) => 0,
+        Value::Int(_) => 1,
+        Value::Float(_) => 2,
+        Value::Str(_) => 3,
+        Value::List(_) => 4,
+        Value::Ref { .. } => 5,
+        Value::Null => return None,
+    })
+}
+
+/// Whether `values` hold values of one type, the elements of lists among
+/// them included; a column the type checker typed holds one, so two types
+/// in one are a defect of the interpreter.
+fn one_type<'v>(what: &str, values: impl IntoIterator<Item = &'v Value>) -> R<()> {
+    let mut first: Option<&Value> = None;
+    let mut elements = Vec::new();
+    for v in values {
+        if let Value::List(items) = v {
+            elements.extend(items);
+        }
+        let Some(k) = kind(v) else { continue };
+        match first {
+            Some(f) if kind(f) != Some(k) => {
+                return Err(Refusal::Internal(format!(
+                    "{what} holds values of two types, {f:?} and {v:?}"
+                )));
+            }
+            Some(_) => {}
+            None => first = Some(v),
+        }
+    }
+    if elements.is_empty() {
+        Ok(())
+    } else {
+        one_type(what, elements)
+    }
+}
+
+/// The fixed value order (the GQ 3 RFC, section 2) over two values of one
+/// type: booleans false first, numbers by value, strings by their bytes,
+/// lists element by element, references by kind, stable type id and id, and
+/// null after every value, as a list element too; two floats by the total
+/// order, so `-0.0` sorts before `0.0`. An order key places its nulls by
+/// `cmp_key`; the tie rule falls back on this order. It compares no value
+/// of one type with a value of another: a column holds one type, and a
+/// caller checks that (`one_type`) before it sorts, so a mixed pair is a
+/// defect and panics.
 fn cmp_values(a: &Value, b: &Value) -> Ordering {
     use Value::*;
-    if let (Float(x), Float(y)) = (a, b) {
-        return x.total_cmp(y);
-    }
-    let rank = |v: &Value| match v {
-        Bool(_) => 0,
-        Int(_) | Float(_) => 1,
-        Str(_) => 2,
-        List(_) => 3,
-        Ref { .. } => 4,
-        Null => 5,
-    };
     match (a, b) {
+        (Null, Null) => Ordering::Equal,
+        (Null, _) => Ordering::Greater,
+        (_, Null) => Ordering::Less,
         (Bool(x), Bool(y)) => x.cmp(y),
         (Int(x), Int(y)) => x.cmp(y),
-        (Int(_) | Float(_), Int(_) | Float(_)) => a
-            .as_f64()
-            .unwrap()
-            .partial_cmp(&b.as_f64().unwrap())
-            .unwrap_or(Ordering::Equal),
+        (Float(x), Float(y)) => x.total_cmp(y),
         (Str(x), Str(y)) => x.cmp(y),
         (List(x), List(y)) => {
             for (p, q) in x.iter().zip(y) {
@@ -195,7 +234,7 @@ fn cmp_values(a: &Value, b: &Value) -> Ordering {
                 ..
             },
         ) => (e1, t1, i1).cmp(&(e2, t2, i2)),
-        _ => rank(a).cmp(&rank(b)),
+        _ => panic!("internal error: the value order compared {a:?} with {b:?}, of two types"),
     }
 }
 
@@ -1120,6 +1159,19 @@ impl<'a> Interpreter<'a> {
                 .collect::<R<Vec<_>>>()?;
             keyed.push((k, row));
         }
+        for (i, key) in keys.iter().enumerate() {
+            one_type(
+                &format!("order key {}", key.expr),
+                keyed.iter().map(|(k, _)| &k[i]),
+            )?;
+        }
+        let width = keyed.iter().map(|(_, r)| r.len()).max().unwrap_or(0);
+        for i in 0..width {
+            one_type(
+                &format!("tie column {i}"),
+                keyed.iter().filter_map(|(_, r)| r.get(i).map(|(_, v)| v)),
+            )?;
+        }
         keyed.sort_by(|(ka, ra), (kb, rb)| {
             for ((a, b), key) in ka.iter().zip(kb).zip(keys) {
                 let o = cmp_key(a, b, key.descending, key.places_nulls_first());
@@ -1211,6 +1263,7 @@ impl<'a> Interpreter<'a> {
                 values.push(v);
             }
         }
+        one_type("an aggregate's values", &values)?;
         Ok(match agg.func {
             AggFunc::Count => Value::Int(values.len() as i128),
             // A group's non-null values in the fixed value order; empty
@@ -1478,7 +1531,13 @@ impl<'a> Interpreter<'a> {
         omnigraph_compiler::stack::deep(|| {
             let column = |name: &str| get(row, name).or_else(|| get(env, name)).cloned();
             Ok(match e {
-                IRExpr::Literal(l, _) => Value::from_literal(l),
+                IRExpr::Literal(l, ty) => typed(
+                    Value::from_literal(l),
+                    match ty {
+                        ExprType::Value { scalar, .. } => Some(*scalar),
+                        _ => None,
+                    },
+                ),
                 IRExpr::Param(p, _) => self.params.get(p).cloned().unwrap_or(Value::Null),
                 IRExpr::Variable(v, _) | IRExpr::AliasRef(v, _) => column(v).unwrap_or(Value::Null),
                 IRExpr::PropAccess {
@@ -1571,7 +1630,7 @@ impl<'a> Interpreter<'a> {
                                 _ => Value::Null,
                             }
                         }
-                        BinaryOp::Compare(op) => compare(*op, l, self.expr(right, row, env)?),
+                        BinaryOp::Compare(op) => compare(*op, l, self.expr(right, row, env)?)?,
                         BinaryOp::Arith(op) => arith(*op, l, self.expr(right, row, env)?, ty)?,
                     }
                 }
@@ -1729,6 +1788,7 @@ fn typed(v: Value, scalar: Option<ScalarType>) -> Value {
         Some(ScalarType::I32 | ScalarType::I64 | ScalarType::U32 | ScalarType::U64)
     );
     let single = matches!(scalar, Some(ScalarType::F32 | ScalarType::Vector(_)));
+    let double = scalar == Some(ScalarType::F64);
     match v {
         Value::Str(s) if integer => s.parse::<i128>().map_or(Value::Str(s), Value::Int),
         Value::Str(s) if scalar == Some(ScalarType::DateTime) => {
@@ -1737,6 +1797,8 @@ fn typed(v: Value, scalar: Option<ScalarType>) -> Value {
         // An `F32` or vector element is stored at single precision.
         Value::Int(i) if single => Value::Float(f64::from(i as f32)),
         Value::Float(f) if single => Value::Float(f64::from(f as f32)),
+        // An `F64` is a float, whatever spelling the export gave it.
+        Value::Int(i) if double => Value::Float(i as f64),
         Value::List(items) => Value::List(items.into_iter().map(|i| typed(i, scalar)).collect()),
         other => other,
     }
@@ -1930,25 +1992,33 @@ fn identical(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The order a comparison reads: the value order, except that two numbers
-/// compare as IEEE 754 does, `-0.0` equal to `0.0`.
-fn cmp_compared(a: &Value, b: &Value) -> Ordering {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) if !matches!((a, b), (Value::Int(_), Value::Int(_))) => {
-            x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+/// The order a comparison reads: the value order, except that two floats
+/// compare as IEEE 754 does, `-0.0` equal to `0.0`. The two sides have one
+/// type: the type checker casts a mixed numeric comparison explicitly, so
+/// two types here are a defect.
+fn cmp_compared(a: &Value, b: &Value) -> R<Ordering> {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => Ok(x.partial_cmp(y).unwrap_or(Ordering::Equal)),
+        _ => {
+            one_type("a comparison", [a, b])?;
+            Ok(cmp_values(a, b))
         }
-        _ => cmp_values(a, b),
     }
 }
 
-fn compare(op: CompOp, l: Value, r: Value) -> Value {
-    match op {
+fn compare(op: CompOp, l: Value, r: Value) -> R<Value> {
+    Ok(match op {
         CompOp::Contains => match l {
-            Value::List(items) if r != Value::Null => Value::Bool(
-                items
-                    .iter()
-                    .any(|i| cmp_compared(i, &r) == Ordering::Equal && *i != Value::Null),
-            ),
+            Value::List(items) if r != Value::Null => {
+                let mut found = false;
+                for i in &items {
+                    if *i != Value::Null && cmp_compared(i, &r)? == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
+                }
+                Value::Bool(found)
+            }
             Value::Str(s) => match r {
                 Value::Str(n) => Value::Bool(s.contains(&n)),
                 _ => Value::Null,
@@ -1965,7 +2035,7 @@ fn compare(op: CompOp, l: Value, r: Value) -> Value {
         },
         _ if l == Value::Null || r == Value::Null => Value::Null,
         _ => {
-            let o = cmp_compared(&l, &r);
+            let o = cmp_compared(&l, &r)?;
             Value::Bool(match op {
                 CompOp::Eq => o == Ordering::Equal,
                 CompOp::Ne => o != Ordering::Equal,
@@ -1976,7 +2046,7 @@ fn compare(op: CompOp, l: Value, r: Value) -> Value {
                 _ => unreachable!(),
             })
         }
-    }
+    })
 }
 
 fn arith(op: ArithOp, l: Value, r: Value, ty: &ExprType) -> R<Value> {

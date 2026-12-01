@@ -1297,3 +1297,66 @@ fn a_float_cast_to_an_integer_is_refused() {
     ));
     assert!(matches!(cast(Value::Int(2), &ty), Ok(Value::Int(2))));
 }
+
+/// The value order compares values of one type: a column the type checker
+/// typed holds one, so an integer beside a float is a defect the
+/// interpreter reports, never an order it guesses. Compared through `f64`,
+/// `2^53 + 1` would equal the float `2^53` while exceeding the integer
+/// `2^53`, which equals that float: no total order.
+#[test]
+fn the_value_order_compares_values_of_one_type() {
+    let big = 1_i128 << 53;
+    let mixed = [Value::Int(big + 1), Value::Float(big as f64)];
+    assert!(matches!(
+        one_type("a column", &mixed),
+        Err(Refusal::Internal(_))
+    ));
+    assert!(matches!(
+        cmp_compared(&mixed[0], &mixed[1]),
+        Err(Refusal::Internal(_))
+    ));
+    let lists = [
+        Value::List(vec![Value::Int(1)]),
+        Value::List(vec![Value::Null, Value::Float(1.0)]),
+    ];
+    assert!(matches!(
+        one_type("a column", &lists),
+        Err(Refusal::Internal(_))
+    ));
+    assert!(one_type("a column", &[Value::Null, Value::Int(1), Value::Int(big)]).is_ok());
+    assert_eq!(
+        cmp_values(&Value::Int(big), &Value::Int(big + 1)),
+        Ordering::Less
+    );
+    assert_eq!(
+        cmp_values(&Value::Float(-0.0), &Value::Float(0.0)),
+        Ordering::Less
+    );
+    assert_eq!(cmp_values(&Value::Null, &Value::Int(0)), Ordering::Greater);
+}
+
+/// An `F64` property is a float whatever spelling its export gives it, so
+/// an `order` over it compares floats only: a whole value the export writes
+/// as an integer sorts among the fractional ones.
+#[test]
+fn an_f64_column_holds_floats_only() {
+    let schema = "node A {\n    k: String @key\n    f: F64?\n}\n";
+    let data = r#"{"type":"A","data":{"k":"a","f":3}}
+{"type":"A","data":{"k":"b","f":2.5}}
+{"type":"A","data":{"k":"c","f":9007199254740993}}
+{"type":"A","data":{"k":"d"}}"#;
+    let (rows, _) = rows_over(
+        schema,
+        data,
+        "query q() { match { $a: A } return { $a.k as k } order { $a.f } }",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            json!({"k": "b"}),
+            json!({"k": "a"}),
+            json!({"k": "c"}),
+            json!({"k": "d"})
+        ]
+    );
+}
