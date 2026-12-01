@@ -122,6 +122,15 @@ impl LocalRoot {
     fn build(path: PathBuf, resolve_aliases: bool) -> Result<Self> {
         let shown = path.display().to_string();
         let absolute = absolutize_lexically(path)?;
+        // A `?` the caller wrote is refused before any resolution: on Windows
+        // resolving answers the verbatim form, and a name holding `?` has no
+        // plain spelling, which would hide the reason.
+        if absolute
+            .to_str()
+            .is_some_and(|text| text.trim_start_matches(r"\\?\").contains('?'))
+        {
+            return Err(question_mark_refusal(&shown));
+        }
         let resolved = if resolve_aliases {
             resolve_deepest_ancestor(absolute)
         } else {
@@ -142,11 +151,7 @@ impl LocalRoot {
             )
         })?;
         if storage.contains('?') {
-            return Err(refusal(
-                &storage,
-                "holds '?', which a storage location reads as the start of a URL query, so a \
-                 branch would be written outside the root; move it to a path without ?",
-            ));
+            return Err(question_mark_refusal(&storage));
         }
         let file_uri = Url::from_file_path(&plain)
             .map_err(|()| refusal(&storage, "has no file URI"))?
@@ -157,6 +162,14 @@ impl LocalRoot {
             file_uri,
         })
     }
+}
+
+fn question_mark_refusal(root: &str) -> StorageError {
+    refusal(
+        root,
+        "holds '?', which a storage location reads as the start of a URL query, so a branch \
+         would be written outside the root; move it to a path without ?",
+    )
 }
 
 fn refusal(root: &str, reason: impl AsRef<str>) -> StorageError {
@@ -348,6 +361,10 @@ mod tests {
     fn every_spelling_of_a_root_parses_back_to_it() {
         let parent = tempfile::tempdir().unwrap();
         for name in NAMES {
+            // Windows refuses these characters in a name.
+            if cfg!(windows) && name.contains(['|', '<', '>', '"', '*', ':']) {
+                continue;
+            }
             let dir = parent.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             let root = LocalRoot::parse(dir.to_str().unwrap()).unwrap();

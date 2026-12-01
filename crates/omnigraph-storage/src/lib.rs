@@ -6751,14 +6751,22 @@ mod tests {
 
     #[test]
     fn normalize_root_uri_preserves_local_s3_and_azure_shapes() {
-        assert_eq!(
-            normalize_root_uri("/tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
-        assert_eq!(
-            normalize_root_uri("file:///tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
+        // A rooted path is absolute with its drive on Windows.
+        let (path, uri, spelled) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph/",
+                "file:///C:/tmp/omnigraph/",
+                "C:/tmp/omnigraph",
+            )
+        } else {
+            (
+                "/tmp/omnigraph/",
+                "file:///tmp/omnigraph/",
+                "/tmp/omnigraph",
+            )
+        };
+        assert_eq!(normalize_root_uri(path).unwrap(), spelled);
+        assert_eq!(normalize_root_uri(uri).unwrap(), spelled);
         assert_eq!(
             normalize_root_uri("s3://bucket/prefix/").unwrap(),
             "s3://bucket/prefix"
@@ -6783,14 +6791,21 @@ mod tests {
 
     #[test]
     fn join_uri_handles_local_file_s3_and_azure_roots() {
-        assert_eq!(
-            join_uri("/tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
-        assert_eq!(
-            join_uri("file:///tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
+        let (path, uri, joined) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph",
+                "file:///C:/tmp/omnigraph",
+                "C:/tmp/omnigraph/_schema.pg",
+            )
+        } else {
+            (
+                "/tmp/omnigraph",
+                "file:///tmp/omnigraph",
+                "/tmp/omnigraph/_schema.pg",
+            )
+        };
+        assert_eq!(join_uri(path, "_schema.pg"), joined);
+        assert_eq!(join_uri(uri, "_schema.pg"), joined);
         assert_eq!(
             join_uri("s3://bucket/prefix", "_schema.pg"),
             "s3://bucket/prefix/_schema.pg"

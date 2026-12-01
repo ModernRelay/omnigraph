@@ -1253,9 +1253,12 @@ fn remote_capture_does_not_open_server_storage() {
         "storage_root_invalid"
     );
     assert_eq!(
-        capture_deployment_for_server(dir.path(), "file:///different-server-root")
-            .unwrap_err()
-            .code,
+        capture_deployment_for_server(
+            dir.path(),
+            &crate::tests::file_uri(&dir.path().join("different-server-root")),
+        )
+        .unwrap_err()
+        .code,
         "deployment_input_invalid"
     );
 
