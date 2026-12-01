@@ -300,12 +300,20 @@ When that version cannot be read, or holds another publication after an
 acknowledgement, the claim is in doubt, keyed by the attempt id, and holds
 nothing; the next claim settles it by landing above it.
 
+On current-format graphs, cleanup checks the writer epoch on `main` before
+inventory and again before the sweep, even when the sweep is empty. On a
+managed graph, both checks also verify the admission generation. A collector
+that loses its claim during inventory returns `writer_fenced`. Individual
+file and tag deletes and the removal of a retired branch's entry from
+`main`'s config map carry no epoch assertion. A takeover after the final
+check can therefore overlap those effects.
+
 Detached candidate versions (an unpublished commit or an unattached snapshot
-before publication) carry the row and assert nothing. Writes outside the
-publisher are not fenced: the collector's deletes and its removal of a
-retired branch's entry from `main`'s config map, `optimize`'s configuration
-commit, the stamp-only upgrade route (whose stamp commit on `main` carries
-the branch rows), and below format 18 Lance ref metadata and ref deletes.
+before publication) carry the row and assert nothing. Other writes outside
+the publisher also carry no epoch assertion. These include `optimize`'s
+configuration commit, the stamp-only upgrade route (whose stamp commit on
+`main` carries the branch rows), and Lance ref metadata and ref deletes
+below format 18.
 Branch control at or above format 18 is three publications (RFC 2026-11-19,
 "Branch existence in the catalog"): the branch row a create publishes on
 `main` and the retired row a delete publishes there assert `main`'s epoch, so

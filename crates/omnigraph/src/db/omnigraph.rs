@@ -4088,7 +4088,8 @@ impl Omnigraph {
     /// Remove Lance manifests (and the fragments they uniquely own) per the
     /// given [`optimize::CleanupPolicyOptions`]. Destructive to version
     /// history. See [`optimize`] for details. Requires `reclaim` before any
-    /// effect; a run covers every branch, so the check names none.
+    /// effect; a run covers every branch, so the check names none. If main
+    /// is claimed, the handle must hold its current claim to start the sweep.
     pub async fn cleanup_as(
         &self,
         options: optimize::CleanupPolicyOptions,
@@ -4106,7 +4107,8 @@ impl Omnigraph {
         options: optimize::CleanupPolicyOptions,
     ) -> Result<collector::CollectorReport> {
         let branches = optimize::cleanup_graph_branches(self).await?;
-        collector::plan_collection(self, &options, &branches).await
+        let cutoff = options.cutoff(crate::dst_clock::now_utc)?;
+        collector::plan_collection(self, options.keep_versions, cutoff, &branches).await
     }
 
     /// The marked paths of `report` that the tables' object stores do not

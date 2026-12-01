@@ -403,6 +403,12 @@ and deleted branches' refs once nothing needs them. Branch
 deletion and `optimize` leave this reclamation to `cleanup`. On a cluster
 graph the applied policy judges the `--as` actor: `reclaim` for `cleanup`,
 `maintain` for `optimize` and `index`.
+On a graph with a claimed `main`, confirmed cleanup checks that this handle
+still owns the claim before inventory and before the sweep, even when nothing can be reclaimed.
+For direct cleanup on a stopped cluster, pass `--confirm --claim` together and
+use an actor with both `branch_claim` and `reclaim`. If the claim succeeded and
+cleanup was denied, retry with both permissions and `--claim`. Keep writers
+stopped until cleanup finishes.
 
 ## Stored Queries
 

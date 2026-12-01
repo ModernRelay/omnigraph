@@ -13336,7 +13336,7 @@ async fn cleanup_releases_expired_unattached_tags_descendants_first() {
 /// witness changes. A later cleanup then releases the abandoned protection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn abandoned_merge_input_tags_expire_after_target_advances() {
+async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -13405,6 +13405,37 @@ async fn abandoned_merge_input_tags_expire_after_target_advances() {
     )
     .await
     .unwrap();
+    // An epoch-only claim leaves the pins in the inventory unchanged. Transfer
+    // main while the collector is planning to unlink the tags and captured version.
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+    let collecting = db.clone();
+    let capture =
+        helpers::failpoint::Rendezvous::park_first(&catalog::CLEANUP_COLLECTOR_POST_SNAPSHOT);
+    let run = tokio::spawn(async move { collecting.cleanup_as(keep_one(), None).await });
+    capture.wait_until_reached().await;
+    second_process(&uri, "branch_claim", "main=2")
+        .await
+        .unwrap();
+    let before = helpers::files_under(dir.path());
+    let tags_before = serde_json::to_value(native.tags().list().await.unwrap()).unwrap();
+    capture.release();
+    let refused = run
+        .await
+        .unwrap()
+        .expect_err("a displaced main owner cannot collect expired tags or graph history");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect)
+    );
+    assert_eq!(writer_fenced(refused), (Some(1), None, 2));
+    assert_eq!(helpers::files_under(dir.path()), before);
+    assert!(captured_path.is_file());
+    assert_eq!(
+        serde_json::to_value(native.tags().list().await.unwrap()).unwrap(),
+        tags_before
+    );
+
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 3);
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     assert!(
@@ -13881,10 +13912,25 @@ async fn branch_claim_is_required_of_every_writer_once_a_branch_is_claimed() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let db = init_and_load(&dir).await;
+    let keep_all = omnigraph::db::CleanupPolicyOptions {
+        keep_versions: Some(u32::MAX),
+        older_than: None,
+    };
+    // Clear obsolete staging from initialization. This run preserves every
+    // published commit, and repeating it has no files left to reclaim.
+    let rows = db.cleanup_as(keep_all.clone(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     second_process(&uri, "branch_claim", "main=1")
         .await
         .unwrap();
 
+    let before = helpers::files_under(dir.path());
+    let refused = db
+        .cleanup_as(keep_all.clone(), None)
+        .await
+        .expect_err("cleanup must check main even when there is nothing to reclaim");
+    assert_eq!(writer_fenced(refused), (None, None, 1));
+    assert_eq!(helpers::files_under(dir.path()), before);
     let refused = try_insert(&db, "main", "no-owner")
         .await
         .expect_err("the claimer exited and this process holds nothing");
@@ -13893,6 +13939,13 @@ async fn branch_claim_is_required_of_every_writer_once_a_branch_is_claimed() {
     let version = version_main(&db).await.unwrap();
     assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     assert_eq!(version_main(&db).await.unwrap(), version);
+    let rows = db.cleanup_as(keep_all, None).await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.error.is_none()
+            && row.old_versions_removed == 0
+            && row.bytes_removed == 0),
+        "{rows:?}"
+    );
     insert_person(&db, "main", "owner").await;
 }
 
@@ -14856,6 +14909,7 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     let uri = dir.path().to_str().unwrap().to_string();
     let db = Arc::new(init_and_load(&dir).await);
     db.branch_create("feature").await.unwrap();
+    let native = native_name_now(&uri, "feature").await.unwrap();
 
     let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_POST_TOMBSTONE);
     let deleter = Arc::clone(&db);
@@ -14875,16 +14929,30 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
     let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
     assert!(read.to_string().contains("was deleted"), "{read}");
+    let files = helpers::files_under(dir.path());
+    let refused = db
+        .cleanup_as(keep_one(), None)
+        .await
+        .expect_err("the deleter holds no claim on main");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect)
+    );
+    assert_eq!(writer_fenced(refused), (None, None, 1));
+    assert_eq!(helpers::files_under(dir.path()), files);
+
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     assert_eq!(
         manifest_cleanup(&db).await,
         (0, 0),
         "a tombstoned branch with a live row stops nothing and loses nothing"
     );
+    assert!(tree_exists(&dir, &native));
 
-    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     db.branch_delete("feature").await.unwrap();
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(manifest_cleanup(&db).await, (1, 1));
+    assert!(!tree_exists(&dir, &native));
 }
 
 /// A grandchild's live row keeps its deleted parent's and grandparent's trees

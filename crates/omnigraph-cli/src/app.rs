@@ -549,7 +549,7 @@ async fn run_resolved(
                     | targets::TargetBinding::DirectRoot { .. }
             )
         );
-        let publishes = command_outcome::kind(&cli) == Some(command_outcome::CommandKind::Write)
+        let can_claim = command_outcome::kind(&cli) == Some(command_outcome::CommandKind::Write)
             || matches!(
                 cli.command,
                 Command::Optimize(_)
@@ -566,8 +566,10 @@ async fn run_resolved(
                 command: CommitCommand::Drop { .. }
             }
         );
-        if !direct || !publishes || drops_commit {
-            color_eyre::eyre::bail!("--claim requires a direct graph command that publishes");
+        if !direct || !can_claim || drops_commit {
+            color_eyre::eyre::bail!(
+                "--claim requires a direct graph command that publishes or a confirmed cleanup"
+            );
         }
     }
     let authentication = crate::operator_routing::authentication(&cli, &operator, target.as_ref())?;
