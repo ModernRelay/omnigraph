@@ -1847,6 +1847,31 @@ impl ObjectStorageAdapter {
         decode(bytes.as_ref()).map(Some)
     }
 
+    /// Whether a failed `head` of `uri` means no object lives there. A
+    /// directory is never an object, but the local store answers one
+    /// differently by platform: Unix opens it and reports a directory
+    /// (`NotFound`), while Windows cannot open a directory as a file and
+    /// answers "access denied" (`UnableToOpenFile`, under `Generic`).
+    fn head_found_no_object(&self, uri: &str, err: &object_store::Error) -> bool {
+        match err {
+            object_store::Error::NotFound { .. } => true,
+            object_store::Error::Generic { store, source }
+                if *store == "LocalFileSystem" && matches!(self.codec, UriCodec::Local) =>
+            {
+                let mut denied = false;
+                let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**source);
+                while let Some(error) = cause {
+                    denied |= error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+                    cause = error.source();
+                }
+                denied && LocalRoot::parse_as_written(uri).is_ok_and(|root| root.as_path().is_dir())
+            }
+            _ => false,
+        }
+    }
+
     fn object_path(&self, uri: &str) -> Result<ObjectPath> {
         match &self.codec {
             UriCodec::Local => {
@@ -2434,7 +2459,7 @@ impl StorageAdapter for ObjectStorageAdapter {
         let location = self.object_path(uri)?;
         match self.store.head(&location).await {
             Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => {
+            Err(err) if self.head_found_no_object(uri, &err) => {
                 let mut entries = self.store.list(Some(&location));
                 let has_prefix_entries = entries
                     .try_next()
@@ -6502,6 +6527,31 @@ mod tests {
             adapter.exists(probe.to_str().unwrap()).await.unwrap(),
             "a non-empty prefix exists (the Lance dataset-root probe shape)"
         );
+    }
+
+    /// Windows cannot open a directory as a file: the local store answers
+    /// "access denied" where Unix answers `NotFound`. A directory is not an
+    /// object on either, and a denial on anything else stays an error.
+    #[test]
+    fn a_denied_open_of_a_directory_is_no_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("object");
+        std::fs::write(&file, "x").unwrap();
+        let adapter = ObjectStorageAdapter::local();
+        let denied = || object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        assert!(adapter.head_found_no_object(dir.path().to_str().unwrap(), &denied()));
+        assert!(!adapter.head_found_no_object(file.to_str().unwrap(), &denied()));
+        assert!(
+            !adapter.head_found_no_object(dir.path().join("missing").to_str().unwrap(), &denied())
+        );
+        let other = object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        };
+        assert!(!adapter.head_found_no_object(dir.path().to_str().unwrap(), &other));
     }
 
     /// list_dir output is anchored on the INPUT dir_uri, so `file://`
