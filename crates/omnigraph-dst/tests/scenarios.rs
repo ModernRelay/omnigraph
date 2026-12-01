@@ -2316,8 +2316,8 @@ fn dst_fork_in_the_release_to_delete_window_issue_1589() {
     use omnigraph::seams::catalog::CLEANUP_POST_RELEASE_COMPLETION;
 
     let _scenario = omnigraph::seams::FailScenario::setup();
-    struct ForkDuringSweep;
-    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ForkDuringSweep {
+    struct ForkAfterRelease;
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ForkAfterRelease {
         type Output = u64;
 
         async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _: u64) -> u64 {
@@ -2386,9 +2386,9 @@ fn dst_fork_in_the_release_to_delete_window_issue_1589() {
                 .await
                 .unwrap();
 
-            let sweep = successor.cleanup_as(policy, None).await.unwrap();
-            assert!(sweep.iter().all(|table| table.error.is_none()), "{sweep:?}");
-            let removed = sweep
+            let rows = successor.cleanup_as(policy, None).await.unwrap();
+            assert!(rows.iter().all(|table| table.error.is_none()), "{rows:?}");
+            let removed = rows
                 .iter()
                 .find(|table| table.type_key == "node:Person")
                 .unwrap()
@@ -2404,11 +2404,11 @@ fn dst_fork_in_the_release_to_delete_window_issue_1589() {
     }
     let replay = |name| {
         let environment = omnigraph_dst::memory::MemoryEnvironment::new(
-            format!("shared-memory://dst-fork-during-sweep-{name}"),
+            format!("shared-memory://dst-fork-after-release-{name}"),
             1589,
             omnigraph_dst::UniverseProcess::Shared,
         );
-        let run = omnigraph_dst::run_universe(&environment, &ForkDuringSweep);
+        let run = omnigraph_dst::run_universe(&environment, &ForkAfterRelease);
         run.cleanup.unwrap().unwrap();
         run.result.unwrap().unwrap()
     };
