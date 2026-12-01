@@ -1,119 +1,33 @@
 use super::*;
 
-use std::collections::hash_map::Entry;
-
 use arrow_array::FixedSizeListArray;
 use datafusion::scalar::ScalarValue;
 use omnigraph_compiler::ir::IRParam;
+use omnigraph_compiler::query::bind::{BoundParams, Declaration, bind, bind_value};
 use omnigraph_compiler::types::ExprType;
 
 use crate::error::{missing_graph_property_at_snapshot, unwitnessed_graph_property_at_snapshot};
 
-/// Bind each omitted declaration to its declared default, an omitted
-/// nullable one without a default to null, and refuse an omitted required
-/// one. A supplied value, an explicit null included, and the invocation's
-/// sampled clock stay unchanged.
-pub(crate) fn fill_declared_params(params: &mut ParamMap, declared: &[IRParam]) -> Result<()> {
-    for param in declared {
-        if let Entry::Vacant(entry) = params.entry(param.declaration.name.clone()) {
-            if let Some(default) = &param.declaration.default {
-                entry.insert(default.clone());
-            } else if matches!(param.ty, ExprType::Value { nullable: true, .. }) {
-                entry.insert(Literal::Null);
-            } else {
-                return Err(OmniError::manifest(format!(
-                    "parameter '{}' not provided",
-                    param.declaration.name
-                )));
-            }
-        }
-    }
-    Ok(())
+/// Bind `params` to the declarations `declared` through the compiler's one
+/// binder, with `now()` bound to `now`: every declaration validated, unused
+/// ones included, and each value at its declared type's canonical literal.
+pub(crate) fn bind_params(
+    declared: &[IRParam],
+    params: &ParamMap,
+    now: Literal,
+) -> Result<ParamMap> {
+    let declarations: Vec<_> = declared.iter().map(Declaration::of).collect();
+    bind(&declarations, params, now)
+        .map(BoundParams::into_map)
+        .map_err(OmniError::manifest)
 }
 
-/// Validate every declaration at binding, including parameters the plan omits
-/// and the defaults [`fill_declared_params`] bound. The caller owns the single
-/// sampling of `now()`.
-pub(crate) fn validate_params(params: &ParamMap, declared: &[IRParam]) -> Result<()> {
-    fn dates(literal: &Literal) -> Result<()> {
-        match literal {
-            Literal::Date(value) => {
-                omnigraph_compiler::check_date_literal(value).map_err(OmniError::manifest)
-            }
-            Literal::DateTime(value) => {
-                omnigraph_compiler::check_datetime_literal(value).map_err(OmniError::manifest)
-            }
-            Literal::List(items) => items.iter().try_for_each(dates),
-            _ => Ok(()),
-        }
-    }
-    for (name, value) in params {
-        dates(value).map_err(|error| OmniError::manifest(format!("param '{name}': {error}")))?;
-    }
-    for param in declared {
-        let Some(value) = params.get(&param.declaration.name) else {
-            continue;
-        };
-        validate_parameter_literal(value, &param.ty, &param.declaration.type_name).map_err(
-            |error| OmniError::manifest(format!("param '{}': {error}", param.declaration.name)),
-        )?;
-    }
-
-    Ok(())
-}
-
+/// A retained value at the type of the leaf that reads it, by the binder's
+/// rule.
 fn validate_parameter_literal(value: &Literal, ty: &ExprType, spelling: &str) -> Result<()> {
-    if let ExprType::Value {
-        scalar,
-        list,
-        nullable,
-    } = ty
-    {
-        if matches!(scalar, ScalarType::Blob) && !list {
-            return if matches!(value, Literal::String(_))
-                || *nullable && matches!(value, Literal::Null)
-            {
-                Ok(())
-            } else {
-                Err(OmniError::manifest(format!(
-                    "expected blob URI string, got {value:?}"
-                )))
-            };
-        }
-        if matches!(scalar, ScalarType::Vector(_))
-            && let Literal::List(items) = value
-            && items
-                .iter()
-                .any(|item| !matches!(item, Literal::Integer(_) | Literal::Float(_)))
-        {
-            return Err(OmniError::manifest("vector element is not numeric"));
-        }
-        let scalar_matches = |item: &Literal| match item {
-            Literal::Date(_) => matches!(scalar, ScalarType::Date),
-            Literal::DateTime(_) => matches!(scalar, ScalarType::DateTime),
-            Literal::Null => *nullable,
-            _ => false,
-        };
-        let date_shape = if matches!(scalar, ScalarType::Date | ScalarType::DateTime) {
-            match value {
-                Literal::List(items) if *list => items.iter().all(|item| {
-                    scalar_matches(item)
-                        && !(matches!(scalar, ScalarType::DateTime)
-                            && matches!(item, Literal::Null))
-                }),
-                Literal::Null => *nullable,
-                _ => !list && scalar_matches(value),
-            }
-        } else {
-            !matches!(value, Literal::Null) || *nullable
-        };
-        if !date_shape {
-            return Err(OmniError::manifest(format!(
-                "expected {spelling}, got {value:?}"
-            )));
-        }
-    }
-    typed_literal_to_array(value, ty, 0).map(|_| ())
+    bind_value(value, ty, spelling)
+        .map(drop)
+        .map_err(OmniError::manifest)
 }
 
 /// Build values in the type stored by the compiler, never from the payload's
@@ -984,6 +898,10 @@ mod tests {
     use omnigraph_compiler::query::file::Param;
     use omnigraph_compiler::types::PropType;
 
+    fn now() -> Literal {
+        Literal::DateTime("2026-01-01T00:00:00Z".into())
+    }
+
     fn scalar(scalar: ScalarType, nullable: bool) -> ExprType {
         ExprType::from_prop(&PropType::scalar(scalar, nullable))
     }
@@ -1058,7 +976,7 @@ mod tests {
                 };
                 let params = ParamMap::from([("unused".into(), value)]);
                 assert!(
-                    validate_params(&params, &[declaration]).is_err(),
+                    bind_params(&[declaration], &params, now()).is_err(),
                     "{kind}, list={list}"
                 );
             }
@@ -1088,13 +1006,14 @@ mod tests {
                 ty: scalar(ScalarType::Vector(2), nullable),
             };
             let params = ParamMap::from([("unused".into(), value.clone())]);
-            let fresh = validate_params(&params, std::slice::from_ref(&declaration)).unwrap_err();
+            let fresh =
+                bind_params(std::slice::from_ref(&declaration), &params, now()).unwrap_err();
             let replay =
                 validate_parameter_literal(&value, &declaration.ty, "Vector(2)").unwrap_err();
             assert!(fresh.to_string().contains("vector element is not numeric"));
             assert!(replay.to_string().contains("vector element is not numeric"));
             let null = ParamMap::from([("unused".into(), Literal::Null)]);
-            assert_eq!(validate_params(&null, &[declaration]).is_ok(), nullable);
+            assert_eq!(bind_params(&[declaration], &null, now()).is_ok(), nullable);
         }
         let ty = ExprType::from_prop(&PropType::list_of(ScalarType::F32, false));
         assert!(validate_parameter_literal(&value, &ty, "[F32]").is_ok());
@@ -1122,14 +1041,14 @@ mod tests {
                 "unused".into(),
                 Literal::String("s3://bucket/object".into()),
             )]);
-            assert!(validate_params(&uri, std::slice::from_ref(&declaration)).is_ok());
+            assert!(bind_params(std::slice::from_ref(&declaration), &uri, now()).is_ok());
             let null = ParamMap::from([("unused".into(), Literal::Null)]);
             assert_eq!(
-                validate_params(&null, std::slice::from_ref(&declaration)).is_ok(),
+                bind_params(std::slice::from_ref(&declaration), &null, now()).is_ok(),
                 nullable
             );
             let number = ParamMap::from([("unused".into(), Literal::Integer(1))]);
-            assert!(validate_params(&number, &[declaration]).is_err());
+            assert!(bind_params(&[declaration], &number, now()).is_err());
         }
     }
 

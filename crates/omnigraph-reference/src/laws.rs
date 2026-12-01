@@ -42,6 +42,7 @@ use omnigraph_compiler::catalog::build_catalog;
 use omnigraph_compiler::ir::core::CoreDecl;
 use omnigraph_compiler::query::check::check_source;
 use omnigraph_compiler::schema::parser::parse_schema;
+use omnigraph_compiler::types::PropType;
 use proptest::test_runner::{
     Config, FileFailurePersistence, RngAlgorithm, TestCaseError, TestRng, TestRunner,
 };

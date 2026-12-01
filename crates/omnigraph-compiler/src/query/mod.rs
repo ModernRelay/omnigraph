@@ -1,3 +1,4 @@
+pub mod bind;
 mod canonical;
 pub mod check;
 pub mod codes;

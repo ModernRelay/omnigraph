@@ -26,8 +26,8 @@ use omnigraph_planner::{
 use omnigraph_planner::{PatternStep, ReadShape};
 
 use super::ResolvedParams;
+use super::bind_params;
 use super::scan::ir_expr_to_df_expr;
-use super::{fill_declared_params, validate_params};
 use crate::db::Snapshot;
 use crate::error::{OmniError, Result};
 use crate::runtime_cache::CompiledQuery;
@@ -533,14 +533,6 @@ fn resolve_params(
     params: &ParamMap,
     now: Option<&Literal>,
 ) -> Result<ResolvedParams> {
-    let mut resolved = params.clone();
-    fill_declared_params(&mut resolved, &ir.params)?;
-    let now_name = omnigraph_compiler::query::value::NOW_PARAM_NAME;
-    if resolved.contains_key(now_name) {
-        return Err(OmniError::manifest(format!(
-            "param '{now_name}': reserved for now() and cannot be bound"
-        )));
-    }
     let now = match now {
         Some(now) => now.clone(),
         None => Literal::DateTime(
@@ -550,8 +542,7 @@ fn resolve_params(
                 .map_err(|error| OmniError::manifest(format!("failed to format now(): {error}")))?,
         ),
     };
-    resolved.insert(now_name.to_string(), now);
-    validate_params(&resolved, &ir.params)?;
+    let resolved = bind_params(&ir.params, params, now)?;
     Ok(ResolvedParams(Arc::new(resolved)))
 }
 

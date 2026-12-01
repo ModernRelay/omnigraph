@@ -2,8 +2,8 @@ use super::*;
 
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::engine::{
-    MAX_NULL_SPLIT_COLUMNS, evaluate_constant, exceeds_null_split_columns, fill_declared_params,
-    id_in_list_expr, ir_expr_to_df_expr, literal_at, validate_params,
+    MAX_NULL_SPLIT_COLUMNS, bind_params, evaluate_constant, exceeds_null_split_columns,
+    id_in_list_expr, ir_expr_to_df_expr, literal_at,
 };
 use crate::exec::write_plan::{InsertRows, RowSource, SelectedRows, Selection};
 use crate::instrumentation::record_mutation_table_open;
@@ -2194,8 +2194,6 @@ impl Omnigraph {
             }
             txn.caller_expected_graph_head = Some(expected.to_string());
         }
-        let mut resolved_params = params.clone();
-
         // Per-query staging accumulator. Inserts and updates push batches into
         // `pending`; deletes push predicates into `delete_predicates`. At the
         // boundary, `stage_all` prepares one exact transaction per touched table
@@ -2234,8 +2232,13 @@ impl Omnigraph {
             "the lowered write mode {:?} disagrees with the pre-parsed route",
             ir.write_mode
         );
-        fill_declared_params(&mut resolved_params, &ir.params)?;
-        validate_params(&resolved_params, &ir.params)?;
+        // The write sampled `now()` once before its first attempt; binding
+        // reads that instant.
+        let mut supplied = params.clone();
+        let now = supplied.remove(NOW_PARAM_NAME).ok_or_else(|| {
+            OmniError::manifest_internal("a write's parameters carry no bound now()")
+        })?;
+        let resolved_params = bind_params(&ir.params, &supplied, now)?;
 
         let exec_result = self
             .execute_named_mutation(

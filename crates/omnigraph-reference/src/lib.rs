@@ -19,17 +19,18 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use omnigraph_compiler::catalog::Catalog;
+use omnigraph_compiler::datetime_literal_millis;
 use omnigraph_compiler::ir::IRExpr;
 use omnigraph_compiler::ir::core::{
     Agg, Col, CoreRead, Count, LexicalQuery, RRF_MAX_K, RelTy, ScoreKind, ScoreQuery, Term, Ty,
 };
 use omnigraph_compiler::ir::expr::{IROrdering, ScalarFunc, TermsMode};
+use omnigraph_compiler::query::bind::{Declaration, bind};
 use omnigraph_compiler::query::syntax::ArithOp;
-use omnigraph_compiler::query::value::{AggFunc, BinaryOp, CompOp, Literal, NOW_PARAM_NAME};
+use omnigraph_compiler::query::value::{AggFunc, BinaryOp, CompOp, Literal};
 use omnigraph_compiler::schema::vector::{VectorDistance, is_zero_vector};
 use omnigraph_compiler::traversal::EDGE_TYPE_COLUMN;
-use omnigraph_compiler::types::{Direction, ExprType, PropType, ScalarType};
-use omnigraph_compiler::{check_datetime_literal, date_literal_days, datetime_literal_millis};
+use omnigraph_compiler::types::{Direction, ExprType, ScalarType};
 use serde_json::{Map, Value as Json};
 
 mod registry;
@@ -365,9 +366,10 @@ struct Rel {
 pub struct Interpreter<'a> {
     catalog: &'a Catalog,
     graph: &'a Graph,
+    /// The arguments as the caller supplied them, before binding.
+    supplied: HashMap<String, Literal>,
+    /// The bound parameters, as the compiler's binder gave them.
     params: HashMap<String, Value>,
-    /// The caller bound `now()`'s reserved name, which binding refuses.
-    binds_now: bool,
     /// The current value of each recursive read inside its `Fix`.
     rec: HashMap<String, Vec<Row>>,
     /// Each node (`false`) and edge (`true`) type's order: its stable type
@@ -383,18 +385,8 @@ impl<'a> Interpreter<'a> {
         Self {
             catalog,
             graph,
-            binds_now: params.contains_key(NOW_PARAM_NAME),
-            params: {
-                let mut values: HashMap<String, Value> = params
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Value::from_literal(v)))
-                    .collect();
-                // `now()`: one instant for the whole read, as the engine binds it.
-                values
-                    .entry(NOW_PARAM_NAME.to_string())
-                    .or_insert_with(|| Value::Str(utc_now()));
-                values
-            },
+            supplied: params.clone(),
+            params: HashMap::new(),
             rec: HashMap::new(),
             type_orders: type_orders(catalog),
             #[cfg(test)]
@@ -421,30 +413,23 @@ impl<'a> Interpreter<'a> {
     /// Run `read` and render its rows as the engine renders them: one JSON
     /// object per row, keyed by result column, a reference as its object.
     pub fn run(&mut self, read: &CoreRead) -> R<(Vec<Json>, bool)> {
-        // `now()` reads the clock of the read, never a caller's value.
-        if self.binds_now {
-            return Err(Refusal::Input(format!(
-                "param '{NOW_PARAM_NAME}': reserved for now() and cannot be bound"
-            )));
-        }
-        // A parameter binds at its declared type: an omitted one to its
-        // declared default, a nullable one without a default to null, and a
-        // required one without a default is refused, as is a value its
-        // declared type does not hold.
-        for (name, ty) in &read.params {
-            let value = match self.params.remove(name) {
-                Some(value) => value,
-                None => match read.defaults.iter().find(|(n, _)| n == name) {
-                    Some((_, default)) => Value::from_literal(default),
-                    None if ty.nullable => Value::Null,
-                    None => {
-                        return Err(Refusal::Input(format!("parameter '{name}' not provided")));
-                    }
-                },
-            };
-            let value = bind_param(name, value, ty)?;
-            self.params.insert(name.clone(), value);
-        }
+        // The arguments bind through the compiler's one binder, the one the
+        // engine binds through, with `now()` one instant for the whole read.
+        // The interpreter converts no argument of its own.
+        let declarations: Vec<_> = read
+            .params
+            .iter()
+            .map(|(name, ty)| {
+                let default = read.defaults.iter().find(|(n, _)| n == name);
+                Declaration::new(name, ty, default.map(|(_, value)| value))
+            })
+            .collect();
+        let bound = bind(&declarations, &self.supplied, Literal::DateTime(utc_now()))
+            .map_err(Refusal::Input)?;
+        self.params = bound
+            .iter()
+            .map(|(name, value)| (name.clone(), Value::from_literal(value)))
+            .collect();
         // A `percentile`'s fraction is a constant of the read: one outside
         // its domain refuses the read before it reads a row. A called
         // read's is its caller's argument, checked where its group is read.
@@ -1734,53 +1719,6 @@ pub(crate) fn canonical_datetime(s: &str) -> Option<String> {
         out.push_str(&format!(".{ms:03}"));
     }
     Some(out)
-}
-
-/// A parameter's value at its declared type: a null for a non-nullable
-/// declaration, or a number its declared numeric type does not hold (an
-/// integer out of range, a float that is not finite or rounds to an
-/// infinite `F32`), is refused; a list is judged item by item.
-fn bind_param(name: &str, value: Value, ty: &PropType) -> R<Value> {
-    fn holds(value: &Value, scalar: ScalarType) -> bool {
-        match (value, scalar) {
-            (Value::Int(i), ScalarType::I32) => i32::try_from(*i).is_ok(),
-            (Value::Int(i), ScalarType::I64) => i64::try_from(*i).is_ok(),
-            (Value::Int(i), ScalarType::U32) => u32::try_from(*i).is_ok(),
-            (Value::Int(i), ScalarType::U64) => u64::try_from(*i).is_ok(),
-            (Value::Float(f), ScalarType::F32 | ScalarType::Vector(_)) => (*f as f32).is_finite(),
-            (Value::Float(f), ScalarType::F64) => f.is_finite(),
-            (Value::List(items), scalar) => items.iter().all(|item| holds(item, scalar)),
-            _ => true,
-        }
-    }
-    if value == Value::Null && !ty.nullable {
-        return Err(Refusal::Input(format!(
-            "param '{name}': null for a non-nullable parameter"
-        )));
-    }
-    let spelled = |value: &Value| match (value, ty.scalar) {
-        (Value::Str(s), ScalarType::DateTime) => check_datetime_literal(s)
-            .and_then(|()| datetime_literal_millis(s).map(drop))
-            .is_ok(),
-        (Value::Str(s), ScalarType::Date) => date_literal_days(s).is_ok(),
-        _ => true,
-    };
-    let spelled_items = match &value {
-        Value::List(items) => items.iter().all(spelled),
-        other => spelled(other),
-    };
-    if !spelled_items {
-        return Err(Refusal::Input(format!(
-            "param '{name}': {value:?} is not a {}",
-            ty.scalar
-        )));
-    }
-    if !holds(&value, ty.scalar) {
-        return Err(Refusal::Input(format!(
-            "param '{name}': {value:?} is outside its declared type"
-        )));
-    }
-    Ok(typed(value, Some(ty.scalar)))
 }
 
 /// An exported value at its declared type: an integer the export spells as

@@ -947,3 +947,61 @@ fn a_return_block_that_can_fail_runs_on_the_rows_the_where_keeps() {
         });
     });
 }
+
+/// An argument binds through the compiler's one binder in every reader, so
+/// the engine and the reference accept and refuse the same arguments and
+/// read an accepted one as the same value. A String or a fractional Float
+/// for an `I64` parameter is refused by both; a whole Float binds as the
+/// integer. The JSON door decodes an integer string for an integer
+/// parameter before binding, so only an embedding caller reaches a String
+/// here, and the `.gqt` format, which passes its arguments through that
+/// door, cannot express it.
+#[test]
+fn an_argument_of_another_kind_is_refused_by_every_reader() {
+    use omnigraph_compiler::query::value::Literal;
+    let schema = "node A { k: String @key p: I64? }";
+    let seed = "{\"type\":\"A\",\"data\":{\"k\":\"a\",\"p\":1}}\n\
+                {\"type\":\"A\",\"data\":{\"k\":\"b\",\"p\":2}}";
+    let source = "query q($n: I64) { match { $x: A } where $x.p = $n return { $x.k as k } }";
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(dir.path().to_str().unwrap(), schema)
+            .await
+            .unwrap();
+        let session = Session::from_defaults(Arc::new(db), SessionSettings::default());
+        session.load_jsonl(seed, LoadMode::Overwrite).await.unwrap();
+        for (argument, answer) in [
+            (Literal::String("2".into()), None),
+            (Literal::Float(2.5), None),
+            (Literal::Float(2.0), Some("[{\"k\":\"b\"}]")),
+            (Literal::Integer(2), Some("[{\"k\":\"b\"}]")),
+        ] {
+            let params: ParamMap = [("n".to_string(), argument.clone())].into_iter().collect();
+            let judgment =
+                omnigraph_gqt::judge_read_against_reference(&session, source, "q", &params, false)
+                    .await
+                    .unwrap();
+            judgment.verdict.unwrap_or_else(|e| {
+                panic!(
+                    "{argument:?}: {e}\nengine: {}\nreference: {}",
+                    judgment.engine, judgment.reference
+                )
+            });
+            match answer {
+                Some(rows) => assert_eq!(judgment.engine, rows, "{argument:?}"),
+                None => {
+                    assert!(
+                        judgment.engine.starts_with("refused: Input"),
+                        "{argument:?}: the engine {}",
+                        judgment.engine
+                    );
+                    assert!(
+                        judgment.reference.starts_with("refused"),
+                        "{argument:?}: the reference {}",
+                        judgment.reference
+                    );
+                }
+            }
+        }
+    });
+}

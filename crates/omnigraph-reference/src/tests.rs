@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use omnigraph_compiler::catalog::{Catalog, build_catalog};
 use omnigraph_compiler::ir::core::CoreDecl;
 use omnigraph_compiler::query::check::check_source;
-use omnigraph_compiler::query::value::Literal;
+use omnigraph_compiler::query::value::{Literal, NOW_PARAM_NAME};
 use omnigraph_compiler::schema::parser::parse_schema;
 use serde_json::{Value as Json, json};
 
@@ -910,6 +910,56 @@ fn a_count_parameter_outside_its_range_is_refused() {
     );
 }
 
+/// The interpreter converts no argument of its own: it reads each argument
+/// as the compiler's binder bound it. An argument the binder refuses is
+/// refused with the binder's message, and an accepted one answers as its
+/// canonical literal answers.
+#[test]
+fn arguments_are_the_binders_and_nothing_more() {
+    use omnigraph_compiler::query::bind::{Declaration, bind};
+    for (ty, argument) in [
+        ("I64", Literal::String("2".into())),
+        ("I64", Literal::Float(2.5)),
+        ("I64", Literal::Float(2.0)),
+        ("I64", Literal::Integer(2)),
+        ("U32", Literal::Integer(-1)),
+        ("F32", Literal::Float(0.1)),
+        ("F32", Literal::Integer((1 << 60) + (1 << 36) + 1)),
+        ("F64", Literal::Integer(2)),
+        ("String", Literal::Integer(2)),
+        (
+            "DateTime",
+            Literal::DateTime("2024-01-01T01:00:00+01:00".into()),
+        ),
+        ("Date", Literal::String("2024-01-01".into())),
+    ] {
+        let src = format!(
+            "query q($n: {ty}) {{ match {{ $p: Person }} where $p.name = \"ann\" return {{ $n as n }} }}"
+        );
+        let prop = omnigraph_compiler::types::PropType::scalar(
+            ScalarType::from_str_name(ty).unwrap(),
+            false,
+        );
+        let bound = bind(
+            &[Declaration::new("n", &prop, None)],
+            &HashMap::from([("n".to_string(), argument.clone())]),
+            Literal::DateTime("2024-01-01T00:00:00Z".into()),
+        );
+        let answer = outcome(&src, &[("n", argument.clone())]);
+        match bound {
+            Ok(bound) => {
+                let canonical = bound.get("n").unwrap().clone();
+                assert_eq!(
+                    answer,
+                    outcome(&src, &[("n", canonical)]),
+                    "{ty} {argument:?}"
+                );
+            }
+            Err(message) => assert_eq!(answer, Err(Refusal::Input(message)), "{ty} {argument:?}"),
+        }
+    }
+}
+
 /// A `DateTime` is its instant: spellings of one instant (zero padding,
 /// another offset) are one value, rendered as the engine renders it; a
 /// parameter with a non-zero digit past the millisecond is refused.
@@ -929,14 +979,19 @@ fn a_datetime_is_its_instant() {
         canonical_datetime("1969-12-31T23:59:59Z").as_deref(),
         Some("1969-12-31T23:59:59")
     );
-    let ty = PropType::scalar(ScalarType::DateTime, false);
+    let at = |spelling: &str| {
+        outcome(
+            "query q($t: DateTime) { match { $p: Person } where $p.name = \"ann\" return { $t as t } }",
+            &[("t", Literal::DateTime(spelling.into()))],
+        )
+    };
     assert!(matches!(
-        bind_param("t", Value::Str("2024-01-01T00:00:00.123456Z".into()), &ty),
+        at("2024-01-01T00:00:00.123456Z"),
         Err(Refusal::Input(_))
     ));
     assert_eq!(
-        bind_param("t", Value::Str("2024-01-01T01:00:00+01:00".into()), &ty),
-        Ok(Value::Str("2024-01-01T00:00:00".into()))
+        at("2024-01-01T01:00:00+01:00").unwrap(),
+        at("2024-01-01T00:00:00Z").unwrap()
     );
 }
 

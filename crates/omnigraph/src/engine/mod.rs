@@ -68,8 +68,8 @@ mod typed_value;
 use expr::*;
 use scan::*;
 use search::*;
+pub(crate) use typed_value::bind_params;
 use typed_value::{check_array_type, typed_literal_to_array};
-pub(crate) use typed_value::{fill_declared_params, validate_params};
 
 use bind::bind;
 pub(crate) use constant::{evaluate_constant, literal_at};
