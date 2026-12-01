@@ -11968,6 +11968,86 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     );
 }
 
+/// The report-only plan writes nothing to the graph's storage, so read access
+/// is enough, while a sweep reads the store's clock by writing one object
+/// beside `main`'s `__manifest`. `cleanup_plan` dates unreferenced objects by
+/// the host clock it is given, never by the store's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_plan_writes_nothing_and_a_sweep_reads_the_store_clock_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let clock_objects = || {
+        helpers::files_under(dir.path())
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains("collector_clock"))
+            .count()
+    };
+    let before = helpers::files_under(dir.path());
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    assert_eq!(report.cost.clock_reads, 0, "a plan reads no store clock");
+    assert_eq!(
+        helpers::files_under(dir.path()),
+        before,
+        "a plan writes no object"
+    );
+    assert_eq!(clock_objects(), 0);
+
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert_eq!(clock_objects(), 1, "a sweep wrote the store's clock object");
+}
+
+/// A write whose detached manifest's store time cannot be read is refused
+/// before publication, `Unpublished`, with the graph unchanged; sent again
+/// without the fault, it publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_whose_manifest_head_fails_publishes_nothing_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let head_before = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let pin_before = pinned_version(&db, "main", "node:Person").await;
+    let rows_before = count_rows(&db, "node:Person").await;
+
+    let fault = catalog::STAGED_VERIFY_MANIFEST_HEAD.fail_always();
+    let error = db
+        .mutate(
+            "main",
+            "query insert_scored($name: String) {\n    insert Person { name: $name, score: 2 }\n}\n",
+            "insert_scored",
+            &params(&[("$name", "b")]),
+        )
+        .await
+        .expect_err("a failed manifest HEAD must refuse the write, not publish it");
+    drop(fault);
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::Unpublished),
+        "the refusal says nothing was published: {error:?}"
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        head_before
+    );
+    assert_eq!(pinned_version(&db, "main", "node:Person").await, pin_before);
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before);
+
+    insert_scored(&db, "b").await;
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before + 1);
+}
+
 /// A publication between the graph cut and final validation refuses cleanup;
 /// a fresh run retains the published pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

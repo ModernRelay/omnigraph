@@ -623,10 +623,22 @@ validate before deletion. Valid staging witnesses are judged against captured
 heads and a complete post-list live-identity cut; ambiguous ownership stays.
 Unneeded retired trees and their archives are collectible after dependency
 closure. Foreign linear versions remain untouched; orphan objects require their
-own seven-day age on the store's clock, read by writing
-`_omnigraph/collector_clock` in each table location before its manifests are
-listed, and a writer refuses to publish a commit whose added objects the store
-no longer holds or dates past that age (`collector::verify_staged_objects`). A failed trace keeps its table, and incomplete origin tracing
+own seven-day age on the store's clock. A sweep (never a plan, which writes
+nothing and dates by the host clock it is given, `OrphanClock::Advisory`)
+reads one clock per store: it writes `_omnigraph/collector_clock` beside
+`main`'s `__manifest` before it lists any manifest, and, were a table's
+location on another store, beside that table's location before listing its
+manifests, then HEADs it (`collector::OrphanClock`). A table's unreferenced
+objects are dated by the store that holds them. A writer refuses to publish a
+commit whose added objects the store no longer holds or dates more than that
+age before the commit's manifest, comparing on the manifest's store, and
+refuses an added object on any other store, whose clock has no order against
+the manifest's (`collector::verify_staged_objects`). The proof assumes a
+store dates an object no earlier than it becomes listable; a gap there
+(the PUT's duration on S3) is milliseconds against seven days. The
+offline `omnigraph upgrade` conversion of `__manifest` commits attached
+and is not checked: its graph refuses every other opener, so no `cleanup`
+runs between its stage and its commit. A failed trace keeps its table, and incomplete origin tracing
 prevents physical-file deletion across the run.
 
 `--keep N` retains the newest N `__manifest` versions per live branch, which is

@@ -37,6 +37,12 @@ decide_seam! {
     pub static CLEANUP_COLLECTOR_POST_SNAPSHOT = ("cleanup.collector_post_snapshot", Unreachable, [Fail]);
 }
 
+decide_seam! {
+    /// Before a write reads the store time of its detached manifest, in
+    /// `verify_staged_objects`: a failure here is a failed manifest HEAD.
+    pub static STAGED_VERIFY_MANIFEST_HEAD = ("staged_verify.manifest_head", Unreachable, [Fail]);
+}
+
 /// Days an object no listed manifest references must be older than before
 /// the run deletes it: Lance's `UNVERIFIED_THRESHOLD_DAYS`, the window in
 /// which a writer's files still await the manifest that would name them.
@@ -57,15 +63,14 @@ pub const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
 /// no orphan rule, fork reconciliation or tree age reads it.
 const STORE_CLOCK_OBJECT: &str = "_omnigraph/collector_clock";
 
-/// The store's clock, read before the run lists any table's manifests: the
-/// time the store gives an object the run writes beside `main`'s
-/// `__manifest` (`dataset`).
-async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono::Utc>> {
-    let store = dataset
-        .object_store(None)
-        .await
-        .map_err(OmniError::storage)?;
-    let path = probe_join(&location_base(dataset), STORE_CLOCK_OBJECT);
+/// Write [`STORE_CLOCK_OBJECT`] under `home` on `store` and return the time
+/// the store gives it: the store's clock, as the run's own PUT then HEAD see
+/// it.
+async fn read_store_clock(
+    store: &lance::io::ObjectStore,
+    home: &object_store::path::Path,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let path = probe_join(home, STORE_CLOCK_OBJECT);
     object_store::ObjectStoreExt::put(
         store.inner.as_ref(),
         &path,
@@ -77,6 +82,72 @@ async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono
         .await
         .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
     Ok(meta.last_modified)
+}
+
+/// The store a handle's objects live on, as a key: Lance's store prefix
+/// (scheme and bucket or account), which every location on one store shares.
+fn store_key(store: &lance::io::ObjectStore) -> String {
+    store.store_prefix.clone()
+}
+
+/// The clock a collector run dates unreferenced objects by.
+///
+/// A plan reads nothing from the store, so it takes a clock it can name
+/// without a request ([`OrphanClock::Advisory`]); only a sweep, which deletes
+/// on the strength of the dates, takes the store's own
+/// ([`OrphanClock::Stores`]). There is one clock per store: a table's
+/// unreferenced objects are dated by the store that holds them, and a writer
+/// dates its objects on the store of the manifest that names them
+/// ([`verify_staged_objects`]), so each comparison reads one clock.
+pub(crate) enum OrphanClock {
+    /// A plan's reference time, usually the host's clock: it reports what a
+    /// sweep starting then would find and deletes nothing, so no ordering
+    /// argument rests on it.
+    Advisory(chrono::DateTime<chrono::Utc>),
+    /// A sweep's: each store's reading, by [`store_key`], made at most once
+    /// per run and before the run lists any manifest on that store.
+    Stores(HashMap<String, chrono::DateTime<chrono::Utc>>),
+}
+
+impl OrphanClock {
+    /// A plan's clock: `now`, with no store request.
+    pub(crate) fn advisory(now: chrono::DateTime<chrono::Utc>) -> Self {
+        Self::Advisory(now)
+    }
+
+    /// A sweep's clock: reads each store's own the first time a location on
+    /// it is needed.
+    pub(crate) fn stores() -> Self {
+        Self::Stores(HashMap::new())
+    }
+
+    /// The reading for the store holding `dataset`'s location, made now when
+    /// the run holds none for that store. The object is written beside
+    /// `home` when the run reads this store's clock for the first time.
+    async fn reading(
+        &mut self,
+        dataset: &lance::Dataset,
+        home: &object_store::path::Path,
+        cost: &mut CollectorCost,
+    ) -> Result<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Advisory(now) => Ok(*now),
+            Self::Stores(readings) => {
+                let store = dataset
+                    .object_store(None)
+                    .await
+                    .map_err(OmniError::storage)?;
+                let key = store_key(&store);
+                if let Some(reading) = readings.get(&key) {
+                    return Ok(*reading);
+                }
+                let reading = read_store_clock(&store, home).await?;
+                cost.clock_reads += 1;
+                readings.insert(key, reading);
+                Ok(reading)
+            }
+        }
+    }
 }
 
 /// One object a detached commit added at its table's store.
@@ -98,6 +169,16 @@ enum StagedObject {
         std::sync::Arc<lance::io::ObjectStore>,
         object_store::path::Path,
     ),
+}
+
+impl StagedObject {
+    fn store(&self) -> &lance::io::ObjectStore {
+        match self {
+            Self::File(store, _) | Self::IndexDirectory(store, _, _) | Self::Sidecars(store, _) => {
+                store
+            }
+        }
+    }
 }
 
 /// Refuse a write whose detached commit names an object `cleanup` may have
@@ -217,9 +298,34 @@ pub(crate) async fn verify_staged_objects(
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
+    // The comparison below reads one clock, the manifest's store. An object
+    // another store holds is dated by a clock the manifest has no order
+    // against, so the write is refused before publication rather than
+    // trusted; every table location of a graph shares its root's store today.
+    let manifest_store_key = store_key(&manifest_store);
+    if let Some(foreign) = objects
+        .iter()
+        .find(|object| store_key(object.store()) != manifest_store_key)
+    {
+        return Err(OmniError::before_effect(OmniError::manifest_internal(
+            format!(
+                "a staged object lives on store '{}', not the manifest's '{}', \
+                 so its age cannot be proven against the manifest's clock",
+                store_key(foreign.store()),
+                manifest_store_key
+            ),
+        )));
+    }
     let concurrency = manifest_store.io_parallelism().max(1);
     let manifest_path = committed.manifest_location().path.clone();
     let named_at = async {
+        // A failed HEAD is a storage error, as the real one below.
+        fail(&STAGED_VERIFY_MANIFEST_HEAD).map_err(|injected| {
+            OmniError::storage(lance::Error::from(object_store::Error::Generic {
+                store: "staged_verify",
+                source: injected.to_string().into(),
+            }))
+        })?;
         object_store::ObjectStoreExt::head(manifest_store.inner.as_ref(), &manifest_path)
             .await
             .map_err(|error| OmniError::storage(lance::Error::from(error)))
@@ -1413,14 +1519,16 @@ async fn fork_point_snapshot(
     parent.snapshot_at(row.parent_version, &db.history).await
 }
 
-/// Plan one run over `branches` (every live graph branch), deleting nothing;
-/// a not-ready row names no tree, so its branch contributes its fork point
+/// Plan one run over `branches` (every live graph branch), deleting nothing
+/// and writing nothing: `clock` dates unreferenced objects, and only a sweep
+/// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
 /// alone (RFC "Branch existence in the catalog" §The collector).
 pub(crate) async fn plan_collection(
     db: &Omnigraph,
     keep_versions: Option<u32>,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
     branches: &[Option<String>],
+    clock: &mut OrphanClock,
 ) -> Result<CollectorReport> {
     let mut report = CollectorReport::default();
     let mut views = Vec::new();
@@ -1433,12 +1541,18 @@ pub(crate) async fn plan_collection(
     let tags = ManifestTagInventory::capture(main.dataset()).await?;
     let mut unattached_reader =
         crate::db::manifest::UnattachedInventoryReader::new(&tags, db.root_uri());
-    // The orphan rule's clock, read before any table's manifests are listed:
-    // a detached manifest that is not yet in a listing is written after this
-    // reading, and its writer proved its objects younger than the threshold
-    // then (`verify_staged_objects`).
-    let store_now = store_clock(main.dataset()).await?;
-    report.cost.clock_reads += 1;
+    // The sweep's clock for main's store, read before any table's manifests
+    // are listed: a detached manifest that is not yet in a listing is written
+    // after this reading, and its writer proved its objects younger than the
+    // threshold then (`verify_staged_objects`). Another store's is read
+    // before the first manifest listing on it.
+    clock
+        .reading(
+            main.dataset(),
+            &location_base(main.dataset()),
+            &mut report.cost,
+        )
+        .await?;
     let registry = main.clone();
     let mut main = Some(main);
     for branch in branches {
@@ -1677,7 +1791,7 @@ pub(crate) async fn plan_collection(
             &mut views,
             &registry,
             &mut table_tags,
-            store_now,
+            clock,
             &mut report.cost,
         )
         .await
@@ -1741,7 +1855,7 @@ async fn trace_table(
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
-    store_now: chrono::DateTime<chrono::Utc>,
+    clock: &mut OrphanClock,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
@@ -1756,6 +1870,10 @@ async fn trace_table(
         cost.listings += 1;
     }
     plan.object_base = location_base(handle.dataset()).to_string();
+    // Before this table's manifests are listed: see `UNVERIFIED_THRESHOLD_DAYS`.
+    let store_now = clock
+        .reading(handle.dataset(), &location_base(handle.dataset()), cost)
+        .await?;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
         .live_identifiers()
@@ -3743,6 +3861,59 @@ mod unattached_release_order_tests {
         let cyclic = vec![record("c_x", "x", "y", "c"), record("c_y", "y", "x", "c")];
         assert_eq!(unattached_release_order(&cyclic, &[]).len(), 2);
         assert!(unattached_release_order(&cyclic, &[record("c_kept", "z", "x", "c")]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod orphan_clock_tests {
+    use super::*;
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    async fn dataset(uri: &str) -> lance::Dataset {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        // forbidden-api-allow: test-only raw dataset on a chosen store for the clock's per-store reading
+        lance::Dataset::write(reader, uri, None).await.unwrap()
+    }
+
+    /// A sweep reads one clock per store, a plan none: the readings are keyed
+    /// by the store a location lives on, so two locations of one store share
+    /// a reading and a location on another store makes its own.
+    #[tokio::test]
+    async fn a_sweep_reads_one_clock_per_store_and_a_plan_reads_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_a = dataset(dir.path().join("a").to_str().unwrap()).await;
+        let local_b = dataset(dir.path().join("b").to_str().unwrap()).await;
+        let memory = dataset("memory://orphan-clock-test").await;
+
+        let mut sweep = OrphanClock::stores();
+        let mut cost = CollectorCost::default();
+        for (data, expected_reads) in [(&local_a, 1), (&local_b, 1), (&memory, 2), (&local_a, 2)] {
+            sweep
+                .reading(data, &location_base(data), &mut cost)
+                .await
+                .unwrap();
+            assert_eq!(cost.clock_reads, expected_reads);
+        }
+        assert!(
+            dir.path().join("a").join(STORE_CLOCK_OBJECT).exists(),
+            "the sweep wrote the first location's clock object"
+        );
+        assert!(
+            !dir.path().join("b").join(STORE_CLOCK_OBJECT).exists(),
+            "the second location on that store reused the reading"
+        );
+
+        let mut plan = OrphanClock::advisory(chrono::Utc::now());
+        let mut cost = CollectorCost::default();
+        plan.reading(&memory, &location_base(&memory), &mut cost)
+            .await
+            .unwrap();
+        assert_eq!(cost.clock_reads, 0, "a plan makes no store request");
     }
 }
 

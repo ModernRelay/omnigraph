@@ -1,1 +1,1 @@
-- A write whose staged files `cleanup` collected as old orphans is refused before it publishes, instead of leaving an unreadable head; the seven-day orphan age uses the storage's clock.
+- A write whose staged files `cleanup` collected as old orphans is refused before it publishes, instead of leaving an unreadable head; the seven-day orphan age uses the storage's clock. A served write so refused answers the new `staged_object_expired` code (409, `action: retry`). `cleanup --dry-run` and `cleanup_plan` write nothing.

@@ -1394,17 +1394,24 @@ async fn commit_detached(
 /// After a detached commit lands, and before anything publishes it: prove
 /// that every object the committed version added on `base` is still on the
 /// store and protected from `cleanup`'s orphan rule
-/// (`collector::verify_staged_objects`). Every writer's table effect passes
-/// here, through [`TableStore::commit_staged_detached`] or
+/// (`collector::verify_staged_objects`). Every table effect of an online
+/// writer passes here, through [`TableStore::commit_staged_detached`] or
 /// [`TableStore::commit_full_text_declarations`]; a refusal leaves the
-/// detached version as unpublished staging and the graph unchanged.
+/// detached version as unpublished staging and the graph unchanged. The
+/// offline `omnigraph upgrade` conversion of `__manifest` stages and commits
+/// attached, without this check: its graph refuses every other opener, so no
+/// `cleanup` can run between its two steps.
 async fn verify_committed_objects(
     base: &Dataset,
     committed: &Dataset,
     transactions: &[Transaction],
 ) -> Result<()> {
     let transactions: Vec<&Transaction> = transactions.iter().collect();
-    crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions).await
+    // Whatever stops the check, nothing is published: an opaque failure of
+    // it carries that evidence from here.
+    crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions)
+        .await
+        .map_err(OmniError::unpublished)
 }
 
 /// The columns of `columns` that hold no full-text segment once `effect`
