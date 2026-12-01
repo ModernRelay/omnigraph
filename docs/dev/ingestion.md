@@ -49,9 +49,12 @@ For `load`, a missing target branch is created only when the caller explicitly s
 
 Load modes are shared across the surfaces:
 
-- `merge` upserts by exact `id`;
-- `append` strictly inserts absent IDs;
+- `insert` strictly inserts absent IDs; an existing ID is `key_conflict`;
+- `upsert` creates an absent ID and sets the named properties of an existing one;
+- `replace` creates an absent ID and writes an existing one whole;
 - `overwrite` replaces each named table's contents.
+
+GQ 2's `append` and `merge` are refused with `insert` and `replace` as fixes.
 
 One batch may touch several logical declarations. Cross-table visibility is atomic: readers see all published table versions or none. A failure before the manifest request does not publish the batch's rows; detached table effects remain unreachable staging. The publisher distinguishes a definite refusal from an uncertain manifest outcome; callers must resolve the latter before repeating the load. No ordinary load arms a recovery record. See [writes.md](writes.md#the-protocol) and [recovery.md](recovery.md).
 

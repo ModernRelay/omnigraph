@@ -1698,8 +1698,9 @@ All load modes share the mutation publisher and recovery protocol:
 | Mode | Current physical intent |
 |---|---|
 | `Overwrite` | One staged replacement per touched table. |
-| `Append` | Strict insert by exact physical `id`; an existing ID is a typed conflict. The public mode name does not mean a bare Lance Append transaction. |
-| `Merge` | Upsert by exact physical `id`; the last input occurrence wins. |
+| `Insert` | Strict insert by exact physical `id`; an existing ID is a typed conflict (`key_conflict`) and nothing publishes. Not a bare Lance Append transaction. |
+| `Upsert` | Upsert by exact physical `id`: an absent key is created, an existing one keeps the properties the record omits. |
+| `Replace` | Upsert by exact physical `id`: an absent key is created, an existing one is written whole, a property the record omits becoming null. |
 
 A `load csv` overwrite runs as a write plan: the planner routes
 `Operation::Load` to the engine, which lowers `CsvSource → Validate →
@@ -1725,7 +1726,7 @@ them `judged`; then the checks are judged in refusal order against the
 committed image under each check's access) and DataFusion's `DataSinkExec`
 over `LanceFragmentSink`, which stages the fragments through the mutation
 staging and never commits. The attempt then commits the staged transaction
-detached and publishes once, the epilogue every write shares. Append, merge
+detached and publishes once, the epilogue every write shares. Insert, upsert, replace
 and JSONL loads keep the keyed path below; the source is the one wide load
 operator, the validation and the sink run one stream each.
 
@@ -1813,7 +1814,7 @@ edge (`evaluate_replaced_cardinality`), and memory stays with the delta. A
 `load csv` plan names that scan as the `cardinality` check's `scan` access and
 the node-side count as the typed `source_cardinality` check; the overwrite
 judge (`validate/load.rs`) refuses a plan whose minimum lacks the scan, and
-append and merge reach the evaluator.
+insert, upsert and replace reach the evaluator.
 
 Validation completes before recovery arm and table effects. For selected
 external Blob inputs, policy and retained-metadata accounting complete before
