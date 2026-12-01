@@ -79,9 +79,16 @@ struct Cli {
     mcp_setup_url: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     color_eyre::install()?;
+    // The process CPU budget sizes every pool, the runtime included, before
+    // any thread exists (`omnigraph::cpu_budget`).
+    let runtime = omnigraph_server::process_runtime::init()
+        .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let telemetry = tokio::task::spawn_blocking(omnigraph_server::telemetry::init).await??;
     let result = run(cli).await;
