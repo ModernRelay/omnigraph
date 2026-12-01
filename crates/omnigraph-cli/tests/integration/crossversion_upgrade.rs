@@ -1442,11 +1442,6 @@ const V8_HANDLER: &str = "history-lance-files-v8-to-v19";
 /// The schema contract a root below stamp 13 keeps as three root objects.
 const ROOT_SCHEMA_OBJECTS: [&str; 3] = ["_schema.pg", "_schema.ir.json", "__schema_state.json"];
 
-/// The live branches of the journey graph once the predecessor is done with
-/// it: `review` is the second branch of that name (the first was merged into
-/// main and deleted) and `child` is a fork of the deleted `temp`.
-const JOURNEY_LIVE_BRANCHES: [&str; 3] = ["main", "review", "child"];
-
 /// Writes the schema, the rows and the queries every in-place journey starts
 /// from under `directory`, and returns their paths in that order.
 fn journey_fixture(directory: &Path) -> [PathBuf; 3] {
@@ -2191,6 +2186,14 @@ fn storage_upgrade_preserves_history(
     let query_path = queries.to_str().unwrap();
     let first = born_with.as_ref().map_or(old, |born| born.binary);
     let released_writer = source_format < 13 && born_with.is_none();
+    // The stamp-13 writer unlinks a retired native ref. Preserve the source
+    // it can convert, then exercise that writer's retirement after restore.
+    let unlinks_retired_refs = source_format == 13;
+    let live_branches: &[&str] = if unlinks_retired_refs {
+        &["main", "review", "child", "temp", "topic"]
+    } else {
+        &["main", "review", "child"]
+    };
 
     assert_ok(
         "predecessor init",
@@ -2331,9 +2334,14 @@ fn storage_upgrade_preserves_history(
         branch(binary, &["merge", "review", "--into", "main"]);
         branch(binary, &["delete", "review"]);
     };
-    branch(first, &["create", "review"]);
+    let first_branch = if unlinks_retired_refs {
+        "topic"
+    } else {
+        "review"
+    };
+    branch(first, &["create", first_branch]);
     mutate(first, "retitle", "main", r#"{"title":"organism main"}"#);
-    mutate(first, "remove", "review", "{}");
+    mutate(first, "remove", first_branch, "{}");
     let main_alone = born_with.is_some() && source_format == 9;
     let written_before_conversion = born_with.as_ref().map(|born| {
         if main_alone {
@@ -2375,7 +2383,9 @@ fn storage_upgrade_preserves_history(
         assert!(ids.len() >= 2, "{ids:?}");
         ids
     });
-    if !main_alone {
+    if unlinks_retired_refs {
+        branch(old, &["merge", first_branch, "--into", "main"]);
+    } else if !main_alone {
         merge_and_delete_review(old);
     }
     branch(old, &["create", "review"]);
@@ -2390,13 +2400,16 @@ fn storage_upgrade_preserves_history(
         fork_temp(old);
     }
     branch(old, &["create", "child", "--from", "temp"]);
-    branch(old, &["delete", "temp"]);
+    if !unlinks_retired_refs {
+        branch(old, &["delete", "temp"]);
+    }
     if released_writer {
         assert_ok("predecessor optimize", &run_old(old, &["optimize", uri]));
     }
 
-    let histories: Vec<serde_json::Value> = JOURNEY_LIVE_BRANCHES
-        .into_iter()
+    let histories: Vec<serde_json::Value> = live_branches
+        .iter()
+        .copied()
         .map(|branch| {
             let output = run_old(old, &["commit", "list", uri, "--branch", branch, "--json"]);
             assert_ok("predecessor commit list", &output);
@@ -2408,7 +2421,7 @@ fn storage_upgrade_preserves_history(
         .iter()
         .flat_map(|history| history.as_array().unwrap())
     {
-        if commit["graph_branch"] == "temp" {
+        if commit["graph_branch"] == "temp" && !unlinks_retired_refs {
             continue;
         }
         let id = commit["graph_commit_id"].as_str().unwrap();
@@ -2427,9 +2440,7 @@ fn storage_upgrade_preserves_history(
             .filter(|commit| commit["graph_branch"] == "temp")
             .count(),
         1,
-        "`child` inherits the one commit of the deleted `temp`; neither binary selects a commit \
-         of a deleted branch by id, so `check_history` reads it through `child` where `child` \
-         forks at it: {}",
+        "`child` must inherit the one commit made on its parent `temp`: {}",
         histories[2]
     );
     assert!(
@@ -2447,8 +2458,9 @@ fn storage_upgrade_preserves_history(
             );
         }
     }
-    let exports: Vec<_> = JOURNEY_LIVE_BRANCHES
-        .into_iter()
+    let exports: Vec<_> = live_branches
+        .iter()
+        .copied()
         .map(|branch| {
             let output = run_old(old, &["export", uri, "--branch", branch]);
             assert_ok("predecessor export", &output);
@@ -2486,7 +2498,7 @@ fn storage_upgrade_preserves_history(
     assert_eq!(check["route"], serde_json::json!([handler]));
     assert_eq!(check["completed_handlers"], serde_json::json!([]));
     assert_eq!(check["findings"], serde_json::json!([]));
-    assert_eq!(check["work"]["live_refs"], JOURNEY_LIVE_BRANCHES.len());
+    assert_eq!(check["work"]["live_refs"], live_branches.len());
     assert!(
         check["work"]["legacy_commits"].as_u64().unwrap() >= historical_rows.len() as u64,
         "{check}"
@@ -2566,22 +2578,28 @@ fn storage_upgrade_preserves_history(
         "{:?}",
         after.keys().collect::<Vec<_>>()
     );
-    let registered_refs = before
+    // Both active and retirement-marked native refs are required to address
+    // retained trees. A recreated logical branch can have more than one ref.
+    let native_refs = before
         .iter()
-        .filter(|(path, _)| {
-            path.starts_with("__manifest/_refs/branches")
-                && JOURNEY_LIVE_BRANCHES[1..].iter().any(|name| {
-                    path.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with(name)
-                })
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(registered_refs.len(), JOURNEY_LIVE_BRANCHES.len() - 1);
-    for (path, bytes) in registered_refs {
-        assert_eq!(after.get(path), Some(bytes), "live native address {path:?}");
+        .filter(|(path, _)| path.starts_with("__manifest/_refs/branches"));
+    let mut live_named = 0;
+    for (path, contents) in native_refs {
+        assert_eq!(
+            after.get(path),
+            Some(contents),
+            "retained native address {path:?}"
+        );
+        let record: lance::dataset::refs::BranchContents =
+            serde_json::from_slice(contents).unwrap();
+        if !record
+            .metadata
+            .contains_key("omnigraph.retired_manifest_branch")
+        {
+            live_named += 1;
+        }
     }
+    assert_eq!(live_named, live_branches.len() - 1);
     if let Some(predecessor_schema) = predecessor_schema {
         for object in ROOT_SCHEMA_OBJECTS.map(Path::new) {
             assert_eq!(
@@ -2615,7 +2633,7 @@ fn storage_upgrade_preserves_history(
         "the predecessor must refuse the upgraded root"
     );
 
-    for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+    for (index, branch) in live_branches.iter().copied().enumerate() {
         let exported = output_success(cli().args(["export", "--target", uri, "--branch", branch]));
         assert_eq!(
             canonical_export_rows(&exported.stdout),
@@ -2641,7 +2659,7 @@ fn storage_upgrade_preserves_history(
     let check_history = || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let db = Omnigraph::open(uri).await.unwrap();
-            for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+            for (index, branch) in live_branches.iter().copied().enumerate() {
                 db.sync_branch(branch).await.unwrap();
                 for commit in histories[index].as_array().unwrap() {
                     let written_on = commit["graph_branch"].as_str().unwrap_or("main");
@@ -2872,10 +2890,58 @@ fn storage_upgrade_preserves_history(
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::write(destination, bytes).unwrap();
     }
-    for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+    for (index, branch) in live_branches.iter().copied().enumerate() {
         let output = run_old(old, &["export", uri, "--branch", branch]);
         assert_ok("whole-root backup restore", &output);
         assert_eq!(canonical_export_rows(&output.stdout), exports[index]);
+    }
+    if unlinks_retired_refs {
+        branch(old, &["delete", "temp"]);
+        let archived = graph_files(&graph);
+        let native_ref = before
+            .keys()
+            .find(|path| {
+                path.starts_with("__manifest/_refs/branches")
+                    && path
+                        .file_stem()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("temp."))
+            })
+            .expect("the original writer registered temp");
+        let native = native_ref.file_stem().unwrap().to_str().unwrap();
+        let archive = Path::new("__manifest/tree")
+            .join(native)
+            .join("_omnigraph_retired_branch.json");
+        assert!(archived.contains_key(&archive), "{archive:?}");
+        assert!(!archived.contains_key(native_ref), "{native_ref:?}");
+        for check in [true, false] {
+            let mut cmd = cli();
+            cmd.args(["upgrade", "--target", uri, "--json"]);
+            if check {
+                cmd.arg("--check");
+            }
+            let refusal = support::parse_stdout_json(&output_failure(&mut cmd));
+            assert_eq!(refusal["outcome"], "check_failed", "{refusal}");
+            assert!(
+                refusal["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| {
+                        let message = finding["message"].as_str().unwrap();
+                        finding["code"] == "unsupported_source"
+                            && message.contains(native)
+                            && message.contains("no matching native ref")
+                            && message.contains("cleanup")
+                            && message.contains("export")
+                    }),
+                "{refusal}"
+            );
+            assert_eq!(
+                graph_files(&graph),
+                archived,
+                "refusal must preserve all predecessor bytes"
+            );
+        }
     }
 }
 

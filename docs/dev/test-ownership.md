@@ -413,17 +413,19 @@ restores its offline whole-root byte-copy backup at the original path and reads
 it with both binaries. This qualifies those exercised shapes, not arbitrary
 external Lance datasets or every possible downgrade.
 
-The stamp-13 journey needs the `stamp-13` row, the last main commit that wrote
-stamp 13, built from source. It proves its predecessor by behaviour (that binary's `snapshot --json` reports
-`internal_schema_version` 13 and the current `upgrade --check` observes 13),
-builds branches, a merge, a deleted branch, a recreated one and a fork of a
-deleted branch with the old binary, upgrades, and compares commit history,
-rows, `cleanup` and a backup restore after it.
+The `stamp-13` row is built from the last main commit that wrote format 13.
+Its `snapshot --json` and the current `upgrade --check` must both report 13.
+The journey converts native-addressable branches with a merge and a fork,
+and compares their rows and history through cleanup and an offline backup
+restore. The original writer then retires the restored fork's parent. Its
+archive remains without a native ref, and both checking and executing the
+upgrade must refuse without changing any source object.
 
 The 0.11.x journeys need the released CLIs, rows `release-0.11.0` (writes
 stamp 9) and `release-0.10.0`.
-`genuine_v0_11_0_storage_upgrade_preserves_history` runs the same script as
-the stamp-13 journey plus a schema apply (a new type and a nullable property
+`genuine_v0_11_0_storage_upgrade_preserves_history` also deletes and recreates
+a branch, reads a deleted parent's commit through its child and applies a schema
+change (a new type and a nullable property
 on the existing `Doc`, with a commit before and one after it) and an
 `optimize` with the old binary, asserts that the three root schema objects
 are byte-identical after `completed`, and compares what the two commits
