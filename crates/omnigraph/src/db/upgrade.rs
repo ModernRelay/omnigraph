@@ -43,7 +43,7 @@ use crate::db::manifest::migrations::{
     UpgradeSchemaContract, UpgradeSource, branch_completed, fence_operation, guard_stamp,
     intent_from, read_stamp, receipt, recovery_guidance, stamp_rows_operation,
 };
-use crate::db::manifest::retention::retired_manifest_branches;
+use crate::db::manifest::retention::{RetiredManifestBranches, retired_manifest_branch_inventory};
 use crate::db::manifest::state::{SchemaContractRow, TablePin, TableState, read_converted_state};
 use crate::db::manifest::{
     BranchRow, BranchRows, MAIN_BRANCH_HEAD_KEY, branch_rows::retired_entry, has_branch_rows,
@@ -792,7 +792,13 @@ async fn run(
             let json = intent_json(&intent)?;
             if options.check {
                 let main = open_with_session(root, None, &session).await?;
-                report.work.rows_written = rows_of_refs(&main, &intent.attempt).await?.len() as u64;
+                report.work.rows_written = rows_of_refs(
+                    &main,
+                    &intent.attempt,
+                    retired_manifest_branch_inventory(&main).await?,
+                )
+                .await?
+                .len() as u64;
                 report.outcome = UpgradeOutcome::CheckPassed;
                 return Ok(());
             }
@@ -888,7 +894,12 @@ async fn run(
     .await?;
     fail(&UPGRADE_BEFORE_ACTIVATION)?;
     let main = open_with_session(root, None, &session).await?;
-    let rows = rows_of_refs(&main, &intent.attempt).await?;
+    let rows = rows_of_refs(
+        &main,
+        &intent.attempt,
+        retired_manifest_branch_inventory(&main).await?,
+    )
+    .await?;
     report.work.rows_written = rows.len() as u64;
     publish_activation(main, rows).await?;
     report.last_durable_completed_boundary = Some("activated".into());
@@ -1368,16 +1379,8 @@ fn main_source(main: &Dataset) -> SourceBranch {
     }
 }
 
-/// The branches the stamp route stamps, main last, with the rows main's stamp
-/// commit carries: at or above the branch-row stamp the ready live rows pinned
-/// at their trees' heads and no row to write, below it the refs and [`rows_of_refs`].
-async fn stamp_inventory(
-    main: &Dataset,
-    attempt: &str,
-) -> Result<(Vec<SourceBranch>, Vec<(String, String)>)> {
-    if !has_branch_rows(main) {
-        return Ok((inventory(main).await?, rows_of_refs(main, attempt).await?));
-    }
+/// Ready live branches in a catalog that already records branch lifetimes.
+async fn registered_stamp_branches(main: &Dataset) -> Result<Vec<SourceBranch>> {
     let rows = BranchRows::decode(main.manifest())?;
     let mut branches = Vec::with_capacity(rows.live_count() + 1);
     for row in rows.live() {
@@ -1400,13 +1403,20 @@ async fn stamp_inventory(
         });
     }
     branches.push(main_source(main));
-    Ok((branches, Vec::new()))
+    Ok(branches)
 }
 
 /// The rows the commit raising main to the branch-row stamp carries (RFC
 /// "Branch existence in the catalog" §Upgrade): a `branch` row per live ref
 /// under `attempt`, a retired row per retired ref, whose tree the collector then reclaims.
-async fn rows_of_refs(main: &Dataset, attempt: &str) -> Result<Vec<(String, String)>> {
+async fn rows_of_refs(
+    main: &Dataset,
+    attempt: &str,
+    retired_refs: RetiredManifestBranches,
+) -> Result<Vec<(String, String)>> {
+    if let Some(name) = &retired_refs.first_archive_without_ref {
+        return Err(OmniError::manifest_conflict(missing_retired_address(name)));
+    }
     let mut rows: Vec<(String, String)> = live_refs(main)
         .await?
         .into_iter()
@@ -1424,7 +1434,7 @@ async fn rows_of_refs(main: &Dataset, attempt: &str) -> Result<Vec<(String, Stri
             .entry()
         })
         .collect();
-    let mut retired: Vec<String> = retired_manifest_branches(main).await?.into_keys().collect();
+    let mut retired: Vec<String> = retired_refs.contents.into_keys().collect();
     retired.sort();
     rows.extend(retired.iter().map(|native| retired_entry(native)));
     Ok(rows)
@@ -1647,6 +1657,14 @@ async fn preflight_refs(
     Ok(findings)
 }
 
+fn missing_retired_address(name: &str) -> String {
+    format!(
+        "retired branch '{name}' has an archive but no matching native ref. On the original \
+         stopped graph or a restored pre-upgrade backup, run cleanup with the binary that wrote \
+         it and rerun the upgrade check. If the branch is still retained, export with that binary"
+    )
+}
+
 /// The census input within `bounds`, or what exceeds them: the retired ref
 /// count before any retired head is opened, then every live and retired head.
 /// An unfenced refusal of a retired ref carries [`RETIRED_REMEDY`].
@@ -1662,15 +1680,18 @@ async fn bounded_input(
         true => "",
         false => RETIRED_REMEDY,
     };
-    let retired_refs = retired_manifest_branches(main).await?;
-    if retired_refs.len() > bounds.retired_refs {
+    let retired = retired_manifest_branch_inventory(main).await?;
+    if retired.contents.len() > bounds.retired_refs {
         return Ok(Err(vec![format!(
             "the graph holds {} retired refs, one storage upgrade reads at most {}{remedy}",
-            retired_refs.len(),
+            retired.contents.len(),
             bounds.retired_refs
         )]));
     }
-    let input = census_input(main, branches, retire, attempt, retired_refs).await?;
+    if let Some(name) = &retired.first_archive_without_ref {
+        return Ok(Err(vec![missing_retired_address(name)]));
+    }
+    let input = census_input(main, branches, retire, attempt, retired.contents).await?;
     let live = input.live.iter().map(|source| (source, "", ""));
     let retired = input
         .retired
@@ -1962,7 +1983,19 @@ async fn stamp_live_refs(
 ) -> Result<()> {
     let session = main.session();
     let attempt = crate::branch_names::mint_incarnation();
-    let (mut refs, rows) = stamp_inventory(main, &attempt).await?;
+    let (mut refs, rows) = if has_branch_rows(main) {
+        (registered_stamp_branches(main).await?, Vec::new())
+    } else {
+        let retired = retired_manifest_branch_inventory(main).await?;
+        if let Some(name) = &retired.first_archive_without_ref {
+            report.finding("unsupported_source", missing_retired_address(name));
+            return Ok(());
+        }
+        (
+            inventory(main).await?,
+            rows_of_refs(main, &attempt, retired).await?,
+        )
+    };
     refs.rotate_right(1);
     let mut behind = Vec::new();
     for branch in &refs {

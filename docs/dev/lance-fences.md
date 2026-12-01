@@ -509,9 +509,9 @@ semantics);
 Each graph-branch lifetime is `{logical}.{ULID}`; bare names identify legacy
 lifetimes. Below storage format 18, unretired native
 `__manifest/_refs/branches/` entries define logical branches. Deletion writes identity-bound retirement metadata, archives the exact
-`BranchContents` inside its native tree, then unlinks the active ref. Needed
+`BranchContents` inside its native tree, and keeps the marked native ref for historical reads. Needed
 native ancestry and historical merge-base providers remain readable through the
-archive. User `__manifest` tags block logical deletion; valid engine merge-input
+retained ref. User `__manifest` tags block logical deletion; valid engine merge-input
 tags instead protect their exact snapshots until the target publication witness
 expires.
 
@@ -520,7 +520,7 @@ Omnigraph's logical manifest helpers validate and filter `omnigraph.retired_mani
 version-1 JSON value binding the exact native name and identifier. An absent
 marker means live; malformed, unsupported, or mismatched metadata fails closed.
 The metadata update publishes retirement and preserves unrelated metadata.
-Before unlinking the active ref, retirement archives the exact `BranchContents`
+Retirement keeps the marked native ref and archives the exact `BranchContents`
 inside its native tree; retries validate the same identity in the ref or
 archive. Native branch controls retain Omnigraph's existing process-local
 serialization. Cold logical enumeration reads active refs; cached named-write

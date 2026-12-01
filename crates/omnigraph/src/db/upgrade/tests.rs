@@ -580,7 +580,7 @@ async fn assert_lock_retired(root: &str, lock: &str) {
         "the lock `{lock}` is no live branch of the converted graph"
     );
     assert!(
-        retired_manifest_branches(&main)
+        crate::db::manifest::retention::retired_manifest_branches(&main)
             .await
             .unwrap()
             .contains_key(lock),
@@ -904,11 +904,26 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     let mut manifest = open(&uri, None).await.unwrap();
     set_stamp_for_test(&mut manifest, stamp).await.unwrap();
     let feature = forked_branch(&uri, "feature").await;
-    let ref_file = dir
-        .path()
-        .join("__manifest/_refs/branches")
-        .join(format!("{feature}.json"));
-    assert!(ref_file.exists(), "a branch below the stamp is a ref");
+    let gone = forked_branch(&uri, "gone").await;
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .branch_delete("gone")
+        .await
+        .unwrap();
+    let refs = dir.path().join("__manifest/_refs/branches");
+    assert!(refs.join(format!("{feature}.json")).exists());
+    let gone_ref = refs.join(format!("{gone}.json"));
+    let marked = std::fs::read(&gone_ref).unwrap();
+    std::fs::remove_file(&gone_ref).unwrap();
+    let archived_only = stored_files(dir.path());
+    for report in [check(&uri).await, execute(&uri).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(&gone));
+        assert_eq!(stored_files(dir.path()), archived_only);
+    }
+    std::fs::write(&gone_ref, marked).unwrap();
     let versions = (
         version_of(&uri, None).await,
         version_of(&uri, Some(&feature)).await,
@@ -920,7 +935,7 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(checked.route, [STAMP]);
     assert!(checked.completed_handlers.is_empty());
     assert_eq!(checked.work.live_refs, 2);
-    assert_eq!(checked.work.rows_written, 1);
+    assert_eq!(checked.work.rows_written, 2);
     assert!(checked.findings.is_empty() && checked.recovery.is_none());
     assert_eq!(stored_files(dir.path()), before);
 
@@ -933,7 +948,7 @@ async fn stamped_current_per_live_ref(stamp: u32) {
         Some(format!("stamped:ref '{feature}'").as_str())
     );
     assert_eq!(report.work.live_refs, 2);
-    assert_eq!(report.work.rows_written, 1);
+    assert_eq!(report.work.rows_written, 2);
     assert_eq!(
         crate::branch_control::get_branch_identifier(&open(&uri, None).await.unwrap(), &feature)
             .await
@@ -956,10 +971,10 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(version_of(&uri, None).await, versions.0 + 1);
     assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
     let main = open(&uri, None).await.unwrap();
-    let row = BranchRows::decode(main.manifest())
-        .unwrap()
+    let rows = BranchRows::decode(main.manifest()).unwrap();
+    assert!(rows.retired().any(|native| native == gone));
+    let row = rows
         .by_logical("feature")
-        .cloned()
         .expect("the stamp commit carries the branch's row");
     assert_eq!(row.native, feature);
     assert_eq!(row.parent, "main");
@@ -1251,6 +1266,51 @@ async fn a_stamp_9_source_root_is_converted_once_and_is_then_current() {
 #[tokio::test]
 async fn a_stamp_8_source_root_is_converted_once_and_is_then_current() {
     converted_once(8).await;
+}
+
+#[tokio::test]
+async fn an_archived_retirement_without_its_native_address_refuses_before_writing() {
+    let source = source(13).await;
+    let native = &source.gone;
+    let native_ref = source
+        .dir
+        .path()
+        .join("__manifest/_refs/branches")
+        .join(format!("{native}.json"));
+    let archive_path = source
+        .dir
+        .path()
+        .join("__manifest/tree")
+        .join(native)
+        .join(crate::branch_control::RETIRED_BRANCH_ARCHIVE);
+    let original = std::fs::read(&archive_path).unwrap();
+    let mut archive: lance::dataset::refs::BranchContents =
+        serde_json::from_slice(&original).unwrap();
+    archive.parent_version += 1;
+    std::fs::write(&archive_path, serde_json::to_vec(&archive).unwrap()).unwrap();
+    let before = stored_files(source.dir.path());
+    let report = execute(&source.root).await;
+    assert_eq!(report.outcome, UpgradeOutcome::CheckFailed);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("retired ref and archive disagree")
+    );
+    assert_eq!(stored_files(source.dir.path()), before);
+    std::fs::write(archive_path, original).unwrap();
+    std::fs::remove_file(native_ref).unwrap();
+    let before = stored_files(source.dir.path());
+    for report in [check(&source.root).await, execute(&source.root).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(native));
+        assert!(
+            report.findings[0]
+                .message
+                .contains("cleanup with the binary that wrote it")
+        );
+        assert_eq!(stored_files(source.dir.path()), before);
+    }
 }
 
 #[tokio::test]

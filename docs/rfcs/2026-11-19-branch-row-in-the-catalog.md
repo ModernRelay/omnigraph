@@ -36,7 +36,9 @@ Cleanup captures the ref and tree candidates before reading the current
 catalog and keeps the addresses of live branches, retained bases and their
 required ancestors. After reclamation it unlinks the old incarnation's ref.
 A re-created logical name gets its own disjoint ref and tree. The offline
-stamp route preserves existing refs.
+stamp route preserves existing refs. A pre-format-18 source whose only record
+of a retired lifetime is its archive refuses conversion before the first write.
+The archive cannot address that tree through Lance.
 
 This amends the ref-less storage mechanism and its request counts described
 below. Contract: keeps E1, E2, E4 and `branch:1`. The catalog remains the

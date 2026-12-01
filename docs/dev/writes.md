@@ -970,10 +970,10 @@ history, and retires the row on `main`; the tree stays for `cleanup`, which
 reclaims every tree no live row names and keeps what a kept tree's
 `base_paths` reach, so required physical parent history and imported
 merge-base records stay readable while a live branch needs them. Below the
-stamp it records retirement metadata on the exact native `__manifest` ref,
-archives its `BranchContents` inside the native tree, then unlinks the active
-ref, and the archive keeps that history readable; cleanup reclaims unneeded
-trees and archives after checking their dependencies. Delayed staging is
+stamp it records retirement metadata on the exact native `__manifest` ref
+and archives its `BranchContents` inside the native tree. The marked ref keeps
+that history addressable. Cleanup checks dependencies before reclaiming the
+ref, tree and archive together. Delayed staging is
 judged by a complete live-identity inventory after the table listing, with
 final validation of the graph and tag capture before deletion. Cached write
 admission checks the branch's identifier (the row's, or the ref's with its

@@ -86,6 +86,10 @@ every server, reader, writer and maintenance process, take and verify a
 backup of the whole graph root (rollback is restoring that backup), then
 with the current binary:
 
+If a retired tree has an archive and no native ref, the offline upgrade reports
+`unsupported_source`. Use the originating binary to clean the stopped graph
+and retry, or export if the tree is still retained.
+
 ```bash
 omnigraph upgrade --target ./graph.omni --check --json
 omnigraph upgrade --target ./graph.omni --json

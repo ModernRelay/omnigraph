@@ -374,7 +374,7 @@ pub async fn list_live_manifest_branch_contents(
     Ok(live)
 }
 
-/// Retired refs left by older writers or an interrupted archive publication.
+/// Marked native refs that still address their retired lifetimes.
 pub async fn list_retired_manifest_branch_contents(
     dataset: &Dataset,
 ) -> Result<HashMap<String, BranchContents>> {
@@ -481,7 +481,8 @@ pub async fn list_archived_manifest_branches(
     Ok(archives)
 }
 
-fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
+/// Whether two receipts record the exact same Lance branch history and metadata.
+pub fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
     left.identifier == right.identifier
         && left.parent_branch == right.parent_branch
         && left.parent_version == right.parent_version
@@ -540,8 +541,8 @@ pub async fn install_branch_ref(
     Ok(())
 }
 
-/// Archive before unlinking: a crash leaves either retired authority or its
-/// immutable history, and never makes a retired native path reusable.
+/// Preserve the exact retirement record while retaining Lance's physical
+/// address. Cleanup reclaims the native ref together with its unreachable tree.
 async fn archive_retired_ref(
     dataset: &Dataset,
     branch: &str,
@@ -583,16 +584,13 @@ async fn archive_retired_ref(
     }
     fail(&BRANCH_DELETE_POST_ARCHIVE)?;
     match get_branch_contents(dataset, branch).await {
-        Ok(observed) if same_branch_contents(&observed, contents) => {}
-        Ok(_) => {
-            return Err(OmniError::manifest_conflict(format!(
-                "branch '{branch}' changed before ref unlink"
-            )));
-        }
-        Err(lance::Error::RefNotFound { .. }) => return Ok(()),
-        Err(error) => return Err(OmniError::storage(error)),
+        Ok(observed) if same_branch_contents(&observed, contents) => Ok(()),
+        Ok(_) => Err(OmniError::manifest_conflict(format!(
+            "branch '{branch}' changed during retirement"
+        ))),
+        Err(lance::Error::RefNotFound { .. }) => Ok(()),
+        Err(error) => Err(OmniError::storage(error)),
     }
-    unlink_branch_ref(dataset, branch).await
 }
 
 /// Delete the ref file of `branch` under `_refs/branches/` and nothing else:
@@ -663,11 +661,12 @@ decide_seam! {
 }
 
 decide_seam! {
-    /// After immutable retirement history is durable, before unlinking its ref.
+    /// After the retirement archive is durable and the native ref is still readable.
     pub static BRANCH_DELETE_POST_ARCHIVE = ("branch_delete.post_archive", BranchDelete, [Fail]);
 }
 
-/// Revoke logical authority, archive its exact history, then unlink only the ref.
+/// Revoke logical authority and archive its exact identity. Lance keeps the
+/// marked ref to address the retired tree until cleanup.
 /// Callers hold schema, branch, and table gates in one writer process.
 /// The metadata replacement is one-object publication, without a native CAS.
 pub async fn retire_branch_recoverably(
@@ -740,7 +739,7 @@ pub async fn retire_branch_recoverably(
         .metadata
         .insert(RETIRED_MANIFEST_BRANCH_KEY.to_string(), value);
     // From submission onward, a refusal-shaped cause cannot establish that
-    // retirement and its required archive/unlink completion made no effects.
+    // retirement and its required archive made no effects.
     let completion = async {
         let result = match dataset
             .branches()
@@ -1000,9 +999,16 @@ pub async fn create_branch_recoverably(
         return Ok(BranchCreateOutcome::RefAlreadyExists);
     }
     if let Some(conflicting) = path_collision(&initial_branches, branch) {
+        let contents = get_branch_contents(source, conflicting)
+            .await
+            .map_err(|error| OmniError::storage(error).before_effect())?;
+        let state = if manifest_branch_is_live(conflicting, &contents)? {
+            "live"
+        } else {
+            "retired"
+        };
         return Err(OmniError::manifest_conflict(format!(
-            "cannot create branch '{branch}' while live branch '{conflicting}' shares its \
-             physical Lance path; live graph branch names may not be ancestors or descendants"
+            "cannot create branch '{branch}' while {state} branch '{conflicting}' shares its physical Lance path"
         )));
     }
     refuse_archived_path_ancestor(source, branch)

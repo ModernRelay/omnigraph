@@ -344,7 +344,7 @@ mod branch_control_tests {
         );
         assert!(!manifest_branch_is_live("feature", &retired).unwrap());
         assert!(
-            !list_branch_contents(&dataset)
+            list_branch_contents(&dataset)
                 .await
                 .unwrap()
                 .contains_key("feature")
@@ -439,17 +439,26 @@ mod branch_control_tests {
                 .await
                 .unwrap();
             archive_retired_manifest_branches(&dataset).await.unwrap();
-            assert!(matches!(
-                dataset.branches().get("feature").await,
-                Err(lance::Error::RefNotFound { .. })
-            ));
+            assert_eq!(
+                dataset.branches().get("feature").await.unwrap().identifier,
+                expected
+            );
             retire_branch_recoverably(&dataset, "feature", &expected)
                 .await
                 .unwrap();
             assert!(
-                reclaim_ref_absent_tree(&mut dataset, "feature")
+                !reclaim_ref_absent_tree(&mut dataset, "feature")
                     .await
-                    .is_err()
+                    .unwrap()
+            );
+            unlink_branch_ref(&dataset, "feature").await.unwrap();
+            let refused = reclaim_ref_absent_tree(&mut dataset, "feature")
+                .await
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("retired native history remains")
             );
             assert_eq!(
                 list_archived_manifest_branches(&dataset).await.unwrap()["feature"].identifier,
@@ -466,8 +475,16 @@ mod branch_control_tests {
         let mut dataset = test_dataset(&dir).await;
         let native = "team/data/feature";
         let version = dataset.version().version;
-        dataset.create_branch(native, version, None).await.unwrap();
-        let identifier = dataset.branches().get(native).await.unwrap().identifier;
+        let identifier = lance::dataset::refs::BranchIdentifier::new(
+            &lance::dataset::refs::BranchIdentifier::main(),
+            version,
+        );
+        install_branch_ref(&dataset, native, version, &identifier, 1)
+            .await
+            .unwrap();
+        omnigraph_core::lance_clone::create_branch_tree(&dataset, native, version, None)
+            .await
+            .unwrap();
         retire_branch_recoverably(&dataset, native, &identifier)
             .await
             .unwrap();
@@ -480,10 +497,10 @@ mod branch_control_tests {
         let archives = list_archived_manifest_branches(&dataset).await.unwrap();
         assert_eq!(archives.len(), 1);
         assert_eq!(archives[native].identifier, identifier);
-        assert!(matches!(
-            dataset.branches().get(native).await,
-            Err(lance::Error::RefNotFound { .. })
-        ));
+        assert_eq!(
+            dataset.branches().get(native).await.unwrap().identifier,
+            identifier
+        );
         let error =
             create_branch_recoverably(&mut dataset, "team/data/feature/child", version, None)
                 .await

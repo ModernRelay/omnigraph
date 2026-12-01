@@ -260,15 +260,14 @@ and preserves the physical refs for Lance checkout. A missing native ref on
 an existing tree is a storage error. Restore from a verified backup or use
 the originating binary to export a graph created with ref-less trees.
 
-Below the stamp the ref protocol runs untouched. Deletion writes the reserved
+Below the stamp a native ref carries graph branch authority. Deletion writes the reserved
 `omnigraph.retired_manifest_branch` metadata value through Lance's public
 `Branches::replace_metadata`, preserving unrelated metadata; the versioned
 marker binds the native name and identifier, and unknown fields, versions, or
 mismatched identity fail closed. Retirement then archives the exact
-`BranchContents` inside the native tree before unlinking the active ref. A
+`BranchContents` inside the native tree and keeps the marked ref while its tree is retained. A
 retry validates that identity in the ref or archive; bare absence is not proof
-of completed retirement. Required native history remains readable through the
-archive, while branch-name reads and writes require an unretired ref. Explicit
+of completed retirement. The marked ref opens required native history. Branch-name reads and writes require an unretired ref. Explicit
 cleanup reclaims unneeded table forks and retired manifest trees with their
 archives after checking native dependencies, tags, table roots and historical
 merge-base providers; delayed staging is classified from a complete post-list

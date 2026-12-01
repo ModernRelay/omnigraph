@@ -7,11 +7,11 @@ graph at v8 or v9 (release 0.11.x) or at v13 is converted in place by that offli
 format, and every cluster-managed graph below v14, is refused and takes the
 [export/import rebuild](#rebuild) with the binary that wrote the graph.
 
-A named branch created or adopted by 0.17.x can have a physical tree and no
-native Lance ref. Lance 15 requires that ref to open the tree. Before switching
-binaries, use the originating binary to [export](#rebuild) any branches you
-need from such a graph. The upgrade command preserves existing refs and cannot
-reconstruct missing ones.
+Lance 15 needs a native ref to open a named tree. Use the originating binary to
+[export](#rebuild) branches created or adopted without refs by 0.17.x. An older
+source with a retired tree that has only an archive also refuses offline upgrade
+before writing. Run cleanup with the source binary and check again, or export
+if a branch, merge base or tag still needs the tree.
 
 When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
 Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
