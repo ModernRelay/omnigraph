@@ -40,7 +40,259 @@ decide_seam! {
 /// Days an object no listed manifest references must be older than before
 /// the run deletes it: Lance's `UNVERIFIED_THRESHOLD_DAYS`, the window in
 /// which a writer's files still await the manifest that would name them.
+///
+/// Both sides measure it on the store's clock. A run reads that clock before
+/// it lists a table's manifests ([`store_clock`]) and deletes an unnamed
+/// object only when the store dates it more than this before that reading. A
+/// writer, once its detached manifest exists, proves that the store dates
+/// every object the manifest added at most this before the manifest
+/// ([`verify_staged_objects`]). A run that listed before the manifest existed
+/// read its clock earlier still, so it finds every such object younger than
+/// the threshold; a run that lists after it finds the object named. Either
+/// way no run deletes an object a publishable manifest names.
 pub const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
+
+/// Where a run records the store's clock in each table location: a fixed
+/// name under the location's `_omnigraph/` directory, which the orphan rule
+/// never collects ([`orphan_key`]).
+const STORE_CLOCK_OBJECT: &str = "_omnigraph/collector_clock";
+
+/// The store's clock at a table location, read before the run lists its
+/// manifests: the time the store gives an object the run writes there.
+async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono::Utc>> {
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
+    let path = probe_join(&location_base(dataset), STORE_CLOCK_OBJECT);
+    object_store::ObjectStoreExt::put(
+        store.inner.as_ref(),
+        &path,
+        object_store::PutPayload::from_static(b"collector clock"),
+    )
+    .await
+        .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
+    let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+        .await
+        .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
+    Ok(meta.last_modified)
+}
+
+/// One object a detached commit added at its table's store.
+enum StagedObject {
+    /// A data, deletion or deleted-ids file.
+    File(std::sync::Arc<lance::io::ObjectStore>, object_store::path::Path),
+    /// An index segment's directory, with the files its metadata lists when
+    /// it lists them.
+    IndexDirectory(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+        Option<Vec<String>>,
+    ),
+    /// The Blob sidecars of a new data file: whatever its directory holds.
+    Sidecars(std::sync::Arc<lance::io::ObjectStore>, object_store::path::Path),
+}
+
+/// Refuse a write whose detached commit names an object `cleanup` may have
+/// collected, or may still collect, as an orphan: `committed` is the version
+/// the write committed on `base` through `transactions`. Every object the
+/// version references that `base` does not must still exist, and the store
+/// must date it at most [`UNVERIFIED_THRESHOLD_DAYS`] before the manifest of
+/// `committed`; see the threshold for why that closes the window between the
+/// staging and the publication. Costs one HEAD for the manifest and for each
+/// new file, and one listing for each new index segment and, on a table with
+/// Blob columns, each new data file's sidecar directory, all at once. Reads
+/// nothing else: what is new comes from the two manifests and the
+/// transactions in memory.
+pub(crate) async fn verify_staged_objects(
+    base: &lance::Dataset,
+    committed: &lance::Dataset,
+    transactions: &[&lance::dataset::transaction::Transaction],
+) -> Result<()> {
+    use lance::dataset::transaction::Operation;
+
+    let mut objects = Vec::new();
+    let mut base_files = HashSet::new();
+    let mut base_deletions = HashSet::new();
+    for fragment in base.manifest().fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            base_files.insert((file.base_id, file.path.clone()));
+        }
+        if let Some(deletion) = &fragment.deletion_file {
+            base_deletions.insert(
+                deletion_file_location(base, fragment.id, deletion)
+                    .await?
+                    .1
+                    .to_string(),
+            );
+        }
+    }
+    let has_blob_columns = committed
+        .schema()
+        .fields_pre_order()
+        .any(|field| field.is_blob());
+    for fragment in committed.manifest().fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            if base_files.contains(&(file.base_id, file.path.clone())) {
+                continue;
+            }
+            let (store, path) = data_file_location(committed, file).await?;
+            if has_blob_columns && let Some(stem) = file.path.strip_suffix(".lance") {
+                let directory = probe_directory(committed, file.base_id, "data")?.join(stem);
+                objects.push(StagedObject::Sidecars(store.clone(), directory));
+            }
+            objects.push(StagedObject::File(store, path));
+        }
+        if let Some(deletion) = &fragment.deletion_file {
+            let (store, path) = deletion_file_location(committed, fragment.id, deletion).await?;
+            if !base_deletions.contains(&path.to_string()) {
+                objects.push(StagedObject::File(store, path));
+            }
+        }
+    }
+    for transaction in transactions {
+        let indices: Vec<(Option<u32>, String, Option<Vec<String>>)> =
+            match &transaction.operation {
+                Operation::CreateIndex { new_indices, .. } => new_indices
+                    .iter()
+                    .map(|index| {
+                        (
+                            index.base_id,
+                            index.uuid.to_string(),
+                            index
+                                .files
+                                .as_ref()
+                                .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                        )
+                    })
+                    .collect(),
+                Operation::Rewrite {
+                    rewritten_indices, ..
+                } => rewritten_indices
+                    .iter()
+                    .map(|index| {
+                        (
+                            None,
+                            index.new_id.to_string(),
+                            index
+                                .new_index_files
+                                .as_ref()
+                                .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        for (base_id, uuid, files) in indices {
+            let store = committed
+                .object_store(base_id)
+                .await
+                .map_err(OmniError::storage)?;
+            let directory = probe_directory(committed, base_id, "_indices")?.join(uuid.as_str());
+            objects.push(StagedObject::IndexDirectory(store, directory, files));
+        }
+        if let Some(DeletedIdsRecord::Spilled(relative)) = deleted_ids_record(transaction) {
+            let store = committed
+                .object_store(None)
+                .await
+                .map_err(OmniError::storage)?;
+            objects.push(StagedObject::File(
+                store,
+                probe_join(&location_base(committed), &relative),
+            ));
+        }
+    }
+    if objects.is_empty() {
+        return Ok(());
+    }
+
+    let manifest_store = committed
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
+    let concurrency = manifest_store.io_parallelism().max(1);
+    let manifest_path = committed.manifest_location().path.clone();
+    let named_at = async {
+        object_store::ObjectStoreExt::head(manifest_store.inner.as_ref(), &manifest_path)
+            .await
+            .map_err(|error| OmniError::storage(lance::Error::from(error)))
+    };
+    // Each object's store time, `None` for one the store no longer holds.
+    let dated = futures::stream::iter(objects.into_iter().map(|object| async move {
+        let head = |store: std::sync::Arc<lance::io::ObjectStore>, path: object_store::path::Path| async move {
+            match object_store::ObjectStoreExt::head(store.inner.as_ref(), &path).await {
+                Ok(meta) => Ok(vec![(path.to_string(), Some(meta.last_modified))]),
+                Err(object_store::Error::NotFound { .. }) => Ok(vec![(path.to_string(), None)]),
+                Err(error) => Err(OmniError::storage(lance::Error::from(error))),
+            }
+        };
+        match object {
+            StagedObject::File(store, path) => head(store, path).await,
+            StagedObject::IndexDirectory(store, directory, files) => {
+                let listed = list_dated(&store, &directory).await?;
+                let mut dated: Vec<_> = listed
+                    .iter()
+                    .map(|(path, time)| (path.clone(), Some(*time)))
+                    .collect();
+                match files {
+                    Some(files) => {
+                        for file in files {
+                            let path = probe_join(&directory, &file).to_string();
+                            if !listed.iter().any(|(listed, _)| *listed == path) {
+                                dated.push((path, None));
+                            }
+                        }
+                    }
+                    None if dated.is_empty() => dated.push((directory.to_string(), None)),
+                    None => {}
+                }
+                Ok(dated)
+            }
+            StagedObject::Sidecars(store, directory) => Ok(list_dated(&store, &directory)
+                .await?
+                .into_iter()
+                .map(|(path, time)| (path, Some(time)))
+                .collect()),
+        }
+    }))
+    .buffer_unordered(concurrency);
+    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<Result<_>>>());
+    let named_at = named_at?.last_modified;
+    let threshold = chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
+    for result in dated {
+        for (object, written_at) in result? {
+            let expired = match written_at {
+                None => true,
+                Some(written_at) => named_at - written_at > threshold,
+            };
+            if expired {
+                return Err(OmniError::staged_object_expired(
+                    object,
+                    written_at.map(|time| time.to_rfc3339()),
+                    named_at.to_rfc3339(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every object under `directory` with the time the store gives it.
+async fn list_dated(
+    store: &lance::io::ObjectStore,
+    directory: &object_store::path::Path,
+) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
+    let mut entries = store.read_dir_all(directory, None);
+    let mut dated = Vec::new();
+    while let Some(entry) = entries.next().await {
+        match entry {
+            Ok(meta) => dated.push((meta.location.to_string(), meta.last_modified)),
+            Err(lance::Error::NotFound { .. }) => break,
+            Err(error) => return Err(OmniError::storage(error)),
+        }
+    }
+    Ok(dated)
+}
 
 decide_seam! {
     /// Before the first manifest of a table's sweep is deleted (recorded, on
@@ -92,6 +344,9 @@ pub struct CollectorCost {
     /// Transaction files read for a spilled deleted-ids record: one per
     /// marked or examined manifest that names a transaction.
     pub transaction_reads: u64,
+    /// Store clock readings, a write and a HEAD each: one per table location,
+    /// before its manifests are listed.
+    pub clock_reads: u64,
 }
 
 /// The `__manifest` versions of one live branch the run's `--keep` and
@@ -1485,6 +1740,12 @@ async fn trace_table(
         cost.listings += 1;
     }
     plan.object_base = location_base(handle.dataset()).to_string();
+    // The orphan rule's clock, read before the manifests are listed: a
+    // detached manifest that is not yet in the listing is written after this
+    // reading, and its writer proved its objects younger than the threshold
+    // then (`verify_staged_objects`).
+    let store_now = store_clock(handle.dataset()).await?;
+    cost.clock_reads += 1;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
         .live_identifiers()
@@ -1563,15 +1824,18 @@ async fn trace_table(
     .await?;
     plan_sweep(db, plan, &chain_order, &outside, traced, cost).await?;
     plan.foreign_versions = foreign_versions(rows, &linear_present, plan.last_linear_version);
-    plan_orphans(handle.dataset(), plan, cost).await?;
+    plan_orphans(handle.dataset(), plan, store_now, cost).await?;
     Ok(())
 }
 
 /// Inventory Blob sidecars of swept data files and unreferenced objects
-/// older than [`UNVERIFIED_THRESHOLD_DAYS`], after tracing every manifest.
+/// older than [`UNVERIFIED_THRESHOLD_DAYS`] before `store_now`, the store's
+/// clock as the run read it before listing the location's manifests, after
+/// tracing every manifest.
 async fn plan_orphans(
     dataset: &lance::Dataset,
     plan: &mut TableCollectionPlan,
+    store_now: chrono::DateTime<chrono::Utc>,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let store = dataset
@@ -1579,7 +1843,7 @@ async fn plan_orphans(
         .await
         .map_err(OmniError::storage)?;
     let base = location_base(dataset);
-    let cutoff = crate::dst_clock::now_utc() - chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
+    let cutoff = store_now - chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
     let mut files = store.read_dir_all(&base, None);
     cost.listings += 1;
     let mut index_dirs: BTreeMap<String, (bool, u64)> = BTreeMap::new();
