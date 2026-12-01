@@ -105,10 +105,14 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
         json["cpu_budget"],
         serde_json::json!({
             "cpu_threads": 3,
+            "allowance": {"threads": 3, "source": "configured"},
+            "compute_permits": 3,
             "pools": [
                 {"pool": "tokio_workers", "threads": 3, "source": "budget"},
                 {"pool": "lance_cpu", "threads": 1, "source": "budget"},
-                {"pool": "lance_io", "threads": 6, "source": "budget"},
+                // Lance's I/O width is concurrency against storage, not cores:
+                // the budget leaves it to Lance's store-aware default.
+                {"pool": "lance_io", "source": "default"},
                 {"pool": "rayon", "threads": 3, "source": "budget"},
                 {"pool": "scan_partitions", "threads": 1, "source": "budget"},
                 {"pool": "maintenance_concurrency", "threads": 3, "source": "budget"},
@@ -121,6 +125,14 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
     let output = output_success(pool_free_cli().args(["version", "--json"]));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(json["cpu_budget"].get("cpu_threads").is_none());
+    assert!(
+        json["cpu_budget"].get("compute_permits").is_none(),
+        "no budget, no CPU limit"
+    );
+    // The allowance is the host's or the container's, never `configured`.
+    let source = json["cpu_budget"]["allowance"]["source"].as_str().unwrap();
+    assert!(["host", "container"].contains(&source), "{source}");
+    assert!(json["cpu_budget"]["allowance"]["threads"].as_u64().unwrap() >= 1);
     let pools = json["cpu_budget"]["pools"].as_array().unwrap();
     let rayon = pools.iter().find(|pool| pool["pool"] == "rayon").unwrap();
     assert_eq!(rayon["source"], "default");

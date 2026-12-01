@@ -1,57 +1,59 @@
 //! The process CPU budget: the one place every thread pool is sized.
 //!
 //! A process has several pools that each size themselves to the core count:
-//! the Tokio runtime, Lance's compute and I/O pools, Rayon's global pool,
-//! DataFusion's scan partitions and Omnigraph's own fan-out widths. The
-//! `cpu_threads` process setting is the single input; [`POOLS`] is the one
-//! table that says what each pool is for a given value, and [`CpuBudget`]
-//! resolves, validates, installs and reports it.
+//! the Tokio runtime, Lance's compute pool, Rayon's global pool, DataFusion's
+//! scan partitions and Omnigraph's own fan-out widths. The `cpu_threads`
+//! process setting is the single input; [`POOLS`] is the one table that says
+//! what each pool is for a given value, and [`CpuBudget`] resolves, validates,
+//! installs and reports it. What *admits work* against the budget is the
+//! server's `workload` controller, which takes [`CpuBudget::compute_permits`].
 //!
-//! # How a size reaches a pool
+//! # What it reuses from Lance (13.0.0)
 //!
-//! Each row of [`POOLS`] names its [`Apply`] mechanism, chosen by what the
-//! pinned Lance 13.0.0 and Tokio offer:
+//! - Lance's compute runtime is already a process-wide, queueing pool for
+//!   decode and index work (`lance-core/src/utils/tokio.rs`, `spawn_cpu`):
+//!   this module sizes it, it builds no second one.
+//! - Lance has no programmatic setter for it (`LANCE_CPU_THREADS` is a
+//!   `LazyLock` read once), so [`install`] sets the variable, once, before any
+//!   thread exists, and then reads the pool back: a pool that was fixed earlier
+//!   with another size is [`CpuBudgetError::PoolFixed`], never ignored.
+//! - Lance's own reservation (`LANCE_IO_CORE_RESERVATION`, `IO_CORE_RESERVATION`)
+//!   is the cores it holds back from compute; the derivation subtracts that
+//!   value and holds no constant of its own.
+//! - Lance's scan fan-out (`target_partitions`, `batch_readahead`) takes the
+//!   compute pool's size, and Omnigraph's ordered scans do the same
+//!   ([`Apply::Follows`]).
+//! - `LANCE_IO_THREADS` is **not derived**. It is the capacity of one scan's
+//!   I/O queue (`lance-io/src/scheduler.rs`), concurrency against storage with a
+//!   store-aware default (8 local, 64 cloud), not a core count. It stays
+//!   Lance's own knob: validated here, reported, never overwritten.
 //!
-//! - [`Apply::Runtime`]: the Tokio runtime this module builds
-//!   (`runtime`). Programmatic.
-//! - [`Apply::Env`]: a variable the pool reads once at its first use. Lance's
-//!   compute pool (`LANCE_CPU_THREADS`, a `LazyLock` in
-//!   `lance-core/src/utils/tokio.rs`) has no programmatic setter, and
-//!   `LANCE_IO_THREADS` (`lance-io/src/object_store.rs`, `io_parallelism`) is
-//!   read on every call. Rayon's global pool and Omnigraph's own widths read
-//!   theirs the same way. [`install`] is the only place that sets
-//!   them, before the runtime exists, so no thread can read a half-written
-//!   environment.
-//! - [`Apply::Follows`]: no knob of its own. Lance's scanner sizes its
-//!   DataFusion `target_partitions` from the Lance compute pool, and
-//!   Omnigraph's ordered scans do the same, so the pool is the one number.
+//! # The allowance
 //!
-//! # Validation
+//! With no `cpu_threads`, the allowance is `std::thread::available_parallelism`,
+//! which honours the cgroup CPU quota and the affinity mask (as does the
+//! `num_cpus` Lance uses). [`AllowanceSource`] says whether the host, a
+//! container limit or the setting chose it. Nothing is changed or refused on
+//! an unconfigured host: the pools keep their own defaults, which equal the
+//! derivation of that allowance.
 //!
-//! Lance parses `LANCE_CPU_THREADS` with a panic, `LANCE_IO_THREADS` with
-//! `unwrap`, and Tokio panics on a bad `TOKIO_WORKER_THREADS`. [`resolve`]
-//! validates every such variable first and refuses with a typed
-//! [`SessionSettingsError::Environment`], so a bad value never reaches a pool.
+//! # Validation and overrides
 //!
-//! # Overrides
-//!
-//! `cpu_threads` is a ceiling. A pool variable that is set may lower its pool
-//! below the derived size and never raise it above: a larger value is refused
-//! as ambiguous, not silently taken or silently overwritten.
+//! Lance parses `LANCE_CPU_THREADS` and `LANCE_IO_CORE_RESERVATION` with a
+//! panic, `LANCE_IO_THREADS` with `unwrap`, and Tokio panics on a bad
+//! `TOKIO_WORKER_THREADS`. [`resolve`] validates every such variable first and
+//! refuses with a typed [`SessionSettingsError::Environment`]. `cpu_threads` is
+//! a ceiling: a pool variable may lower its pool and never raise it above.
 
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
-use omnigraph_compiler::settings::SessionSettingsError;
+use omnigraph_compiler::settings::{SessionSettingsError, SettingId};
 use serde::Serialize;
 
-/// Cores Lance holds back from its compute pool for I/O and control
-/// (`LANCE_IO_CORE_RESERVATION`'s default in Lance 13.0.0).
-pub const LANCE_RESERVED_CORES: usize = 2;
-/// Lance's per-store I/O parallelism for a cloud store, the largest default.
-pub const LANCE_IO_PARALLELISM_CAP: usize = 64;
-/// The default width of Omnigraph's maintenance and load fan-outs.
-pub const DEFAULT_FAN_OUT_WIDTH: usize = 8;
+/// The default width of an `optimize` run's table fan-out, one source for the
+/// engine and for the budget that never raises it.
+pub const DEFAULT_MAINTENANCE_WIDTH: usize = 8;
 
 /// A pool, by what it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -75,6 +77,17 @@ pub enum Apply {
     Env(&'static str),
     /// The pool takes the size of another.
     Follows(Pool),
+    /// Lance's own knob: validated and reported, never set from the budget.
+    Own(&'static str),
+}
+
+/// What the budget makes a pool.
+#[derive(Debug, Clone, Copy)]
+pub enum Derive {
+    /// `f(cpu_threads, reserved_cores)`, with the cores Lance holds back.
+    FromBudget(fn(usize, usize) -> usize),
+    /// Not a function of the budget.
+    Own,
 }
 
 /// One row of the derivation table.
@@ -83,13 +96,19 @@ pub struct PoolSpec {
     pub pool: Pool,
     pub apply: Apply,
     /// A variable a user may already have set for this pool, validated and
-    /// treated as a lowering override. For [`Apply::Env`] it is the variable
-    /// itself; the Tokio row reads `TOKIO_WORKER_THREADS`.
+    /// treated as a lowering override.
     pub variable: Option<&'static str>,
     /// The smallest value the variable may hold.
     pub variable_min: usize,
-    /// The pool size under a budget of `cpu_threads`.
-    pub derive: fn(usize) -> usize,
+    pub derive: Derive,
+}
+
+fn load_width_default() -> usize {
+    SettingId::StageWriteConcurrency
+        .spec()
+        .default
+        .parse()
+        .expect("invariant: the stage_write_concurrency default is an integer")
 }
 
 /// The derivation table: every pool, and what `cpu_threads` makes it.
@@ -99,44 +118,44 @@ pub const POOLS: &[PoolSpec] = &[
         apply: Apply::Runtime,
         variable: Some("TOKIO_WORKER_THREADS"),
         variable_min: 1,
-        derive: |n| n,
+        derive: Derive::FromBudget(|n, _| n),
     },
     PoolSpec {
         pool: Pool::LanceCpu,
         apply: Apply::Env("LANCE_CPU_THREADS"),
         variable: Some("LANCE_CPU_THREADS"),
         variable_min: 1,
-        // Lance's own rule, applied to the budget: hold back the cores its
-        // I/O and control tasks use.
-        derive: |n| n.saturating_sub(LANCE_RESERVED_CORES).max(1),
+        // Lance's own rule applied to the budget: its compute default is the
+        // cores minus its reservation.
+        derive: Derive::FromBudget(|n, reserved| n.saturating_sub(reserved).max(1)),
     },
     PoolSpec {
         pool: Pool::LanceIo,
-        apply: Apply::Env("LANCE_IO_THREADS"),
+        apply: Apply::Own("LANCE_IO_THREADS"),
         variable: Some("LANCE_IO_THREADS"),
         variable_min: 0,
-        derive: |n| (2 * n).clamp(1, LANCE_IO_PARALLELISM_CAP),
+        derive: Derive::Own,
     },
     PoolSpec {
         pool: Pool::Rayon,
         apply: Apply::Env("RAYON_NUM_THREADS"),
         variable: Some("RAYON_NUM_THREADS"),
         variable_min: 0,
-        derive: |n| n,
+        derive: Derive::FromBudget(|n, _| n),
     },
     PoolSpec {
         pool: Pool::ScanPartitions,
         apply: Apply::Follows(Pool::LanceCpu),
         variable: None,
         variable_min: 0,
-        derive: |n| n.saturating_sub(LANCE_RESERVED_CORES).max(1),
+        derive: Derive::FromBudget(|n, reserved| n.saturating_sub(reserved).max(1)),
     },
     PoolSpec {
         pool: Pool::MaintenanceConcurrency,
         apply: Apply::Env("OMNIGRAPH_MAINTENANCE_CONCURRENCY"),
         variable: Some("OMNIGRAPH_MAINTENANCE_CONCURRENCY"),
         variable_min: 1,
-        derive: |n| n.min(DEFAULT_FAN_OUT_WIDTH),
+        derive: Derive::FromBudget(|n, _| n.min(DEFAULT_MAINTENANCE_WIDTH)),
     },
     PoolSpec {
         pool: Pool::LoadConcurrency,
@@ -145,12 +164,72 @@ pub const POOLS: &[PoolSpec] = &[
         apply: Apply::Env("OMNIGRAPH_LOAD_CONCURRENCY"),
         variable: Some("OMNIGRAPH_LOAD_CONCURRENCY"),
         variable_min: 1,
-        derive: |n| n.min(DEFAULT_FAN_OUT_WIDTH),
+        derive: Derive::FromBudget(|n, _| n.min(load_width_default())),
     },
 ];
 
 /// Variables a pool reads and panics on, which are not pool sizes.
 const GUARDED_VARIABLES: &[(&str, usize)] = &[("LANCE_IO_CORE_RESERVATION", 0)];
+
+/// Where the allowance came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowanceSource {
+    /// The `cpu_threads` setting.
+    Configured,
+    /// A container CPU limit or an affinity mask makes fewer CPUs available
+    /// than the host has online.
+    Container,
+    /// Every online CPU of the host.
+    Host,
+}
+
+/// The CPUs this process may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Allowance {
+    pub threads: usize,
+    pub source: AllowanceSource,
+}
+
+/// What the host offers, read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machine {
+    /// `std::thread::available_parallelism`: cgroup-quota and affinity aware.
+    pub available: usize,
+    /// CPUs the host has online.
+    pub online: usize,
+}
+
+impl Machine {
+    /// Read the host.
+    pub fn detect() -> Self {
+        let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+            .ok()
+            .and_then(|text| count_cpu_list(&text))
+            .unwrap_or(available);
+        Self { available, online }
+    }
+}
+
+/// The number of CPUs in a kernel CPU list such as `0-3,8,10-11`.
+fn count_cpu_list(text: &str) -> Option<usize> {
+    let mut total = 0usize;
+    for part in text.trim().split(',') {
+        let (low, high) = match part.split_once('-') {
+            Some((low, high)) => (
+                low.trim().parse::<usize>().ok()?,
+                high.trim().parse::<usize>().ok()?,
+            ),
+            None => {
+                let one = part.trim().parse::<usize>().ok()?;
+                (one, one)
+            }
+        };
+        total += high.checked_sub(low)? + 1;
+    }
+    (total > 0).then_some(total)
+}
 
 /// Where a pool's effective size came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -175,12 +254,15 @@ pub struct EffectivePool {
     pub source: PoolSource,
 }
 
-/// The resolved budget: what `cpu_threads` is, every pool's effective size,
-/// and the variables [`install`] sets.
+/// The resolved budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CpuBudget {
-    /// `None` is no budget (`cpu_threads = 0`).
+    /// The `cpu_threads` setting; `None` is no budget.
     pub cpu_threads: Option<usize>,
+    pub allowance: Allowance,
+    /// Compute-heavy operations a server admits at once: the budget, when one
+    /// is set, and unlimited otherwise (`None`).
+    pub compute_permits: Option<usize>,
     pub pools: Vec<EffectivePool>,
     #[serde(skip)]
     set: Vec<(&'static str, String)>,
@@ -213,8 +295,8 @@ fn read_variable(
     Ok(Some(value))
 }
 
-/// Resolve a budget from `cpu_threads` and a variable lookup, without
-/// touching the process environment.
+/// Resolve a budget from `cpu_threads`, a variable lookup and the host,
+/// without touching the process environment.
 ///
 /// # Errors
 ///
@@ -224,11 +306,32 @@ fn read_variable(
 pub fn resolve(
     cpu_threads: Option<NonZeroUsize>,
     lookup: &dyn Fn(&str) -> Option<String>,
+    machine: Machine,
 ) -> Result<CpuBudget, SessionSettingsError> {
     for (variable, min) in GUARDED_VARIABLES {
         read_variable(lookup, variable, *min)?;
     }
+    // A set reservation is already validated above; an unset one is Lance's
+    // own default, which cannot panic.
+    let reserved = match read_variable(lookup, "LANCE_IO_CORE_RESERVATION", 0)? {
+        Some(value) => value,
+        None => *lance_core::utils::tokio::IO_CORE_RESERVATION,
+    };
     let budget = cpu_threads.map(NonZeroUsize::get);
+    let allowance = match budget {
+        Some(threads) => Allowance {
+            threads,
+            source: AllowanceSource::Configured,
+        },
+        None => Allowance {
+            threads: machine.available,
+            source: if machine.available < machine.online {
+                AllowanceSource::Container
+            } else {
+                AllowanceSource::Host
+            },
+        },
+    };
     let mut pools = Vec::with_capacity(POOLS.len());
     let mut set = Vec::new();
     for spec in POOLS {
@@ -236,23 +339,26 @@ pub fn resolve(
             Some(variable) => read_variable(lookup, variable, spec.variable_min)?,
             None => None,
         };
-        let (threads, source) = match (budget, user) {
-            (Some(n), Some(user)) => {
-                let derived = (spec.derive)(n);
+        let derived = match (budget, spec.derive) {
+            (Some(n), Derive::FromBudget(derive)) => Some(derive(n, reserved)),
+            _ => None,
+        };
+        let (threads, source) = match (derived, user) {
+            (Some(derived), Some(user)) => {
                 if user > derived {
                     return Err(refuse(
                         spec.variable
                             .expect("invariant: a user value has a variable"),
                         format!(
-                            "{user} exceeds {derived}, the size `cpu_threads={n}` gives this pool; \
-                             unset it, lower it, or raise `cpu_threads`"
+                            "{user} exceeds {derived}, the size `cpu_threads={}` gives this pool; \
+                             unset it, lower it, or raise `cpu_threads`",
+                            allowance.threads
                         ),
                     ));
                 }
                 (Some(user), PoolSource::Environment)
             }
-            (Some(n), None) => {
-                let derived = (spec.derive)(n);
+            (Some(derived), None) => {
                 if let Apply::Env(variable) = spec.apply {
                     set.push((variable, derived.to_string()));
                 }
@@ -269,6 +375,8 @@ pub fn resolve(
     }
     Ok(CpuBudget {
         cpu_threads: budget,
+        allowance,
+        compute_permits: budget,
         pools,
         set,
     })
@@ -283,62 +391,87 @@ impl CpuBudget {
             .and_then(|entry| entry.threads)
     }
 
-    /// Set every derived variable. The one place the process environment is
-    /// written for a pool.
-    ///
-    /// # Safety
-    ///
-    /// As [`install`].
-    unsafe fn install_variables(&self) {
-        for (variable, value) in &self.set {
-            // SAFETY: the caller guarantees no other thread exists yet.
-            unsafe { std::env::set_var(variable, value) };
-        }
+    /// The size this budget wants a pool to have, which [`install`] checks
+    /// against the pool itself.
+    fn wanted(&self, pool: Pool) -> Option<usize> {
+        self.pools
+            .iter()
+            .find(|entry| entry.pool == pool && entry.source != PoolSource::Default)
+            .and_then(|entry| entry.threads)
     }
+}
+
+/// Why a budget could not be installed.
+#[derive(Debug, thiserror::Error)]
+pub enum CpuBudgetError {
+    /// A pool was initialised, by an earlier use or another setting, before
+    /// the budget was installed, and cannot be resized.
+    #[error(
+        "the {pool:?} pool already has {actual} threads and cannot become {wanted}: \
+         install the CPU budget before any use of Lance"
+    )]
+    PoolFixed {
+        pool: Pool,
+        wanted: usize,
+        actual: usize,
+    },
 }
 
 static INSTALLED: OnceLock<CpuBudget> = OnceLock::new();
 
-/// The budget this process installed, or `None` before
-/// `omnigraph_server::process_runtime` (an embedding host or a test).
+/// The budget this process installed, or `None` before [`install`] (a test, or
+/// an embedding host that did not install one).
 pub fn installed() -> Option<&'static CpuBudget> {
     INSTALLED.get()
 }
 
 /// Install a resolved budget as this process's: set its derived variables,
-/// complete the sizes Lance and Tokio choose themselves, and record it for
-/// [`installed`]. A second call returns the first budget unchanged.
+/// check the pools took them, complete the sizes Lance and Tokio choose
+/// themselves, and record it for [`installed`]. A second call returns the first
+/// budget unchanged.
 ///
-/// The process doors call this once, first in `main`, through
-/// `omnigraph_server::process_runtime`; the engine itself reads no setting.
+/// An embedding host calls this itself, before it starts a thread or touches
+/// Lance; the process doors do it first in `main` through
+/// `omnigraph_server::process_runtime`. The engine reads no setting.
+///
+/// # Errors
+///
+/// [`CpuBudgetError::PoolFixed`] when Lance's compute pool already exists with
+/// another size.
 ///
 /// # Safety
 ///
 /// Writing the environment races any thread that reads it: call this before
 /// the process starts a thread or a runtime.
-pub unsafe fn install(mut budget: CpuBudget) -> &'static CpuBudget {
+pub unsafe fn install(mut budget: CpuBudget) -> Result<&'static CpuBudget, CpuBudgetError> {
     if INSTALLED.get().is_none() {
-        // SAFETY: the caller guarantees no other thread exists yet.
-        unsafe { budget.install_variables() };
+        for (variable, value) in &budget.set {
+            // SAFETY: the caller guarantees no other thread exists yet.
+            unsafe { std::env::set_var(variable, value) };
+        }
         // Lance's compute pool is the truth for the pools that follow it.
         let lance_cpu = lance_core::utils::tokio::get_num_compute_intensive_cpus();
-        for entry in &mut budget.pools {
-            if matches!(entry.pool, Pool::LanceCpu | Pool::ScanPartitions) {
-                entry.threads = Some(lance_cpu);
-            }
-        }
-        let host = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        if let Some(entry) = budget
-            .pools
-            .iter_mut()
-            .find(|entry| entry.pool == Pool::TokioWorkers)
-            && entry.threads.is_none()
+        if let Some(wanted) = budget.wanted(Pool::LanceCpu)
+            && wanted != lance_cpu
         {
-            entry.threads = Some(host);
+            return Err(CpuBudgetError::PoolFixed {
+                pool: Pool::LanceCpu,
+                wanted,
+                actual: lance_cpu,
+            });
+        }
+        for entry in &mut budget.pools {
+            match entry.pool {
+                Pool::LanceCpu | Pool::ScanPartitions => entry.threads = Some(lance_cpu),
+                Pool::TokioWorkers if entry.threads.is_none() => {
+                    entry.threads = Some(budget.allowance.threads);
+                }
+                _ => {}
+            }
         }
         let _ = INSTALLED.set(budget);
     }
-    INSTALLED.get().expect("invariant: set above or earlier")
+    Ok(INSTALLED.get().expect("invariant: set above or earlier"))
 }
 
 /// The Tokio runtime an installed budget sizes: the one runtime a process
@@ -366,34 +499,95 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    const HOST: Machine = Machine {
+        available: 8,
+        online: 8,
+    };
+
     fn none(_: &str) -> Option<String> {
         None
     }
 
-    fn sizes(cpu_threads: usize) -> Vec<(Pool, usize)> {
+    fn derived(cpu_threads: usize, reserved: usize) -> Vec<(Pool, Option<usize>)> {
         POOLS
             .iter()
-            .map(|spec| (spec.pool, (spec.derive)(cpu_threads)))
+            .map(|spec| {
+                let size = match spec.derive {
+                    Derive::FromBudget(derive) => Some(derive(cpu_threads, reserved)),
+                    Derive::Own => None,
+                };
+                (spec.pool, size)
+            })
             .collect()
     }
 
-    /// The derivation table as data: one row per budget, one column per pool,
-    /// in [`POOLS`] order: tokio, lance cpu, lance io, rayon, scan partitions,
-    /// maintenance width, load width.
+    /// The derivation table as data: one row per budget, one column per pool in
+    /// [`POOLS`] order: tokio, lance cpu, lance io (never derived), rayon, scan
+    /// partitions, maintenance width, load width; Lance's reservation is 2.
     #[test]
     fn cpu_threads_derives_every_pool() {
-        let rows: &[(usize, [usize; 7])] = &[
-            (1, [1, 1, 2, 1, 1, 1, 1]),
-            (2, [2, 1, 4, 2, 1, 2, 2]),
-            (3, [3, 1, 6, 3, 1, 3, 3]),
-            (4, [4, 2, 8, 4, 2, 4, 4]),
-            (8, [8, 6, 16, 8, 6, 8, 8]),
-            (32, [32, 30, 64, 32, 30, 8, 8]),
-            (1024, [1024, 1022, 64, 1024, 1022, 8, 8]),
+        let rows: &[(usize, [Option<usize>; 7])] = &[
+            (
+                1,
+                [Some(1), Some(1), None, Some(1), Some(1), Some(1), Some(1)],
+            ),
+            (
+                2,
+                [Some(2), Some(1), None, Some(2), Some(1), Some(2), Some(2)],
+            ),
+            (
+                4,
+                [Some(4), Some(2), None, Some(4), Some(2), Some(4), Some(4)],
+            ),
+            (
+                8,
+                [Some(8), Some(6), None, Some(8), Some(6), Some(8), Some(8)],
+            ),
+            (
+                32,
+                [
+                    Some(32),
+                    Some(30),
+                    None,
+                    Some(32),
+                    Some(30),
+                    Some(8),
+                    Some(8),
+                ],
+            ),
+            (
+                1024,
+                [
+                    Some(1024),
+                    Some(1022),
+                    None,
+                    Some(1024),
+                    Some(1022),
+                    Some(8),
+                    Some(8),
+                ],
+            ),
         ];
         for (n, expected) in rows {
-            let got: Vec<usize> = sizes(*n).into_iter().map(|(_, size)| size).collect();
+            let got: Vec<Option<usize>> =
+                derived(*n, 2).into_iter().map(|(_, size)| size).collect();
             assert_eq!(&got, expected, "cpu_threads = {n}");
+        }
+    }
+
+    /// The compute pool subtracts Lance's own reservation, whatever it is.
+    #[test]
+    fn the_compute_pool_subtracts_the_reservation_lance_holds() {
+        for (reserved, expected) in [(0usize, 4usize), (1, 3), (2, 2), (3, 1), (9, 1)] {
+            let value = reserved.to_string();
+            let lookup = |name: &str| (name == "LANCE_IO_CORE_RESERVATION").then(|| value.clone());
+            let budget = resolve(NonZeroUsize::new(4), &lookup, HOST).unwrap();
+            assert_eq!(
+                budget.threads(Pool::LanceCpu),
+                Some(expected),
+                "reserved {reserved}"
+            );
+            assert_eq!(budget.threads(Pool::ScanPartitions), Some(expected));
         }
     }
 
@@ -402,8 +596,6 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for spec in POOLS {
             assert!(seen.insert(format!("{:?}", spec.pool)), "{:?}", spec.pool);
-        }
-        for spec in POOLS {
             if let Apply::Follows(other) = spec.apply {
                 assert!(POOLS.iter().any(|row| row.pool == other));
             }
@@ -411,34 +603,118 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_sets_every_variable_pool_and_no_other() {
-        let budget = resolve(NonZeroUsize::new(4), &none).unwrap();
+    fn a_budget_sets_every_derived_variable_and_leaves_io_alone() {
+        let budget = resolve(NonZeroUsize::new(4), &none, HOST).unwrap();
         let mut set = budget.set.clone();
         set.sort();
+        let names: Vec<_> = set.iter().map(|(name, _)| *name).collect();
         assert_eq!(
-            set,
-            vec![
-                ("LANCE_CPU_THREADS", "2".to_string()),
-                ("LANCE_IO_THREADS", "8".to_string()),
-                ("OMNIGRAPH_LOAD_CONCURRENCY", "4".to_string()),
-                ("OMNIGRAPH_MAINTENANCE_CONCURRENCY", "4".to_string()),
-                ("RAYON_NUM_THREADS", "4".to_string()),
+            names,
+            [
+                "LANCE_CPU_THREADS",
+                "OMNIGRAPH_LOAD_CONCURRENCY",
+                "OMNIGRAPH_MAINTENANCE_CONCURRENCY",
+                "RAYON_NUM_THREADS",
             ]
         );
-        assert_eq!(budget.threads(Pool::TokioWorkers), Some(4));
-        assert_eq!(budget.threads(Pool::ScanPartitions), Some(2));
+        assert!(
+            !names.contains(&"LANCE_IO_THREADS"),
+            "I/O width is not a core count"
+        );
+        assert_eq!(budget.threads(Pool::LanceIo), None);
+        assert_eq!(budget.compute_permits, Some(4));
+        assert_eq!(
+            budget.allowance,
+            Allowance {
+                threads: 4,
+                source: AllowanceSource::Configured
+            }
+        );
     }
 
     #[test]
-    fn no_budget_sets_nothing_and_keeps_library_defaults() {
-        let budget = resolve(None, &none).unwrap();
+    fn no_budget_sets_nothing_and_admits_without_a_limit() {
+        let budget = resolve(None, &none, HOST).unwrap();
         assert!(budget.set.is_empty());
         assert_eq!(budget.cpu_threads, None);
+        assert_eq!(budget.compute_permits, None);
         assert!(
             budget
                 .pools
                 .iter()
                 .all(|pool| pool.source == PoolSource::Default && pool.threads.is_none())
+        );
+    }
+
+    #[test]
+    fn the_allowance_names_who_chose_it() {
+        let host = Machine {
+            available: 32,
+            online: 32,
+        };
+        let limited = Machine {
+            available: 4,
+            online: 32,
+        };
+        assert_eq!(
+            resolve(None, &none, host).unwrap().allowance,
+            Allowance {
+                threads: 32,
+                source: AllowanceSource::Host
+            }
+        );
+        assert_eq!(
+            resolve(None, &none, limited).unwrap().allowance,
+            Allowance {
+                threads: 4,
+                source: AllowanceSource::Container
+            }
+        );
+        assert_eq!(
+            resolve(NonZeroUsize::new(2), &none, limited)
+                .unwrap()
+                .allowance,
+            Allowance {
+                threads: 2,
+                source: AllowanceSource::Configured
+            }
+        );
+    }
+
+    #[test]
+    fn the_cpu_list_counts_the_online_cpus() {
+        assert_eq!(count_cpu_list("0-31\n"), Some(32));
+        assert_eq!(count_cpu_list("0-3,8,10-11"), Some(7));
+        assert_eq!(count_cpu_list("0"), Some(1));
+        assert_eq!(count_cpu_list("3-1"), None);
+        assert_eq!(count_cpu_list("x"), None);
+        assert_eq!(count_cpu_list(""), None);
+    }
+
+    /// On an unconfigured host the pools keep their own defaults, and those
+    /// equal the derivation of the allowance: the claim that no budget changes
+    /// nothing. Skipped when the environment already pins a pool.
+    #[test]
+    fn the_library_defaults_equal_the_derivation_of_the_allowance() {
+        if ["LANCE_CPU_THREADS", "LANCE_IO_CORE_RESERVATION"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return;
+        }
+        let machine = Machine::detect();
+        let reserved = *lance_core::utils::tokio::IO_CORE_RESERVATION;
+        let spec = POOLS
+            .iter()
+            .find(|spec| spec.pool == Pool::LanceCpu)
+            .unwrap();
+        let Derive::FromBudget(derive) = spec.derive else {
+            unreachable!()
+        };
+        // `num_cpus` is Lance's count; it agrees with `available_parallelism`.
+        assert_eq!(
+            lance_core::utils::tokio::get_num_compute_intensive_cpus(),
+            derive(machine.available, reserved)
         );
     }
 
@@ -458,7 +734,7 @@ mod tests {
             for budget in [None, NonZeroUsize::new(4)] {
                 let env: HashMap<&str, &str> = [(variable, value)].into();
                 let lookup = |name: &str| env.get(name).map(|v| v.to_string());
-                match resolve(budget, &lookup) {
+                match resolve(budget, &lookup, HOST) {
                     Err(SessionSettingsError::Environment {
                         variable: named, ..
                     }) => {
@@ -471,41 +747,56 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_is_built_from_the_derived_worker_count() {
-        for n in [1, 3, 5] {
-            let budget = resolve(NonZeroUsize::new(n), &none).unwrap();
-            let workers = budget.threads(Pool::TokioWorkers).unwrap();
-            let runtime = build_runtime(workers).unwrap();
-            assert_eq!(runtime.metrics().num_workers(), n);
-        }
-    }
-
-    #[test]
     fn a_pool_variable_may_lower_a_pool_but_never_raise_it_above_the_budget() {
-        let env: HashMap<&str, &str> = [("LANCE_IO_THREADS", "3")].into();
+        let env: HashMap<&str, &str> = [("RAYON_NUM_THREADS", "3")].into();
         let lookup = |name: &str| env.get(name).map(|v| v.to_string());
-        let lowered = resolve(NonZeroUsize::new(4), &lookup).unwrap();
-        assert_eq!(lowered.threads(Pool::LanceIo), Some(3));
+        let lowered = resolve(NonZeroUsize::new(4), &lookup, HOST).unwrap();
+        assert_eq!(lowered.threads(Pool::Rayon), Some(3));
         assert!(
             lowered
                 .set
                 .iter()
-                .all(|(name, _)| *name != "LANCE_IO_THREADS")
+                .all(|(name, _)| *name != "RAYON_NUM_THREADS")
         );
 
-        let env: HashMap<&str, &str> = [("LANCE_IO_THREADS", "9")].into();
+        let env: HashMap<&str, &str> = [("RAYON_NUM_THREADS", "9")].into();
         let lookup = |name: &str| env.get(name).map(|v| v.to_string());
-        match resolve(NonZeroUsize::new(4), &lookup) {
+        match resolve(NonZeroUsize::new(4), &lookup, HOST) {
             Err(SessionSettingsError::Environment { variable, message }) => {
-                assert_eq!(variable, "LANCE_IO_THREADS");
+                assert_eq!(variable, "RAYON_NUM_THREADS");
                 assert!(message.contains("cpu_threads=4"), "{message}");
             }
             other => panic!("{other:?}"),
         }
-        // With no budget the same variable stands alone.
         assert_eq!(
-            resolve(None, &lookup).unwrap().threads(Pool::LanceIo),
+            resolve(None, &lookup, HOST).unwrap().threads(Pool::Rayon),
             Some(9)
         );
+    }
+
+    /// Lance's I/O width is concurrency against storage, not cores: a budget
+    /// neither derives it nor refuses a value above the budget.
+    #[test]
+    fn the_io_width_is_lances_own_and_independent_of_the_budget() {
+        let env: HashMap<&str, &str> = [("LANCE_IO_THREADS", "64")].into();
+        let lookup = |name: &str| env.get(name).map(|v| v.to_string());
+        let budget = resolve(NonZeroUsize::new(2), &lookup, HOST).unwrap();
+        assert_eq!(budget.threads(Pool::LanceIo), Some(64));
+        assert!(
+            budget
+                .set
+                .iter()
+                .all(|(name, _)| *name != "LANCE_IO_THREADS")
+        );
+    }
+
+    #[test]
+    fn the_runtime_is_built_from_the_derived_worker_count() {
+        for n in [1, 3, 5] {
+            let budget = resolve(NonZeroUsize::new(n), &none, HOST).unwrap();
+            let workers = budget.threads(Pool::TokioWorkers).unwrap();
+            let runtime = build_runtime(workers).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), n);
+        }
     }
 }

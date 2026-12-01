@@ -39,7 +39,7 @@ use crate::seams::{decide_seam, fail};
 /// How many datasets to optimize/cleanup concurrently. Each has separate
 /// Lance dataset so there is no shared state; the bound is there to avoid
 /// flooding the runtime and the S3 connection pool.
-const DEFAULT_MAINT_CONCURRENCY: usize = 8;
+const DEFAULT_MAINT_CONCURRENCY: usize = crate::cpu_budget::DEFAULT_MAINTENANCE_WIDTH;
 
 fn maint_concurrency() -> usize {
     std::env::var("OMNIGRAPH_MAINTENANCE_CONCURRENCY")

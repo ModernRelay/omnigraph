@@ -877,6 +877,65 @@ async fn assert_admission_open(
     );
 }
 
+/// With the process CPU budget spent, a read, a mutation and a load are each
+/// refused at once with 429 and a typed message, nothing is charged, and a
+/// cheap route is still served; when a permit frees, the same requests run.
+/// Issue 1608.
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_permits_refuse_reads_and_writes_when_the_budget_is_spent_issue_1608() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+    let write = json!({
+        "query": MUTATION_QUERIES, "name": "insert_person",
+        "params": {"name": "Cpu", "age": 3}
+    });
+
+    let held = workload.try_compute().unwrap();
+    for (route, body) in [("/query", &read), ("/mutate", &write)] {
+        let (status, refused) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains("CPU budget"),
+            "{route}: {refused}"
+        );
+    }
+    let (status, _) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a cheap statement needs no compute permit"
+    );
+    assert_eq!(
+        workload.snapshot().compute_count,
+        1,
+        "refusals charged nothing"
+    );
+
+    drop(held);
+    let (status, rows) = json_response(&app, json_post("/query", &read)).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let (status, written) = json_response(&app, json_post("/mutate", &write)).await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_admission_open(&operations, &workload, "permits released").await;
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every

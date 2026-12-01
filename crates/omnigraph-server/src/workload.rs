@@ -22,6 +22,10 @@ pub const DEFAULT_INGRESS_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_READ_INGRESS_INFLIGHT_MAX: u32 = 64;
 pub const DEFAULT_READ_INGRESS_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BODY_TIMEOUT_SECONDS: u64 = 30;
+/// One compute permit is one compute-heavy operation: a read query, a
+/// mutation, a load or a merge. Measured, one full scan runs on about one core
+/// whatever the pool sizes (`scripts/measure-cpu-budget.py`), so `n` permits
+/// keep a server near `n` cores.
 pub const MAX_BODY_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 
 /// Immutable process-wide limits. Zero capacity deliberately refuses that lane.
@@ -39,6 +43,10 @@ pub struct WorkloadLimits {
     pub read_ingress_inflight_max: u32,
     pub read_ingress_bytes_max: u64,
     pub body_timeout: Duration,
+    /// Compute-heavy operations in flight at once, from the process CPU budget
+    /// (`omnigraph::cpu_budget`); `None` is unlimited, the behaviour of a host
+    /// that set no budget.
+    pub compute_inflight_max: Option<u32>,
 }
 
 impl Default for WorkloadLimits {
@@ -54,6 +62,7 @@ impl Default for WorkloadLimits {
             read_ingress_inflight_max: DEFAULT_READ_INGRESS_INFLIGHT_MAX,
             read_ingress_bytes_max: DEFAULT_READ_INGRESS_BYTES_MAX,
             body_timeout: Duration::from_secs(DEFAULT_BODY_TIMEOUT_SECONDS),
+            compute_inflight_max: None,
         }
     }
 }
@@ -91,6 +100,10 @@ pub enum RejectReason {
     ReadIngressByteBudgetExceeded {
         cap: u64,
         attempted: u64,
+    },
+    /// Every compute permit of the process CPU budget is held.
+    ComputeInFlightExceeded {
+        cap: u32,
     },
     /// A caller attempted to grow a precollection lease using `shrink`.
     IngressReservationExceeded {
@@ -133,6 +146,10 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "read ingress byte budget exceeded: would reserve {attempted} bytes against cap {cap}"
             ),
+            Self::ComputeInFlightExceeded { cap } => write!(
+                f,
+                "process CPU budget exhausted: {cap} compute operations are already running"
+            ),
             Self::IngressReservationExceeded {
                 reserved,
                 attempted,
@@ -155,6 +172,7 @@ struct State {
     actors: HashMap<Arc<str>, ActorState>,
     operation_count: u64,
     operation_bytes: u64,
+    compute_count: u64,
     write_ingress: IngressState,
     read_ingress: IngressState,
 }
@@ -194,6 +212,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct WorkloadSnapshot {
     pub operation_count: u64,
     pub operation_bytes: u64,
+    /// Compute permits held.
+    pub compute_count: u64,
     pub active_actors: usize,
     /// Retained write inputs.
     pub ingress_count: u64,
@@ -277,6 +297,9 @@ impl WorkloadController {
                 "OMNIGRAPH_BODY_TIMEOUT_SECONDS",
                 DEFAULT_BODY_TIMEOUT_SECONDS,
             )),
+            compute_inflight_max: omnigraph::cpu_budget::installed()
+                .and_then(|budget| budget.compute_permits)
+                .map(|permits| u32::try_from(permits).unwrap_or(u32::MAX)),
         })
     }
 
@@ -293,6 +316,7 @@ impl WorkloadController {
         WorkloadSnapshot {
             operation_count: state.operation_count,
             operation_bytes: state.operation_bytes,
+            compute_count: state.compute_count,
             active_actors: state.actors.len(),
             ingress_count: state.write_ingress.count,
             ingress_bytes: state.write_ingress.bytes,
@@ -306,6 +330,46 @@ impl WorkloadController {
         &self,
         actor_id: &Arc<str>,
         est_bytes: u64,
+    ) -> Result<AdmissionGuard, RejectReason> {
+        self.try_admit_with(actor_id, est_bytes, false)
+    }
+
+    /// [`try_admit`](Self::try_admit) for a compute-heavy operation (a
+    /// mutation, a load, a merge): it also takes one compute permit, in the
+    /// same step, so no operation is half admitted.
+    pub fn try_admit_compute(
+        &self,
+        actor_id: &Arc<str>,
+        est_bytes: u64,
+    ) -> Result<AdmissionGuard, RejectReason> {
+        self.try_admit_with(actor_id, est_bytes, true)
+    }
+
+    /// One compute permit for a read, which has no other admission. Released
+    /// when the permit drops, with the work it covers.
+    pub fn try_compute(&self) -> Result<ComputePermit, RejectReason> {
+        let mut state = locked(&self.inner.state);
+        self.take_compute(&mut state)?;
+        Ok(ComputePermit {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    fn take_compute(&self, state: &mut State) -> Result<(), RejectReason> {
+        if let Some(cap) = self.limits().compute_inflight_max {
+            if state.compute_count >= u64::from(cap) {
+                return Err(RejectReason::ComputeInFlightExceeded { cap });
+            }
+        }
+        state.compute_count += 1;
+        Ok(())
+    }
+
+    fn try_admit_with(
+        &self,
+        actor_id: &Arc<str>,
+        est_bytes: u64,
+        compute: bool,
     ) -> Result<AdmissionGuard, RejectReason> {
         let limits = self.limits();
         let mut state = locked(&self.inner.state);
@@ -341,6 +405,9 @@ impl WorkloadController {
                 cap: limits.active_actor_max,
             });
         }
+        if compute {
+            self.take_compute(&mut state)?;
+        }
         state.operation_count += 1;
         state.operation_bytes = next_global_bytes.expect("checked operation bytes");
         let actor = state.actors.entry(Arc::clone(actor_id)).or_default();
@@ -350,6 +417,7 @@ impl WorkloadController {
             inner: Arc::clone(&self.inner),
             actor_id: Arc::clone(actor_id),
             est_bytes,
+            compute,
         })
     }
 
@@ -417,11 +485,27 @@ pub struct AdmissionGuard {
     inner: Arc<Inner>,
     actor_id: Arc<str>,
     est_bytes: u64,
+    compute: bool,
+}
+
+/// One compute permit, held by a read for the work it covers.
+#[derive(Debug)]
+pub struct ComputePermit {
+    inner: Arc<Inner>,
+}
+
+impl Drop for ComputePermit {
+    fn drop(&mut self) {
+        locked(&self.inner.state).compute_count -= 1;
+    }
 }
 
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         let mut state = locked(&self.inner.state);
+        if self.compute {
+            state.compute_count -= 1;
+        }
         let actor = state
             .actors
             .get_mut(&self.actor_id)
@@ -614,6 +698,95 @@ mod tests {
         assert_eq!(accepted, 16, "expected exactly 16 successful admits");
         assert_eq!(rejected, 16, "expected exactly 16 rejections");
         assert_eq!(controller.snapshot(), WorkloadSnapshot::default());
+    }
+
+    fn compute_limited(permits: Option<u32>) -> WorkloadController {
+        WorkloadController::with_limits(WorkloadLimits {
+            compute_inflight_max: permits,
+            ..WorkloadLimits::default()
+        })
+    }
+
+    /// A read holds one compute permit while it runs; the permit after the
+    /// last is refused at once, with no queue, and a dropped permit frees it.
+    #[test]
+    fn reads_take_compute_permits_up_to_the_budget_and_release_them() {
+        let controller = compute_limited(Some(2));
+        let first = controller.try_compute().unwrap();
+        let _second = controller.try_compute().unwrap();
+        assert_eq!(controller.snapshot().compute_count, 2);
+        assert_eq!(
+            controller.try_compute().unwrap_err(),
+            RejectReason::ComputeInFlightExceeded { cap: 2 }
+        );
+        drop(first);
+        assert_eq!(controller.snapshot().compute_count, 1);
+        controller.try_compute().unwrap();
+    }
+
+    /// With no budget there is no CPU limit: the behaviour of a host that set
+    /// none.
+    #[test]
+    fn no_budget_admits_every_compute_operation() {
+        let controller = compute_limited(None);
+        let permits: Vec<_> = (0..1000)
+            .map(|_| controller.try_compute().unwrap())
+            .collect();
+        assert_eq!(controller.snapshot().compute_count, 1000);
+        drop(permits);
+        assert_eq!(controller.snapshot().compute_count, 0);
+    }
+
+    /// A write takes its compute permit in the same step as its count and
+    /// byte reservation: a refusal charges nothing, and the guard returns the
+    /// permit with everything else.
+    #[test]
+    fn a_compute_write_takes_the_permit_with_its_other_reservations() {
+        let controller = compute_limited(Some(1));
+        let actor: Arc<str> = Arc::from("act-a");
+        let held = controller.try_compute().unwrap();
+        let refused = controller.try_admit_compute(&actor, 10).unwrap_err();
+        assert_eq!(refused, RejectReason::ComputeInFlightExceeded { cap: 1 });
+        let snapshot = controller.snapshot();
+        assert_eq!(
+            (
+                snapshot.operation_count,
+                snapshot.operation_bytes,
+                snapshot.active_actors
+            ),
+            (0, 0, 0),
+            "a refused operation charged nothing"
+        );
+        // A cheap operation needs no compute permit and is still admitted.
+        let cheap = controller.try_admit(&actor, 10).unwrap();
+        assert_eq!(controller.snapshot().compute_count, 1);
+        drop(cheap);
+        drop(held);
+        let write = controller.try_admit_compute(&actor, 10).unwrap();
+        assert_eq!(controller.snapshot().compute_count, 1);
+        assert_eq!(controller.snapshot().operation_count, 1);
+        drop(write);
+        let after = controller.snapshot();
+        assert_eq!(
+            (
+                after.compute_count,
+                after.operation_count,
+                after.operation_bytes
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// The server's limit is the installed budget's permits, and nothing
+    /// before one is installed.
+    #[test]
+    fn the_environment_constructor_takes_the_installed_budget() {
+        assert_eq!(
+            WorkloadController::from_env().limits().compute_inflight_max,
+            omnigraph::cpu_budget::installed()
+                .and_then(|budget| budget.compute_permits)
+                .map(|permits| permits as u32)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

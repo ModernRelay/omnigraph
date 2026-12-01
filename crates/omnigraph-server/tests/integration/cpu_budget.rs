@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::process::Command;
 
-use omnigraph::cpu_budget::{Pool, resolve};
+use omnigraph::cpu_budget::{Machine, Pool, resolve};
 use omnigraph_api_types::CpuBudgetOutput;
 
 const POOL_VARIABLES: [&str; 8] = [
@@ -51,13 +51,20 @@ fn a_bad_pool_value_refuses_startup_naming_it_issue_1608() {
 }
 
 // `/readyz` carries the engine's report as `CpuBudgetOutput`: the shapes agree,
-// so the conversion in the handler cannot silently drop the field.
+// so the conversion in the handler cannot silently drop a field.
 #[test]
-fn the_readiness_report_carries_every_pool_issue_1608() {
+fn the_readiness_report_carries_the_allowance_permits_and_every_pool_issue_1608() {
     let none = |_: &str| None::<String>;
-    let budget = resolve(NonZeroUsize::new(4), &none).unwrap();
+    let machine = Machine {
+        available: 8,
+        online: 8,
+    };
+    let budget = resolve(NonZeroUsize::new(4), &none, machine).unwrap();
     let output = CpuBudgetOutput::from_report(&budget).expect("the shapes agree");
     assert_eq!(output.cpu_threads, Some(4));
+    assert_eq!(output.compute_permits, Some(4));
+    assert_eq!(output.allowance.threads, 4);
+    assert_eq!(output.allowance.source, "configured");
     let by_pool: HashMap<_, _> = output
         .pools
         .iter()
@@ -68,6 +75,13 @@ fn the_readiness_report_carries_every_pool_issue_1608() {
         budget.threads(Pool::TokioWorkers).map(|n| n as u64)
     );
     assert_eq!(by_pool["lance_cpu"], Some(2));
-    assert_eq!(by_pool["lance_io"], Some(8));
+    assert_eq!(by_pool["lance_io"], None, "the I/O width is Lance's own");
     assert_eq!(output.pools.len(), 7);
+
+    let unbudgeted = CpuBudgetOutput::from_report(&resolve(None, &none, machine).unwrap()).unwrap();
+    assert_eq!(
+        (unbudgeted.cpu_threads, unbudgeted.compute_permits),
+        (None, None)
+    );
+    assert_eq!(unbudgeted.allowance.source, "host");
 }

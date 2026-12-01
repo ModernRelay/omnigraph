@@ -11,6 +11,8 @@ use omnigraph::settings::SessionSettingsError;
 pub enum ProcessRuntimeError {
     #[error(transparent)]
     Settings(#[from] SessionSettingsError),
+    #[error(transparent)]
+    Budget(#[from] omnigraph::cpu_budget::CpuBudgetError),
     #[error("could not start the Tokio runtime: {0}")]
     Runtime(#[from] std::io::Error),
 }
@@ -29,8 +31,12 @@ pub enum ProcessRuntimeError {
 pub fn init() -> Result<tokio::runtime::Runtime, ProcessRuntimeError> {
     let (settings, _) = omnigraph::settings::from_env()?;
     let cpu_threads: Option<NonZeroUsize> = settings.cpu_threads();
-    let budget = omnigraph::cpu_budget::resolve(cpu_threads, &|name| std::env::var(name).ok())?;
+    let budget = omnigraph::cpu_budget::resolve(
+        cpu_threads,
+        &|name| std::env::var(name).ok(),
+        omnigraph::cpu_budget::Machine::detect(),
+    )?;
     // SAFETY: the contract of this function is that it runs first in `main`.
-    let budget = unsafe { omnigraph::cpu_budget::install(budget) };
+    let budget = unsafe { omnigraph::cpu_budget::install(budget)? };
     Ok(omnigraph::cpu_budget::runtime(budget)?)
 }

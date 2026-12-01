@@ -107,7 +107,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "0",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_CPU_THREADS",
-        doc: "the process CPU budget: the thread count every compute pool is sized from (Tokio workers, Lance compute and I/O, Rayon, scan partitions, maintenance and load widths), derived in one place and reported by `/readyz` and `version --json`; `0` sets no budget and every pool keeps its own default",
+        doc: "the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from, and the number of compute-heavy operations a server admits at once; reported by `/readyz` and `version --json`; `0` sets no budget, every pool keeps its own default and admission has no CPU limit",
     },
     SettingSpec {
         name: "stage_write_concurrency",

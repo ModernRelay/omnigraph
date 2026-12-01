@@ -15210,20 +15210,53 @@
           }
         }
       },
+      "CpuAllowanceOutput": {
+        "type": "object",
+        "description": "The CPUs a process may use, and who chose that number.",
+        "required": [
+          "threads",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`configured` (the `cpu_threads` setting), `container` (a CPU quota or\naffinity mask leaves fewer CPUs than the host has) or `host`."
+          },
+          "threads": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "CpuBudgetOutput": {
         "type": "object",
-        "description": "The process CPU budget a process reports: the `cpu_threads` setting and the\nsize of every pool derived from it. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
+        "description": "The process CPU budget a process reports: the `cpu_threads` setting, the\nCPUs the process may use and who chose them, and the size of every pool\nderived from the budget. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
         "required": [
+          "allowance",
           "pools"
         ],
         "properties": {
+          "allowance": {
+            "$ref": "#/components/schemas/CpuAllowanceOutput",
+            "description": "The CPUs this process may use."
+          },
+          "compute_permits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Compute-heavy operations a server admits at once; absent when unlimited.",
+            "minimum": 0
+          },
           "cpu_threads": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int64",
-            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default.",
+            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default and admission has no CPU limit.",
             "minimum": 0
           },
           "pools": {

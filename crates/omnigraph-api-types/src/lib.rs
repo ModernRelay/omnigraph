@@ -2410,16 +2410,31 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
-/// The process CPU budget a process reports: the `cpu_threads` setting and the
-/// size of every pool derived from it. The derivation lives in
+/// The process CPU budget a process reports: the `cpu_threads` setting, the
+/// CPUs the process may use and who chose them, and the size of every pool
+/// derived from the budget. The derivation lives in
 /// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CpuBudgetOutput {
     /// The `cpu_threads` setting; absent when no budget is set, in which case
-    /// every pool keeps its own default.
+    /// every pool keeps its own default and admission has no CPU limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_threads: Option<u64>,
+    /// The CPUs this process may use.
+    pub allowance: CpuAllowanceOutput,
+    /// Compute-heavy operations a server admits at once; absent when unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_permits: Option<u64>,
     pub pools: Vec<CpuPoolOutput>,
+}
+
+/// The CPUs a process may use, and who chose that number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuAllowanceOutput {
+    pub threads: u64,
+    /// `configured` (the `cpu_threads` setting), `container` (a CPU quota or
+    /// affinity mask leaves fewer CPUs than the host has) or `host`.
+    pub source: String,
 }
 
 impl CpuBudgetOutput {

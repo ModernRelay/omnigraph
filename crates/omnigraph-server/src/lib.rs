@@ -1467,6 +1467,7 @@ impl ApiError {
             | workload::RejectReason::GlobalInFlightCountExceeded { .. }
             | workload::RejectReason::GlobalByteBudgetExceeded { .. }
             | workload::RejectReason::ActiveActorLimitExceeded { .. }
+            | workload::RejectReason::ComputeInFlightExceeded { .. }
             | workload::RejectReason::IngressInFlightCountExceeded { .. }
             | workload::RejectReason::IngressByteBudgetExceeded { .. }
             | workload::RejectReason::ReadIngressInFlightCountExceeded { .. }
