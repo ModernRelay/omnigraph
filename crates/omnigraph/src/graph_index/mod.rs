@@ -707,17 +707,21 @@ mod tests {
     /// The scan build, which runs after every edge write, appends each new
     /// id once to one buffer and gives it a 4-byte slot in the table; it
     /// makes no `String` per id. So it asks the allocator only when its
-    /// value buffer, its offsets or its table grows: 35 times for 1,000 ids
-    /// and 65 for 1,000,000. The layout before #1337 (an owned `String` per
-    /// id in the map and another in the dense list) asks at least twice per
-    /// id. Fewer requests than ids is therefore the check that holds at
-    /// every size and under any growth policy.
+    /// value buffer, its offsets or its table grows: a few dozen times at
+    /// any size, measured at about 35 to 40 for 1,000 ids and about 65 for
+    /// 1,000,000. Those counts are measurements, not limits, and a change to
+    /// Arrow's or hashbrown's growth rule moves them. The layout before
+    /// #1337 (an owned `String` per id in the map and another in the dense
+    /// list) asks at least twice per id. Fewer requests than ids is
+    /// therefore the check that holds at every size and under any growth
+    /// policy.
     ///
     /// The peak bytes are a step function of the size, because a buffer
     /// that moves while it doubles is counted as its old and its new block.
     /// The ceiling of 104 bytes per id is set at this size, where this
-    /// layout holds 87 and the old one 146. Past a doubling it does not
-    /// hold: at 150,000 ids this layout holds 117.
+    /// layout was measured at about 87 and the old one at about 146. Past a
+    /// doubling it does not hold: at 150,000 ids this layout was measured
+    /// at about 117.
     #[test]
     fn building_a_dictionary_holds_each_id_once_issue_1337() {
         const IDS: usize = 100_000;
