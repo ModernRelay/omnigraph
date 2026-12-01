@@ -315,6 +315,13 @@ pub async fn checkout_manifest_branch(
                 {
                     return Err(lance::Error::not_found(versions.to_string()));
                 }
+                return Err(lance::Error::RefConflict {
+                    message: format!(
+                        "branch '{native}' has stored versions but its native ref could not be verified. \
+                         Restore the graph from a matching backup, or export a graph created without refs \
+                         with the binary that wrote it"
+                    ),
+                });
             }
             result
         }

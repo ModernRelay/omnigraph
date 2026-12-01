@@ -1375,7 +1375,10 @@ mod tests {
         let error = create_branch(&mut source, "missing_source", version, None)
             .await
             .unwrap_err();
-        assert!(error.is_not_found(), "{error:?}");
+        assert!(
+            matches!(error, lance::Error::VersionNotFound { .. }),
+            "{error:?}"
+        );
         assert!(source.list_branches().await.unwrap().is_empty());
     }
 }

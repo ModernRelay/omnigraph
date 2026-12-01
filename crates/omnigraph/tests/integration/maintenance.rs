@@ -726,14 +726,10 @@ async fn optimize_fails_a_table_whose_plan_size_cannot_be_read() {
     }
 }
 
-/// A stable-row-id rewrite carries every BTREE and vector index's coverage to
-/// the new fragments (Lance 13 drops coverage only for zone-map, Bloom and FM
-/// indexes, which the engine does not build), so compaction alone is no index
-/// work: the index-rows ceiling counts only a rebuild the plan already shows,
-/// and the rewrite publishes as one link with no fold after it. A later write
-/// that adds rows is index work again, so the ceiling defers the table again.
+/// A B-tree address remap is index work. Once admitted, it shares the
+/// rewrite's detached publication and keeps full index coverage.
 #[tokio::test]
-async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_lagging_rebuild() {
+async fn optimize_counts_index_remapping_before_writes_and_preserves_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let schema = "node Doc {\n    slug: String @key\n    note: String?\n    n: I64 @index\n    embedding: Vector(4) @index\n}\n";
     let db = helpers::session(
@@ -801,15 +797,47 @@ async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_laggin
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .unwrap();
+    let TableOptimizeOutcome::Deferred(DeferReason::ResourceLimit(exceeded)) = doc.outcome else {
+        panic!("a rewrite that remaps a B-tree must honor its index-row ceiling: {doc:?}");
+    };
+    assert_eq!(exceeded.measure, ResourceMeasure::IndexRows);
+    assert_eq!(exceeded.measured, Some(4));
+    assert_eq!(
+        doc_pin(&db).await,
+        pin,
+        "the ceiling refuses before compaction"
+    );
+    let admitted = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
     assert!(
-        doc.committed(),
-        "a rewrite with no lagging index is not index work: {doc:?}"
+        admitted
+            .datasets
+            .iter()
+            .any(|stat| stat.type_key == "node:Doc" && stat.committed())
     );
     assert_eq!(
         doc_pin(&db).await,
         pin + 1,
         "the rewrite is the table's only link: no fold follows it"
     );
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Doc").await;
+    let mut lookup = table.scan();
+    lookup.filter("n = 2").unwrap().project(&["slug"]).unwrap();
+    let plan = lookup.explain_plan(true).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery"),
+        "the lookup must use the remapped B-tree: {plan}"
+    );
+    let matches = lookup.try_into_batch().await.unwrap();
+    let slugs = matches
+        .column_by_name("slug")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(slugs.iter().collect::<Vec<_>>(), [Some("d2")]);
     let settled = db
         .optimize_as(None, OptimizeRequest::default())
         .await
@@ -4013,6 +4041,8 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
 
     // Forge an orphaned fork the manifest never knew about.
     let person_uri = node_table_uri(&db, "Person").await;
+    let tagged_ref =
+        std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
@@ -4032,29 +4062,33 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
             b"interrupted deletion residue",
         )
         .unwrap();
-        for directory in [
-            "data",
-            "_versions",
-            "_transactions",
-            "_deletions",
-            "_indices",
+        // Lance 15's high-level branch create rejects layout-directory
+        // components. Construct the actual on-disk residue the collector
+        // can encounter, including one tree still protected by a tag.
+        for (name, tag) in [
+            ("team/data/topic", None),
+            ("team/_versions/topic", None),
+            ("team/_transactions/topic", None),
+            ("team/_deletions/topic", None),
+            ("team/_indices/topic", None),
+            ("protected/data/topic", Some("nested-keep")),
         ] {
-            let branch = format!("team/{directory}/topic");
-            ds.create_branch(&branch, base, None).await.unwrap();
-            let encoded = branch.replace('/', "%2F");
-            std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json")).unwrap();
+            use lance::dataset::refs::BranchIdentifier;
+            let id = BranchIdentifier::new(&BranchIdentifier::main(), base);
+            omnigraph_core::branch_control::install_branch_ref(&ds, name, base, &id, 1)
+                .await
+                .unwrap();
+            omnigraph_core::lance_clone::create_branch_tree(&ds, name, base, None)
+                .await
+                .unwrap();
+            if let Some(tag) = tag {
+                ds.tags().create(tag, (name, base)).await.unwrap();
+            } else {
+                let encoded = name.replace('/', "%2F");
+                std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json"))
+                    .unwrap();
+            }
         }
-        ds.create_branch("protected/data/topic", base, None)
-            .await
-            .unwrap();
-        ds.tags()
-            .create("nested-keep", ("protected/data/topic", base))
-            .await
-            .unwrap();
-        std::fs::remove_file(format!(
-            "{person_uri}/_refs/branches/protected%2Fdata%2Ftopic.json"
-        ))
-        .unwrap();
         ds.create_branch("tagged", base, None).await.unwrap();
         ds.tags().create("keep", ("tagged", base)).await.unwrap();
         assert!(
@@ -4067,6 +4101,22 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         );
     }
 
+    let original_ref = std::fs::read(&tagged_ref).unwrap();
+    std::fs::remove_file(&tagged_ref).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        error.to_string().contains("protected/data/topic"),
+        "{error}"
+    );
+    assert!(
+        std::path::Path::new(&person_uri)
+            .join("tree/protected/data/topic/_versions")
+            .is_dir()
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+    // The tag's exact version and its transitive inputs are readable again
+    // after restoring the original physical identity.
+    std::fs::write(&tagged_ref, original_ref).unwrap();
     db.cleanup_as(
         CleanupPolicyOptions {
             keep_versions: Some(1),
@@ -4112,7 +4162,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         std::path::Path::new(&person_uri)
             .join("tree/protected/data/topic")
             .exists(),
-        "a tag must protect its ambiguous ref-absent native tree"
+        "a tag must protect its native tree under the layout directory"
     );
     ds.tags().delete("nested-keep").await.unwrap();
     assert_eq!(
@@ -4426,7 +4476,12 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
     let bytes = std::fs::read(&native_ref).unwrap();
     std::fs::remove_file(&native_ref).unwrap();
     let error = db.branch_delete("feature").await.unwrap_err();
-    assert!(!error.to_string().contains("is not ready"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("has stored versions but its native ref could not be verified"),
+        "{error}"
+    );
     assert!(tree.join("_versions").is_dir());
     assert_eq!(
         helpers::native_ref_for(&manifest, "feature")

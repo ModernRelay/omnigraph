@@ -4245,10 +4245,8 @@ fn snapshot_transports_read_the_stamp_from_the_snapshot_they_return() {
     );
 }
 
-/// Lance's raw `Dataset::list_branches` is safe only behind the bounded retry
-/// in `omnigraph-core/branch_control.rs`. OmniGraph's forwarding layers deliberately use
-/// distinct method names, so the ordinary structural inventory can require
-/// this to remain the sole production call.
+/// Lance's raw listing skips missing refs. Complete graph inventories must
+/// resolve the listed objects behind the bounded retry boundary.
 #[test]
 fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let src = engine_src_root();
@@ -4268,10 +4266,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     }
     sites.sort();
 
-    assert_eq!(
-        sites,
-        vec![("omnigraph-core/branch_control.rs".to_string(), 1)],
-        "raw Lance branch enumeration must remain centralized in omnigraph-core/branch_control.rs"
+    assert!(
+        sites.is_empty(),
+        "raw Lance branch listing can omit unreadable refs: {sites:?}"
     );
 
     let branch_control =
@@ -4312,9 +4309,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let mut owner_inventory = CallInventory::default();
     owner_inventory.visit_item_fn(owner);
     assert_eq!(
-        owner_inventory.counts.get("list_branches"),
+        owner_inventory.counts.get("read_branch_refs"),
         Some(&1),
-        "list_branch_contents(dataset: &Dataset) must own the one raw Lance call"
+        "list_branch_contents(dataset: &Dataset) must own the bounded inventory read"
     );
 }
 

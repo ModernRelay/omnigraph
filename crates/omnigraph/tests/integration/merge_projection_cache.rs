@@ -149,8 +149,11 @@ fn repeated_merge_reuses_local_projection_and_refreshes_foreign() {
                  replaced is the parent of the new head, so `__history` is not read",
             );
             assert!(foreign_io.manifest_reads > 0 && foreign_io.manifest_read_bytes > 0);
+            // Lance 15 reads the native identity when it opens the foreign
+            // head and checks that handle. This fixture uses 46 metadata reads
+            // for the refresh, against 31 on the held projection above.
             assert!(
-                foreign_io.manifest_reads <= 40,
+                foreign_io.manifest_reads <= 46,
                 "foreign-source merge input protection and projection refresh used {} manifest reads",
                 foreign_io.manifest_reads,
             );

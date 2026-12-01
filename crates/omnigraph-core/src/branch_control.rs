@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::refs::{
     BranchContents, BranchIdentifier, branch_contents_path, check_valid_branch,
@@ -65,9 +65,33 @@ fn is_raced_ref_read(error: &lance::Error) -> bool {
 /// retry boundary. Relisting is safe: it has no durable effect and does not
 /// replay the enclosing graph operation; churn beyond the bound keeps the error.
 pub async fn list_branch_contents(dataset: &Dataset) -> Result<HashMap<String, BranchContents>> {
-    read_branch_refs(|| dataset.list_branches(), is_raced_ref_read)
+    let root = dataset
+        .branch_location()
+        .find_main()
+        .map_err(OmniError::storage)?;
+    let store = dataset
+        .object_store(None)
         .await
-        .map_err(OmniError::storage)
+        .map_err(OmniError::storage)?;
+    read_branch_refs(
+        || async {
+            let refs = list_branch_ref_paths(&store, &root.path).await?;
+            futures::stream::iter(refs)
+                .map(|(name, path)| {
+                    let store = &store;
+                    async move {
+                        let contents = read_ref_contents(store, &path, &name).await?;
+                        Ok((name, contents))
+                    }
+                })
+                .buffer_unordered(10)
+                .try_collect()
+                .await
+        },
+        is_raced_ref_read,
+    )
+    .await
+    .map_err(OmniError::storage)
 }
 
 /// Read one physical ref through the same bounded retry boundary; the caller
@@ -164,11 +188,13 @@ async fn live_manifest_branches_matching(
         .await
         .map_err(OmniError::storage)?;
     let mut live = Vec::new();
-    for native in list_branch_ref_names(&store, &root.path).await? {
+    for (native, path) in list_branch_ref_paths(&store, &root.path)
+        .await
+        .map_err(OmniError::storage)?
+    {
         if !matches(crate::branch_names::logical_branch_name(&native)) {
             continue;
         }
-        let path = lance::dataset::refs::branch_contents_path(&root.path, &native);
         let (path, store, name) = (&path, &store, native.as_str());
         let read = || async move { read_ref_contents(store, path, name).await };
         match read_branch_refs(read, is_torn_ref_read).await {
@@ -241,7 +267,12 @@ pub async fn branch_ref_names(dataset: &Dataset) -> Result<Vec<String>> {
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
-    list_branch_ref_names(&store, &root.path).await
+    Ok(list_branch_ref_paths(&store, &root.path)
+        .await
+        .map_err(OmniError::storage)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
 }
 
 async fn branch_tree_exists(dataset: &Dataset, branch: &str) -> Result<bool> {
@@ -262,30 +293,31 @@ async fn branch_tree_exists(dataset: &Dataset, branch: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Every native ref name under `_refs/branches/`, decoded the way Lance's own
-/// listing decodes them; no ref is read.
-async fn list_branch_ref_names(
+/// Preserve each listed path: adapters may expose an encoded slash as a path
+/// separator. Lance's native listing skips a listed ref that returns NotFound;
+/// complete graph inventories must relist before accepting its disappearance.
+async fn list_branch_ref_paths(
     store: &lance::io::ObjectStore,
     root: &object_store::path::Path,
-) -> Result<Vec<String>> {
+) -> lance::Result<Vec<(String, object_store::path::Path)>> {
+    use object_store::path::Path;
     let directory = lance::dataset::refs::base_branches_contents_path(root);
-    let files = store
-        .read_dir(directory)
-        .await
-        .map_err(OmniError::storage)?;
-    files
-        .iter()
-        .filter_map(|file| file.strip_suffix(".json"))
-        .map(|encoded| {
-            object_store::path::Path::from_url_path(encoded)
-                .map(|path| path.to_string())
-                .map_err(|error| {
-                    OmniError::storage(lance::Error::InvalidRef {
-                        message: format!("branch ref name '{encoded}' does not decode: {error}"),
-                    })
-                })
-        })
-        .collect()
+    let mut entries = store.list(Some(directory.clone()));
+    let mut refs = Vec::new();
+    while let Some(meta) = entries.try_next().await? {
+        let Some(parts) = meta.location.prefix_match(&directory) else {
+            continue;
+        };
+        let relative = Path::from_iter(parts);
+        let Some(encoded) = relative.as_ref().strip_suffix(".json") else {
+            continue;
+        };
+        let name = Path::from_url_path(encoded).map_err(|error| lance::Error::InvalidRef {
+            message: format!("branch ref name '{encoded}' does not decode: {error}"),
+        })?;
+        refs.push((name.to_string(), meta.location));
+    }
+    Ok(refs)
 }
 
 /// Enumerate physical native lifetimes, including retired graph manifests.
@@ -1101,12 +1133,11 @@ mod tests {
         /// A synthetic `NotFound`; the ref itself stays intact.
         NotFound,
         /// `head` reports two bytes less than the object holds, so the
-        /// following `get_range` returns a prefix: the rewrite race. The
-        /// injection counts pin Lance 11's `head` per read; they move at the bump.
+        /// following `get_range` returns a prefix. Whole-object GETs avoid
+        /// this race and never consume the injection.
         StaleHeadSize,
-        /// `head` reports a size that cuts the object inside its first
-        /// multi-byte character, so the prefix is not UTF-8 at all.
-        StaleHeadSizeMidChar,
+        /// The returned body ends inside the first multibyte UTF-8 character.
+        TruncatedBodyMidChar,
         /// A whole-object GET answers the object less its last two bytes:
         /// an unreadable ref for a reader that sends no HEAD.
         TruncatedBody,
@@ -1114,7 +1145,7 @@ mod tests {
 
     impl InjectedRefRead {
         fn injects_on_head_only(self) -> bool {
-            matches!(self, Self::StaleHeadSize | Self::StaleHeadSizeMidChar)
+            matches!(self, Self::StaleHeadSize)
         }
     }
 
@@ -1140,14 +1171,8 @@ mod tests {
             Self::new(target_file, 1, InjectedRefRead::StaleHeadSize)
         }
 
-        /// `Branches::get` probes the ref with `exists` (one `head`) before
-        /// `from_path`'s own `head`; the second stale answer is the torn read.
-        fn stale_head_size_twice(target_file: &str) -> Self {
-            Self::new(target_file, 2, InjectedRefRead::StaleHeadSize)
-        }
-
-        fn stale_head_size_mid_char_once(target_file: &str) -> Self {
-            Self::new(target_file, 1, InjectedRefRead::StaleHeadSizeMidChar)
+        fn truncated_body_mid_char_once(target_file: &str) -> Self {
+            Self::new(target_file, 1, InjectedRefRead::TruncatedBodyMidChar)
         }
 
         fn new(target_file: &str, failures: usize, read: InjectedRefRead) -> Self {
@@ -1253,7 +1278,9 @@ mod tests {
                         result.meta.size -= 2;
                         return Ok(result);
                     }
-                    InjectedRefRead::TruncatedBody if !options.head => {
+                    InjectedRefRead::TruncatedBody | InjectedRefRead::TruncatedBodyMidChar
+                        if !options.head =>
+                    {
                         let result = self.target.get_opts(location, options).await?;
                         let (meta, range, attributes, extensions) = (
                             result.meta.clone(),
@@ -1262,7 +1289,16 @@ mod tests {
                             result.extensions.clone(),
                         );
                         let bytes = result.bytes().await?;
-                        let cut = bytes.slice(..bytes.len().saturating_sub(2));
+                        let cut_at = if self.fault.read == InjectedRefRead::TruncatedBodyMidChar {
+                            bytes
+                                .iter()
+                                .position(|b| *b >= 0x80)
+                                .expect("multibyte fixture")
+                                + 1
+                        } else {
+                            bytes.len().saturating_sub(2)
+                        };
+                        let cut = bytes.slice(..cut_at);
                         return Ok(GetResult {
                             payload: object_store::GetResultPayload::Stream(Box::pin(
                                 futures::stream::once(async move { Ok(cut) }),
@@ -1273,17 +1309,7 @@ mod tests {
                             extensions,
                         });
                     }
-                    InjectedRefRead::TruncatedBody => {}
-                    InjectedRefRead::StaleHeadSizeMidChar => {
-                        let mut result = self.target.get_opts(location, options).await?;
-                        let bytes = self.target.get(location).await?.bytes().await?;
-                        let first_multibyte = bytes
-                            .iter()
-                            .position(|byte| *byte >= 0x80)
-                            .expect("the target ref must carry a multi-byte character");
-                        result.meta.size = (first_multibyte + 1) as u64;
-                        return Ok(result);
-                    }
+                    InjectedRefRead::TruncatedBody | InjectedRefRead::TruncatedBodyMidChar => {}
                 }
             }
             self.target.get_opts(location, options).await
@@ -1297,6 +1323,9 @@ mod tests {
         }
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            if prefix.is_some_and(is_branch_ref_directory) {
+                self.fault.branch_lists.fetch_add(1, Ordering::SeqCst);
+            }
             self.target.list(prefix)
         }
 
@@ -1409,7 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_enumeration_relists_after_a_ref_rewrite_between_head_and_get() {
+    async fn branch_enumeration_relists_after_a_truncated_ref_read() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = test_dataset(&dir).await;
         let version = dataset.version().version;
@@ -1422,8 +1451,10 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
+        let fault = Arc::new(VanishingBranchRefFault::new(
             "retiring.json",
+            1,
+            InjectedRefRead::TruncatedBody,
         ));
         let wrapped = dataset
             .with_object_store_wrappers(vec![Arc::clone(&fault) as Arc<dyn WrappingObjectStore>]);
@@ -1445,7 +1476,7 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_twice(
+        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1479,7 +1510,7 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_mid_char_once(
+        let fault = Arc::new(VanishingBranchRefFault::truncated_body_mid_char_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1502,7 +1533,7 @@ mod tests {
             .unwrap();
         let expected = dataset.branches().get("retiring").await.unwrap().identifier;
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_twice(
+        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1545,7 +1576,7 @@ mod tests {
         let fault = Arc::new(VanishingBranchRefFault::new(
             &format!("{other}.json"),
             usize::MAX,
-            InjectedRefRead::StaleHeadSize,
+            InjectedRefRead::TruncatedBody,
         ));
         let wrapped = dataset
             .with_object_store_wrappers(vec![Arc::clone(&fault) as Arc<dyn WrappingObjectStore>]);
