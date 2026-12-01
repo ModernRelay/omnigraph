@@ -52,6 +52,7 @@ deployment.
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
 - [Maintenance](operations/maintenance.md)
+- [CPU budget](operations/cpu-budget.md)
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped

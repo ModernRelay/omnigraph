@@ -15210,6 +15210,57 @@
           }
         }
       },
+      "CpuBudgetOutput": {
+        "type": "object",
+        "description": "The process CPU budget a process reports: the `cpu_threads` setting and the\nsize of every pool derived from it. The derivation table is\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
+        "required": [
+          "pools"
+        ],
+        "properties": {
+          "cpu_threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default.",
+            "minimum": 0
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CpuPoolOutput"
+            }
+          }
+        }
+      },
+      "CpuPoolOutput": {
+        "type": "object",
+        "description": "One pool's effective size.",
+        "required": [
+          "pool",
+          "source"
+        ],
+        "properties": {
+          "pool": {
+            "type": "string",
+            "description": "`tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,\n`maintenance_concurrency` or `load_concurrency`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`budget`, `environment` or `default`."
+          },
+          "threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absent when the library chooses the size per use.",
+            "minimum": 0
+          }
+        }
+      },
       "DeploymentOutput": {
         "type": "object",
         "required": [
@@ -16883,6 +16934,17 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
+          },
+          "cpu_budget": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CpuBudgetOutput",
+                "description": "The process CPU budget and the pool sizes derived from it. Absent when\nthe host embedding the server did not install one."
+              }
+            ]
           },
           "loading_graph_count": {
             "type": "integer",

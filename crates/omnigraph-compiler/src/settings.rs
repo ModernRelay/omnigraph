@@ -99,6 +99,17 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
     SettingSpec {
+        name: "cpu_threads",
+        kind: SettingKind::Integer {
+            min: 0,
+            max: Some(1024),
+        },
+        default: "0",
+        scope: SettingScope::Process,
+        env: "OMNIGRAPH_CPU_THREADS",
+        doc: "the process CPU budget: the thread count every compute pool is sized from (Tokio workers, Lance compute and I/O, Rayon, scan partitions, maintenance and load widths), derived in one place and reported by `/readyz` and `version --json`; `0` sets no budget and every pool keeps its own default",
+    },
+    SettingSpec {
         name: "stage_write_concurrency",
         kind: SettingKind::Integer {
             min: 1,
@@ -173,6 +184,7 @@ pub enum SettingId {
     MergeLineage,
     ChangeLineage,
     AnnNprobes,
+    CpuThreads,
     StageWriteConcurrency,
     TraversalWorkLimit,
     WriteMaxBytes,
@@ -190,6 +202,7 @@ impl SettingId {
         SettingId::MergeLineage,
         SettingId::ChangeLineage,
         SettingId::AnnNprobes,
+        SettingId::CpuThreads,
         SettingId::StageWriteConcurrency,
         SettingId::TraversalWorkLimit,
         SettingId::WriteMaxBytes,
@@ -421,6 +434,7 @@ pub struct SessionSettings {
     merge_lineage: MergeLineage,
     change_lineage: ChangeLineage,
     ann_nprobes: Option<usize>,
+    cpu_threads: Option<std::num::NonZeroUsize>,
     stage_write_concurrency: usize,
     traversal_work_limit: u64,
     write_max_bytes: u64,
@@ -441,6 +455,7 @@ impl Default for SessionSettings {
             merge_lineage: MergeLineage::On,
             change_lineage: ChangeLineage::On,
             ann_nprobes: None,
+            cpu_threads: None,
             stage_write_concurrency: 1,
             traversal_work_limit: 1,
             write_max_bytes: 1,
@@ -508,6 +523,12 @@ impl SessionSettings {
                 let probes = parse_integer(id, value)?;
                 self.ann_nprobes = usize::try_from(probes).ok().filter(|probes| *probes > 0);
             }
+            SettingId::CpuThreads => {
+                let threads = parse_integer(id, value)?;
+                self.cpu_threads = usize::try_from(threads)
+                    .ok()
+                    .and_then(std::num::NonZeroUsize::new);
+            }
             SettingId::TraversalWorkLimit => {
                 self.traversal_work_limit = u64::try_from(parse_integer(id, value)?)
                     .expect("invariant: the row's range is 1..=i64::MAX");
@@ -547,6 +568,7 @@ impl SessionSettings {
             SettingId::MergeLineage => self.merge_lineage = from.merge_lineage,
             SettingId::ChangeLineage => self.change_lineage = from.change_lineage,
             SettingId::AnnNprobes => self.ann_nprobes = from.ann_nprobes,
+            SettingId::CpuThreads => self.cpu_threads = from.cpu_threads,
             SettingId::TraversalWorkLimit => self.traversal_work_limit = from.traversal_work_limit,
             SettingId::StageWriteConcurrency => {
                 self.stage_write_concurrency = from.stage_write_concurrency;
@@ -575,6 +597,7 @@ impl SessionSettings {
             SettingId::MergeLineage => self.merge_lineage.as_str().to_string(),
             SettingId::ChangeLineage => self.change_lineage.as_str().to_string(),
             SettingId::AnnNprobes => self.ann_nprobes.unwrap_or(0).to_string(),
+            SettingId::CpuThreads => self.cpu_threads.map_or(0, |n| n.get()).to_string(),
             SettingId::StageWriteConcurrency => self.stage_write_concurrency.to_string(),
             SettingId::TraversalWorkLimit => self.traversal_work_limit.to_string(),
             SettingId::WriteMaxBytes => self.write_max_bytes.to_string(),
@@ -628,6 +651,11 @@ impl SessionSettings {
     /// The probe cap; `None` is no cap (spelled `0`).
     pub fn ann_nprobes(&self) -> Option<usize> {
         self.ann_nprobes
+    }
+
+    /// The process CPU budget; `None` is no budget (spelled `0`).
+    pub fn cpu_threads(&self) -> Option<std::num::NonZeroUsize> {
+        self.cpu_threads
     }
 
     pub fn traversal_work_limit(&self) -> u64 {
@@ -992,6 +1020,23 @@ mod tests {
     }
 
     #[test]
+    fn cpu_threads_row_is_a_process_integer_where_zero_is_no_budget() {
+        let spec = SettingId::CpuThreads.spec();
+        assert_eq!(spec.scope, SettingScope::Process);
+        assert_eq!(spec.env, "OMNIGRAPH_CPU_THREADS");
+        let defaults = SessionSettings::default();
+        assert_eq!(defaults.cpu_threads(), None);
+        assert_eq!(defaults.get(SettingId::CpuThreads), "0");
+        let four = defaults.clone().with("cpu_threads", "4").unwrap();
+        assert_eq!(four.cpu_threads().map(|n| n.get()), Some(4));
+        assert_eq!(four.get(SettingId::CpuThreads), "4");
+        assert_eq!(four.with("cpu_threads", "0").unwrap().cpu_threads(), None);
+        for bad in ["-1", "1025", "many"] {
+            assert!(defaults.clone().with("cpu_threads", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn explain_dump_dir_row_is_process_scoped_text() {
         let id = SettingId::parse("explain_dump_dir").unwrap();
         let defaults = SessionSettings::default();
@@ -1098,7 +1143,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(

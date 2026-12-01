@@ -54,7 +54,10 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     // Equality with the whole object pins the field set: a field added or
     // renamed changes this test.
     let output = output_success(cli().args(["version", "--json"]));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The pool sizes depend on the host and its environment; the CPU budget
+    // test below owns them.
+    assert!(json.as_object_mut().unwrap().remove("cpu_budget").is_some());
     assert_eq!(
         json,
         serde_json::json!({
@@ -66,6 +69,91 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
+}
+
+const POOL_VARIABLES: [&str; 8] = [
+    "OMNIGRAPH_CPU_THREADS",
+    "TOKIO_WORKER_THREADS",
+    "LANCE_CPU_THREADS",
+    "LANCE_IO_THREADS",
+    "LANCE_IO_CORE_RESERVATION",
+    "RAYON_NUM_THREADS",
+    "OMNIGRAPH_MAINTENANCE_CONCURRENCY",
+    "OMNIGRAPH_LOAD_CONCURRENCY",
+];
+
+fn pool_free_cli() -> assert_cmd::Command {
+    let mut command = cli();
+    for variable in POOL_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+}
+
+// The CLI builds its runtime from `cpu_threads`, the same derivation table the
+// server uses (`omnigraph::cpu_budget::POOLS`), and reports every pool.
+// Issue 1608.
+#[test]
+fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
+    let output = output_success(
+        pool_free_cli()
+            .env("OMNIGRAPH_CPU_THREADS", "3")
+            .args(["version", "--json"]),
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["cpu_budget"],
+        serde_json::json!({
+            "cpu_threads": 3,
+            "pools": [
+                {"pool": "tokio_workers", "threads": 3, "source": "budget"},
+                {"pool": "lance_cpu", "threads": 1, "source": "budget"},
+                {"pool": "lance_io", "threads": 6, "source": "budget"},
+                {"pool": "rayon", "threads": 3, "source": "budget"},
+                {"pool": "scan_partitions", "threads": 1, "source": "budget"},
+                {"pool": "maintenance_concurrency", "threads": 3, "source": "budget"},
+                {"pool": "load_concurrency", "threads": 3, "source": "budget"},
+            ],
+        }),
+    );
+
+    // No budget: no `cpu_threads`, and a pool keeps the library's default.
+    let output = output_success(pool_free_cli().args(["version", "--json"]));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["cpu_budget"].get("cpu_threads").is_none());
+    let pools = json["cpu_budget"]["pools"].as_array().unwrap();
+    let rayon = pools.iter().find(|pool| pool["pool"] == "rayon").unwrap();
+    assert_eq!(rayon["source"], "default");
+}
+
+// A bad value is refused with its name before any pool starts; it never panics
+// inside Lance or Tokio. Issue 1608.
+#[test]
+fn cpu_budget_refuses_bad_values_without_panicking_issue_1608() {
+    for (variable, value) in [
+        ("OMNIGRAPH_CPU_THREADS", "many"),
+        ("OMNIGRAPH_CPU_THREADS", "2000"),
+        ("LANCE_IO_THREADS", "eight"),
+        ("LANCE_CPU_THREADS", "0"),
+        ("TOKIO_WORKER_THREADS", "0"),
+    ] {
+        let output = output_failure(
+            pool_free_cli()
+                .env(variable, value)
+                .args(["version", "--json"]),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(variable), "{variable}={value}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{variable}={value}: {stderr}");
+    }
+    // A pool variable above the budget is ambiguous, so it is refused.
+    let output = output_failure(
+        pool_free_cli()
+            .env("OMNIGRAPH_CPU_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "16")
+            .args(["version", "--json"]),
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("RAYON_NUM_THREADS"));
 }
 
 #[cfg(unix)]

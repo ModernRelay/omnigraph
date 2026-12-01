@@ -135,6 +135,8 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        cpu_budget: omnigraph::cpu_budget::installed()
+            .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };
     let status = if ready {
         StatusCode::OK

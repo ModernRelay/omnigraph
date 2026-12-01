@@ -2410,6 +2410,40 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
+/// The process CPU budget a process reports: the `cpu_threads` setting and the
+/// size of every pool derived from it. The derivation table is
+/// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuBudgetOutput {
+    /// The `cpu_threads` setting; absent when no budget is set, in which case
+    /// every pool keeps its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u64>,
+    pub pools: Vec<CpuPoolOutput>,
+}
+
+impl CpuBudgetOutput {
+    /// The output of an engine budget report, which serializes to this shape
+    /// (`omnigraph::cpu_budget::CpuBudget`); `None` if the shapes ever drift,
+    /// which the engine's report test pins.
+    pub fn from_report(report: &impl Serialize) -> Option<Self> {
+        serde_json::from_value(serde_json::to_value(report).ok()?).ok()
+    }
+}
+
+/// One pool's effective size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuPoolOutput {
+    /// `tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,
+    /// `maintenance_concurrency` or `load_concurrency`.
+    pub pool: String,
+    /// Absent when the library chooses the size per use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
+    /// `budget`, `environment` or `default`.
+    pub source: String,
+}
+
 /// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
@@ -2439,6 +2473,10 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
+    /// The process CPU budget and the pool sizes derived from it. Absent when
+    /// the host embedding the server did not install one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_budget: Option<CpuBudgetOutput>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
