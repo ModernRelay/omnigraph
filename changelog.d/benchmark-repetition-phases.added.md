@@ -1,0 +1,1 @@
+- `omnigraph-bench run --store` records where an engine-target repetition's time went: `repetition_phases` on the sample, eight microsecond offsets from the clone root to the clone's deletion.
