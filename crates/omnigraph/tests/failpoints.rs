@@ -11938,8 +11938,8 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     let outcome = write.await.unwrap();
     drop(guard);
     assert!(!hold.timed_out(), "the hold was released, not timed out");
-    let error = outcome
-        .expect_err("a write whose staged file cleanup collected must refuse, not publish");
+    let error =
+        outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
     assert!(
         format!("{error:?}").contains("StagedObjectExpired"),
         "the refusal is the typed staged-object conflict: {error:?}"

@@ -42,7 +42,7 @@ decide_seam! {
 /// which a writer's files still await the manifest that would name them.
 ///
 /// Both sides measure it on the store's clock. A run reads that clock before
-/// it lists a table's manifests ([`store_clock`]) and deletes an unnamed
+/// it lists any table's manifests ([`store_clock`]) and deletes an unnamed
 /// object only when the store dates it more than this before that reading. A
 /// writer, once its detached manifest exists, proves that the store dates
 /// every object the manifest added at most this before the manifest
@@ -52,13 +52,14 @@ decide_seam! {
 /// way no run deletes an object a publishable manifest names.
 pub const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
 
-/// Where a run records the store's clock in each table location: a fixed
-/// name under the location's `_omnigraph/` directory, which the orphan rule
-/// never collects ([`orphan_key`]).
+/// Where a run records the store's clock: a fixed name under `main`'s
+/// `__manifest` location, outside every table location and branch tree, so
+/// no orphan rule, fork reconciliation or tree age reads it.
 const STORE_CLOCK_OBJECT: &str = "_omnigraph/collector_clock";
 
-/// The store's clock at a table location, read before the run lists its
-/// manifests: the time the store gives an object the run writes there.
+/// The store's clock, read before the run lists any table's manifests: the
+/// time the store gives an object the run writes beside `main`'s
+/// `__manifest` (`dataset`).
 async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono::Utc>> {
     let store = dataset
         .object_store(None)
@@ -71,7 +72,7 @@ async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono
         object_store::PutPayload::from_static(b"collector clock"),
     )
     .await
-        .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
+    .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
     let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
         .await
         .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
@@ -81,7 +82,10 @@ async fn store_clock(dataset: &lance::Dataset) -> Result<chrono::DateTime<chrono
 /// One object a detached commit added at its table's store.
 enum StagedObject {
     /// A data, deletion or deleted-ids file.
-    File(std::sync::Arc<lance::io::ObjectStore>, object_store::path::Path),
+    File(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+    ),
     /// An index segment's directory, with the files its metadata lists when
     /// it lists them.
     IndexDirectory(
@@ -90,7 +94,10 @@ enum StagedObject {
         Option<Vec<String>>,
     ),
     /// The Blob sidecars of a new data file: whatever its directory holds.
-    Sidecars(std::sync::Arc<lance::io::ObjectStore>, object_store::path::Path),
+    Sidecars(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+    ),
 }
 
 /// Refuse a write whose detached commit names an object `cleanup` may have
@@ -151,38 +158,38 @@ pub(crate) async fn verify_staged_objects(
         }
     }
     for transaction in transactions {
-        let indices: Vec<(Option<u32>, String, Option<Vec<String>>)> =
-            match &transaction.operation {
-                Operation::CreateIndex { new_indices, .. } => new_indices
-                    .iter()
-                    .map(|index| {
-                        (
-                            index.base_id,
-                            index.uuid.to_string(),
-                            index
-                                .files
-                                .as_ref()
-                                .map(|files| files.iter().map(|file| file.path.clone()).collect()),
-                        )
-                    })
-                    .collect(),
-                Operation::Rewrite {
-                    rewritten_indices, ..
-                } => rewritten_indices
-                    .iter()
-                    .map(|index| {
-                        (
-                            None,
-                            index.new_id.to_string(),
-                            index
-                                .new_index_files
-                                .as_ref()
-                                .map(|files| files.iter().map(|file| file.path.clone()).collect()),
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+        let indices: Vec<(Option<u32>, String, Option<Vec<String>>)> = match &transaction.operation
+        {
+            Operation::CreateIndex { new_indices, .. } => new_indices
+                .iter()
+                .map(|index| {
+                    (
+                        index.base_id,
+                        index.uuid.to_string(),
+                        index
+                            .files
+                            .as_ref()
+                            .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                    )
+                })
+                .collect(),
+            Operation::Rewrite {
+                rewritten_indices, ..
+            } => rewritten_indices
+                .iter()
+                .map(|index| {
+                    (
+                        None,
+                        index.new_id.to_string(),
+                        index
+                            .new_index_files
+                            .as_ref()
+                            .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         for (base_id, uuid, files) in indices {
             let store = committed
                 .object_store(base_id)
@@ -219,7 +226,8 @@ pub(crate) async fn verify_staged_objects(
     };
     // Each object's store time, `None` for one the store no longer holds.
     let dated = futures::stream::iter(objects.into_iter().map(|object| async move {
-        let head = |store: std::sync::Arc<lance::io::ObjectStore>, path: object_store::path::Path| async move {
+        let head = |store: std::sync::Arc<lance::io::ObjectStore>,
+                    path: object_store::path::Path| async move {
             match object_store::ObjectStoreExt::head(store.inner.as_ref(), &path).await {
                 Ok(meta) => Ok(vec![(path.to_string(), Some(meta.last_modified))]),
                 Err(object_store::Error::NotFound { .. }) => Ok(vec![(path.to_string(), None)]),
@@ -344,8 +352,8 @@ pub struct CollectorCost {
     /// Transaction files read for a spilled deleted-ids record: one per
     /// marked or examined manifest that names a transaction.
     pub transaction_reads: u64,
-    /// Store clock readings, a write and a HEAD each: one per table location,
-    /// before its manifests are listed.
+    /// Store clock readings, a write and a HEAD each: one per run, before any
+    /// table's manifests are listed.
     pub clock_reads: u64,
 }
 
@@ -1425,6 +1433,12 @@ pub(crate) async fn plan_collection(
     let tags = ManifestTagInventory::capture(main.dataset()).await?;
     let mut unattached_reader =
         crate::db::manifest::UnattachedInventoryReader::new(&tags, db.root_uri());
+    // The orphan rule's clock, read before any table's manifests are listed:
+    // a detached manifest that is not yet in a listing is written after this
+    // reading, and its writer proved its objects younger than the threshold
+    // then (`verify_staged_objects`).
+    let store_now = store_clock(main.dataset()).await?;
+    report.cost.clock_reads += 1;
     let registry = main.clone();
     let mut main = Some(main);
     for branch in branches {
@@ -1663,6 +1677,7 @@ pub(crate) async fn plan_collection(
             &mut views,
             &registry,
             &mut table_tags,
+            store_now,
             &mut report.cost,
         )
         .await
@@ -1726,6 +1741,7 @@ async fn trace_table(
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
+    store_now: chrono::DateTime<chrono::Utc>,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
@@ -1740,12 +1756,6 @@ async fn trace_table(
         cost.listings += 1;
     }
     plan.object_base = location_base(handle.dataset()).to_string();
-    // The orphan rule's clock, read before the manifests are listed: a
-    // detached manifest that is not yet in the listing is written after this
-    // reading, and its writer proved its objects younger than the threshold
-    // then (`verify_staged_objects`).
-    let store_now = store_clock(handle.dataset()).await?;
-    cost.clock_reads += 1;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
         .live_identifiers()

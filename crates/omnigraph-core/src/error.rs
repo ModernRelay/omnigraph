@@ -99,14 +99,19 @@ pub enum ManifestConflictDetails {
     /// have collected it, or may still collect it, as an orphan. The write is
     /// refused before publication and the graph is unchanged; sending the
     /// request again stages fresh objects.
-    StagedObjectExpired {
-        /// The object, as the store addresses it.
-        object: String,
-        /// Its store time, absent when the store no longer holds it.
-        written_at: Option<String>,
-        /// The store time of the detached manifest that names it.
-        named_at: String,
-    },
+    StagedObjectExpired(Box<StagedObjectExpiry>),
+}
+
+/// The object a [`ManifestConflictDetails::StagedObjectExpired`] write
+/// could not prove, boxed so every `OmniError` stays one small value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedObjectExpiry {
+    /// The object, as the store addresses it.
+    pub object: String,
+    /// Its store time, absent when the store no longer holds it.
+    pub written_at: Option<String>,
+    /// The store time of the detached manifest that names it.
+    pub named_at: String,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -1333,11 +1338,11 @@ impl OmniError {
         };
         Self::Manifest(
             ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
-                ManifestConflictDetails::StagedObjectExpired {
+                ManifestConflictDetails::StagedObjectExpired(Box::new(StagedObjectExpiry {
                     object,
                     written_at,
                     named_at,
-                },
+                })),
             ),
         )
         .with_completion_evidence(CompletionEvidence::Unpublished)
