@@ -210,7 +210,7 @@ query sources_for_claim($claim: String) {
   match { $source: Source, $c: Claim, $source supports $c }
   where $c.slug = $claim
   return { $source.title as source }
-  order { source asc }
+  order { source }
 }
 ```
 

@@ -181,7 +181,7 @@ within its own block.
 ```gq
 query relevant($q: String) {
   match { let $pop = { match { $d: Document } return { $d } }, from bm25($pop, $d.body, $q) as $score }
-  return { $d.slug, $score as score }
+  return { $d.slug, $score }
   order { $score desc }
   limit 10
 }
@@ -211,7 +211,7 @@ the name its `as` writes, `$score` here:
 query hybrid($vector: Vector(4), $text: String) {
   match {
     let $all = { match { $d: Document } return { $d } },
-    from rrf(nearest($all, $d.embedding, $vector, k: 10), bm25($all, $d.body, $text), k: 60) as $score,
+    from rrf(nearest($all, $d.embedding, $vector, k: 10), bm25($all, $d.body, $text)) as $score,
   }
   return { $d.slug, $d.title }
   order { $score desc }
@@ -264,10 +264,10 @@ reached entities, never a global top list that the traversal later cuts.
 
 ## What a ranked read reports
 
-A read that draws from a ranking carries a `ranking` object in its JSON
-envelope (`POST /query`, a stored-query call, `omnigraph query --json`, and
+A read that draws from one `nearest`, `bm25` or `rrf` carries a `ranking`
+object in its JSON envelope (`POST /query`, a stored-query call, `omnigraph query --json`, and
 the metadata line of `--format jsonl`). For `hybrid` above, with
-`$score as score` in `return`:
+`$score` in `return`:
 
 ```json
 "ranking": {

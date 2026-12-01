@@ -33,6 +33,7 @@ query deal_spread($region: String) {
 | `if(c, a, b)` | `a` where `c` is true, else `b`, a null `c` included. Only the branch taken is evaluated. |
 | `coalesce(a, …)` | The first non-null argument, else null. A later argument is evaluated only on rows the earlier ones leave null. |
 | `concat(a, …)` | The Strings joined. Null when any argument is null. |
+| `now()` | The request's one clock reading, a non-null `DateTime`: every call in a request returns the same instant. |
 | `lower(s)`, `upper(s)` | Unicode case mapping: `upper("ß")` is `"SS"`. |
 | `trim(s)`, `ltrim(s)`, `rtrim(s)` | `s` without Unicode whitespace (a tab, a no-break space) at both ends, the start, or the end. A zero-width space is not whitespace. |
 | `length(s)` | The number of characters (Unicode scalar values, not bytes), an `I64`. Over a list it is `T7`, with `size` as the fix. |
@@ -41,7 +42,8 @@ query deal_spread($region: String) {
 
 A count, start or length is an `I32`, `I64` or `U32`; another type is `T7`.
 `contains` and `starts_with` are described in
-[strings and lists](index.md#strings-and-lists).
+[strings and lists](index.md#strings-and-lists), and the full-text predicate
+`match_terms(f, terms(q, …))` in [Search](../search/index.md).
 
 ## Numbers
 

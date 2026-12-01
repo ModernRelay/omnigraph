@@ -8243,10 +8243,11 @@ fn agg_func(name: &str) -> AggFunc {
     }
 }
 
-/// An aggregate's result type: `count` is a non-null `I64`; `sum`, `avg`,
-/// `stddev` and `percentile` are `F64` over a numeric argument; `min` and `max` keep the argument's type; all but
-/// `count` and `collect` are nullable over an empty input. `collect` is a
-/// list of its argument's type, the empty list over empty input.
+/// An aggregate's result type, nullable in its position (`count`'s too,
+/// though it is 0 over an empty input): `count` is `I64`; `sum`, `avg`,
+/// `stddev` and `percentile` are `F64` over a numeric argument; `min` and
+/// `max` keep the argument's type. `collect` is a list of its argument's
+/// type, the empty list over empty input.
 fn agg_type(func: AggFunc, arg: &Ty) -> R<Ty> {
     match (func, arg) {
         // An aggregate's value is nullable in its position, `count`'s too

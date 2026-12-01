@@ -53,7 +53,7 @@ Data is newline-delimited JSON, one node or edge per line. Save this as
 The keyed `slug` values become node IDs, so the edges can refer to
 `load-test`, `production-metrics`, and `lower-latency`. One load can contain
 several node and edge types and publishes them as one graph commit. `--mode` is
-required (`overwrite | append | merge`):
+required (`insert | upsert | replace | overwrite`):
 
 ```bash
 omnigraph load --data evidence.jsonl --mode overwrite --target ./graph.omni
@@ -71,7 +71,7 @@ query sources_for_claim($claim: String) {
   match { $source: Source, $claim_node: Claim, $source supports $claim_node }
   where $claim_node.slug = $claim
   return { $source.title as source }
-  order { source asc }
+  order { source }
 }
 ```
 

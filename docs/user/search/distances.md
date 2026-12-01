@@ -6,6 +6,7 @@ the property's type with `Vector(N, distance = ...)`:
 ```pg
 node Doc {
   slug: String @key
+  body: String
   embedding: Vector(1536, distance = "cosine")? @embed("body") @index
   signal: Vector(8, distance = "dot")
   raw: Vector(3)

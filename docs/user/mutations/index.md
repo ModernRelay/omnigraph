@@ -4,7 +4,7 @@ Mutation statements live inside a named `.gq` query; run it with `omnigraph muta
 
 ```gq
 query hire($person_id: String, $company_id: String, $role: String) {
-  replace WorksAt {
+  insert WorksAt {
     @src: $person_id,
     @dst: $company_id,
     role: $role

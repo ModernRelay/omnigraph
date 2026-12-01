@@ -198,7 +198,8 @@ share the `traversal_work_limit` setting.
 
 Hop counts are shortest-path distances from the start node (`{2,2}` returns
 nodes exactly two hops away); a node is not re-reached through a cycle, and
-only the start node's own self-loop counts, as one hop. Each `$_` is a distinct
+only a single hop returns the start node, through its own self-loop; a range
+such as `{1,3}` never returns it. Each `$_` is a distinct
 anonymous node. Binding `$p` again adds constraints on the same rows rather
 than introducing a second `$p`. Variable names beginning `__` are reserved.
 
@@ -282,7 +283,7 @@ The right side is any scalar of the outer row (`count { … } >= $p.quota`)
 or another block's value, and under `or` or `not` a block is a Boolean
 operand like any other. A block is also a value, one per outer row:
 `let $n = count { … }`, or `count { … } as n` in `return`; with no match a
-`count` is 0 and the other aggregates null. `not { ... }` is refused
+`count` is 0, a `collect` `[]` and the other aggregates null. `not { ... }` is refused
 with `not exists { ... }` as the fix (`Q012`).
 
 ```gq
@@ -426,7 +427,7 @@ runs alone, and the arms must differ and rank one binding (`T75`):
 query hybrid_search($vq: Vector(3072), $tq: String) {
     match {
         let $all = { match { $d: Doc } return { $d } },
-        from rrf(nearest($all, $d.embedding, $vq, k: 10), bm25($all, $d.title, $tq), k: 60) as $score,
+        from rrf(nearest($all, $d.embedding, $vq, k: 10), bm25($all, $d.title, $tq)) as $score,
     }
     return { $d.slug, $d.title }
     order { $score desc }
@@ -478,8 +479,8 @@ count, so row order never changes either; a total beyond `F64` is `E3`.
   are refused (`T8`).
 - `sum`/`avg`/`min`/`max` over a bare node binding are refused (`T8`);
   `count($f)` is fine.
-- An all-aggregate query over zero rows returns one row: `count` is 0 and the
-  other aggregates are null, so JSON omits their keys.
+- An all-aggregate query over zero rows returns one row: `count` is 0, `collect`
+  is `[]` and the other aggregates are null, so JSON omits their keys.
 - An unaliased aggregate takes its argument's column name, so
   `return { $a.name, count($a.name) }` collides (`T25`). Alias aggregates.
 
@@ -592,7 +593,8 @@ other two. On a type with no `@key`, `insert` always creates and `upsert` or
 `replace` is `T92` (use `insert`). `upsert` reads the stored values of the
 properties a row omits (Blob bytes included); a row naming every property
 reads nothing more. An `update` that changes no stored value publishes no
-commit; an unchanged `upsert` or `replace` still publishes one.
+commit; one assigning a Blob, and an unchanged `upsert` or `replace`, still
+publish one.
 
 ```gq
 query add_signal($slug: String, $name: String, $brief: String,
@@ -786,7 +788,7 @@ Rewrite what it leaves from the fix and this map:
 | `delete T where p = v`, `update T set { … } where …` | `match { $x: T } where $x.p = v  delete $x` / `update $x set { … }`; `from`/`to` are `$x.@src`/`$x.@dst`; an `insert` written after it stays ahead of the new group, so it runs once | `Q008` |
 | `order { nearest($d.e, $q) } limit n` | `match { let $pop = { match { $d: Doc } where φ return { $d } }, from nearest($pop, $d.e, $q, k: n) as $distance } … order { $distance } limit n` | `T65` |
 | `order { bm25($d.t, $q) }` | `from bm25($pop, $d.t, $q) as $score` … `order { $score desc }` | `T65` |
-| `order { rrf(nearest(…), bm25(…), 60) }` | `let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, …, k: n), bm25($all, …), k: 60) as $score`; the ranked binding's type comes from its triple's edge when no binding names it | `T65` |
+| `order { rrf(nearest(…), bm25(…), 60) }` | `let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, …, k: n), bm25($all, …)) as $score`; the ranked binding's type comes from its triple's edge when no binding names it | `T65` |
 | `query count()`, a read named after a function or keyword | renamed for review, `count_2` (callers invoke it by that name) | `T74`, `T69` |
 | unaliased ranking in `return` (column `d._distance`, `d._score`) | `$distance as _distance`, `$score as _score` (`bm25` scores are now `F64`) | `T65` |
 

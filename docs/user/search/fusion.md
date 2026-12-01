@@ -8,7 +8,7 @@ score with `as`:
 query hybrid($vector: Vector(4), $text: String) {
   match {
     let $all = { match { $d: Document } return { $d } },
-    from rrf(nearest($all, $d.embedding, $vector, k: 10), bm25($all, $d.body, $text), k: 60) as $score,
+    from rrf(nearest($all, $d.embedding, $vector, k: 10), bm25($all, $d.body, $text)) as $score,
   }
   return { $d.slug, $d.title }
   order { $score desc }
@@ -33,8 +33,9 @@ Each arm ranks the distinct targets it selected from 1, equal scores going to
 the smaller identity, so a target its population reaches several times takes
 one rank and adds one vote. A target's fused score is `weight / (k + rank)`
 summed over the arms that selected it, in written order, as an `F64`; an arm
-that did not select it adds nothing. Two targets tied in every arm get the
-same fused score, and the read's `order` and its tie rule order them.
+that did not select it adds nothing. Two targets tied in every arm still get
+different fused scores, since each arm gives the smaller identity the better
+rank.
 
 ## Populations
 
