@@ -171,9 +171,20 @@ code; the storage root spelling does.
 
 The allow-list controls which external objects an authorized writer may cause
 the process to inspect: a new external Blob reference, and the source of a
-`load csv` statement, which the engine reads in full once
+`load csv` statement, which the engine reads
 ([CSV loading](../mutations/index.md#csv-loading)). Cedar policy separately
 decides who may write. See [Blob values](../blobs.md).
+
+The allow-list admits a source; the process's storage credentials must also
+be allowed to read it the way the engine reads it. A `load csv` source is read
+pinned to the version its probe saw: one `HEAD` of the key, then every `GET`
+with that `versionId` and `If-Match`. On S3 a bucket with versioning enabled
+or suspended therefore needs `s3:GetObjectVersion` beside `s3:GetObject` on
+the source's key; a bucket that never had versioning needs `s3:GetObject`
+alone. An external Blob reference is read without a version and needs
+`s3:GetObject` alone. No `s3:ListBucket` is called. A credential missing the
+version action passes the probe and fails the first `load csv` read with
+`external blob source '<uri>' is unavailable: … 403 … s3:GetObjectVersion`.
 
 ## Policies
 

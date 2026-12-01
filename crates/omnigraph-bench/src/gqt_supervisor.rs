@@ -51,6 +51,10 @@ pub(crate) struct SupervisionInput {
     pub expected_machine: Option<MachineIdentityV1>,
     pub execution: RepetitionInputV2,
     pub repetition: u32,
+    /// The instant the phases are measured from. The clone route takes it
+    /// before its clone root is witnessed; the other routes, whose phases
+    /// nothing reads, when this input is built.
+    pub repetition_started: Instant,
     pub case: ValidatedCase,
     pub worker_scratch_root: PathBuf,
     pub deadline: Option<Duration>,
@@ -58,11 +62,24 @@ pub(crate) struct SupervisionInput {
     pub auxiliary_deadline_override: Option<Duration>,
 }
 
+/// Microseconds from `repetition_started` to each event the supervisor saw,
+/// in the order they happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorPhases {
+    pub worker_spawned_us: u64,
+    pub ready_us: u64,
+    pub begin_us: u64,
+    pub settled_us: u64,
+    pub complete_us: u64,
+    pub worker_exited_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedRepetition {
     pub sample: RepObservation,
     pub worker_build: WorkerBuildV1,
     pub machine: MachineIdentityV1,
+    pub phases: SupervisorPhases,
 }
 
 /// Supervise one fresh worker process through exactly one selected operation.
@@ -107,6 +124,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         )
         .with_repetition(input.repetition)
     })?;
+    let worker_spawned_us = duration_us(input.repetition_started.elapsed());
     let process_group = i32::try_from(child.id()).map_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
@@ -223,6 +241,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("prepare-protocol", "worker_protocol_error", message);
         }
     };
+    let ready_us = duration_us(input.repetition_started.elapsed());
     let (worker_build, machine) = match ready {
         ChildFrameV2::Ready {
             protocol_version,
@@ -353,6 +372,8 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         repetition: input.repetition,
     };
     let measured_started = Instant::now();
+    let begin_offset = measured_started.saturating_duration_since(input.repetition_started);
+    let begin_us = duration_us(begin_offset);
     if let Err(error) = worker.write(
         &begin,
         remaining(measurement_watchdog, measured_started.elapsed()),
@@ -372,6 +393,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         }
     };
     let supervisor_settled_elapsed = measured_started.elapsed();
+    let settled_us = duration_us(begin_offset.saturating_add(supervisor_settled_elapsed));
     if supervisor_settled_elapsed > measurement_watchdog {
         let (code, message) = measurement_timeout_failure(
             &input,
@@ -448,6 +470,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("verify-protocol", "worker_protocol_error", message);
         }
     };
+    let complete_us = duration_us(input.repetition_started.elapsed());
     let mut sample = match complete {
         ChildFrameV2::Complete {
             protocol_version,
@@ -517,6 +540,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("exit-timeout", "worker_exit_timeout", message);
         }
     };
+    let worker_exited_us = duration_us(input.repetition_started.elapsed());
     let group_gone = match process_group_is_gone(process_group) {
         Ok(gone) => gone,
         Err(error) => {
@@ -614,6 +638,14 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         sample,
         worker_build,
         machine,
+        phases: SupervisorPhases {
+            worker_spawned_us,
+            ready_us,
+            begin_us,
+            settled_us,
+            complete_us,
+            worker_exited_us,
+        },
     })
 }
 
@@ -1281,7 +1313,7 @@ fn validate_sample_admission(
     .map_err(|error| error.to_string())
 }
 
-fn duration_us(duration: Duration) -> u64 {
+pub(crate) fn duration_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 

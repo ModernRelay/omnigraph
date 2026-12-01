@@ -244,6 +244,7 @@ ScalarKindsBuild             l.put        calls=15
 ScalarKindsBitmapRead        l.get        calls=6
 ScalarKindsLabelListRead     l.get        calls=4
 ScalarKindsNgramRead         l.get        calls=4
+FencedCleanup                l.list       calls=1
 ServingActivationSnapshot    a.get        calls=2
 ServingActivationSnapshot    a.list       calls=1
 ServingGraphBinding          a.get        calls=1

@@ -965,22 +965,6 @@ fn operation_refusal(error: &OmniError, label: &str) -> bool {
     )
 }
 
-fn files_under(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
-    let mut files = std::collections::BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.insert(path);
-            }
-        }
-    }
-    files
-}
-
 async fn native_heads(db: &Omnigraph, table_keys: &[&str]) -> Vec<u64> {
     let snapshot = snapshot_main(db).await.unwrap();
     let mut heads = Vec::with_capacity(table_keys.len());

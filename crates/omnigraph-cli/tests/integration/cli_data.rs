@@ -6131,6 +6131,7 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             "invalid duration 'invalid'",
         ),
     ] {
+        let confirmed = flags.contains(&"--confirm");
         let output = cli()
             .arg("cleanup")
             .arg("--target")
@@ -6140,11 +6141,15 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{output:?}"
-        );
+        let diagnostic = if confirmed {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            assert!(output.stdout.is_empty());
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(diagnostic.contains(message), "{diagnostic}");
         assert_eq!(manifest_dataset_version(&graph), version_before);
         let after = parse_stdout_json(&output_success(
             cli()
@@ -6193,6 +6198,33 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .arg(&graph),
     ));
     assert!(human.contains("across 4 datasets"), "{human}");
+
+    // Each direct invocation has a fresh writer identity. An explicit claim
+    // belongs to the confirmed cleanup that takes it.
+    let cleanup = |flags: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["cleanup", "--keep", "1", "--target"])
+            .arg(&graph)
+            .args(flags);
+        command
+    };
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    let version = manifest_dataset_version(&graph);
+    output_success(&mut cleanup(&[]));
+    output_failure(&mut cleanup(&["--claim"]));
+    let stale = output_failure(&mut cleanup(&["--confirm", "--json"]));
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let refusal = parse_stdout_json(&stale);
+    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+    assert_eq!(refusal["writer_fenced"], json!({"current": 1}));
+    assert_eq!(
+        refusal["disposition"],
+        json!({"effects": "none", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), version);
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    assert_eq!(manifest_dataset_version(&graph), version + 1);
 }
 
 #[test]
@@ -7964,8 +7996,20 @@ query insert_person($name: String, $age: I32) {
         let before = manifest_dataset_version(&store);
         let refused = maintain(args, "act-writer");
         assert!(!refused.status.success(), "{args:?}: {refused:?}");
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(action), "{args:?}: {stderr}");
+        let message = if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                json!({"effects": "none", "action": "refresh"}),
+                "{refusal}"
+            );
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(refused.stderr).unwrap()
+        };
+        assert!(message.contains(action), "{args:?}: {message}");
         assert_eq!(manifest_dataset_version(&store), before, "{args:?}");
         let admitted = maintain(args, "act-maintainer");
         assert!(admitted.status.success(), "{args:?}: {admitted:?}");

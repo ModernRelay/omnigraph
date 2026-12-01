@@ -1,12 +1,15 @@
 # issue: none
 # red_on: e5c14da7: `anti join $x: key_set` is no plan line; the inner tree started from every outer row.
 # notes: A correlated block that reaches the outer rows only through `$x`'s identity and binds
-# notes: one of its own nodes by a key equality runs once from that binding (`key_set`): the
+# notes: one of its own nodes by an equality runs once from that binding (`key_set`): the
 # notes: excluded source's touchpoints, then their identities. Count, sum and bound-edge blocks
-# notes: keep each outer row by its key's matches. A block whose bindings carry no bound filter,
-# notes: and a block that reads another outer binding, stay `correlated`. Rows agree either way.
-# notes: A block holding a term that can fail stays `correlated`: run from the key it would evaluate
-# notes: the term on rows no outer row reaches.
+# notes: keep each outer row by its key's matches. A plain equality bounds a binding too (one
+# notes: row in 100 of its table), so `never_forked` runs from the fork touchpoints, and the same
+# notes: pricing leaves `not_through_the_web` correlated: its outer chain estimates one starred
+# notes: touchpoint, so one probe from it beats the key set. A block that reads another outer
+# notes: binding stays `correlated`. A block holding a term that can fail stays `correlated`:
+# notes: run from the key it would evaluate the term on rows no outer row reaches. Rows agree
+# notes: either way.
 
 --- runner
 timeout_ms: 10000
@@ -221,7 +224,7 @@ x.slug: String
 repos: I64
 
 --- expect plan
-anti join $x: key_set
+anti join $x: correlated
 
 --- query
 query never_forked($channel: String) {
@@ -256,8 +259,8 @@ x.slug: String
 repos: I64
 
 --- expect plan
-anti join $x: correlated
-not pass anti_join_strategy
+anti join $x: key_set
+pass anti_join_strategy
 
 --- query
 query no_heavier_on_excluded($channel: String, $exclude: String) {

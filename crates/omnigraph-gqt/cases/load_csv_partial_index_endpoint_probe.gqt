@@ -1,6 +1,7 @@
 # issue: none
 # traversal: auto
-# notes: A small endpoint lookup should retain useful partial index coverage.
+# notes: A small endpoint lookup should retain useful partial index coverage: 192 persons, above
+# notes: 16 rows per estimated input row of a one-row file, so each check probes.
 
 --- runner
 timeout_ms: 10000
@@ -16,7 +17,7 @@ edge Knows: Person -> Person
 tables:
   - kind: node
     name: Person
-    rows: 64
+    rows: 192
     commits: 1
     columns:
       id: {kind: key, prefix: p, width: 6}

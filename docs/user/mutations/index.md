@@ -206,7 +206,10 @@ source; a URI outside every base, an unsupported scheme, and an object over the
 [`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB) are
 refused before any byte is read, and every read of the object (each range an
 overwrite's partition reads, or the one read of a keyed mode) is bounded by a
-120-second deadline. A refused source names `csv_source_bytes`; raising the
+120-second deadline. A bucket with versioning enabled or suspended needs
+`s3:GetObjectVersion` beside `s3:GetObject` on the key, since the read is pinned
+to the object version the probe saw; a credential without it fails the first
+read with a `403`. A refused source names `csv_source_bytes`; raising the
 setting in the statement's `set` prefix (or the request's `settings` field)
 admits a larger object. A direct `omnigraph mutate` run installs an
 embedded-only base over a `file://` source's directory for that statement, so
@@ -279,12 +282,10 @@ set is its open fragments and the writers in flight. An overwrite admits that
 memory once, before any partition reads, one share per parse partition that only
 its own reader charges, so a refusal and its `actual` (the smallest admitting
 limit) are the same on every run (the shares: the settings reference); a
-statement it cannot hold refuses before any fragment write. The source object is
-bounded by `load_source_max_bytes` before it is read (refused as
-`csv_source_bytes`). An overwrite probes the object's metadata once, then each
-parse partition reads its own byte range in 8 MiB pieces, every read conditional
-on the etag and size the probe captured; a refusal of the partitioned run reads
-the ranges once more as one partition. A keyed mode reads the object once per
+statement it cannot hold refuses before any fragment write. An overwrite probes
+the object's metadata once, then each parse partition reads its own byte range
+in 8 MiB pieces, every read conditional on the etag and size the probe captured;
+a refusal of the partitioned run reads the ranges once more as one partition. A keyed mode reads the object once per
 statement under the same validators, and every reprepare attempt reuses those
 bytes. An object replaced between the probe and the read refuses as an
 external-source error, and nothing is staged. Raising `write_max_bytes` lifts

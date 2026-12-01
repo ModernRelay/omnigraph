@@ -790,6 +790,7 @@ exit 0
                 expected_machine: None,
                 execution: execution.clone(),
                 repetition: 1,
+                repetition_started: Instant::now(),
                 case: bound.clone(),
                 worker_scratch_root: scratch.clone(),
                 deadline: Some(deadline),

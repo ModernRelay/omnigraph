@@ -1246,6 +1246,24 @@ fn the_clone_route_runs_the_product_binary_over_a_local_store() {
         );
         assert!(sample["logical_store_calls"].is_object(), "{sample}");
         assert!(sample["control_store_calls"].is_null(), "{sample}");
+        let offsets: Vec<u64> = [
+            "clone_root_us",
+            "worker_spawned_us",
+            "ready_us",
+            "begin_us",
+            "settled_us",
+            "complete_us",
+            "worker_exited_us",
+            "clone_deleted_us",
+        ]
+        .iter()
+        .map(|event| sample["repetition_phases"][event].as_u64().unwrap())
+        .collect();
+        assert!(offsets.is_sorted(), "{sample}");
+        assert!(
+            offsets[4] - offsets[3] >= sample["elapsed_us"].as_u64().unwrap(),
+            "{sample}"
+        );
     }
     let clones: Vec<_> = std::fs::read_dir(store.join("clones"))
         .map(|entries| entries.map(|e| e.unwrap().path()).collect())
@@ -1324,6 +1342,7 @@ fn the_rebuild_route_starts_the_products_server_per_repetition() {
                 );
             }
             assert!(sample["logical_store_calls"].is_null(), "{sample}");
+            assert!(sample["repetition_phases"].is_null(), "{sample}");
             assert!(
                 sample["concurrent"]["readback"]["rows"]
                     .as_u64()

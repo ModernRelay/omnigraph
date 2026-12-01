@@ -1,0 +1,1 @@
+- A dependent scan now reads its table once as a hash join up to 16 table rows per input row, where 8 sent it to per-id lookups; a lookup costs far more than eight build rows.

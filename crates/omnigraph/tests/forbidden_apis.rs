@@ -377,6 +377,11 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
 // manifest publisher without changing the durable gateway count.
 const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
     (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
+        "check_main_writer",
+    ),
+    (
         "omnigraph-catalog/lib.rs",
         "ManifestCoordinator",
         "prepare_open_with_contract",

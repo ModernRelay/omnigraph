@@ -19,8 +19,9 @@ use futures::StreamExt;
 use object_store::ObjectStore;
 use omnigraph::storage::{StorageAdapter, storage_for_uri};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The key algorithm; a term of every base key.
 pub const BASE_KEY_ALGORITHM: &str = "gqt-base-v1";
@@ -322,10 +323,35 @@ impl BuildKey<'_> {
     }
 }
 
+/// The path at which two listings sorted by path first differ: the object
+/// changed in place when the paths agree, else the smaller path, the object
+/// only one side lists; the path past the shorter listing when one is a prefix.
+fn first_difference(now: &[ObjectWitnessV1], then: &[ObjectWitnessV1]) -> String {
+    for (a, b) in now.iter().zip(then) {
+        if a != b {
+            return if a.path == b.path {
+                a.path.clone()
+            } else {
+                std::cmp::min(&a.path, &b.path).clone()
+            };
+        }
+    }
+    now.get(then.len())
+        .or_else(|| then.get(now.len()))
+        .map(|o| o.path.clone())
+        .unwrap_or_default()
+}
+
+/// The base manifests (by digest) whose content a run has re-read and digested
+/// already; shared by every store the run opens, so the whole-graph export runs
+/// once per base per run and the listing alone guards every later acquisition.
+pub type ContentVerified = Arc<Mutex<BTreeSet<String>>>;
+
 /// The store, open over its storage adapter.
 pub struct FixtureStore {
     location: StoreLocation,
     storage: Arc<dyn StorageAdapter>,
+    content_verified: ContentVerified,
 }
 
 impl std::fmt::Debug for FixtureStore {
@@ -337,7 +363,15 @@ impl std::fmt::Debug for FixtureStore {
 }
 
 impl FixtureStore {
+    /// The store with a content-verified set of its own: every base it
+    /// acquires is digested once by this store.
     pub fn open(text: &str) -> RunnerResult<Self> {
+        Self::open_with(text, ContentVerified::default())
+    }
+
+    /// The store sharing `content_verified` with the run's other stores: a base
+    /// digested by any of them is listed, not re-read, by this one.
+    pub fn open_with(text: &str, content_verified: ContentVerified) -> RunnerResult<Self> {
         let location = StoreLocation::parse(text)?;
         let storage = storage_for_uri(&location.uri()).map_err(|e| {
             RunnerError::new(
@@ -345,7 +379,20 @@ impl FixtureStore {
                 format!("{}: {e}", location.uri()),
             )
         })?;
-        Ok(Self { location, storage })
+        Ok(Self {
+            location,
+            storage,
+            content_verified,
+        })
+    }
+
+    /// The digests of the base manifests this store, or a store sharing its
+    /// set, has re-read and digested.
+    pub fn content_verified(&self) -> BTreeSet<String> {
+        self.content_verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn location(&self) -> &StoreLocation {
@@ -365,10 +412,11 @@ impl FixtureStore {
     }
 
     /// The base for `plan`: the published one when its manifest is up and the
-    /// listing, the version tokens and the logical digest still agree, else
-    /// built in place under a lease and published. An entry with objects and
-    /// no manifest is refused until it is deleted explicitly; a held lease is
-    /// refused as busy.
+    /// listing with its version tokens still agrees, and, the first time the
+    /// run meets this manifest, the logical digest recomputed from every row
+    /// agrees too; else built in place under a lease and published. An entry
+    /// with objects and no manifest is refused until it is deleted explicitly;
+    /// a held lease is refused as busy.
     pub async fn acquire_base(
         &self,
         plan: &DatasetBuildPlan,
@@ -410,7 +458,7 @@ impl FixtureStore {
                 manifest,
                 cache_hit: true,
             };
-            self.verify_base(&base).await?;
+            self.verify_base_once(&base).await?;
             return Ok(base);
         }
         if no_build {
@@ -528,25 +576,40 @@ impl FixtureStore {
     /// version tokens, then the logical digest recomputed from a read-only
     /// open. Any difference is corruption, never silently rebuilt.
     pub async fn verify_base(&self, base: &FrozenBase) -> RunnerResult<()> {
+        self.verify_base_listing(base).await?;
+        self.verify_base_content(base).await
+    }
+
+    /// The listing, then the content digest unless the run's set already holds
+    /// this manifest's digest; a digest that passes is recorded, so a base is
+    /// digested once per run and listed at every later check.
+    pub async fn verify_base_once(&self, base: &FrozenBase) -> RunnerResult<()> {
+        self.verify_base_listing(base).await?;
+        let manifest_sha256 = typed_sha256(&base.manifest)
+            .map_err(|e| corrupt(format!("{}: {}", base.root_uri, e.message)))?;
+        let digested = self
+            .content_verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&manifest_sha256);
+        if !digested {
+            self.verify_base_content(base).await?;
+            self.content_verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(manifest_sha256);
+        }
+        Ok(())
+    }
+
+    /// The listing of the base root against the manifest's objects: path,
+    /// size and version token of every object (one LIST of a bucket; on a
+    /// local root every object's bytes are read for its token). Any
+    /// difference is corruption, never silently rebuilt.
+    pub async fn verify_base_listing(&self, base: &FrozenBase) -> RunnerResult<()> {
         let listed = self.witness(&base.root_uri).await?;
         if listed != base.manifest.objects {
-            let differing = listed
-                .iter()
-                .zip(base.manifest.objects.iter())
-                .find(|(now, then)| now != then)
-                .map(|(now, _)| now.path.clone())
-                .or_else(|| {
-                    listed
-                        .get(base.manifest.objects.len())
-                        .map(|o| o.path.clone())
-                })
-                .or_else(|| {
-                    base.manifest
-                        .objects
-                        .get(listed.len())
-                        .map(|o| o.path.clone())
-                })
-                .unwrap_or_default();
+            let differing = first_difference(&listed, &base.manifest.objects);
             return Err(corrupt(format!(
                 "{} lists {} object(s) against {} in its manifest; first difference at `{differing}`",
                 base.root_uri,
@@ -554,6 +617,13 @@ impl FixtureStore {
                 base.manifest.objects.len()
             )));
         }
+        Ok(())
+    }
+
+    /// The logical digest of the base recomputed from a read-only open, every
+    /// row of every table read once, against the manifest's summary. Any
+    /// difference is corruption, never silently rebuilt.
+    pub async fn verify_base_content(&self, base: &FrozenBase) -> RunnerResult<()> {
         let observed = crate::dataset_identity::observe_uri(&base.root_uri)
             .await
             .map_err(|e| corrupt(format!("{}: {e}", base.root_uri)))?;
@@ -1216,6 +1286,33 @@ mod tests {
         assert!(again.cache_hit);
         assert_eq!(again.manifest, base.manifest);
         assert_eq!(again.root_uri, base.root_uri);
+        let digested = store.content_verified();
+        assert_eq!(
+            digested.len(),
+            1,
+            "the content was digested once, on the first acquisition of the published manifest"
+        );
+        let sharing = FixtureStore::open_with(location, store.content_verified.clone()).unwrap();
+        assert!(
+            runtime
+                .block_on(sharing.acquire_base(&plan, scratch.path(), None, true))
+                .unwrap()
+                .cache_hit
+        );
+        assert_eq!(
+            sharing.content_verified(),
+            digested,
+            "a store sharing the set lists the base and does not re-read it"
+        );
+        let apart = FixtureStore::open(location).unwrap();
+        runtime
+            .block_on(apart.acquire_base(&plan, scratch.path(), None, true))
+            .unwrap();
+        assert_eq!(
+            apart.content_verified(),
+            digested,
+            "a store with a set of its own digests the same manifest once more"
+        );
 
         let run = "01JRUN";
         for repetition in 1..=10 {
@@ -1329,6 +1426,11 @@ mod tests {
             "the harness build is recorded, not keyed"
         );
         assert_eq!(built_elsewhere.manifest.engine_digest, "b".repeat(64));
+        assert_eq!(
+            store.content_verified().len(),
+            2,
+            "another manifest of the base is digested once too"
+        );
 
         let record = runtime.block_on(crate::gqt_tests::authority_fixture());
         let receipt = runtime.block_on(store.put_record(&record)).unwrap();
@@ -1447,6 +1549,113 @@ mod tests {
                 .unwrap_err()
                 .code,
             "dataset_store_busy"
+        );
+    }
+
+    /// The check after a scenario's last repetition (`verify_base_once`): the
+    /// base the scenario built is digested there, once; a later check lists
+    /// and refuses a stray object by name.
+    #[test]
+    fn the_check_after_a_scenario_digests_a_built_base_once_and_lists_the_rest() {
+        let runtime = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let store = FixtureStore::open(directory.path().to_str().unwrap()).unwrap();
+        let plan = tiny_plan();
+        let built = runtime
+            .block_on(store.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        assert!(!built.cache_hit);
+        assert!(
+            store.content_verified().is_empty(),
+            "the build verifies nothing"
+        );
+        runtime.block_on(store.verify_base_once(&built)).unwrap();
+        assert_eq!(
+            store.content_verified().len(),
+            1,
+            "the check after the scenario that built the base digests it"
+        );
+        runtime.block_on(store.verify_base_once(&built)).unwrap();
+        assert_eq!(
+            store.content_verified().len(),
+            1,
+            "and lists it the next time"
+        );
+        runtime
+            .block_on(store.storage.write_bytes(
+                &format!("{}/stray-repetition-write.bin", built.root_uri),
+                b"written by a repetition",
+            ))
+            .unwrap();
+        let refused = runtime
+            .block_on(store.verify_base_once(&built))
+            .unwrap_err();
+        assert_eq!(refused.code, "dataset_store_corrupt", "{}", refused.message);
+        assert!(
+            refused.message.contains("`stray-repetition-write.bin`"),
+            "{}",
+            refused.message
+        );
+    }
+
+    /// A republished manifest is another digest and is digested again; a
+    /// digest that fails is not recorded; a missing object is named itself.
+    #[test]
+    fn a_rewritten_manifest_is_digested_again_and_a_refused_digest_is_not_recorded() {
+        let runtime = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let store = FixtureStore::open(directory.path().to_str().unwrap()).unwrap();
+        let plan = tiny_plan();
+        let base = runtime
+            .block_on(store.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        assert!(base.manifest.registered_source_identity.is_none());
+        runtime
+            .block_on(store.acquire_base(&plan, scratch.path(), None, true))
+            .unwrap();
+        let held = store.content_verified();
+        assert_eq!(held.len(), 1);
+        let manifest_uri = format!("{}/{BASE_MANIFEST}", store.entry_uri(&base.key));
+        let published = serde_json::to_string(&base.manifest).unwrap();
+        let mut lying = base.manifest.clone();
+        lying.summary.logical_content_sha256 = "0".repeat(64);
+        runtime
+            .block_on(
+                store
+                    .storage
+                    .write_text(&manifest_uri, &serde_json::to_string(&lying).unwrap()),
+            )
+            .unwrap();
+        let refused = runtime
+            .block_on(store.acquire_base(&plan, scratch.path(), None, true))
+            .unwrap_err();
+        assert_eq!(refused.code, "dataset_store_corrupt", "{}", refused.message);
+        assert!(
+            refused.message.contains("reproduces logical digest"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            store.content_verified(),
+            held,
+            "a refused digest is not recorded"
+        );
+        runtime
+            .block_on(store.storage.write_text(&manifest_uri, &published))
+            .unwrap();
+        let objects = &base.manifest.objects;
+        let missing = objects[objects.len() / 2].path.clone();
+        std::fs::remove_file(std::path::Path::new(&base.root_uri).join(&missing)).unwrap();
+        let error = runtime
+            .block_on(store.verify_base_listing(&base))
+            .unwrap_err();
+        assert_eq!(error.code, "dataset_store_corrupt");
+        assert!(
+            error.message.contains(&format!("`{missing}`")),
+            "the missing object is named, not its neighbour: {}",
+            error.message
         );
     }
 
