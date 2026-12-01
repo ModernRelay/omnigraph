@@ -175,6 +175,10 @@ code. Scripts and agents that match codes need these changes.
 | `T58` | an aggregate compared with an ungrouped property in `return` | `T9` |
 | `T59` | `rrf` arms ranking two bindings one traversal connects | `T75` |
 | `Q000` | a parse refusal in `lint` | the refusal's own code, `Q001` and up |
+| `T14` | a write's variable that is not a declared parameter | `T6` |
+| `T16` | an `update` of an edge type | runs: `update $k set { … }` over a bound edge |
+| `T21` | `rrf` in `order` without a `limit`, or an arm that is not `nearest` or `bm25` | `T65`: a ranking is drawn with `from`, and any ranking is an arm |
+| `T46` | `true` or `false` on a type declaring a property of that name, in a write's `where` | no longer arises: a property is always read as `$x.p` |
 
 `T23` still refuses an edge binding over a multi-hop traversal, one reusing
 a name bound in `match`, and one named like its own endpoint. `T40` still
@@ -243,6 +247,20 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   whole-number float literal assigned to an integer property, `n: 100.0`,
   stored as `100` (it failed at run time; a fractional one is still refused);
   and a float literal with an exponent, `4.6e+18` (a parse error, `Q001`).
+- Rows can change for the same text: a `limit` with no `order` returns the
+  first rows under the tie rule, not a scan's first rows; a float `sum` or
+  `avg` is the exact total rounded once, so its last bits no longer depend on
+  row order; a whole-number float literal beside an integer property is `F64`,
+  so a comparison above 2^53 converts the property; and a hop range above one
+  hop never returns its start node through a self-loop.
+- A source that declares one query name twice is refused (`T83`), naming both
+  declarations; rename or delete the later one. A ranked `from` names its
+  score with `as` (`T85` otherwise). `where(…)` and `and(a, b)` are `Q019`,
+  and `@name()` is `Q012`, fixed to `@name`. A selection, `(a | b)` or `*`, is
+  `T82` only when no member points along the written order.
+- The session setting `engine` and `OMNIGRAPH_ENGINE` are removed and refused
+  as unknown; delete them. A write with a `match` needs `read` on its branch
+  as well as `change` ([Policy](../operations/policy.md)).
 
 ## Schemas
 
