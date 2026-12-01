@@ -843,7 +843,13 @@ async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     bootstrap(&moved).await;
     assert_eq!(applied_graph_path(&moved, "knowledge"), knowledge);
     assert_eq!(graph_state(&moved, "knowledge").await.0, applied.0);
-    assert!(applied_graph_path(&moved, "second").starts_with(moved.canonicalize().unwrap()));
+    assert!(
+        applied_graph_path(&moved, "second").starts_with(
+            omnigraph_storage::LocalRoot::from_path(&moved)
+                .unwrap()
+                .as_path()
+        )
+    );
     graph_state(&moved, "second").await;
 }
 
