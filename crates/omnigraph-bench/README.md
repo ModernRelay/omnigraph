@@ -811,7 +811,13 @@ the product's children receive the run's `AWS_*` variables). The clone is delete
 after a verified repetition and kept for inspection after a failed one. A
 deletion removes the current objects and a listing witnesses it; on a
 versioned bucket the noncurrent versions stay until the bucket's lifecycle
-rule expires them, and the same holds for a server's cluster root. A
+rule expires them, and the same holds for a server's cluster root. The
+sample of a repetition whose clone was deleted carries `repetition_phases`,
+where the repetition's time went: microseconds from its start to the clone
+root witnessed, the worker spawned, its `Ready`, the `Begin`, the `Settled`,
+its completion, its exit and the clone deleted, so a run says what it spent
+outside the measured step; a failed repetition's sample, and a server-target
+run's, carry none. A
 `--- restart` is never the measured step on this route and is a no-op
 elsewhere in the program; `--- schema` and seeds, `--- csv` sections, seams,
 pins, settings and concurrent steps have no command-line form and are refused

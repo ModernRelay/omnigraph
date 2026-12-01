@@ -115,6 +115,22 @@ pub struct GqtMergeEvidence {
     pub phases: Vec<crate::runner::PhaseObservation>,
     pub route: crate::runner::MergeRouteObservation,
 }
+/// Where a clone-route repetition's time went: microseconds from the
+/// repetition's start, the instant before its clone root is witnessed, to each
+/// event the run sees in order; absent on every other route, a server-target
+/// `--store` run included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepetitionPhases {
+    pub clone_root_us: u64,
+    pub worker_spawned_us: u64,
+    pub ready_us: u64,
+    pub begin_us: u64,
+    pub settled_us: u64,
+    pub complete_us: u64,
+    pub worker_exited_us: u64,
+    pub clone_deleted_us: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GqtRepObservation {
@@ -150,6 +166,10 @@ pub struct GqtRepObservation {
     /// drain included, and the rates are in here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrent: Option<ConcurrentObservation>,
+    /// Where the repetition's time went around the measured step: set by the
+    /// clone route once the repetition's clone is deleted, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition_phases: Option<RepetitionPhases>,
 }
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -1313,6 +1333,7 @@ fn finish_execution<S: MeasurementSignals + Send>(
         client_peak_rss_bytes: None,
         base_manifest_sha256: base,
         server_executable_sha256: server,
+        repetition_phases: None,
         concurrent: state.concurrent.take(),
     };
     if let Some(error) = error {
@@ -1471,6 +1492,11 @@ pub(crate) fn sample_evidence_matches(
             rss.is_none()
         }
     };
+    if sample.repetition_phases.is_some()
+        && !(parent && matches!(input, PreparationProofV2::Clone { .. }))
+    {
+        return false;
+    }
     match input {
         PreparationProofV2::Embedded {
             physical_digest, ..
@@ -1677,6 +1703,16 @@ pub(crate) fn sample_byte_upper_bound(plan: &PlannedGqt) -> RunnerResult<usize> 
         client_peak_rss_bytes: Some(u64::MAX),
         base_manifest_sha256: Some("0".repeat(64)),
         server_executable_sha256: Some("0".repeat(64)),
+        repetition_phases: Some(RepetitionPhases {
+            clone_root_us: u64::MAX,
+            worker_spawned_us: u64::MAX,
+            ready_us: u64::MAX,
+            begin_us: u64::MAX,
+            settled_us: u64::MAX,
+            complete_us: u64::MAX,
+            worker_exited_us: u64::MAX,
+            clone_deleted_us: u64::MAX,
+        }),
         steps,
         verification: GqtVerification {
             selected_assertion_passed: false,
@@ -1820,6 +1856,7 @@ fn execute_owned(
                 expected_worker_executable_sha256: worker.executable_sha256.clone(),
                 expected_machine: machine.clone(),
                 repetition,
+                repetition_started: Instant::now(),
                 case: bound.clone(),
                 worker_scratch_root: scratch.clone(),
                 execution: RepetitionInputV2::Embedded {
@@ -2056,6 +2093,7 @@ fn execute_served_owned(
                     expected_worker_executable_sha256: worker.executable_sha256.clone(),
                     expected_machine: machine.clone(),
                     repetition,
+                    repetition_started: Instant::now(),
                     case: bound.clone(),
                     execution: execution_input.clone(),
                     worker_scratch_root: worker_scratch_root.clone(),
@@ -2415,7 +2453,9 @@ fn execute_clone_owned(
     let mut contained = true;
     let acquisition = (|| -> RunnerResult<()> {
         for repetition in 1..=run.repetitions {
+            let repetition_started = Instant::now();
             let clone = block_on_own_thread(store.empty_clone(&run_id, repetition))??;
+            let clone_root_us = crate::gqt_supervisor::duration_us(repetition_started.elapsed());
             let worker_scratch_root = workspace
                 .path()
                 .join(format!("worker-scratch-{repetition:08}"));
@@ -2438,6 +2478,7 @@ fn execute_clone_owned(
                     expected_worker_executable_sha256: worker.executable_sha256.clone(),
                     expected_machine: machine.clone(),
                     repetition,
+                    repetition_started,
                     case: bound.clone(),
                     execution,
                     worker_scratch_root: worker_scratch_root.clone(),
@@ -2462,9 +2503,24 @@ fn execute_clone_owned(
                     )?;
                     machine = Some(observed.machine);
                     build = Some(observed.worker_build);
+                    let supervised = observed.phases;
                     samples.push(observed.sample);
                     std::fs::remove_dir_all(worker_scratch_root).map_err(failure)?;
                     block_on_own_thread(store.delete_clone(&clone))??;
+                    if let Some(sample) = samples.last_mut() {
+                        sample.repetition_phases = Some(RepetitionPhases {
+                            clone_root_us,
+                            worker_spawned_us: supervised.worker_spawned_us,
+                            ready_us: supervised.ready_us,
+                            begin_us: supervised.begin_us,
+                            settled_us: supervised.settled_us,
+                            complete_us: supervised.complete_us,
+                            worker_exited_us: supervised.worker_exited_us,
+                            clone_deleted_us: crate::gqt_supervisor::duration_us(
+                                repetition_started.elapsed(),
+                            ),
+                        });
+                    }
                 }
                 Err(mut error) => {
                     contained = crate::dataset_cache::contained(&error);

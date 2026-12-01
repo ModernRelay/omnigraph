@@ -1317,6 +1317,7 @@ val: I64
             base_manifest_sha256: None,
             server_executable_sha256: None,
             concurrent: None,
+            repetition_phases: None,
         }
     }
 
@@ -1357,6 +1358,18 @@ val: I64
         };
         assert!(embedded.validate(&bound).is_err());
         assert!(!accepts(&sample, &embedded.proof().unwrap(), false));
+        let mut changed = sample.clone();
+        changed.repetition_phases = Some(crate::gqt_runner::RepetitionPhases {
+            clone_root_us: 1,
+            worker_spawned_us: 2,
+            ready_us: 3,
+            begin_us: 4,
+            settled_us: 5,
+            complete_us: 6,
+            worker_exited_us: 7,
+            clone_deleted_us: 8,
+        });
+        assert!(!accepts(&changed, &expected, false));
         let mut changed = sample.clone();
         changed.input_physical_digest_sha256 = Some("e".repeat(64));
         assert!(!accepts(&changed, &expected, false));
@@ -1677,6 +1690,7 @@ exit 0
             expected_machine: None,
             execution,
             repetition: 1,
+            repetition_started: Instant::now(),
             case: bound,
             worker_scratch_root: scratch,
             deadline: Some(Duration::from_secs(10)),
@@ -1724,6 +1738,7 @@ exit 0
             base_manifest_sha256: None,
             server_executable_sha256: None,
             concurrent: None,
+            repetition_phases: None,
         }
     }
 
@@ -1809,6 +1824,15 @@ exit 0
         let observed = supervise_repetition(input).unwrap();
         assert_eq!(observed.worker_build.executable_sha256, digest);
         assert_eq!(observed.worker_build.source_tree_dirty, Some(true));
+        let phases = &observed.phases;
+        assert!(
+            phases.worker_spawned_us <= phases.ready_us
+                && phases.ready_us <= phases.begin_us
+                && phases.begin_us <= phases.settled_us
+                && phases.settled_us <= phases.complete_us
+                && phases.complete_us <= phases.worker_exited_us,
+            "the phases are in the order the repetition ran: {phases:?}"
+        );
         assert_client_rss(observed, expected);
         assert_eq!(pids(&worker).len(), 1);
         assert!(sidecar(&worker, "begun").is_file());
