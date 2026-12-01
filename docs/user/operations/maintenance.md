@@ -313,16 +313,11 @@ case its staging is kept for the same reason. Staging left by a write that
 failed before publication is kept until that branch publishes again or is
 deleted; on a branch that never publishes again it stays, and its table's
 result row counts it under `unpublished_manifests`. Age never decides a
-table version: an old staging is not proof that its writer stopped, and an
-old pinned version is never removed while a retained graph commit names it.
-Files no listed manifest references, including a running write's files
-before its commit names them and temporary manifests, follow Lance's
-seven-day unverified-file rule, measured on the storage's clock rather than
-the clock of the machine that runs `cleanup`. Each orphan Blob sidecar must
-satisfy that age rule itself, even when its parent data file is older. A
-write that `cleanup` overtakes this way, one stalled for more than seven days
-between writing its files and committing them, is refused with a conflict
-before it publishes and changes nothing; send it again.
+table version: an old staging does not prove its writer stopped, and a
+retained commit's pin is never removed. Unreferenced files, a running write's
+included, follow Lance's seven-day rule on the storage's clock, as does each
+orphan Blob sidecar on its own; a write stalled past it is refused, unchanged,
+and can be sent again.
 
 Each table's result row (under `--json`) carries `bytes_removed`,
 `manifests_removed` (table versions deleted: published ones no retained graph
