@@ -1095,11 +1095,43 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Term::Fix {
-                    name, body, rounds, ..
+                    name,
+                    body,
+                    rounds,
+                    lattice,
                 } => {
+                    // A `min` or `max` column is a lattice the fixpoint
+                    // improves rows in, not a set it adds rows to; this
+                    // interpreter evaluates the set fixpoint only.
+                    if !lattice.is_empty() {
+                        return unsupported(format!(
+                            "a recursion with `min` or `max` columns ({})",
+                            lattice.join(", ")
+                        ));
+                    }
+                    // A round evaluates the body once over the rows the
+                    // rounds before it reached; the fixpoint is the first
+                    // round that adds no row. Without a budget the rounds
+                    // end: every round but the last adds a row, and the
+                    // rows are drawn from the graph's references and stored
+                    // values, a finite domain. With `@budget(rounds = n)`
+                    // an n-th round that still adds a row fails the read
+                    // (`E7`), never returning a relation short of the
+                    // fixpoint.
                     let mut current: Vec<Row> = Vec::new();
-                    let limit = rounds.unwrap_or(1_000);
-                    for _ in 0..limit {
+                    let mut round = 0_u64;
+                    loop {
+                        if rounds.is_some_and(|budget| round >= budget) {
+                            self.rec.remove(name);
+                            return Err(Refusal::Runtime(
+                                omnigraph_compiler::query::codes::E7.as_str(),
+                                format!(
+                                    "`{name}` still added a row in round {round}, the last \
+                                     round its budget admits"
+                                ),
+                            ));
+                        }
+                        round += 1;
                         self.rec.insert(name.clone(), current.clone());
                         let next = self.term(body, env)?.rows;
                         let mut merged = current.clone();

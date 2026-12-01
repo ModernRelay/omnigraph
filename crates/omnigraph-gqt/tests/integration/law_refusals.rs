@@ -104,6 +104,10 @@ const NOT_RAISED: &[(&str, &str)] = &[
         "P006",
         "the planner's assertion that a term arrived lowered: the checker refuses every term the planner does not lower (T86), so a query reaching it is a defect, never a refusal",
     ),
+    (
+        "E7",
+        "a recursion's round budget overrun: the checker refuses recursion (T86) until stage Rec lowers `Fix`, so no query runs one; the reference interpreter raises it on a `Fix` its own tests assemble",
+    ),
 ];
 
 /// A refusal raised past the type checker, by the planner or while the

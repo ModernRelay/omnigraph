@@ -337,8 +337,7 @@ whatever its population declares first
 
 ## Execution codes
 
-An execution code refuses a row while the query or write runs
-(`execution error: E2: …`). A refused write publishes nothing. A `limit`, `limit 0` included, hides no refusal: the return items and order keys are computed on every row before the cut.
+An execution code refuses a row while the query or write runs (`execution error: E2: …`). A refused write publishes nothing. A `limit`, `limit 0` included, hides no refusal: the return items and order keys are computed on every row before the cut.
 
 | Code | Meaning |
 |---|---|
@@ -348,3 +347,4 @@ An execution code refuses a row while the query or write runs
 | `E4` | The rows of one write statement give one entity's property two values, which row order would otherwise decide; make the selection reach each entity once, or agree on the value. |
 | `E5` | A [function](functions.md)'s argument is outside its domain (the root of a negative number, a negative count), or `percentile`'s bound fraction is null or outside 0 to 1. |
 | `E6` | A value does not convert to `cast`'s type: text that is not a literal of the type, or a number out of its range. |
+| `E7` | A recursion's last round under its `@budget(rounds = n)` still added a row, so the read stops short of its fixpoint and fails. Recursion is refused at type check in this release (`T86`); the code is reserved for the stage that runs it. |

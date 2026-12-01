@@ -493,11 +493,12 @@ fn scan_to_rec_ref(term: &mut Term, var: &str, name: &str) {
     }
 }
 
-#[test]
-fn fix_iterates_a_recursive_read_to_its_fixpoint() {
-    // The checker refuses a recursive read in this release (`T86`), so the
-    // `Fix` is assembled from two checked reads: the base arm, and the step
-    // with its scan of `$q` replaced by the recursive relation.
+/// Everyone `$from` reaches through `knows`, as a `Fix` under the round
+/// budget `rounds` and with the lattice columns `lattice`. The checker
+/// refuses a recursive read in this release (`T86`), so the `Fix` is
+/// assembled from two checked reads: the base arm, and the step with its
+/// scan of `$q` replaced by the recursive relation.
+fn reachable(rounds: Option<u64>, lattice: Vec<String>) -> (Catalog, Graph, CoreRead) {
     let catalog = catalog();
     let graph = Graph::from_export(&catalog, DATA).unwrap();
     let src = "query base($from: String) { match { $p: Person, $p knows $q } where $p.name = $from return { $q } }
@@ -521,19 +522,52 @@ query step() { match { $q: Person, $q knows $r } return { $r as q } }";
             left: std::sync::Arc::new(base.term.clone()),
             right: std::sync::Arc::new(step),
         }),
-        rounds: None,
-        lattice: Vec::new(),
+        rounds,
+        lattice,
     };
+    (catalog, graph, read)
+}
+
+/// A `Fix` evaluates rounds until one adds no row. From ann that is the
+/// third: the first reaches bob, the second cyd, the third nothing new. A
+/// budget that admits the third round returns the fixpoint; one that ends
+/// on a round that still added a row fails the read with `E7`, never
+/// returning the rows reached so far.
+#[test]
+fn fix_iterates_a_recursive_read_to_its_fixpoint() {
     let params = HashMap::from([("from".to_string(), Literal::String("ann".into()))]);
-    let (out, _) = Interpreter::new(&catalog, &graph, &params)
-        .run(&read)
-        .unwrap();
-    assert_eq!(
-        sorted(out),
-        vec![
-            json!({"q": {"@id": "bob", "name": "bob", "age": 40}}),
-            json!({"q": {"@id": "cyd", "name": "cyd", "age": 30, "city": "Rome"}})
-        ]
+    let fixpoint = vec![
+        json!({"q": {"@id": "bob", "name": "bob", "age": 40}}),
+        json!({"q": {"@id": "cyd", "name": "cyd", "age": 30, "city": "Rome"}}),
+    ];
+    for rounds in [None, Some(3), Some(4)] {
+        let (catalog, graph, read) = reachable(rounds, Vec::new());
+        let (out, _) = Interpreter::new(&catalog, &graph, &params)
+            .run(&read)
+            .unwrap();
+        assert_eq!(sorted(out), fixpoint, "{rounds:?}");
+    }
+    for rounds in [0, 1, 2] {
+        let (catalog, graph, read) = reachable(Some(rounds), Vec::new());
+        let refused = Interpreter::new(&catalog, &graph, &params).run(&read);
+        assert!(
+            matches!(&refused, Err(Refusal::Runtime(code, _)) if *code == "E7"),
+            "a budget of {rounds}: {refused:?}"
+        );
+    }
+}
+
+/// A `Fix` with a `min` or `max` column improves rows in a lattice, which
+/// this interpreter does not evaluate: it refuses the read rather than
+/// computing the set fixpoint in its place.
+#[test]
+fn a_lattice_fix_is_unsupported() {
+    let params = HashMap::from([("from".to_string(), Literal::String("ann".into()))]);
+    let (catalog, graph, read) = reachable(Some(50), vec!["q".to_string()]);
+    let refused = Interpreter::new(&catalog, &graph, &params).run(&read);
+    assert!(
+        matches!(refused, Err(Refusal::Unsupported(_))),
+        "{refused:?}"
     );
 }
 

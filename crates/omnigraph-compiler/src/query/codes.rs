@@ -151,6 +151,11 @@ codes! {
     // registry's scalar rows): the failure keeps its place, as arithmetic's.
     E5 = "a registry row's argument is outside its domain";
     E6 = "a value does not convert to the cast's type";
+    // A recursion (`Fix`, stage Rec) whose last round its declared
+    // `@budget(rounds = n)` admits still changed a row (the GQ 3 RFC,
+    // section 2, the `Fix` row): the read fails rather than returning a
+    // relation short of its fixpoint.
+    E7 = "a recursion's round budget ran out before its fixpoint";
 }
 
 #[cfg(test)]
