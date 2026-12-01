@@ -1987,6 +1987,17 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     .iter()
                     .find(|p| p.as_rule() == Rule::bare_elements_rec)
                 {
+                    // The `where` written after the bare elements, if any.
+                    let bare_where = parts
+                        .iter()
+                        .find(|p| {
+                            p.as_rule() == Rule::where_clause
+                                && p.as_span().start() >= bare.as_span().end()
+                        })
+                        .cloned();
+                    let where_pair = where_pair
+                        .as_ref()
+                        .filter(|w| w.as_span().start() < bare.as_span().start());
                     // Cypher's `detach` before a statement is its own refusal.
                     let kids: Vec<Pair<Rule>> = bare.clone().into_inner().collect();
                     if let Some(detach) = kids.iter().find(|k| k.as_rule() == Rule::detach_rec)
@@ -1997,8 +2008,9 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     return Err(bare_elements(
                         input,
                         selection.as_ref(),
-                        where_pair.as_ref(),
+                        where_pair,
                         bare,
+                        bare_where.as_ref(),
                         None,
                     ));
                 }
@@ -2110,6 +2122,7 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     selection.as_ref(),
                     where_pair.as_ref(),
                     &part,
+                    None,
                     Some(first_stmt.as_span().start()),
                 ));
             }
@@ -2140,12 +2153,14 @@ fn match_nobrace(section: &Pair<Rule>) -> Refusal {
 /// statements), or after its last statement (`statements_at` is where the
 /// group's statements start): the fix writes the group's `match { … }` and
 /// `where` before its statements, the misplaced elements joined to it and
-/// their predicates moved to the `where`.
+/// their predicates moved to the `where`, a `where` written after them
+/// (`bare_where`) included.
 fn bare_elements(
     input: &str,
     selection: Option<&Pair<Rule>>,
     where_pair: Option<&Pair<Rule>>,
     bare: &Pair<Rule>,
+    bare_where: Option<&Pair<Rule>>,
     statements_at: Option<usize>,
 ) -> Refusal {
     let mut pieces = Pieces::default();
@@ -2165,8 +2180,12 @@ fn bare_elements(
             .into_inner()
             .filter(|p| p.as_rule() == Rule::element),
     );
+    if let Some(w) = bare_where {
+        pieces.preds.push(where_expr_text(w));
+    }
     let rebuilt = pieces.render_match();
     let (bs, be) = span_of(bare);
+    let be = bare_where.map_or(be, |w| w.as_span().end());
     let be = input[..be].trim_end().len();
     let mut edits = Vec::new();
     match statements_at {
