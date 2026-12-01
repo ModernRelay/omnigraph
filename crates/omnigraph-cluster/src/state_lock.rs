@@ -242,7 +242,10 @@ impl Drop for StateLockGuard {
         }
         match self.kind {
             kind if !kind.is_object_store() => {
-                let path = self.uri.trim_start_matches("file://");
+                let Ok(local) = omnigraph_storage::LocalRoot::parse_as_written(&self.uri) else {
+                    return;
+                };
+                let path = local.as_path();
                 let still_owned = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|text| StateLockFile::parse(&text).ok())

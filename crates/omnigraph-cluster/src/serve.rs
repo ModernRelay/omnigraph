@@ -434,7 +434,7 @@ async fn cluster_graph_impl(
         let Some((root, leaf)) = cluster_graph_of_layout(uri) else {
             continue;
         };
-        if !roots.insert(root.clone()) || crate::store::is_refused_local_root(&root) {
+        if !roots.insert(root.clone()) {
             continue;
         }
         let store = match binding {
@@ -481,13 +481,8 @@ async fn cluster_graph_impl(
                 }
                 return Err(mismatch());
             };
-            let expected = format!(
-                "{}/graphs/{leaf}",
-                store
-                    .canonical_root()?
-                    .trim_start_matches("file://")
-                    .trim_end_matches('/')
-            );
+            let expected =
+                omnigraph_storage::join_uri(&store.canonical_root()?, &format!("graphs/{leaf}"));
             if canonical != expected {
                 return Err(mismatch());
             }

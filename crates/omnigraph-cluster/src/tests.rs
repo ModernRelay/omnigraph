@@ -4433,63 +4433,84 @@ async fn storage_root_file_uri_relocates_the_cluster_issue_907() {
     let snapshot = read_serving_snapshot(dir.path()).await.unwrap();
     let bound = read_root_bound_serving_snapshot(dir.path()).await.unwrap();
     let canonical = fs::canonicalize(&storage_root).unwrap();
-    assert_eq!(
-        bound.canonical_root(),
-        format!(
-            "file://{}",
-            omnigraph_storage::normalize_local_path(&canonical)
-        )
-    );
-    // The root reads back as the declared directory. On Windows it once
-    // carried the `\\?\` prefix, and no reader mapped it back.
-    let local = omnigraph_storage::normalize_root_uri(bound.canonical_root()).unwrap();
-    assert_eq!(fs::canonicalize(&local).unwrap(), canonical);
+    let expected = omnigraph_storage::LocalRoot::from_path(&canonical).unwrap();
+    assert_eq!(bound.canonical_root(), expected.to_file_uri());
+    // The root reads back as the declared directory, through its URI.
+    let local = omnigraph_storage::LocalRoot::parse(bound.canonical_root()).unwrap();
+    assert_eq!(local, expected);
+    assert_eq!(fs::canonicalize(local.as_path()).unwrap(), canonical);
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
 
     assert!(
-        snapshot.graphs[0].root.starts_with(&local),
+        snapshot.graphs[0].root.starts_with(local.as_path()),
         "{:?}",
         snapshot.graphs[0].root
     );
 }
 
-/// A config directory whose path holds `?`, `#` or `%` is refused before any
-/// read or write: its `file://` root would name another directory. The first
-/// error names the root and what to do, not a failed lock read.
+/// A config directory is one `LocalRoot`: a name holding `#`, `%`, a space or
+/// non-ASCII applies and reads back through its `file://` URI, and a `?` is
+/// refused before any read or write with the raw root in the report.
 #[tokio::test]
-async fn plan_refuses_a_config_dir_path_with_uri_delimiters_issue_907() {
-    // Windows refuses `?` in a name; `#` and `%` cover the rule there.
-    let names = ["og?13", "og#13", "og%2513"];
-    for name in names
-        .into_iter()
-        .filter(|name| cfg!(unix) || !name.contains('?'))
-    {
+async fn plan_and_apply_follow_a_config_dir_path_with_uri_delimiters_issue_907() {
+    for name in ["og#13", "og%2513", "og 13", "og\u{e9}13"] {
         let parent = tempdir().unwrap();
         let dir = parent.path().join(name);
         fs::create_dir(&dir).unwrap();
-        let source = fixture();
-        for file in [
-            "people.pg",
-            "people.gq",
-            "base.policy.yaml",
-            CLUSTER_CONFIG_FILE,
-        ] {
-            fs::copy(source.path().join(file), dir.join(file)).unwrap();
-        }
+        copy_fixture_files(&dir);
+        let out = apply_identity_fixture(&dir).await;
+        assert!(out.converged, "{name}: {out:?}");
+        assert!(dir.join(CLUSTER_STATE_FILE).exists(), "{name}");
+        let siblings: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            siblings,
+            [std::ffi::OsString::from(name)],
+            "{name}: wrote outside its root"
+        );
+        let bound = read_root_bound_serving_snapshot(&dir).await.unwrap();
+        let local = omnigraph_storage::LocalRoot::parse(bound.canonical_root()).unwrap();
+        assert_eq!(
+            fs::canonicalize(local.as_path()).unwrap(),
+            fs::canonicalize(&dir).unwrap()
+        );
+    }
+    // Windows refuses `?` in a name.
+    if cfg!(unix) {
+        let parent = tempdir().unwrap();
+        let dir = parent.path().join("og?13");
+        fs::create_dir(&dir).unwrap();
+        copy_fixture_files(&dir);
         let out = plan_config_dir(&dir).await;
-        assert!(!out.ok, "{name}: planned a root no file URI names");
+        assert!(!out.ok, "planned a root Lance cannot address");
         let error = out
             .diagnostics
             .iter()
             .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
             .unwrap();
-        assert_eq!(error.code, "storage_root_invalid", "{name}: {error:?}");
+        assert_eq!(error.code, "storage_root_invalid", "{error:?}");
+        assert!(error.message.contains("holds '?'"), "{error:?}");
         assert!(
-            error.message.contains("path without ?, # or %"),
-            "{name}: {error:?}"
+            out.state_observations.state_path.contains("og?13"),
+            "a refused root is reported as written: {:?}",
+            out.state_observations.state_path
         );
-        assert!(store::ClusterStore::for_config_dir(&dir).is_err(), "{name}");
-        assert!(!dir.join("__cluster").exists(), "{name}: nothing written");
+        assert!(store::ClusterStore::for_config_dir(&dir).is_err());
+        assert!(!dir.join("__cluster").exists(), "nothing written");
+    }
+}
+
+fn copy_fixture_files(dir: &Path) {
+    let source = fixture();
+    for file in [
+        "people.pg",
+        "people.gq",
+        "base.policy.yaml",
+        CLUSTER_CONFIG_FILE,
+    ] {
+        fs::copy(source.path().join(file), dir.join(file)).unwrap();
     }
 }
 
