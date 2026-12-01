@@ -29,7 +29,7 @@ use omnigraph_planner::{AggregateSpec, AntiJoinStrategy};
 use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
 use super::shape::{Breaker, work};
-use super::subquery_aggregate::{RowCountPredicate, SubqueryAggregate, ValueAccumulator};
+use super::subquery_aggregate::{RowCountPredicate, SubqueryAggregate};
 use super::{drain_one, external};
 use crate::engine::graph::{GraphIndexHandle, bulk_anti_join_mask};
 use crate::error::{OmniError, Result};
@@ -367,13 +367,14 @@ impl ExecutionPlan for AntiJoinMaskExec {
                         }
                         let tagged_batch = tag_batch(&wide, tagged).map_err(external)?;
                         reservation.hold(&tagged_batch)?;
-                        reservation.entries::<u64>(num_rows)?;
-                        if SubqueryAggregate::tracks_values(aggregate_spec) {
-                            reservation.entries::<ValueAccumulator>(num_rows)?;
-                        }
-                        let mut aggregate =
-                            SubqueryAggregate::new(&predicate, aggregate_spec, &params, num_rows)
-                                .map_err(external)?;
+                        let mut aggregate = SubqueryAggregate::new(
+                            &predicate,
+                            aggregate_spec,
+                            &params,
+                            num_rows,
+                            &*reservation,
+                        )
+                        .map_err(external)?;
                         // The leaf reads the tagged batch when its stream is first
                         // polled, so the guard lives until the stream ends.
                         slot.fill(tagged_batch);
@@ -433,12 +434,9 @@ async fn key_set_mask(
     let unmatched = groups.len() as u32;
     let discarded = unmatched + 1;
     let group_count = groups.len() + 2;
-    reservation.entries::<u64>(group_count)?;
-    if SubqueryAggregate::tracks_values(aggregate_spec) {
-        reservation.entries::<ValueAccumulator>(group_count)?;
-    }
     let mut aggregate =
-        SubqueryAggregate::new(predicate, aggregate_spec, params, group_count).map_err(external)?;
+        SubqueryAggregate::new(predicate, aggregate_spec, params, group_count, reservation)
+            .map_err(external)?;
     let (mut hashes, mut inner_groups) = (Vec::new(), Vec::new());
     fold_inner(
         &mut inner,
@@ -500,7 +498,9 @@ async fn fold_inner(
             .map(|arg| crate::engine::expr::evaluate_expr(&batch, arg, params))
             .transpose()
             .map_err(external)?;
-        aggregate.absorb(&tags, values.as_ref()).map_err(external)?;
+        aggregate
+            .absorb(&tags, values.as_ref(), reservation)
+            .map_err(external)?;
     }
     Ok(())
 }

@@ -12,10 +12,8 @@ use std::sync::Mutex;
 
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::datasource::sink::DataSinkExec;
-use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
-use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
@@ -37,7 +35,9 @@ use omnigraph_planner::{
 
 use super::adapters::{GqProjectionExpr, LoweringId, Projected};
 use super::collect_aggregate::{CollectUdaf, Finish};
-use super::exact_aggregate::{EXACT_CARRIER, ExactIntegerAvgUdaf, ExactIntegerUdaf};
+use super::exact_aggregate::{
+    EXACT_CARRIER, ExactFloatUdaf, ExactIntegerAvgUdaf, ExactIntegerUdaf,
+};
 use super::operators::{
     AntiJoinMaskExec, CatalogueExec, ContainsJoinExec, CorrelateExec, CorrelateGroup,
     CorrelateOuter, CorrelateRead, CrossJoinExec, CsvSourceExec, ExpandExec, ExpandExecution,
@@ -538,11 +538,9 @@ impl<'l, 'a> Walk<'l, 'a> {
             }
             (AggFunc::Sum | AggFunc::Avg, Accumulator::Float64) => {
                 argument = Arc::new(CastExpr::new(argument, DataType::Float64, None));
-                if *func == AggFunc::Sum {
-                    sum_udaf()
-                } else {
-                    avg_udaf()
-                }
+                Arc::new(datafusion::logical_expr::AggregateUDF::from(
+                    ExactFloatUdaf::new(*func == AggFunc::Avg, result.clone()),
+                ))
             }
             (AggFunc::Min, Accumulator::Extremum) => min_udaf(),
             (AggFunc::Max, Accumulator::Extremum) => max_udaf(),

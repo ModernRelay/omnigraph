@@ -1,0 +1,88 @@
+# issue: none
+# notes: A float sum is the exact sum of its values rounded once to F64, and a float
+# notes: mean that exact sum divided by the count, rounded once: a function of the
+# notes: values alone. Summed left to right, 1e16, 1.0 and -1e16 give 0 or 1 by row
+# notes: order, and ten 0.1 give 0.9999999999999999; each team below writes its rows
+# notes: in another order, and the layout runs store them in others again.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Entry {
+    key: String @key
+    team: String
+    x: F64?
+    w: F32?
+}
+
+--- seed
+{"type":"Entry","data":{"key":"a1","team":"a","x":1e16,"w":100000000}}
+{"type":"Entry","data":{"key":"a2","team":"a","x":1.0,"w":1}}
+{"type":"Entry","data":{"key":"a3","team":"a","x":-1e16,"w":-100000000}}
+{"type":"Entry","data":{"key":"b1","team":"b","x":-1e16}}
+{"type":"Entry","data":{"key":"b2","team":"b","x":1e16}}
+{"type":"Entry","data":{"key":"b3","team":"b","x":1.0}}
+{"type":"Entry","data":{"key":"b4","team":"b"}}
+{"type":"Entry","data":{"key":"c1","team":"c","x":1.0}}
+{"type":"Entry","data":{"key":"c2","team":"c","x":-1e16}}
+{"type":"Entry","data":{"key":"c3","team":"c","x":1e16}}
+{"type":"Entry","data":{"key":"d0","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d1","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d2","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d3","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d4","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d5","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d6","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d7","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d8","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"d9","team":"d","x":0.1}}
+{"type":"Entry","data":{"key":"e1","team":"e"}}
+
+--- query
+query by_team() {
+    match { $e: Entry }
+    return { $e.team, sum($e.x) as total, avg($e.x) as mean, sum($e.w) as single }
+}
+--- expect unordered
+{"e.team":"a","total":1.0,"mean":0.3333333333333333,"single":1.0}
+{"e.team":"b","total":1.0,"mean":0.3333333333333333}
+{"e.team":"c","total":1.0,"mean":0.3333333333333333}
+{"e.team":"d","total":1.0,"mean":0.1}
+{"e.team":"e"}
+--- expect shape
+e.team: String
+total: F64?
+mean: F64?
+single: F64?
+--- expect plan
+aggregate total: sum(F64?) float64 round_to_nearest -> F64?
+aggregate mean: avg(F64?) float64 round_to_nearest -> F64?
+aggregate single: sum(F32?) float64 round_to_nearest -> F64?
+result columns [e.team: String, total: F64?, mean: F64?, single: F64?]
+
+--- query
+query whole() {
+    match { $e: Entry } where $e.team != "d"
+    return { sum($e.x) as total, avg($e.x) as mean }
+}
+--- expect unordered
+{"total":3.0,"mean":0.3333333333333333}
+--- expect shape
+total: F64
+mean: F64
+
+--- query
+query block_total() {
+    match { $t: Entry }
+    where $t.key = "a1" and sum($e.x) { $e: Entry where $e.team = $t.team } = 1.0
+        and avg($e.x) { $e: Entry where $e.team = $t.team } = 0.3333333333333333
+    return { $t.key }
+}
+--- expect unordered
+{"t.key":"a1"}
+--- expect shape
+t.key: String

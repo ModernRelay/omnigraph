@@ -10,6 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
+use omnigraph_compiler::exact_sum::ExactSum;
 use omnigraph_compiler::ir::{BlockAggregateExpr, ParamMap, SubqueryPredicate};
 use omnigraph_compiler::query::value::{AggFunc, CompOp};
 use omnigraph_compiler::types::{AggSignature, ExprType};
@@ -17,14 +18,27 @@ use omnigraph_planner::{Accumulator, AggregateSpec, plan_block_aggregate};
 
 use crate::engine::constant::evaluate_constant_array;
 use crate::engine::expr::compare_arrays;
+use crate::engine::operators::memory::WorkMemory;
 use crate::engine::typed_value::{cast_block_array, check_array_type};
 use crate::error::{OmniError, Result};
 
-/// An implementation selected by the planner, never by a batch's values.
-#[derive(Debug, Clone, Copy)]
+/// An implementation selected by the planner, never by a batch's values:
+/// an exact integer total, or the exact total of floats ([`ExactSum`]),
+/// each rounded once when read.
+#[derive(Debug, Clone)]
 pub(super) enum Number {
     Exact(i128),
-    Float(f64),
+    Float(ExactSum),
+}
+
+/// A float total that is not a finite `F64` (`E3`).
+fn not_finite(function: &str) -> OmniError {
+    OmniError::Compiler(omnigraph_compiler::error::CompilerError::query(
+        omnigraph_compiler::query::diagnostic::QueryDiagnostic::execution(
+            omnigraph_compiler::query::codes::E3,
+            format!("block `{function}` over floats is not finite"),
+        ),
+    ))
 }
 
 impl Number {
@@ -35,7 +49,7 @@ impl Number {
                     OmniError::manifest("block integer sum exceeds the exact i128 range")
                 })?;
             }
-            (Self::Float(total), Self::Float(value)) => *total += value,
+            (Self::Float(total), Self::Float(value)) => total.merge(&value),
             (Self::Exact(_), Self::Float(_)) | (Self::Float(_), Self::Exact(_)) => {
                 return Err(OmniError::manifest_internal(
                     "block accumulator input differs from its specification",
@@ -45,11 +59,47 @@ impl Number {
         Ok(())
     }
 
-    fn finalize(self) -> ScalarValue {
-        ScalarValue::Float64(Some(match self {
-            Self::Exact(value) => value as f64,
-            Self::Float(value) => value,
-        }))
+    fn add_float(&mut self, value: f64) -> Result<()> {
+        match self {
+            Self::Float(total) => {
+                total.add(value);
+                Ok(())
+            }
+            Self::Exact(_) => Err(OmniError::manifest_internal(
+                "block accumulator input differs from its specification",
+            )),
+        }
+    }
+
+    /// The total divided by `divisor`, rounded once to `F64`.
+    fn finalize(&self, function: &str, divisor: u64) -> Result<ScalarValue> {
+        let total = match self {
+            Self::Exact(value) => {
+                let mut total = ExactSum::new();
+                total.add_integer(*value);
+                total
+            }
+            Self::Float(total) => total.clone(),
+        };
+        Ok(ScalarValue::Float64(
+            total.ratio(divisor).map_err(|_| not_finite(function))?,
+        ))
+    }
+}
+
+/// The memory a block aggregate charges for the state it holds: the
+/// operator's work memory. The aggregate charges itself, from what each
+/// accumulator holds, heap included, so a caller never charges a size it
+/// cannot see.
+pub(crate) trait StateMemory {
+    fn charge(&self, bytes: usize) -> Result<()>;
+}
+
+impl StateMemory for WorkMemory {
+    fn charge(&self, bytes: usize) -> Result<()> {
+        // Classified as every work-memory refusal is: a pool refusal is
+        // the typed `query_memory_bytes` limit.
+        self.grow(bytes).map_err(|error| self.error(error))
     }
 }
 
@@ -62,6 +112,26 @@ pub(super) enum ValueAccumulator {
 }
 
 impl ValueAccumulator {
+    /// What this accumulator holds: its entry, charged as every collection
+    /// entry is ([`WorkMemory::entry_bytes`]), and its heap.
+    fn bytes(&self) -> usize {
+        WorkMemory::entry_bytes::<Self>().saturating_add(self.heap_bytes())
+    }
+
+    /// The bytes this accumulator holds outside its entry: an exact float
+    /// total's limbs, an extremum's string or list.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Sum(Number::Exact(_)) => 0,
+            Self::Sum(Number::Float(total)) => total.heap_bytes(),
+            Self::Min(value) | Self::Max(value) => value.as_ref().map_or(0, |value| {
+                value
+                    .size()
+                    .saturating_sub(std::mem::size_of::<ScalarValue>())
+            }),
+        }
+    }
+
     fn for_spec(func: AggFunc, spec: AggregateSpec) -> Result<Option<Self>> {
         Ok(match (func, spec.accumulator) {
             (AggFunc::Count, Accumulator::Count) => None,
@@ -69,7 +139,7 @@ impl ValueAccumulator {
                 Some(Self::Sum(Number::Exact(0)))
             }
             (AggFunc::Sum | AggFunc::Avg, Accumulator::Float64) => {
-                Some(Self::Sum(Number::Float(0.0)))
+                Some(Self::Sum(Number::Float(ExactSum::new())))
             }
             (AggFunc::Min, Accumulator::Extremum) => Some(Self::Min(None)),
             (AggFunc::Max, Accumulator::Extremum) => Some(Self::Max(None)),
@@ -107,9 +177,7 @@ impl ValueAccumulator {
             (Self::Sum(total), Column::Exact(values)) => {
                 total.add(Number::Exact(values.value(row)))?
             }
-            (Self::Sum(total), Column::Float(values)) => {
-                total.add(Number::Float(values.value(row)))?
-            }
+            (Self::Sum(total), Column::Float(values)) => total.add_float(values.value(row))?,
             (Self::Min(extremum), Column::Scalar(values)) => {
                 fold_extremum(extremum, values, row, Ordering::Greater)?;
             }
@@ -310,15 +378,14 @@ pub(crate) struct SubqueryAggregate {
 }
 
 impl SubqueryAggregate {
-    pub(crate) fn tracks_values(spec: Option<AggregateSpec>) -> bool {
-        spec.is_some_and(|spec| spec.accumulator != Accumulator::Count)
-    }
-
+    /// The aggregate of `outer_rows` outer rows (or groups), its counts and
+    /// accumulators charged to `memory` before they are allocated.
     pub(crate) fn new(
         predicate: &SubqueryPredicate,
         spec: Option<AggregateSpec>,
         params: &ParamMap,
         outer_rows: usize,
+        memory: &dyn StateMemory,
     ) -> Result<Self> {
         let expected = plan_block_aggregate(&predicate.left)
             .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
@@ -340,6 +407,9 @@ impl SubqueryAggregate {
                 ));
             }
         };
+        let per_row = WorkMemory::entry_bytes::<u64>()
+            .saturating_add(accumulator.as_ref().map_or(0, ValueAccumulator::bytes));
+        memory.charge(outer_rows.saturating_mul(per_row))?;
         Ok(Self {
             comparison: BoundComparison::new(predicate, params)?,
             spec,
@@ -350,7 +420,14 @@ impl SubqueryAggregate {
 
     /// Null arguments do not contribute. Every nonnull argument is interpreted
     /// only in its signature's type and the planner's selected accumulator.
-    pub(crate) fn absorb(&mut self, tags: &UInt32Array, values: Option<&ArrayRef>) -> Result<()> {
+    /// An accumulator whose heap grows as it folds (an extremum's longer
+    /// string) charges the growth to `memory`.
+    pub(crate) fn absorb(
+        &mut self,
+        tags: &UInt32Array,
+        values: Option<&ArrayRef>,
+        memory: &dyn StateMemory,
+    ) -> Result<()> {
         let column = match (self.comparison.left.leaf(), self.spec, values) {
             (BlockAggregateExpr::CountRows { .. }, None, None) => None,
             (BlockAggregateExpr::Aggregate { signature, .. }, Some(spec), Some(values)) => {
@@ -394,7 +471,13 @@ impl SubqueryAggregate {
                 .checked_add(1)
                 .ok_or_else(|| OmniError::manifest("block row counter overflow"))?;
             if let (Some(column), Some(accumulators)) = (&column, &mut self.values) {
-                accumulators[tag].fold(column, row)?;
+                let accumulator = &mut accumulators[tag];
+                let before = accumulator.heap_bytes();
+                accumulator.fold(column, row)?;
+                let after = accumulator.heap_bytes();
+                if after > before {
+                    memory.charge(after - before)?;
+                }
             }
         }
         Ok(())
@@ -430,32 +513,20 @@ impl SubqueryAggregate {
                 if count == 0 {
                     null()?
                 } else {
-                    sum.finalize()
+                    sum.finalize("sum", 1)?
                 }
             }
+            // A mean: the exact total divided by the count once.
             (
                 BlockAggregateExpr::Aggregate {
                     func: AggFunc::Avg, ..
                 },
-                Some(ValueAccumulator::Sum(Number::Float(sum))),
+                Some(ValueAccumulator::Sum(sum)),
             ) => {
                 if count == 0 {
                     null()?
                 } else {
-                    ScalarValue::Float64(Some(sum / count as f64))
-                }
-            }
-            // An integer mean: the exact total divided once.
-            (
-                BlockAggregateExpr::Aggregate {
-                    func: AggFunc::Avg, ..
-                },
-                Some(ValueAccumulator::Sum(Number::Exact(sum))),
-            ) => {
-                if count == 0 {
-                    null()?
-                } else {
-                    ScalarValue::Float64(Some(*sum as f64 / count as f64))
+                    sum.finalize("avg", count)?
                 }
             }
             (
@@ -600,6 +671,93 @@ mod tests {
     use omnigraph_compiler::query::value::Literal;
     use omnigraph_compiler::types::{PropType, ScalarType};
 
+    /// Memory with no limit, for tests of what an aggregate computes.
+    struct Unbounded;
+
+    impl StateMemory for Unbounded {
+        fn charge(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Memory that admits `limit` bytes in all, recording what it was asked.
+    struct Capped {
+        limit: usize,
+        charged: std::cell::Cell<usize>,
+    }
+
+    impl StateMemory for Capped {
+        fn charge(&self, bytes: usize) -> Result<()> {
+            let total = self.charged.get().saturating_add(bytes);
+            if total > self.limit {
+                return Err(OmniError::manifest("over the test's memory limit"));
+            }
+            self.charged.set(total);
+            Ok(())
+        }
+    }
+
+    /// An aggregate charges what its accumulators hold, heap included: a
+    /// float total is inline while it is a window, and its promotion to the
+    /// long accumulator, which is on the heap, is charged when it happens.
+    /// An extremum charges a longer string as it replaces a shorter one.
+    #[test]
+    fn an_aggregate_charges_its_accumulators_heap() {
+        let rows = 1_000;
+        let entries = rows
+            * (WorkMemory::entry_bytes::<u64>() + WorkMemory::entry_bytes::<ValueAccumulator>());
+        let float = column_predicate(
+            AggFunc::Sum,
+            ScalarType::F64,
+            IRExpr::Literal(Literal::Float(0.0), scalar(ScalarType::F64, false)),
+        );
+        let spec = plan_block_aggregate(&float.left).unwrap();
+        let memory = Capped {
+            limit: usize::MAX,
+            charged: Default::default(),
+        };
+        let mut sum =
+            SubqueryAggregate::new(&float, spec, &ParamMap::new(), rows, &memory).unwrap();
+        assert_eq!(memory.charged.get(), entries, "a window is inline");
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.5, 1e300, 1e-300]));
+        sum.absorb(&UInt32Array::from(vec![0, 0, 1, 1]), Some(&values), &memory)
+            .unwrap();
+        assert_eq!(
+            memory.charged.get() - entries,
+            match &sum.values.as_ref().unwrap()[1] {
+                ValueAccumulator::Sum(Number::Float(total)) => total.heap_bytes(),
+                _ => unreachable!(),
+            },
+            "only the promoted total is charged its limbs"
+        );
+        assert!(memory.charged.get() - entries >= 560);
+
+        let longest = column_predicate(
+            AggFunc::Max,
+            ScalarType::String,
+            IRExpr::Literal(
+                Literal::String(String::new()),
+                scalar(ScalarType::String, false),
+            ),
+        );
+        let spec = plan_block_aggregate(&longest.left).unwrap();
+        let memory = Capped {
+            limit: usize::MAX,
+            charged: Default::default(),
+        };
+        let mut max = SubqueryAggregate::new(&longest, spec, &ParamMap::new(), 1, &memory).unwrap();
+        let initial = memory.charged.get();
+        let values: ArrayRef =
+            Arc::new(arrow_array::StringArray::from(vec!["a", &"z".repeat(4096)]));
+        max.absorb(&UInt32Array::from(vec![0, 0]), Some(&values), &memory)
+            .unwrap();
+        assert!(
+            memory.charged.get() - initial >= 4096,
+            "{}",
+            memory.charged.get()
+        );
+    }
+
     fn scalar(kind: ScalarType, nullable: bool) -> ExprType {
         ExprType::from_prop(&PropType::scalar(kind, nullable))
     }
@@ -628,6 +786,7 @@ mod tests {
             plan_block_aggregate(&predicate.left).unwrap(),
             &ParamMap::new(),
             rows,
+            &Unbounded,
         )
         .unwrap()
     }
@@ -655,7 +814,7 @@ mod tests {
             let mut aggregate = aggregate(&predicate, 2);
             let values: ArrayRef = Arc::new(Int64Array::from(values));
             aggregate
-                .absorb(&UInt32Array::from(vec![0, 0]), Some(&values))
+                .absorb(&UInt32Array::from(vec![0, 0]), Some(&values), &Unbounded)
                 .unwrap();
             assert_eq!(
                 aggregate.aggregate(0).unwrap(),
@@ -670,7 +829,7 @@ mod tests {
         let mut total = aggregate(&predicate, 1);
         let values: ArrayRef = Arc::new(Int64Array::from(vec![9_007_199_254_740_993]));
         total
-            .absorb(&UInt32Array::from(vec![0]), Some(&values))
+            .absorb(&UInt32Array::from(vec![0]), Some(&values), &Unbounded)
             .unwrap();
         assert_eq!(
             total.aggregate(0).unwrap(),
@@ -688,7 +847,7 @@ mod tests {
         );
         let mut wide = aggregate(&predicate, 1);
         let values: ArrayRef = Arc::new(UInt64Array::from(vec![u64::MAX - 1, u64::MAX]));
-        wide.absorb(&UInt32Array::from(vec![0, 0]), Some(&values))
+        wide.absorb(&UInt32Array::from(vec![0, 0]), Some(&values), &Unbounded)
             .unwrap();
         assert_eq!(
             wide.aggregate(0).unwrap(),
@@ -709,10 +868,11 @@ mod tests {
             plan_block_aggregate(&exact_predicate.left).unwrap(),
             &ParamMap::from([("bound".into(), Literal::Integer(i128::from(i64::MAX)))]),
             1,
+            &Unbounded,
         )
         .unwrap();
         exact
-            .absorb(&UInt32Array::from(vec![0, 0]), Some(&values))
+            .absorb(&UInt32Array::from(vec![0, 0]), Some(&values), &Unbounded)
             .unwrap();
         assert_eq!(exact.keep_mask().unwrap(), BooleanArray::from(vec![true]));
 
@@ -724,7 +884,7 @@ mod tests {
         let mut narrow = aggregate(&predicate, 1);
         let values: ArrayRef = Arc::new(Float32Array::from(vec![f32::NAN, 0.2, 0.1]));
         narrow
-            .absorb(&UInt32Array::from(vec![0, 0, 0]), Some(&values))
+            .absorb(&UInt32Array::from(vec![0, 0, 0]), Some(&values), &Unbounded)
             .unwrap();
         assert_eq!(
             narrow.aggregate(0).unwrap(),
@@ -746,7 +906,11 @@ mod tests {
             let values: ArrayRef =
                 Arc::new(Float32Array::from(vec![f32::NAN, -0.0, 0.0, f32::NAN]));
             aggregate
-                .absorb(&UInt32Array::from(vec![0, 0, 0, 1]), Some(&values))
+                .absorb(
+                    &UInt32Array::from(vec![0, 0, 0, 1]),
+                    Some(&values),
+                    &Unbounded,
+                )
                 .unwrap();
             let ScalarValue::Float32(Some(value)) = aggregate.aggregate(0).unwrap() else {
                 panic!("extremum must preserve its F32 type");
@@ -805,7 +969,8 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert!(!bulk.existence_only());
-                let mut tagged = SubqueryAggregate::new(&predicate, None, &params, 1).unwrap();
+                let mut tagged =
+                    SubqueryAggregate::new(&predicate, None, &params, 1, &Unbounded).unwrap();
                 for count in [0, 1, 2, i64::MAX as u64] {
                     tagged.counts[0] = count;
                     assert_eq!(
@@ -853,12 +1018,12 @@ mod tests {
             ScalarType::I64,
             IRExpr::Literal(Literal::Float(0.0), scalar(ScalarType::F64, false)),
         );
-        assert!(SubqueryAggregate::new(&predicate, None, &ParamMap::new(), 0).is_err());
+        assert!(SubqueryAggregate::new(&predicate, None, &ParamMap::new(), 0, &Unbounded).is_err());
         let mut aggregate = aggregate(&predicate, 1);
         let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
         assert!(
             aggregate
-                .absorb(&UInt32Array::from(vec![0]), Some(&values))
+                .absorb(&UInt32Array::from(vec![0]), Some(&values), &Unbounded)
                 .unwrap_err()
                 .to_string()
                 .contains("violates compiler type")

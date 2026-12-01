@@ -120,7 +120,7 @@ Integer block `sum` accumulates exactly in 128 bits, refuses overflow of that
 range, and rounds the total once to `F64` before comparison: `9007199254740993`
 and `-9007199254740992` sum to `1`, while `9007199254740993` alone rounds to
 `9007199254740992`. As in `return`, integer `avg` divides that exact total
-once by the row count, so those two values average `0.5`. `min` and `max` retain
+once by the row count, so those two values average `0.5`. A float block `sum` or `avg` is exact and rounded once, as in `return`. `min` and `max` retain
 the column's declared type, including the full `U64` range; comparing a `U64`
 extremum with an `I64` parameter preserves both integer ranges. Row count and
 column `count` use `I64` and refuse a count beyond its range; column `count`
@@ -201,8 +201,8 @@ by its `from`'s `as` (`T85`). Each gives one column named by its alias or
 expression (`$p.name` gives `p.name`; a score drawn `as $s` gives `s`); duplicates are
 refused (`T25`).
 
-Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`, integer `avg` divides that
-total once, and a float `sum` or `avg` uses `F64`. `min` and `max` accept numeric, `String`, `Bool`,
+Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`, and integer `avg` divides that total once. A float `sum` is the exact sum of its values rounded once to `F64`, and a float `avg` that
+exact sum divided once by the count, so row order never changes either: `1e16`, `1.0` and `-1e16` sum to `1.0` in any order; a total beyond `F64` is `E3`. `min` and `max` accept numeric, `String`, `Bool`,
 `Date`, or `DateTime` columns and keep their type (false before true, dates chronologically).
 `collect(x)` is a group's non-null values as a `[T]` list in the value order (`-0.0` before `0.0`),
 `collect(distinct x)` without repeats, held in `query_memory_bytes` as it grows; a reference

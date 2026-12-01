@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::datetime_literal_millis;
+use omnigraph_compiler::exact_sum::{ExactSum, NotFinite};
 use omnigraph_compiler::ir::IRExpr;
 use omnigraph_compiler::ir::core::{
     Agg, Col, CoreRead, Count, LexicalQuery, RRF_MAX_K, RelTy, ScoreKind, ScoreQuery, Term, Ty,
@@ -135,19 +136,22 @@ impl Value {
     }
 }
 
-/// The sum of numbers: exact over integers, rounded once.
-fn exact_sum(values: &[Value]) -> f64 {
-    if values.iter().all(|v| matches!(v, Value::Int(_))) {
-        values
-            .iter()
-            .map(|v| match v {
-                Value::Int(i) => *i,
-                _ => 0,
-            })
-            .sum::<i128>() as f64
-    } else {
-        values.iter().filter_map(Value::as_f64).sum()
+/// The exact total of numbers ([`ExactSum`], the one the engine keeps), its
+/// rounding left to the caller.
+fn exact_sum(values: &[Value]) -> R<ExactSum> {
+    let mut total = ExactSum::new();
+    for v in values {
+        match v {
+            Value::Int(i) => total.add_integer(*i),
+            Value::Float(f) => total.add(*f),
+            other => {
+                return Err(Refusal::Internal(format!(
+                    "a sum reads the non-number {other:?}"
+                )));
+            }
+        }
     }
+    Ok(total)
 }
 
 /// A value's type in the fixed value order; `None` for null, which belongs
@@ -1305,11 +1309,27 @@ impl<'a> Interpreter<'a> {
                 Value::List(values)
             }
             _ if values.is_empty() => Value::Null,
-            // An integer sum is exact, rounded to `F64` once.
-            AggFunc::Sum => Value::Float(exact_sum(&values)),
-            // An integer mean divides the exact total once; a float mean
-            // sums in `F64`, as the plan's `float64` leaf names.
-            AggFunc::Avg => Value::Float(exact_sum(&values) / values.len() as f64),
+            // The exact sum rounded to `F64` once, and the mean that exact
+            // sum divided by the count, rounded once: a function of the
+            // values alone, whatever order the rows come in.
+            AggFunc::Sum | AggFunc::Avg => {
+                let total = exact_sum(&values)?;
+                let rounded = if agg.func == AggFunc::Sum {
+                    total.sum()
+                } else {
+                    total.mean()
+                };
+                match rounded {
+                    Ok(Some(value)) => Value::Float(value),
+                    Ok(None) => Value::Null,
+                    Err(NotFinite) => {
+                        return Err(Refusal::Runtime(
+                            "E3",
+                            format!("`{}` over floats is not finite", agg.func),
+                        ));
+                    }
+                }
+            }
             AggFunc::Min => values.into_iter().min_by(cmp_values).unwrap(),
             AggFunc::Max => values.into_iter().max_by(cmp_values).unwrap(),
             // The group's values ascending in the fixed value order, each

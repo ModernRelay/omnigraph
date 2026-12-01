@@ -11,6 +11,8 @@ use crate::{PhysicalNode, PhysicalPlan, PlanError};
 pub enum Accumulator {
     Count,
     ExactInteger,
+    /// The exact total of `F64` values (the compiler's `ExactSum`), rounded
+    /// once; named for its input, the name a bound plan records.
     Float64,
     Extremum,
     /// A group's non-null values in the fixed value order, held in the
@@ -77,7 +79,7 @@ pub fn plan_aggregate(func: AggFunc, signature: &AggSignature) -> Result<Aggrega
             }
         },
         // An integer mean divides an exact total once; a float mean
-        // accumulates in `F64` as `sum` does.
+        // divides the exact float total once, as `sum` rounds it once.
         AggFunc::Avg => match &signature.arg {
             ExprType::Value {
                 scalar: ScalarType::I32 | ScalarType::I64 | ScalarType::U32 | ScalarType::U64,

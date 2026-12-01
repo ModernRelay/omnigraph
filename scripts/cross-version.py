@@ -85,6 +85,7 @@ BULLETS = {
     "results.null-order": "Results: an `order` key without `nulls` over an expression that can be null puts nulls last ascending and first descending, the reverse of GQ 2, so such a read returns its null rows at the other end.",
     "results.hop-range-self-loop": "Results: a hop range other than the single hop no longer returns its start node through a self-loop, since the start is at distance 0 and the range starts at 1 (section 2's `Expand` row).",
     "results.avg-exact-integer": "Results: `avg` over integers is computed exactly and rounded once to `F64`, where GQ 2 summed in `F64`, so its value changes only where that sum lost precision.",
+    "results.float-sum-exact": "Results: `sum` and `avg` over floats are computed exactly and rounded once, where GQ 2 added in `F64` in the order rows arrived, so a value changes in its last bits where that order lost precision, and no longer changes with the order rows are read in.",
     "results.bm25-score-rename": "Results: a full-text score GQ 2 returned as `<binding>._score` is the `_score` column, the same rename the fixed map makes for `_distance`.",
     "results.mutation-where-lexical": "Results: a lexical predicate in a write's `where` is accepted, as in a read (`T38` lifted).",
     "settings.engine-setting-removed": "Settings and introspection: the `engine` setting, whose only value since 0.12 is `v2` and which changes nothing, is removed: `set engine = v2;` and `OMNIGRAPH_ENGINE` are refused as an unknown setting, with a fix that deletes the line.",

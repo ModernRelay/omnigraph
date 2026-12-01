@@ -71,7 +71,10 @@ conversion below, such as a `Date` to a number or a `Bool` to a float.
 ## Aggregates
 
 `count`, `sum`, `avg`, `min`, `max` and `collect` are described in
-[return, order, and limit](index.md#return-order-and-limit). Two more
+[return, order, and limit](index.md#return-order-and-limit). `sum` and `avg`
+are exact: the exact total of the group's non-null values, divided by their
+count for `avg`, rounded once to `F64`, so the order rows are read in never
+changes them; a total beyond the `F64` range is `E3`. Two more
 aggregate a group's non-null numeric values into a nullable `F64`, each value
 converted to the nearest `F64` first:
 
