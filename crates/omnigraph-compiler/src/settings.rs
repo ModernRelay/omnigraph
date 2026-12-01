@@ -1105,20 +1105,61 @@ mod tests {
         assert!(error.to_string().contains("OMNIGRAPH_QUERY_MEMORY_BYTES"));
     }
 
+    /// The start-only rows are read from the environment, never per command:
+    /// the environment path sets them, every per-command path refuses them.
     #[test]
-    fn cpu_threads_row_is_a_process_integer_where_zero_is_no_budget() {
-        let spec = SettingId::CpuThreads.spec();
-        assert_eq!(spec.scope, SettingScope::Process);
-        assert_eq!(spec.env, "OMNIGRAPH_CPU_THREADS");
-        let defaults = SessionSettings::default();
-        assert_eq!(defaults.cpu_threads(), None);
-        assert_eq!(defaults.get(SettingId::CpuThreads), "0");
-        let four = defaults.clone().with("cpu_threads", "4").unwrap();
-        assert_eq!(four.cpu_threads().map(|n| n.get()), Some(4));
-        assert_eq!(four.get(SettingId::CpuThreads), "4");
-        assert_eq!(four.with("cpu_threads", "0").unwrap().cpu_threads(), None);
-        for bad in ["-1", "1025", "many"] {
-            assert!(defaults.clone().with("cpu_threads", bad).is_err(), "{bad}");
+    fn start_only_rows_come_from_the_environment_and_are_refused_per_command() {
+        for (id, name, env, max) in [
+            (
+                SettingId::CpuThreads,
+                "cpu_threads",
+                "OMNIGRAPH_CPU_THREADS",
+                1024,
+            ),
+            (
+                SettingId::ComputeInflightMax,
+                "compute_inflight_max",
+                "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+                4096,
+            ),
+        ] {
+            let spec = id.spec();
+            assert_eq!(spec.scope, SettingScope::Process);
+            assert_eq!(spec.read, ReadAt::Start);
+            assert_eq!(spec.env, env);
+            let defaults = SessionSettings::default();
+            assert_eq!(defaults.get(id), "0", "0 is no budget, or unlimited");
+            // The environment is how a value arrives, and `0` clears it.
+            let (from_env, sources) =
+                from_env_with(|variable| (variable == env).then(|| "4".to_string())).unwrap();
+            assert_eq!(from_env.get(id), "4");
+            assert_eq!(sources[id as usize], Source::Env);
+            for bad in ["-1", "many"] {
+                assert!(from_env_with(|v| (v == env).then(|| bad.to_string())).is_err());
+            }
+            let too_big = (max + 1).to_string();
+            assert!(from_env_with(|v| (v == env).then(|| too_big.clone())).is_err());
+            // Every per-command door refuses it with the same message.
+            let refusal = SessionSettingsError::ReadAtStart { setting: id };
+            assert_eq!(id.refuse_per_command().unwrap_err(), refusal);
+            assert_eq!(
+                SettingId::parse_assignment(name, "2").unwrap_err(),
+                refusal,
+                "the --set door"
+            );
+            assert!(
+                refusal.to_string().contains(&format!(
+                    "setting `{name}` is read once when the process starts; set `{env}`"
+                )),
+                "{refusal}"
+            );
+        }
+        // Every other row is read for each operation.
+        for id in SettingId::ALL {
+            if !matches!(id, SettingId::CpuThreads | SettingId::ComputeInflightMax) {
+                assert_eq!(id.spec().read, ReadAt::Operation, "{}", id.name());
+                id.refuse_per_command().unwrap();
+            }
         }
     }
 
@@ -1229,7 +1270,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(
