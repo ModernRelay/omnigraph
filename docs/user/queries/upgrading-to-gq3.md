@@ -3,8 +3,8 @@
 GQ 3 replaces the query language. This release parses GQ 3 only: a source
 declares no language version, and there is no older parser. A source written
 for an earlier release fails to compile like any other invalid source, and
-every older form that GQ 3 refuses prints its fix, as text and as byte-range
-edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
+most older forms that GQ 3 refuses print a fix, as text and, where one edit
+set makes the text legal, as byte-range edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
 to a file, a directory or a cluster configuration's stored queries
 ([Lint](lint.md#fix)):
 
@@ -160,7 +160,7 @@ code. Scripts and agents that match codes need these changes.
 |---|---|---|
 | `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
 | `T11` | a property or meta-field the type does not have, in a write's `where` | `T6`; an assignment of one stays `T11` |
-| `T3` | list equality written in property braces | `T7` |
+| `T3` | list equality written in property braces | `Q010`, then `T7` on the fixed text |
 | `T7` | an aggregate call in a filter, `where count($m) > 2` | `T8`, whose fix is a block |
 | `T40` | a block aggregate compared with a value of another type | `T7` |
 | `T40` | a block compared with a property of the outer row | accepted |
@@ -234,8 +234,8 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   with no edit (`Q017`): `match { $p.age > 3 }`, and `optional { $p.age > 3 }`,
   which binds nothing and keeps every row whether its test holds or not. Move
   the test to the `where` if it should filter, or delete the `optional`.
-- `fuzzy(f, q, n)` with `n` above 2 is refused (`T71`: `max_edits` is 0 to 2)
-  with no edit. The older release searched with any budget, and no GQ 3 form
+- `fuzzy(f, q, n)` with `n` above 2 is refused: its `T6` edit writes
+  `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no GQ 3 form
   matches more than two edits; choose a budget of 2 or less by hand, which
   can match fewer rows.
 - Three texts the older release refused now run: an empty list `[]` assigned

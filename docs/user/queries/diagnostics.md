@@ -10,7 +10,7 @@ the construct to use, not the rule broken; with no fix, the decision is named.
 | `code` | Stable identifier: `Q…` from the parser, `T…` from the type checker, `P…` from the planner, `E…` from execution. A code's meaning is frozen; its message text may improve. |
 | `position` | Where the refused construct starts: `line` and `column` (1-based, in characters) and the `byte` offset. A parse refusal has one, and so does a type refusal of written text. |
 | `end` | Where the refused construct ends, exclusive, in the same form: `position` to `end` is its span. |
-| `stage` and `expression` | For a refusal after parsing: the stage (`typecheck` or `plan`) and, when the site can render it, the expression it refused. |
+| `stage` and `expression` | For a refusal after parsing: the stage (`typecheck`, `plan` or `execution`) and, when the site can render it, the expression it refused. |
 | `expected` | What was expected or violated, one line, without a position. |
 | `fix` | One concrete fix, absent when `expected` names the decision. |
 | `suggestion` | Optional source edits with `applicability`, plus `start`, `end` and `replacement` for each edit. |
@@ -57,10 +57,9 @@ with its type. An enum value outside its set lists the declared values, the
 five nearest when there are more.
 
 Applying every `machine_applicable` suggestion of one pass at once (they never
-overlap) undoes no earlier edit and leaves fewer refusals of that stage or
-none, so that repairing the parse reveals the type refusals. Every
-expect-error case of the logic tests reaches a source with no such
-suggestion left within three passes.
+overlap) undoes no earlier edit and converges, so repairing the parse reveals
+the type refusals (and an element list's repair can reveal a block's). Every
+expect-error case reaches a source with no such suggestion within three passes.
 
 ## Typed suggestions
 
@@ -325,8 +324,8 @@ type checker let through a term it does not lower.
 
 | Code | Meaning |
 |---|---|
-| `P002` | An edge alternation or wildcard traversal has no finite traversal work limit. The fix sets `traversal_work_limit` before the query. |
-| `P003` | The traversal work limit is outside `1..=9223372036854775807`, or a plan records it twice. |
+| `P002` | An edge alternation or wildcard traversal has no finite traversal work limit. The fix sets `traversal_work_limit` before the query. No query through a session raises it: the setting is always finite. |
+| `P003` | The traversal work limit is outside `1..=9223372036854775807`, or a plan records it twice. No query through a session raises it: an out-of-range value is refused when it is set. |
 | `P004` | An edge alternation or wildcard traversal was asked to run in CSR traversal mode; it runs in `auto` or `indexed` mode. |
 | `P006` | Not a refusal: the planner's assertion that a term the type checker accepted arrived unlowered. The type checker refuses every such term (`T86`), so `P006` is an internal error and a defect to report. |
 

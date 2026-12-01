@@ -39,7 +39,7 @@ call in `order` or `return`, such as `order { nearest($d.embedding, $q) }`, is
 refused (`T65`) with the `from` form as its fix.
 
 Search arguments use their declared types. `nearest` requires its window `k`
-(`T17`), an integer literal or parameter of at least 1: it selects the `k`
+(`T17`), an integer literal or parameter of at least 1 (`T71` below 1): it selects the `k`
 nearest targets of the population with every row each has, a tie at its last
 place going to the smaller identity, and the read's
 `limit`, which may be larger, smaller or absent, cuts the rows after that. A

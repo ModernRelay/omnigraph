@@ -7,7 +7,7 @@
 //! decision in its message instead.
 //!
 //! `Display` renders the legacy one-line form (`parse error: …`,
-//! `type error: T33: …`) and nothing else, so every existing assertion on the
+//! `type error: T6: …`) and nothing else, so every existing assertion on the
 //! rendered text keeps holding; the other fields travel as data.
 //!
 //! A compile pass returns every independent refusal of its source
@@ -26,13 +26,14 @@ pub struct QueryCodeSpec {
 
 /// A stable diagnostic code, a pointer-sized handle to its catalog entry so
 /// a diagnostic stays small enough to travel in a `Result`. Parse codes are
-/// `Q…`, typecheck codes are `T…`, planner codes are `P…`; the catalog is
+/// `Q…`, typecheck codes are `T…`, planner codes are `P…`, execution codes
+/// are `E…`; the catalog is
 /// `super::codes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryCode(pub &'static QueryCodeSpec);
 
 impl QueryCode {
-    /// The code string, e.g. `T33`.
+    /// The code string, e.g. `T6`.
     pub fn as_str(self) -> &'static str {
         self.0.code
     }

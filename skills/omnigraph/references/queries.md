@@ -800,7 +800,8 @@ in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9
 `T59` is `T75`; a bare name (`T45`, `T36`) is `Q018`; `lint` parse refusals
 carry their own `Q…` code instead of `Q000`. A read named after a function
 (`lower`, `length`, `round`, …) or an element keyword is `T74`; over grouped rows every order key must be returned
-(`T42`). With no fix: a later `update`/`delete … where` reading a type an
+(`T42`). With no edit for `lint --fix` to apply (`T91` and `Q017` print a
+prose fix): a later `update`/`delete … where` reading a type an
 earlier statement of the write changed (`T91`: split the write), including
 `update Doc … where …` then `insert Doc { … }`, whose `Q008` fix writes the
 `insert` first; `fuzzy(…, n)` with `n` above 2 (`T71`); and a list holding
