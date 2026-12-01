@@ -39,9 +39,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::load_plan::PipelineClaim;
-use crate::report::Report;
+use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -166,6 +166,14 @@ pub(crate) enum PlanLine {
         type_name: String,
         binding: Option<String>,
         column: Option<String>,
+    },
+    /// Every selected physical scan sent at most `at_most` rows in the run,
+    /// summed over its attempts and read from the execution report; the
+    /// work a scan did, which no row expectation sees.
+    ScanRows {
+        type_name: String,
+        binding: Option<String>,
+        at_most: u64,
     },
     /// A physical `ContainsJoin` pairs `$haystack contains $needle`, each a
     /// `binding.property`.
@@ -725,6 +733,19 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 column: Some(column.to_string()),
             });
             continue;
+        } else if let Some(sent) = claim.strip_prefix("sent ") {
+            let words: Vec<_> = sent.split_whitespace().collect();
+            let at_most = match words.as_slice() {
+                ["<=", count] => count.parse::<u64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| refused("claims `sent <= <n>`, one unsigned integer"))?;
+            lines.push(PlanLine::ScanRows {
+                type_name,
+                binding,
+                at_most,
+            });
+            continue;
         } else if let Some(ranked) = claim.strip_prefix("ranked ") {
             let mut words = ranked.split_whitespace();
             let kind = words
@@ -809,7 +830,7 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     Some(list) => (false, list),
                     None => {
                         return Err(refused(
-                            "claims `columns`, `not columns`, `filter reads`, `no filter`, `access`, `ranked`, `runtime filter` or `no runtime filter`",
+                            "claims `columns`, `not columns`, `filter reads`, `no filter`, `access`, `ranked`, `runtime filter`, `no runtime filter` or `sent <= <n>`",
                         ));
                     }
                 },
@@ -1998,6 +2019,66 @@ pub(crate) fn plan_mismatch(
                     }
                 }
             }
+            PlanLine::ScanRows {
+                type_name,
+                binding,
+                at_most,
+            } => {
+                let selected = match physical_scans(&nodes, type_name, binding.as_deref()) {
+                    Ok(selected) => selected,
+                    Err(mismatch) => return Some(mismatch),
+                };
+                let Some(report) = report else {
+                    return Some(
+                        "expect plan: `sent <=` needs the execution report of the run".into(),
+                    );
+                };
+                for scan in &selected {
+                    let Some(id) = scan.id else {
+                        return Some(format!(
+                            "expect plan: the scan of `{type_name}` carries no `id`"
+                        ));
+                    };
+                    let attempts: Vec<&Attempt> = report
+                        .rows
+                        .iter()
+                        .filter(|row| row.id as u64 == id)
+                        .flat_map(|row| row.attempts.iter())
+                        .collect();
+                    if attempts.is_empty() {
+                        return Some(format!(
+                            "expect plan: the run recorded no attempt on the scan of `{type_name}` (node {id})"
+                        ));
+                    }
+                    let mut sent = 0u64;
+                    for attempt in attempts.iter().filter(|attempt| attempt.ran.polled()) {
+                        let Some(rows) = attempt.actual_rows else {
+                            return Some(format!(
+                                "expect plan: the run recorded no row count on the scan of `{type_name}` (node {id})"
+                            ));
+                        };
+                        match attempt.drained {
+                            Some(true) => {}
+                            Some(false) => {
+                                return Some(format!(
+                                    "expect plan: the scan of `{type_name}` (node {id}) was not drained, so its {rows} rows are a floor, not a count"
+                                ));
+                            }
+                            None => {
+                                return Some(format!(
+                                    "expect plan: the run did not record whether the scan of `{type_name}` (node {id}) was drained, so its {rows} rows are a floor, not a count"
+                                ));
+                            }
+                        }
+                        sent = sent.saturating_add(rows);
+                    }
+                    if sent > *at_most {
+                        return Some(format!(
+                            "expect plan: the scan of `{type_name}` (node {id}) sent {sent} rows, expected at most {at_most}"
+                        ));
+                    }
+                }
+            }
             PlanLine::ScanRuntimeFilter {
                 type_name,
                 binding,
@@ -3027,6 +3108,81 @@ mod tests {
             "expand $d Knows $e: mode csr took csr",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
+        }
+    }
+
+    /// A `sent <=` claim sums the rows every attempt of the scan's row
+    /// sent, joined by the explain row's `id`, and refuses a floor.
+    #[test]
+    fn sent_claims_read_the_scan_rows_sent_from_the_report() {
+        let explain = json!({
+            "physical_plan": {"node": "Projection", "id": 2, "inputs": [
+                {"node": "Scan", "id": 0, "table": "node:Doc", "binding": "d",
+                 "ranked": {"kind": "bm25", "property": "body", "query": "$q", "fetch": null, "eligibility": "before_scoring"}},
+            ]},
+        });
+        let report = |attempts: serde_json::Value| -> Report {
+            serde_json::from_value(json!({"rows": [
+                {"id": 0, "operator": "ScanExec", "status": "executed", "attempts": attempts},
+                {"id": 2, "operator": "ProjectionExec", "status": "executed",
+                 "attempts": [{"rung": 0, "ran": true, "actual_rows": 3, "drained": true}]}
+            ]}))
+            .unwrap()
+        };
+        let whole = report(json!([
+            {"rung": 0, "ran": true, "actual_rows": 12, "drained": true},
+            {"rung": 1, "ran": true, "actual_rows": 8, "drained": true}
+        ]));
+        let lines = parse_plan_body(&[(0, "scan Doc as $d: sent <= 20")]).unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::ScanRows {
+                type_name: "Doc".to_string(),
+                binding: Some("d".to_string()),
+                at_most: 20,
+            }
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&whole)), None);
+        let lines = parse_plan_body(&[(0, "scan Doc: sent <= 19")]).unwrap();
+        let mismatch = plan_mismatch(&lines, &explain, Some(&whole)).unwrap();
+        assert!(
+            mismatch.contains("sent 20 rows, expected at most 19"),
+            "{mismatch}"
+        );
+        assert!(
+            plan_mismatch(&lines, &explain, None)
+                .unwrap()
+                .contains("needs the execution report")
+        );
+        let floor = report(json!([{"rung": 0, "ran": true, "actual_rows": 5, "drained": false}]));
+        let mismatch = plan_mismatch(&lines, &explain, Some(&floor)).unwrap();
+        assert!(mismatch.contains("not drained"), "{mismatch}");
+        let unmarked = report(json!([{"rung": 0, "ran": true, "actual_rows": 5}]));
+        let mismatch = plan_mismatch(&lines, &explain, Some(&unmarked)).unwrap();
+        assert!(
+            mismatch.contains("did not record whether the scan"),
+            "{mismatch}"
+        );
+        let skipped = report(json!([
+            {"rung": 0, "ran": true, "actual_rows": 19, "drained": true},
+            {"rung": 1, "ran": false, "actual_rows": 0}
+        ]));
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&skipped)), None);
+        let uncounted = report(json!([{"rung": 0, "ran": true}]));
+        let mismatch = plan_mismatch(&lines, &explain, Some(&uncounted)).unwrap();
+        assert!(mismatch.contains("no row count"), "{mismatch}");
+        for claim in [
+            "scan Doc: sent <=",
+            "scan Doc: sent <= -1",
+            "scan Doc: sent 20",
+            "scan Doc: sent >= 20",
+            "scan Doc: sent <=20",
+            "scan Doc: rows at most 20",
+        ] {
+            assert!(
+                parse_plan_body(&[(0, claim)]).is_err(),
+                "{claim} should be refused"
+            );
         }
     }
 

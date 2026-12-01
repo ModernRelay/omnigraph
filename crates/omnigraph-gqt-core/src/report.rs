@@ -28,13 +28,24 @@ impl Ran {
             Self::Polled(_) => None,
         }
     }
+
+    /// Whether the pass polled the operator at all; one that did not sent
+    /// no rows.
+    pub(crate) fn polled(&self) -> bool {
+        *self != Self::Polled(false)
+    }
 }
 
 /// One pass of the tree over a node's operator: whether the operator polled
-/// or which side it took.
+/// or which side it took, the rows it sent, and whether that count is
+/// complete (`drained`) or a floor left by a consumer that stopped early.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Attempt {
     pub(crate) ran: Ran,
+    #[serde(default)]
+    pub(crate) actual_rows: Option<u64>,
+    #[serde(default)]
+    pub(crate) drained: Option<bool>,
 }
 
 /// One row of the engine's execution report, read from its serialized form.

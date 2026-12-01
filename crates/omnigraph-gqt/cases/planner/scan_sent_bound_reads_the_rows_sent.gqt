@@ -1,0 +1,101 @@
+# issue: none
+# notes: The `sent <=` plan line reads the rows a scan sent from the
+# notes: execution report of the same run: a sort under a limit drains the
+# notes: whole type (10), an own-property filter pushed into the scan sends
+# notes: the rows it admits (8), a bm25 over a population under an own-property
+# notes: filter sends that population (8: the exact score reads no full-text index,
+# notes: so its scan is the population's, where GQ 2's ranked bm25 scan sent its 3
+# notes: matches alone), a scan the run never polls, behind a
+# notes: traversal from no source row, sent none (0). A line that fails is the step's failure,
+# notes: which no expect form pins; the failing directions (sent more, no row
+# notes: count, not drained, no drain mark) are the crate's unit test.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    state: String
+    text: String @index(fulltext)
+}
+node Source {
+    slug: String @key
+}
+edge Links: Source -> Doc
+
+--- seed
+{"type":"Doc","data":{"slug":"d0","state":"closed","text":"needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d1","state":"open","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d2","state":"open","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d3","state":"open","text":"needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d4","state":"open","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d5","state":"closed","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d6","state":"open","text":"needle needle filler"}}
+{"type":"Doc","data":{"slug":"d7","state":"open","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d8","state":"open","text":"filler words"}}
+{"type":"Doc","data":{"slug":"d9","state":"open","text":"needle filler"}}
+{"type":"Source","data":{"slug":"s1"}}
+{"edge":"Links","from":"s1","to":"d1"}
+
+--- query
+query sorted_limit() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { $d.slug }
+    limit 3
+}
+--- expect ordered
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+{"d.slug":"d2"}
+--- expect shape
+d.slug: String
+--- expect plan
+scan Doc as $d: sent <= 10
+
+--- query
+query own_filter() {
+    match { $d: Doc } where $d.state = "open"
+    return { count($d) as n }
+}
+--- expect unordered
+{"n": 8}
+--- expect shape
+n: I64
+--- expect plan
+scan Doc as $d: sent <= 8
+
+--- query
+query ranked_own_filter($t: String) {
+    match { let $pop = { match { $d: Doc } where $d.state = "open" return { $d } }, from bm25($pop, $d.text, $t) as $score }
+    return { $d.slug }
+    order { $score desc }
+    limit 2
+}
+--- params
+{"t": "needle"}
+--- expect ordered
+{"d.slug":"d3"}
+{"d.slug":"d6"}
+--- expect shape
+d.slug: String
+--- expect plan
+scan Doc as $d: sent <= 8
+
+--- query
+query no_source() {
+    match { $s: Source, $s links $d, $d: Doc } where $s.slug = "absent" and $d.state = "open"
+    return { $s.slug, $d.slug }
+    order { $s.slug, $d.slug }
+}
+--- expect ordered
+--- expect shape
+s.slug: String
+d.slug: String
+--- expect plan
+scan Source as $s: sent <= 0
+scan Doc as $d: sent <= 0
