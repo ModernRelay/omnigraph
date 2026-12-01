@@ -206,7 +206,11 @@ impl LanceNamespace for BranchManifestNamespace {
             table: Some(entry.type_key.clone()),
             namespace: Some(Vec::new()),
             version: Some(entry.published_dataset_version as i64),
-            location: Some(table_uri.clone()),
+            // A managed Lance open qualifies the storage root with its requested branch.
+            location: Some(
+                table_uri_for_path(&self.root_uri, &entry.dataset_path, None)
+                    .map_err(|e| namespace_internal_error(e.to_string()))?,
+            ),
             table_uri: request.with_table_uri.unwrap_or(false).then_some(table_uri),
             schema: None,
             storage_options: None,
@@ -358,7 +362,11 @@ impl LanceNamespace for StagedTableNamespace {
             table: Some(self.table_key().to_string()),
             namespace: Some(Vec::new()),
             version: Some(ds.version().version as i64),
-            location: Some(table_uri.clone()),
+            // A managed Lance open qualifies the storage root with its requested branch.
+            location: Some(
+                table_uri_for_path(&self.root_uri, &self.table_path, None)
+                    .map_err(|e| namespace_internal_error(e.to_string()))?,
+            ),
             table_uri: request.with_table_uri.unwrap_or(false).then_some(table_uri),
             schema: None,
             storage_options: None,

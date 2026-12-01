@@ -1442,13 +1442,8 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
         "branch-owned table should resolve to feature branch, got {branch_owned_person_uri}"
     );
 
-    // Lance 9 validates that the resolved manifest belongs to the requested
-    // branch (builder.rs "open of branch X resolved a manifest belonging to
-    // branch Y"), so `with_branch("feature")` on a main-owned inherited table
-    // is now a LOUD error — the substrate enforcing exactly the invariant the
-    // entry-owner resolution exists for. Pin both halves: the mismatched open
-    // errors, and the owner-branch open (no with_branch — how production
-    // opens entries, by owner-resolved location) reads the inherited table.
+    // The managed builder selects the native branch from the table root. Asking
+    // for feature on an inherited table must reject the main-owned manifest.
     let mismatched = DatasetBuilder::from_namespace(
         Arc::clone(&feature_namespace),
         vec!["node:Company".to_string()],
@@ -1460,11 +1455,11 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
     .await;
     let err = format!(
         "{:?}",
-        mismatched.expect_err("branch-mismatched open must fail on v9")
+        mismatched.expect_err("the inherited table belongs to main")
     );
     assert!(
         err.contains("belonging to branch"),
-        "expected the v9 branch-consistency error, got: {err}"
+        "expected the branch-consistency error, got: {err}"
     );
     let inherited_company_ds = DatasetBuilder::from_namespace(
         Arc::clone(&feature_namespace),
@@ -1488,6 +1483,16 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
     .await
     .unwrap();
     assert_eq!(branch_owned_person_ds.count_rows(None).await.unwrap(), 1);
+
+    // The graph's read path binds both table pins from the same accepted snapshot.
+    let snapshot = ManifestCoordinator::open_at_branch(uri, "feature")
+        .await
+        .unwrap()
+        .snapshot();
+    for (key, rows) in [("node:Company", 0), ("node:Person", 1)] {
+        let table = snapshot.open_dataset(key).await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), rows, "{key}");
+    }
     assert_eq!(
         company_entry.native_dataset_branch, None,
         "sanity check: company table stays inherited on feature"
