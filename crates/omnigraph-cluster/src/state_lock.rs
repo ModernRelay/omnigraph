@@ -977,7 +977,9 @@ mod tests {
     #[tokio::test]
     async fn a_local_lock_is_never_taken_over_issue_1067() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let lock_path = dir.path().join("__cluster/lock.json");
@@ -1008,7 +1010,9 @@ mod tests {
     #[tokio::test]
     async fn state_lock_is_exclusive_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let guard = match acquire_state_lock(

@@ -864,7 +864,7 @@ jobs:
           cache-on-failure: true
 
       - name: Storage and cluster lib tests
-        run: cargo test --locked -p omnigraph-storage -p omnigraph-cluster --lib
+        run: cargo test --locked --no-fail-fast -p omnigraph-storage -p omnigraph-cluster --lib
 
   storage_upgrade_compatibility:
     name: Storage Upgrade Compatibility

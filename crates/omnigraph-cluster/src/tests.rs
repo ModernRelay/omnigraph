@@ -71,6 +71,19 @@ pub(crate) fn identity_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// A directory's `file://` URI, through the one conversion the product uses:
+/// `format!("file://{}", path.display())` is not a URI on Windows.
+pub(crate) fn file_uri(path: &Path) -> String {
+    omnigraph_storage::LocalRoot::from_path(path)
+        .unwrap()
+        .to_file_uri()
+}
+
+/// [`file_uri`] with the trailing `/` an external Blob base carries.
+pub(crate) fn file_dir_uri(path: &Path) -> String {
+    format!("{}/", file_uri(path))
+}
+
 async fn apply_identity_fixture(dir: &Path) -> DeploymentResult {
     let caller = DeploymentCaller::storage_owner(None);
     let applied = apply_deployment(dir, None, &caller, |_, _, _| {})
@@ -683,10 +696,10 @@ graphs:
       allow:
         - base: S3://Assets-Bucket/knowledge
           scope: server_safe
-        - base: file://{}
+        - base: {}
           scope: embedded_only
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -750,7 +763,7 @@ graphs:
         - base: s3://assets/knowledge/images/
           scope: server_safe
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -796,7 +809,7 @@ fn external_blob_config_rejects_bases_overlapping_storage_root() {
     let dir = fixture();
     let other_graph = dir.path().join(CLUSTER_GRAPHS_DIR).join("other.omni");
     fs::create_dir_all(&other_graph).unwrap();
-    let file_base = |path: &Path| format!("file://{}/", path.display());
+    let file_base = |path: &Path| file_dir_uri(path);
     let local_config = |root_base: &str, graph_base: &str| {
         format!(
             r#"
@@ -3084,6 +3097,10 @@ fn offline_deployment_graph_completion_reserve_covers_maximum_serialized_engine_
     }
 }
 
+// A regular file in place of a directory answers ENOTDIR on Unix; Windows answers
+// NotFound, which is authoritative absence, so the unknown-state probe has no
+// Windows form.
+#[cfg(unix)]
 #[tokio::test]
 async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
     let dir = fixture();
@@ -4524,10 +4541,7 @@ async fn serving_snapshot_reads_converged_cluster() {
         .await
         .expect("converged cluster must serve");
     let bound = read_root_bound_serving_snapshot(dir.path()).await.unwrap();
-    assert_eq!(
-        bound.canonical_root(),
-        format!("file://{}", fs::canonicalize(dir.path()).unwrap().display())
-    );
+    assert_eq!(bound.canonical_root(), file_uri(dir.path()));
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
     let direct = read_serving_snapshot_from_storage(bound.canonical_root())
         .await
@@ -4586,10 +4600,10 @@ graphs:
       allow:
         - base: s3://assets-bucket/knowledge
           scope: server_safe
-        - base: file://{}
+        - base: {}
           scope: embedded_only
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -4863,7 +4877,7 @@ async fn serving_snapshot_reads_applied_empty_cluster() {
     let digest = applied.config_digest.clone().unwrap();
     let bytes = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let canonical_root = format!("file://{}", fs::canonicalize(dir.path()).unwrap().display());
+    let canonical_root = file_uri(dir.path());
     // Only the root locator comes from desired config at boot. An unapplied
     // graph addition must not change this valid empty applied revision.
     fs::write(

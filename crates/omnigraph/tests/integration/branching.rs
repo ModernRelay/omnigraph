@@ -330,7 +330,7 @@ async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_is
         "p%x",
         "p%25x",
         "p%3Fx",
-        "caf\u{e9}",
+        "\u{e9}t\u{e9}",
         "br[ack]ets",
         "a^b`c{d}e|f",
         "a+b&c=d;e,f",

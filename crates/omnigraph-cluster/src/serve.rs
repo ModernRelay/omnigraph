@@ -1170,6 +1170,8 @@ mod tests {
         assert_eq!(error.code, "storage_root_invalid");
     }
 
+    // ENOTDIR is a Unix answer; Windows answers NotFound for a file in place of a directory.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cluster_root_probe_keeps_local_enotdir_loud() {
         let temp = tempfile::tempdir().unwrap();

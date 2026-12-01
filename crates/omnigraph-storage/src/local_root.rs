@@ -333,7 +333,7 @@ mod tests {
         "p%x",
         "p%25x",
         "p%3Fx",
-        "caf\u{e9}",
+        "\u{e9}t\u{e9}",
         "\u{65e5}\u{672c}",
         "a+b&c=d",
         "br[ack]ets",
@@ -495,7 +495,11 @@ mod tests {
                 "file:///C:/Jane%20Doe/graph",
             ),
             (r"C:\h#x\p%x", "C:/h#x/p%x", "file:///C:/h%23x/p%25x"),
-            (r"C:\caf\u{e9}", "C:/caf\u{e9}", "file:///C:/caf%C3%A9"),
+            (
+                "C:\\\u{e9}t\u{e9}",
+                "C:/\u{e9}t\u{e9}",
+                "file:///C:/%C3%A9t%C3%A9",
+            ),
             (
                 r"\\server\share\Jane Doe",
                 "//server/share/Jane Doe",
