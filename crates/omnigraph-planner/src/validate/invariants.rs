@@ -1227,14 +1227,13 @@ fn check_policies(plan: &PhysicalPlan, budget: &mut Budget) -> Result<(), Valida
                     }
                 }
                 if let Some(prefilter) = &access.prefilter {
-                    if access.kind != RankKind::Nearest
-                        || access.scope != RankScope::Order
+                    if access.scope != RankScope::Order
                         || prefilter.feeds != [id]
                         || prefilter.on_empty != EmptyEligible::ProvenEmpty
                     {
                         return Err(ValidationError::violated(
                             "declared policy",
-                            "only a standalone nearest scan carries its own pre-pass, feeding itself and proving an empty eligible set empty",
+                            "only a standalone nearest or bm25 scan carries its own pre-pass, feeding itself and proving an empty eligible set empty",
                         ));
                     }
                     let binding = spec.binding.as_deref().unwrap_or_default();
