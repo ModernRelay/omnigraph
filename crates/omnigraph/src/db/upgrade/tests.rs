@@ -640,7 +640,7 @@ async fn restamped_current_layout_is_refused_as_source() {
 }
 
 #[tokio::test]
-async fn cleanup_release_format_requires_a_fresh_root() {
+async fn a_target_other_than_the_served_format_is_unsupported() {
     let (_dir, uri) = fresh_graph().await;
     let before = manifest_version(&uri).await;
     for target in [
