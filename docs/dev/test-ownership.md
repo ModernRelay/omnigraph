@@ -229,7 +229,7 @@ forms. Each law lives with the owner of its boundary:
 | One plan for one meaning: every canonical form section 6 lists (lint's `L203` and `L206` to `L216`: `case`, `\|\|`, `<>`, single quotes and another letter case among them) has its canonical spelling's typed IR, logical and physical plan, `logical_hash` and rows, over fixed pairs and over generated reads rewritten at random positions (the admitted spellings by `arbitrary::respell_spellings`, from the parse tree); the spellings the grammar refuses with a printed fix (`==`, `&&`, `x not in`, `starts with`, `between`) suggest one with the canonical IR; lint's printed byte-range fix on every flagged corpus read keeps the typed IR and `logical_hash` | `omnigraph-gqt` `integration/law_canonical_forms.rs` | 200 reads | 5,000 |
 
 The nightly twins are `#[ignore = "nightly: …"]` tests enrolled by exact
-name: the compiler's and the engine's in `tests-slow-nightly.yml`, the
+name: the compiler's, the engine's and the reference interpreter's in `tests-slow-nightly.yml`, the
 `omnigraph-gqt` ones and the four layouts in `gqt-slow-nightly.yml`.
 Seeds are deterministic (proptest's ChaCha RNG); a failing case is written
 to the law's file under `tests/regressions/` beside its crate, checked in,
@@ -584,9 +584,10 @@ cannot replay because the data is not frozen. `--measure` requires at least
 one selected DST environment; direct-only selections fail before execution.
 
 Discovery includes every `.gqt` file below `cases/`, recursively. Shared
-cases live at its root, plan assertions in `planner/`, catalogue reads in
-`catalogue/` and compiler refusals in `diagnostics/`. Directory placement
-selects nothing.
+cases live at its root, plan assertions in `planner/` and catalogue reads in
+`catalogue/`; compiler refusals are rows of law 5
+(`tests/integration/law_refusals/rows.rs`, see
+[Generated laws](#generated-laws)). Directory placement selects nothing.
 
 Every case is its own libtest test named `case::<relative/path>.gqt`, registered
 at run time (`datatest-stable`), so the ordinary name filter selects cases, a

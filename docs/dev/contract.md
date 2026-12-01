@@ -433,8 +433,8 @@ the guide has the full rules and this page keeps the promise.
 10. `read:10` A comparison with null is neither true nor false, and a filter
     keeps only the rows that are true. Null sorts after every value: last
     ascending and first descending. `distinct` and grouping treat nulls as equal. An aggregate
-    skips nulls; over no rows `count` is 0 and every other aggregate is
-    null. A `sum` or `avg` is its values' exact total, divided by their
+    skips nulls; over no rows `count` is 0, `collect` is the empty list and
+    every other aggregate is null. A `sum` or `avg` is its values' exact total, divided by their
     count for `avg`, rounded once, so the order rows are read in never
     changes it. An order key can place nulls with `nulls first` or `nulls last`.
     `= null` and `!= null` are type errors whose fix is `is null`. Integer
@@ -695,7 +695,7 @@ says so in its contract line.
 | `D12` | `E4`, Kinds | A stream that fails after its headers ends in a cut-off body. A merge that deletes its source can report success when the delete failed | Every failure typed? |
 | `D14` | Kinds | A load onto a new branch is two steps | One commit? |
 | `D15` | `E4` | The CLI's direct `schema apply` reports a version number and no commit id; the engine and a served deployment name the commit | Name the commit at every door? |
-| `D16` | `E5` | A served request can raise four resource settings up to the larger of the server's value and the built-in default, so a budget an operator set below the default can be raised back to it | The server's value as the ceiling? |
+| `D16` | `E5` | A served request can raise six resource settings (`traversal_work_limit`, `read_work_limit`, `plan_budget_limit`, `query_memory_bytes`, `write_max_bytes`, `load_source_max_bytes`) up to the larger of the server's value and the built-in default, so a budget an operator set below the default can be raised back to it | The server's value as the ceiling? |
 | `D17` | `maintain:3` | Maintenance runs only when asked, so at a steady write rate the debt grows until an operator acts, and `optimize` then makes writers on `main` wait | Who runs maintenance when the work never stops: a reconciler started by a threshold, or only the operator? |
 | `D19` † | `merge:3`, `write:3` | A claim is a write with a named head, so claimants on a busy branch refuse each other and unrelated writers refuse them | A claim on a task or entity that exactly one of several claimants wins, that tells the others who holds it, and that no unrelated commit refuses? One that expires needs a version its holder's later writes must name, not only an expiry |
 | `D20` † | `merge:7` | A merge records and checks no read dependency, so a conclusion can merge on evidence that changed on the target | A branch that records what its conclusions depend on, and a merge that reports a dependency changed since the fork? |

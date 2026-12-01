@@ -105,7 +105,8 @@ runs standing alone (a `nearest` window's ranked `Scan`, `Sort` and
 `TargetCut`, an exact score's `Score` and the `Sort` by it, an ordered
 read's `Correlate`); it carries `target`, `arms` (how each arm ranks:
 `nearest`, `distance`, `bm25`, `ordered` or `rrf`), `k` and `weights`. The
-fused rows are ordered by the `Sort` above it and cut by the `Limit`. A physical `AntiJoin`
+fused rows are ordered by the `Sort` above it and cut by the `Page` row (the
+logical tree's `Limit`). A physical `AntiJoin`
 row (a correlated block: `not`, `exists`, `count` and the column aggregates)
 carries `strategy`: `correlated` when its second input starts from the outer
 rows through an `OuterReference`, `key_set` when the block's pattern runs once
@@ -155,15 +156,21 @@ value); `settings`, each setting it read with its spelling (`ann_nprobes`;
 reads `auto`); `env`, each environment variable it read with the value it
 resolved (`OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`,
 `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS`, when the query traverses); `gate_policy`,
-the `rrf_plan` mode and the prefilter gate's admission thresholds; and
-`memory_limit`, the query pool in bytes. Selector statements also capture
+the `rrf_plan` mode and the prefilter gate's admission thresholds;
+`memory_limit`, the query pool in bytes; `datasets`, each read table's pinned
+version; `read_work_limit`, captured for every read; `plan_work`, the read's
+plan budget and the work its compile and plan charged to it, which a replay
+must charge again exactly; and `catalogue`, the fingerprint of each catalogue
+table the plan read. Selector statements also capture
 `traversal_work_limit`, shared across the execution, and `has_wildcard_traversal`,
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `Fuse`, a load's `Validate`, a costed multi-hop `Expand`) and
-at a join's build side (a hash join's build, the collected left side of a
-cross join or a contains join): each entry names its `source`, its
+`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate`,
+a costed multi-hop `Expand`) and at each side input a node drains first (a
+hash join's build, the collected left side of a cross join or a contains join,
+an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
+right arm, every fusion arm after the first): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
 `max_partitions`, 1 for every other source), its streaming `operators` in run
 order, the `sink` it drains into (the breaker node, a join's build side, or
@@ -198,8 +205,9 @@ The `datafusion` tree is the plan the query executes: the
 physical tree lowered to operators, every read operator omnigraph's own
 (`ScanExec`, `ExpandExec`, `HashJoinExec`, `FilterExec`, `ProjectionExec`,
 `SortExec`, `LimitExec`, `HydrateExec`, `CrossJoinExec`, `ContainsJoinExec`,
-`AntiJoinMaskExec`, `FuseExec`,
-`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec`, one
+`AntiJoinMaskExec`, `FuseExec`, `ScoreExec`, `TargetCutExec`, `LetExec`,
+`CorrelateExec`, `OptionalJoinExec`, `UnionExec`, `OuterReferenceExec`,
+`CatalogueExec`, `MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec`, one
 row per operator with `depth` from
 its nesting and `detail` the operator's own text (a filter's predicate, a
 sort's keys, a scan's columns; `AntiJoinMaskExec` serves every correlated
