@@ -173,21 +173,26 @@ per-table ceilings; a table over one never moves that position
 
 Cancellation asks the run to stop at its next safe boundary. A cancel that
 the server answers 202 is on the operation's record as `cancellation_request`
-(`by`, the actor, and `at`, the time) before the answer, and the record keeps
-it through every ending: `succeeded`, `failed`, `cancelled`, `interrupted`,
-`unsettled`, and a publication settled later from history. The first request
-stays; a second cancel does not replace it. The answer and the ending are
-decided under one hold of the record gate, so a cancel is either answered
-with the final record (200, unchanged) or kept on it.
+(`by`, the actor, and `at`, the time) before the answer. The field records the
+first caller request the server accepted; a second cancel does not replace it.
+The record keeps it through every ending, and the state keeps its usual
+meaning: `cancelled` means the run stopped; `succeeded` and `failed` mean the
+run ended for its own result; `interrupted` and `unsettled` mean the server or
+the graph went away, and say nothing about whether the run would have stopped.
+The answer and the ending are decided under one hold of the record gate, so a
+cancel is either answered with the final record (200, unchanged) or kept on it.
+An actor id longer than 256 bytes cannot be recorded, so its cancel is refused
+(`cancellation_actor_too_long`) and nothing changes.
 
-What the request means depends on the ending. `cancelled` means the run
-stopped. Any other state with a request means the run ended for its own
-reason first, for example because its publication had started. A run that
-started its publication finishes it. A shutdown and a deployment that affect
-the graph cancel the running operation the same way, and the record names the
-reason; they are not caller requests, so they leave no `cancellation_request`.
+While the record shows `publishing`, a cancel is recorded but no signal
+reaches the live run: it finishes its publication. A shutdown and a deployment
+that affect the graph signal the running operation too. They are not caller
+requests, so they leave no `cancellation_request`; the server logs each one
+with the operation id. A signalled run that stops ends `cancelled` with that
+reason; one that was past its last safe boundary ends as it would have.
 
-The record keeps the 32 newest terminal operations and the time of the newest
+The record keeps up to the 32 newest terminal operations, fewer when their
+encoded size reaches the record's byte cap, and the time of the newest
 id it evicted: an older id answers `unknown`, and a submission under an id
 minted at or before that time is refused as expired, so an evicted operation
 never runs again. A retained id always answers its record first, whatever the

@@ -43,6 +43,17 @@ pub const MAX_TERMINAL_OPERATIONS_BYTES: usize = MAX_RESULTS_BYTES;
 pub const MAX_UNRESOLVED_OPERATIONS: usize = 4;
 /// Per-table outcomes a record lists; the rest are counted per outcome code.
 pub const MAX_TABLE_OUTCOMES: usize = 1024;
+/// The longest actor a cancellation request keeps. A longer one is refused
+/// before any write ([`CancellationOutcome::ActorTooLong`]), so the request's
+/// encoded size has one bound, decided in this module.
+pub const MAX_CANCELLATION_ACTOR_BYTES: usize = 256;
+/// What an operation's fields outside its per-table outcomes may take: the
+/// ids, digest, reason, timings and the cancellation request at its bound. The
+/// per-table outcomes are held to the rest of [`MAX_OPERATION_BYTES`], so no
+/// ending, the cancellation request included, makes the record too large to
+/// write.
+const OPERATION_FIXED_RESERVE_BYTES: usize = 64 * 1024;
+const OUTCOME_BYTES_BUDGET: usize = MAX_OPERATION_BYTES - OPERATION_FIXED_RESERVE_BYTES;
 /// The longest detail a per-table or tail outcome keeps.
 pub const MAX_OUTCOME_DETAIL_BYTES: usize = 512;
 /// How far ahead of the server's clock an operation id's ULID time may be.
@@ -237,6 +248,22 @@ impl OptimizeOutcome {
                 table.detail = Some(truncate_detail(detail));
             }
         }
+        // Past the byte budget the remaining tables are counted, not listed.
+        let mut bytes = 0;
+        let keep = tables
+            .iter()
+            .take_while(|table| {
+                bytes += serde_json::to_vec(table).map_or(usize::MAX, |encoded| encoded.len());
+                bytes <= OUTCOME_BYTES_BUDGET
+            })
+            .count();
+        for table in tables.drain(keep..) {
+            let key = match table.reason {
+                Some(reason) => format!("{}:{reason}", table.outcome),
+                None => table.outcome,
+            };
+            *self.more_datasets.entry(key).or_default() += 1;
+        }
         self.datasets = tables;
     }
 }
@@ -326,9 +353,8 @@ pub struct Operation {
     /// publication's resolution stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The first cancellation the server accepted before the operation
-    /// ended. Present on any ending: `cancelled` means the run stopped; any
-    /// other state means the run ended for its own reason first.
+    /// The first caller cancellation the server accepted before the operation
+    /// ended, kept through every ending. The state keeps its usual meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellation_request: Option<CancellationRequest>,
 }
@@ -338,6 +364,9 @@ pub struct Operation {
 pub enum CancellationOutcome {
     /// The record holds no such operation.
     Unknown,
+    /// The actor is longer than [`MAX_CANCELLATION_ACTOR_BYTES`]: nothing
+    /// changed.
+    ActorTooLong,
     /// The operation had already ended: nothing changed.
     Ended(Box<Operation>),
     /// The operation has not ended and now holds the request. `first` is
@@ -667,6 +696,9 @@ impl OperationRecord {
         operation_id: &str,
         by: &str,
     ) -> CancellationOutcome {
+        if by.len() > MAX_CANCELLATION_ACTOR_BYTES {
+            return CancellationOutcome::ActorTooLong;
+        }
         let live = self
             .active
             .values_mut()
@@ -1736,5 +1768,62 @@ mod tests {
             CancellationOutcome::Ended(op)
                 if op.cancellation_request.as_ref().map(|r| r.by.as_str()) == Some("alice")
         ));
+    }
+
+    /// A request at the actor bound, on an operation whose outcomes fill
+    /// their whole budget, still ends in a record that validates and encodes
+    /// under the operation cap; a longer actor is refused with nothing
+    /// written. Issue #1554.
+    #[test]
+    fn a_cancellation_request_at_its_bound_leaves_room_for_the_terminal_record_issue_1554() {
+        let mut record = OperationRecord::new(LEDGER);
+        record.admit_now(operation(1, "g")).unwrap();
+        assert_eq!(
+            record.request_cancellation("g", &id(1), &"a".repeat(MAX_CANCELLATION_ACTOR_BYTES + 1)),
+            CancellationOutcome::ActorTooLong
+        );
+        assert!(
+            record
+                .find("g", &id(1))
+                .unwrap()
+                .cancellation_request
+                .is_none()
+        );
+        assert!(matches!(
+            record.request_cancellation("g", &id(1), &"a".repeat(MAX_CANCELLATION_ACTOR_BYTES)),
+            CancellationOutcome::Requested { first: true, .. }
+        ));
+
+        // Tables with long keys and details past any count bound.
+        let tables = (0..MAX_TABLE_OUTCOMES)
+            .map(|n| TableOutcome {
+                type_key: format!("node:{n}{}", "k".repeat(3_000)),
+                outcome: "optimized".to_string(),
+                reason: None,
+                detail: Some("d".repeat(MAX_OUTCOME_DETAIL_BYTES)),
+                fragments_removed: 0,
+                fragments_added: 0,
+                duration_ms: 0,
+                source_bytes: None,
+            })
+            .collect();
+        let mut ended = finished(operation(1, "g"), OperationState::Cancelled);
+        ended.reason = Some("r".repeat(MAX_OUTCOME_DETAIL_BYTES));
+        ended.optimize_outcome_mut().unwrap().set_datasets(tables);
+        record.finish(ended).unwrap();
+        let ended = record.find("g", &id(1)).unwrap();
+        assert!(ended.cancellation_request.is_some());
+        assert!(
+            ended
+                .optimize_outcome()
+                .unwrap()
+                .more_datasets
+                .values()
+                .sum::<u64>()
+                > 0,
+            "tables past the byte budget are counted, not listed"
+        );
+        record.validate().unwrap();
+        assert!(encode(&record).is_ok());
     }
 }

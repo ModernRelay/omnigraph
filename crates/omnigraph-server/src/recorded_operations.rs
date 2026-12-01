@@ -44,6 +44,7 @@ use omnigraph_cluster::{
     OperationsLock, OperationsUpdate, OptimizeOptions, Resolution, ResolutionProgress,
     TableOutcome, TailOutcome,
 };
+use omnigraph_seams::decide_seam;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::Instant;
@@ -314,6 +315,12 @@ impl RecordedOperations {
             }
             run.cancel_reason.get_or_insert_with(|| reason.to_string());
             run.cancellation.cancel();
+            tracing::info!(
+                operation_id = %run.operation_id,
+                graph = %run.graph,
+                reason,
+                "recorded operation told to cancel"
+            );
             told = true;
         }
         told
@@ -961,6 +968,12 @@ async fn owner_record(
     }))
 }
 
+decide_seam! {
+    /// After a run decided its ending, before it takes the record gate for
+    /// the terminal write: the window a cancel's 202 must still be kept in.
+    pub static RECORDED_OPERATION_BEFORE_TERMINAL_WRITE = ("recorded_operation.before_terminal_write", Unreachable, [Fail]);
+}
+
 /// Apply `change` to the active operation and write the record once.
 async fn transition(
     state: &AppState,
@@ -1176,6 +1189,9 @@ async fn run(
             tracing::warn!("recorded operation's publishing write is in doubt");
         }
     }
+    // The ending is decided; a cancel that arrives from here to the record
+    // gate is still kept on the record by that gate's own transition.
+    let _ = crate::seams::fail(&RECORDED_OPERATION_BEFORE_TERMINAL_WRITE);
     {
         // The run leaves the live set in the same step as its final write, so
         // a lookup under the gate never meets an ended run still marked active.
@@ -1370,13 +1386,20 @@ async fn find_authorized(
         // before anything says 202, and the run's ending carries it.
         let requested = update(state, &owner, &lock, &[], |record| {
             match record.request_cancellation(&graph, operation_id, actor) {
-                CancellationOutcome::Requested { operation, first } => (first, Some(*operation)),
-                CancellationOutcome::Ended(operation) => (false, Some(*operation)),
-                CancellationOutcome::Unknown => (false, None),
+                CancellationOutcome::Requested { operation, first } => (first, Ok(Some(*operation))),
+                CancellationOutcome::Ended(operation) => (false, Ok(Some(*operation))),
+                CancellationOutcome::Unknown => (false, Ok(None)),
+                CancellationOutcome::ActorTooLong => (false, Err(())),
             }
         })
         .await?
-        .value;
+        .value
+        .map_err(|()| {
+            ApiError::bad_request(format!(
+                "[cancellation_actor_too_long] the actor id is longer than {} bytes, so a cancellation request cannot record it; nothing changed",
+                omnigraph_cluster::MAX_CANCELLATION_ACTOR_BYTES
+            ))
+        })?;
         if let Some(op) = &requested
             && !op.state.is_terminal()
             && op.state != OperationState::Publishing
@@ -1385,7 +1408,7 @@ async fn find_authorized(
                 &lock,
                 Some(&op.operation_id),
                 None,
-                &format!("cancelled by {actor}"),
+                "cancelled by a caller",
             );
         }
         operation = requested;
@@ -1424,7 +1447,8 @@ pub(crate) async fn get_operation(
     params(("operation_id" = String, Path, description = "The id the caller submitted")),
     responses(
         (status = 200, description = "The operation is terminal, unchanged; or `lookup: unknown`", body = OperationOutput),
-        (status = 202, description = "The operation had not ended and its record now holds the `cancellation_request`, which stays through every ending; `cancelled` means the run stopped, any other ending means it finished first", body = OperationOutput),
+        (status = 202, description = "The operation had not ended and its record holds the first accepted caller request as `cancellation_request`, which stays through every ending; the state keeps its usual meaning (`cancelled` means the run stopped). A cancel while the record shows `publishing` is recorded without signalling the live run", body = OperationOutput),
+        (status = 400, description = "The actor id is longer than 256 bytes (`[cancellation_actor_too_long]`); nothing changed", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): a record from another ledger at this root, the record changed during resolution, or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing changed), or a resolution write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
