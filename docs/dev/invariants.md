@@ -195,9 +195,6 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   process-local gate ordering. Its contract and table references publish
   together; the removed file-installation protocol supplies no distributed
   lock. Branch creation/deletion and cleanup require a single writing process.
-  Cleanup checks its writer authority against the current `main` head before
-  inventory and again before sweeping. A later takeover can overlap deletes already authorized by
-  this check.
 - The writer epoch fences publications that move a branch's head, on a branch
   some process claimed ([writes](writes.md#writer-epoch)). A serving cluster
   admission claims each graph's `main` before opening it to writes. Its
@@ -206,11 +203,12 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   Branch create and delete are fenced through `main`'s
   epoch at or above format 18: the branch row and the retired row are
   publications on `main`, and the tombstone on the branch's chain asserts no
-  epoch. The collector's deletes and its removal of a retired row's entry,
-  `optimize`'s configuration commit, the stamp-only route of
-  `omnigraph upgrade`, and below format 18 the ref metadata and ref deletes
-  are not fenced. The process that holds
-  its handle's bound branch reads it, and opens and revalidates its writes on
+  epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
+  of a retired row's entry carry no epoch assertion, so a later takeover
+  can overlap the sweep. `optimize`'s configuration commit, the stamp-only
+  route of `omnigraph upgrade`, and below format 18 the ref metadata and ref
+  deletes are not fenced. The process that holds its handle's bound branch
+  reads it, and opens and revalidates its writes on
   it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process
   replaced, or whose branch another process deleted, are stale until its next

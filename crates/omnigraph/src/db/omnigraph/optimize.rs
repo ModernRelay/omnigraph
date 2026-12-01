@@ -2314,7 +2314,7 @@ async fn cleanup_detached_only(
 ) -> Result<Vec<DatasetCleanupStats>> {
     let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
     let plan = super::collector::plan_collection(db, keep_versions, cutoff, graph_branches).await?;
-    // A takeover during read-only inventory must stop even an empty sweep.
+    // Recheck after inventory even when the sweep is empty.
     db.coordinator.load_full().check_main_writer().await?;
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
