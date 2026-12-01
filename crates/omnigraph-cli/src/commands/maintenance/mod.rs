@@ -6,6 +6,7 @@ use color_eyre::eyre::{Result, bail};
 use omnigraph::db::CleanupPolicyOptions;
 
 use crate::app::Completion;
+use crate::command_outcome::EngineWrite;
 use crate::helpers::{confirm_destructive, parse_duration_arg, resolve_actor};
 use crate::output::{write_cleanup, write_full_text_rebuild, write_index_build, write_optimize};
 
@@ -261,7 +262,11 @@ pub(crate) async fn run_cleanup(
         stderr,
     )
     .await?;
-    let stats = db.cleanup_as(options.clone(), actor.as_deref()).await?;
+    crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
+    let stats = db
+        .cleanup_as(options.clone(), actor.as_deref())
+        .await
+        .engine_write()?;
     write_cleanup(&uri, &options, &policy_desc, &stats, json, stdout)?;
     Ok(Completion::success())
 }

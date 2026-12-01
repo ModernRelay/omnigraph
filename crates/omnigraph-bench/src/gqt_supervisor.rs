@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::executable::Executable;
 use crate::gqt_case::BoundGqt as ValidatedCase;
 use crate::gqt_runner::GqtRepObservation as RepObservation;
 
@@ -44,13 +45,17 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SupervisionInput {
-    pub worker_executable: PathBuf,
+    pub worker_executable: Executable,
     pub expected_worker_executable_sha256: String,
     /// The first worker establishes this identity. Later workers must report
     /// it exactly before the supervisor sends Begin.
     pub expected_machine: Option<MachineIdentityV1>,
     pub execution: RepetitionInputV2,
     pub repetition: u32,
+    /// The instant the phases are measured from. The clone route takes it
+    /// before its clone root is witnessed; the other routes, whose phases
+    /// nothing reads, when this input is built.
+    pub repetition_started: Instant,
     pub case: ValidatedCase,
     pub worker_scratch_root: PathBuf,
     pub deadline: Option<Duration>,
@@ -58,11 +63,24 @@ pub(crate) struct SupervisionInput {
     pub auxiliary_deadline_override: Option<Duration>,
 }
 
+/// Microseconds from `repetition_started` to each event the supervisor saw,
+/// in the order they happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorPhases {
+    pub worker_spawned_us: u64,
+    pub ready_us: u64,
+    pub begin_us: u64,
+    pub settled_us: u64,
+    pub complete_us: u64,
+    pub worker_exited_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedRepetition {
     pub sample: RepObservation,
     pub worker_build: WorkerBuildV1,
     pub machine: MachineIdentityV1,
+    pub phases: SupervisorPhases,
 }
 
 /// Supervise one fresh worker process through exactly one selected operation.
@@ -89,7 +107,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
     crate::gqt_protocol::write_frame(&mut std::io::sink(), &request)
         .map_err(|e| RunnerError::new("worker_protocol_error", e.to_string()))?;
     let measurement_watchdog = measurement_watchdog(&input);
-    let mut command = Command::new(&input.worker_executable);
+    let mut command = input.worker_executable.command();
     configure_benchmark_worker_environment(&mut command, &input.worker_scratch_root);
     command
         .arg("__gqt-worker-v2")
@@ -102,11 +120,12 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             "worker_spawn_failed",
             format!(
                 "could not spawn repetition worker {}: {error}",
-                input.worker_executable.display()
+                input.worker_executable.path().display()
             ),
         )
         .with_repetition(input.repetition)
     })?;
+    let worker_spawned_us = duration_us(input.repetition_started.elapsed());
     let process_group = i32::try_from(child.id()).map_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
@@ -223,6 +242,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("prepare-protocol", "worker_protocol_error", message);
         }
     };
+    let ready_us = duration_us(input.repetition_started.elapsed());
     let (worker_build, machine) = match ready {
         ChildFrameV2::Ready {
             protocol_version,
@@ -353,6 +373,8 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         repetition: input.repetition,
     };
     let measured_started = Instant::now();
+    let begin_offset = measured_started.saturating_duration_since(input.repetition_started);
+    let begin_us = duration_us(begin_offset);
     if let Err(error) = worker.write(
         &begin,
         remaining(measurement_watchdog, measured_started.elapsed()),
@@ -372,6 +394,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         }
     };
     let supervisor_settled_elapsed = measured_started.elapsed();
+    let settled_us = duration_us(begin_offset.saturating_add(supervisor_settled_elapsed));
     if supervisor_settled_elapsed > measurement_watchdog {
         let (code, message) = measurement_timeout_failure(
             &input,
@@ -448,6 +471,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("verify-protocol", "worker_protocol_error", message);
         }
     };
+    let complete_us = duration_us(input.repetition_started.elapsed());
     let mut sample = match complete {
         ChildFrameV2::Complete {
             protocol_version,
@@ -517,6 +541,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("exit-timeout", "worker_exit_timeout", message);
         }
     };
+    let worker_exited_us = duration_us(input.repetition_started.elapsed());
     let group_gone = match process_group_is_gone(process_group) {
         Ok(gone) => gone,
         Err(error) => {
@@ -614,6 +639,14 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         sample,
         worker_build,
         machine,
+        phases: SupervisorPhases {
+            worker_spawned_us,
+            ready_us,
+            begin_us,
+            settled_us,
+            complete_us,
+            worker_exited_us,
+        },
     })
 }
 
@@ -1237,6 +1270,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -1244,7 +1279,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -1281,7 +1316,7 @@ fn validate_sample_admission(
     .map_err(|error| error.to_string())
 }
 
-fn duration_us(duration: Duration) -> u64 {
+pub(crate) fn duration_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
@@ -1455,5 +1490,40 @@ mod ceiling_tests {
                 "timeout_ms {ms}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod process_group_tests {
+    use super::*;
+
+    pub(crate) fn assert_unreaped_process_group_is_not_gone(
+        wait_for_gone: fn(i32, Duration) -> Result<bool, String>,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("exit 0").stdout(Stdio::piped());
+        configure_child_process_group(&mut command);
+        let mut exited_child = command.spawn().unwrap();
+        let process_group = i32::try_from(exited_child.id()).unwrap();
+        let mut output_until_exit = Vec::new();
+        exited_child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output_until_exit)
+            .unwrap();
+
+        assert_eq!(
+            wait_for_gone(process_group, PROCESS_GROUP_POLL * 5),
+            Ok(false),
+            "an exited child that nobody reaped still holds its group"
+        );
+        exited_child.wait().unwrap();
+        assert_eq!(wait_for_gone(process_group, REAP_DEADLINE), Ok(true));
+    }
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        assert_unreaped_process_group_is_not_gone(wait_for_process_group_gone);
     }
 }

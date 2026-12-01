@@ -1082,6 +1082,12 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    claimed root. Without it, the release still orders the deletes against
    branch create and tags.
 
+   The collector now checks its authority against a fresh read of `main`
+   before inventory and again before the first sweep effect, including an empty sweep.
+   A displaced handle or a handle that never held the claim is refused.
+   The next increment must order historical forks and merge pins against a
+   durable release before its completion can authorize deletes.
+
 `implementation` moves to `in-progress` when the first of steps 1, 3 and 4
 lands, and to `complete` when all three have. Step 2 moves the writer-epoch
 RFC's field, not this one's. The support boundary in the invariants and

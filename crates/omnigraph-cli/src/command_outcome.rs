@@ -64,7 +64,7 @@ tokio::task_local! {
 /// The kind of a command whose failure reports an outcome. Commands with
 /// their own failure reports (`lint`, `queries validate`, the target and
 /// credential commands, the MCP bridge, which answers each relayed request
-/// itself, cluster and managed commands) and maintenance report
+/// itself, cluster and managed commands) and other maintenance commands report
 /// none yet. The match is exhaustive, so a
 /// new command declares how its failure reads.
 pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
@@ -81,6 +81,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         | Command::Changes { .. }
         | Command::Access(_) => Some(Read),
         Command::Load(_) | Command::Mutate(_) => Some(Write),
+        Command::Cleanup(args) if args.confirm => Some(Write),
         Command::Branch { command, .. } => Some(match command {
             // A dry run is a read of both branches; it writes nothing.
             BranchCommand::Merge { dry_run: true, .. } => Read,
