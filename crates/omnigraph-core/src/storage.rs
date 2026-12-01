@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use crate::error::Result;
 
 pub use omnigraph_storage::{
-    CapturedStorageBinding, FrozenDirectory, ListDirBounds, ReadThroughMount, StorageDestination,
-    StorageIoScope, StorageKind, join_uri, redacted_storage_uri,
+    CapturedStorageBinding, FrozenDirectory, ListDirBounds, LocalRoot, ReadThroughMount,
+    StorageDestination, StorageIoScope, StorageKind, join_uri, redacted_storage_uri,
 };
 
 #[async_trait]

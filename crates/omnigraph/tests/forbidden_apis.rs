@@ -3685,6 +3685,7 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "storage.rs: omnigraph_core::storage::CapturedStorageBinding",
     "storage.rs: omnigraph_core::storage::DecorateStorage",
     "storage.rs: omnigraph_core::storage::ListDirBounds",
+    "storage.rs: omnigraph_core::storage::LocalRoot",
     "storage.rs: omnigraph_core::storage::ObjectStorageAdapter",
     "storage.rs: omnigraph_core::storage::ReadThroughMount",
     "storage.rs: omnigraph_core::storage::STORAGE",

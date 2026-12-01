@@ -1564,7 +1564,7 @@ mod tests {
     async fn a_conditional_write_lands_once_and_refuses_a_stale_version() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(crate::CLUSTER_STATE_DIR)).unwrap();
-        let store = crate::store::ClusterStore::for_config_dir(dir.path());
+        let store = crate::store::ClusterStore::for_config_dir(dir.path()).unwrap();
         assert!(store.read_operations().await.unwrap().is_none());
 
         let mut record = OperationRecord::new(LEDGER);
