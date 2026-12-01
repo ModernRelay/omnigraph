@@ -66,7 +66,7 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
 | `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
-| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start and times, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
+| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
@@ -187,7 +187,6 @@ that changes no entities returns `"commit": null`. On every target `load --json`
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
-Verified conditional mismatches exit 4, embedded or served, when nothing else in the command ran.
 
 ### Conditional mutations
 
@@ -199,9 +198,9 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 
 `--if-commit` runs the mutation only while the target branch is still at that
 commit. Any intervening commit on the branch invalidates the condition, even
-when it changed unrelated data. A mismatch has no effect and exits with code
-4, against a server or embedded; JSON output includes `precondition_failure` with `expected` and optional
-`actual` commit ids. Re-read and decide again instead of retrying blindly.
+when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
+If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
+JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
 
 ## Storage upgrade
 
@@ -211,19 +210,21 @@ omnigraph upgrade --target ./graph.omni --json
 omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
 ```
 
-`omnigraph upgrade --target ADDRESS`
-converts a standalone v8, v9 (release 0.11.x) or v13 graph to v18, offline and
-in place, keeping branches and commit history, and stamps a v14 to v17 graph
-to v18 with one metadata-only commit per live branch, `main`'s recording every
-branch in the catalog, then removes the branch ref files; stop every process
-using the graph and retain a verified whole-root backup first. `--check` writes
-nothing; `--to-format` accepts 18 only. `check_passed`, `already_current` (a
-v18 graph with no ref file left) and `completed` exit 0; `check_failed` (`unsupported_source` for any
-other format below 14, `newer_than_binary` above 18, `unsupported_target`)
-and `recovery_required` (a pending attempt, finished as `recovery.action` says,
-or leftover recovery files) exit 1. The report names the formats, the route,
-the `work` counts, findings and the recovery action. Server and cluster
-addressing are refused; see [storage upgrade](../operations/upgrade.md#storage-upgrade).
+`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
+0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
+For v14 through v18 it stamps each live branch below v19 in one metadata-only
+commit. When crossing v18, `main` records the branch catalog before the command
+removes the old ref files. Stop every process using the graph and retain a
+verified whole-root backup first. `--check` writes nothing. The only supported
+`--to-format` value is 19.
+
+`check_passed`, `already_current` (a v19 graph with no old branch ref files)
+and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
+(other formats below 14), `newer_than_binary` (above 19) or `unsupported_target`.
+`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
+or leftover recovery files. The report includes the formats, route, `work`
+counts, findings and recovery action. Upgrade requires a standalone graph
+address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 `schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
 
 ## Load modes

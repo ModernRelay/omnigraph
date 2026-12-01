@@ -1456,6 +1456,87 @@ async fn load_csv_statement_probes_and_reads_its_source_once() {
     }
 }
 
+/// The source probe, no row loaded: a readable `file://` object with its size, a missing
+/// one, a symlink to nothing, one outside every base, the default `Deny`. Rust: the engine
+/// surface `check --sources` calls, over a store no `.gqt` case reaches.
+#[tokio::test]
+async fn probe_external_source_answers_readable_missing_and_denied() {
+    use omnigraph::ExternalSourceProbe;
+    const SCHEMA: &str = "node Person { id: I64 @key name: String }";
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, "id,name\n2,bob\n").unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let missing = format!("file://{}", dir.path().join("absent.csv").display());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = format!("file://{}", outside_dir.path().join("people.csv").display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let db = Omnigraph::init(graph_dir.path().join("graph").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap()
+        .with_external_blob_policy(policy)
+        .unwrap();
+
+    assert_eq!(
+        db.probe_external_source(&source).await,
+        ExternalSourceProbe::Readable {
+            size: 14,
+            versioned: false
+        }
+    );
+    match db.probe_external_source(&missing).await {
+        ExternalSourceProbe::Missing(text) => assert!(
+            text.contains("could not resolve external Blob file target"),
+            "{text}"
+        ),
+        other => panic!("a missing object: {other:?}"),
+    }
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("dangling.csv");
+        std::os::unix::fs::symlink(dir.path().join("gone.csv"), &link_path).unwrap();
+        let dangling = format!("file://{}", link_path.display());
+        match db.probe_external_source(&dangling).await {
+            ExternalSourceProbe::Missing(text) => assert!(
+                text.contains("could not resolve external Blob file target"),
+                "{text}"
+            ),
+            other => panic!("a symlink to nothing: {other:?}"),
+        }
+    }
+    match db.probe_external_source(&outside).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("URI is outside every configured external Blob base"),
+            "{text}"
+        ),
+        other => panic!("a URI outside the base: {other:?}"),
+    }
+    assert_eq!(
+        helpers::count_rows_branch(&db, "main", "node:Person").await,
+        0,
+        "a probe loads no row"
+    );
+
+    let denying = Omnigraph::init(graph_dir.path().join("denying").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap();
+    match denying.probe_external_source(&source).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("new external Blob URI ingress is denied for this graph"),
+            "{text}"
+        ),
+        other => panic!("the default policy: {other:?}"),
+    }
+}
+
 /// Generated scale belongs here: GQT fixtures cannot cover the default pool's
 /// row-capacity regression without checking in a large CSV payload.
 #[tokio::test]

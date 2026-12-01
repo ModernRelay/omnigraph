@@ -646,7 +646,6 @@ fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
             swept.definition.workload.measured_step.clone(),
             recorded_environment(),
             swept.definition.protocol.reset,
-            Some(60),
         ),
     ];
     for refusal in refusals {
@@ -791,6 +790,7 @@ exit 0
                 expected_machine: None,
                 execution: execution.clone(),
                 repetition: 1,
+                repetition_started: Instant::now(),
                 case: bound.clone(),
                 worker_scratch_root: scratch.clone(),
                 deadline: Some(deadline),

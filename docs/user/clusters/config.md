@@ -169,9 +169,20 @@ code; the storage root spelling does.
 
 The allow-list controls which external objects an authorized writer may cause
 the process to inspect: a new external Blob reference, and the source of a
-`load csv` statement, which the engine reads in full once
+`load csv` statement, which the engine reads
 ([CSV loading](../mutations/index.md#csv-loading)). Cedar policy separately
 decides who may write. See [Blob values](../blobs.md).
+
+The allow-list admits a source; the process's storage credentials must also
+be allowed to read it the way the engine reads it. A `load csv` source is read
+pinned to the version its probe saw: one `HEAD` of the key, then every `GET`
+with that `versionId` and `If-Match`. On S3 a bucket with versioning enabled
+or suspended therefore needs `s3:GetObjectVersion` beside `s3:GetObject` on
+the source's key; a bucket that never had versioning needs `s3:GetObject`
+alone. An external Blob reference is read without a version and needs
+`s3:GetObject` alone. No `s3:ListBucket` is called. A credential missing the
+version action passes the probe and fails the first `load csv` read with
+`external blob source '<uri>' is unavailable: … 403 … s3:GetObjectVersion`.
 
 ## Policies
 
@@ -257,9 +268,9 @@ Prefer relative paths; they are what keep a bundle portable and hermetic.
 | `status` | no | Read recorded deployment and lock status; server status also observes activation |
 | `observe` | no | Report current observations without changing authority |
 | `force-unlock` | yes | Remove one proven-stale lock by exact ID |
-| `upgrade-ledger` | state only | Convert a stopped legacy ledger without resetting graph data |
+| `upgrade-ledger` | state only | Convert v1 to legacy v2 or normalize legacy v2 receipts while writers are stopped |
 
-All execution uses ledger v2 and requires `state.lock: true`. A server target
+All execution uses ledger v5 and requires `state.lock: true`. A server target
 submits apply to its existing writer and activates without restart. Direct
 apply owns exclusive admission and requires an explicit handoff before serving.
 Retained graph roots and storage formats stay fixed. Policy/provider/Blob bindings

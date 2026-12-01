@@ -200,8 +200,11 @@ source; a URI outside every base, an unsupported scheme, and an object over the
 [`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB) are
 refused before any byte is read, and every read of the object (each range an
 overwrite's partition reads, or the one read of an append or merge) is bounded
-by a 120-second deadline. A refused source names `csv_source_bytes`; raising
-the setting in the statement's `set` prefix (or the request's `settings` field)
+by a 120-second deadline. A bucket with versioning enabled or suspended needs
+`s3:GetObjectVersion` beside `s3:GetObject` on the key, since the read is pinned
+to the object version the probe saw; a credential without it fails the first
+read with a `403`. A refused source names `csv_source_bytes`; raising the
+setting in the statement's `set` prefix (or the request's `settings` field)
 admits a larger object. A direct `omnigraph mutate` run installs an
 embedded-only base over a `file://` source's directory for that statement, so
 the file is admitted by the same rule, unless it overlaps the cluster's storage
@@ -210,10 +213,9 @@ run refuses a `file://` source. A refusal has `effects: none`, `action: fix`.
 
 `explain` before a `load csv` statement prints the load's plan, the same
 document a query's explain prints: the source, the one validation with each
-check and its access path, and the write.
-An overwrite runs that plan; append and merge run the keyed adapters.
-It reads the source's metadata and no payload byte.
-See [Explaining a load statement](../queries/explain-load.md).
+check and its access path, and the write. An overwrite runs that plan; append
+and merge run the keyed adapters. It reads the source's metadata and no payload
+byte. See [Explaining a load statement](../queries/explain-load.md).
 
 #### CLI and HTTP requests
 
@@ -274,8 +276,6 @@ An overwrite admits that memory once, before any partition reads, one share per
 parse partition that only its own reader charges, so a refusal and its `actual`
 (the smallest admitting limit) are the same on every run (the shares: the
 settings reference); a statement it cannot hold refuses before any fragment write.
-The source object is bounded by `load_source_max_bytes` before it is read
-(refused as `csv_source_bytes`).
 An overwrite probes the object's metadata once, then each parse partition reads
 its own byte range in 8 MiB pieces, every read conditional on the etag and size
 the probe captured; a refusal of the partitioned run reads the ranges once more

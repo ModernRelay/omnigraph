@@ -29,8 +29,10 @@ use crate::runner::{
     validate_worker_build_attestation,
 };
 
-const AUXILIARY_DEADLINE_FLOOR: Duration = Duration::from_secs(300);
-const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
+/// The least a phase outside the measured step gets: a store open over a large
+/// base, a setup step, a verification read, however small the budget.
+pub(crate) const AUXILIARY_DEADLINE_FLOOR: Duration = Duration::from_secs(300);
+pub(crate) const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
 const PROTOCOL_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const REAP_DEADLINE: Duration = Duration::from_secs(10);
 const PROCESS_GROUP_POLL: Duration = Duration::from_millis(10);
@@ -49,6 +51,10 @@ pub(crate) struct SupervisionInput {
     pub expected_machine: Option<MachineIdentityV1>,
     pub execution: RepetitionInputV2,
     pub repetition: u32,
+    /// The instant the phases are measured from. The clone route takes it
+    /// before its clone root is witnessed; the other routes, whose phases
+    /// nothing reads, when this input is built.
+    pub repetition_started: Instant,
     pub case: ValidatedCase,
     pub worker_scratch_root: PathBuf,
     pub deadline: Option<Duration>,
@@ -56,11 +62,24 @@ pub(crate) struct SupervisionInput {
     pub auxiliary_deadline_override: Option<Duration>,
 }
 
+/// Microseconds from `repetition_started` to each event the supervisor saw,
+/// in the order they happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorPhases {
+    pub worker_spawned_us: u64,
+    pub ready_us: u64,
+    pub begin_us: u64,
+    pub settled_us: u64,
+    pub complete_us: u64,
+    pub worker_exited_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedRepetition {
     pub sample: RepObservation,
     pub worker_build: WorkerBuildV1,
     pub machine: MachineIdentityV1,
+    pub phases: SupervisorPhases,
 }
 
 /// Supervise one fresh worker process through exactly one selected operation.
@@ -105,6 +124,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         )
         .with_repetition(input.repetition)
     })?;
+    let worker_spawned_us = duration_us(input.repetition_started.elapsed());
     let process_group = i32::try_from(child.id()).map_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
@@ -221,6 +241,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("prepare-protocol", "worker_protocol_error", message);
         }
     };
+    let ready_us = duration_us(input.repetition_started.elapsed());
     let (worker_build, machine) = match ready {
         ChildFrameV2::Ready {
             protocol_version,
@@ -351,6 +372,8 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         repetition: input.repetition,
     };
     let measured_started = Instant::now();
+    let begin_offset = measured_started.saturating_duration_since(input.repetition_started);
+    let begin_us = duration_us(begin_offset);
     if let Err(error) = worker.write(
         &begin,
         remaining(measurement_watchdog, measured_started.elapsed()),
@@ -370,6 +393,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         }
     };
     let supervisor_settled_elapsed = measured_started.elapsed();
+    let settled_us = duration_us(begin_offset.saturating_add(supervisor_settled_elapsed));
     if supervisor_settled_elapsed > measurement_watchdog {
         let (code, message) = measurement_timeout_failure(
             &input,
@@ -446,6 +470,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("verify-protocol", "worker_protocol_error", message);
         }
     };
+    let complete_us = duration_us(input.repetition_started.elapsed());
     let mut sample = match complete {
         ChildFrameV2::Complete {
             protocol_version,
@@ -515,6 +540,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("exit-timeout", "worker_exit_timeout", message);
         }
     };
+    let worker_exited_us = duration_us(input.repetition_started.elapsed());
     let group_gone = match process_group_is_gone(process_group) {
         Ok(gone) => gone,
         Err(error) => {
@@ -612,6 +638,14 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         sample,
         worker_build,
         machine,
+        phases: SupervisorPhases {
+            worker_spawned_us,
+            ready_us,
+            begin_us,
+            settled_us,
+            complete_us,
+            worker_exited_us,
+        },
     })
 }
 
@@ -1279,7 +1313,7 @@ fn validate_sample_admission(
     .map_err(|error| error.to_string())
 }
 
-fn duration_us(duration: Duration) -> u64 {
+pub(crate) fn duration_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
@@ -1288,7 +1322,22 @@ fn auxiliary_deadline(input: &SupervisionInput) -> Duration {
     if let Some(override_deadline) = input.auxiliary_deadline_override {
         return override_deadline;
     }
-    measurement_watchdog(input).max(AUXILIARY_DEADLINE_FLOOR)
+    outside_the_step(measurement_watchdog(input))
+}
+
+/// The ceiling of a phase outside the measured step (open and setup before
+/// Begin, verification and exit after Settled): the step's own ceiling with
+/// the floor under it, so a small budget still leaves room for a store open.
+pub(crate) fn outside_the_step(step: Duration) -> Duration {
+    step.max(AUXILIARY_DEADLINE_FLOOR)
+}
+
+/// The worker's ceiling over the whole file: the supervisor's three ceilings
+/// in a row, preparation, the measured step past a block's declared run, and
+/// verification. The worker's own stop never comes before the supervisor's,
+/// and the budget bounds the measured step alone.
+pub(crate) fn whole_file_ceiling(step: Duration) -> Duration {
+    outside_the_step(step) + step + outside_the_step(step)
 }
 
 /// The ceiling from Begin to Settled: the declared deadline, or the watchdog
@@ -1378,4 +1427,65 @@ pub(crate) fn preflight_plan(plan: &crate::gqt_case::PlannedGqt, cache: &Path) -
     };
     crate::gqt_protocol::write_frame(&mut std::io::sink(), &request)
         .map_err(|e| RunnerError::new("worker_protocol_error", e.to_string()))
+}
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_bounds_the_step_and_the_floor_the_phases_around_it() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(outside_the_step(ten), AUXILIARY_DEADLINE_FLOOR);
+        assert_eq!(whole_file_ceiling(ten), Duration::from_secs(300 + 10 + 300));
+        let long = Duration::from_secs(400);
+        assert_eq!(outside_the_step(long), long);
+        assert_eq!(whole_file_ceiling(long), Duration::from_secs(1200));
+        assert_eq!(
+            whole_file_ceiling(UNDECLARED_MEASUREMENT_WATCHDOG),
+            UNDECLARED_MEASUREMENT_WATCHDOG * 3
+        );
+        for ms in [
+            0u64, 1, 999, 1_000, 299_999, 300_000, 300_001, 599_999, 600_000,
+        ] {
+            let step = Duration::from_millis(ms);
+            let outside = outside_the_step(step);
+            assert_eq!(outside, step.max(AUXILIARY_DEADLINE_FLOOR), "{ms} ms");
+            assert_eq!(
+                whole_file_ceiling(step),
+                outside + step + outside,
+                "{ms} ms"
+            );
+        }
+        assert_eq!(
+            whole_file_ceiling(Duration::ZERO),
+            AUXILIARY_DEADLINE_FLOOR * 2
+        );
+        let cap = Duration::from_millis(600_000);
+        assert_eq!(whole_file_ceiling(cap), cap * 3);
+        let hour_of_block = UNDECLARED_MEASUREMENT_WATCHDOG + Duration::from_secs(3_600);
+        assert_eq!(whole_file_ceiling(hour_of_block), hour_of_block * 3);
+    }
+
+    /// The worker builds its ceiling from the plan's budget in whole seconds,
+    /// as the supervisor does, so a fractional `timeout_ms` (1500) never leaves
+    /// the worker's stop before the supervisor's third ceiling.
+    #[test]
+    fn the_workers_ceiling_is_built_from_the_same_rounded_budget_as_the_supervisors() {
+        for ms in [
+            1u64, 999, 1_500, 10_001, 299_999, 300_001, 400_500, 599_999, 600_000,
+        ] {
+            let step = Duration::from_secs(crate::gqt_case::budget_seconds(ms));
+            let supervisor = outside_the_step(step) + step + outside_the_step(step);
+            assert_eq!(whole_file_ceiling(step), supervisor, "timeout_ms {ms}");
+            assert!(
+                whole_file_ceiling(Duration::from_millis(ms)) <= supervisor,
+                "timeout_ms {ms}: the exact milliseconds would stop the worker first"
+            );
+            assert!(
+                whole_file_ceiling(step) > outside_the_step(step) + step,
+                "timeout_ms {ms}"
+            );
+        }
+    }
 }

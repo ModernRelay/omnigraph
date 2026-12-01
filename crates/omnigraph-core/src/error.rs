@@ -84,6 +84,15 @@ pub enum ManifestConflictDetails {
         /// The branch's epoch as the refused attempt loaded it.
         current: u64,
     },
+    /// The branch's claim records a later cluster ledger generation. This is
+    /// evidence of a superseded admission, beyond lacking a branch claim.
+    WriterAdmissionSuperseded {
+        held: Option<u64>,
+        read: Option<u64>,
+        current: u64,
+        admission: Option<u64>,
+        current_admission: u64,
+    },
 }
 
 #[derive(Debug, Clone, Error)]
@@ -1103,6 +1112,20 @@ impl OmniError {
         )
     }
 
+    /// A durable branch claim records a later admission than the caller's.
+    pub fn is_writer_admission_superseded(&self) -> bool {
+        matches!(
+            self.without_evidence(),
+            Self::Manifest(ManifestError {
+                details: Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                    admission: Some(_),
+                    ..
+                }),
+                ..
+            })
+        )
+    }
+
     /// The structured query compile diagnostic behind this error, when it is
     /// one (RFC 0047's diagnostics contract).
     pub fn diagnostic(&self) -> Option<&omnigraph_compiler::QueryDiagnostic> {
@@ -1225,6 +1248,32 @@ impl OmniError {
                     held,
                     read,
                     current,
+                },
+            ),
+        )
+    }
+
+    pub fn manifest_writer_admission_superseded(
+        branch: &str,
+        held: Option<u64>,
+        read: Option<u64>,
+        current: u64,
+        admission: Option<u64>,
+        current_admission: u64,
+    ) -> Self {
+        let message = format!(
+            "writer fenced on branch '{branch}': its claim records admission generation \
+             {current_admission}. Direct new work to the current owner and look up previously \
+             submitted work by its original ID"
+        );
+        Self::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
+                ManifestConflictDetails::WriterAdmissionSuperseded {
+                    held,
+                    read,
+                    current,
+                    admission,
+                    current_admission,
                 },
             ),
         )

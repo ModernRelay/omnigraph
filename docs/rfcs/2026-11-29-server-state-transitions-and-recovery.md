@@ -3,11 +3,11 @@ rfc: "2026-11-29-server-state-transitions-and-recovery"
 title: "Server state transitions and recovery"
 track: maintainer
 status: accepted
-implementation: not-started
+implementation: in-progress
 authors:
   - aaltshuler
 created: 2026-11-29
-updated: 2026-11-29
+updated: 2026-11-30
 discussion: https://github.com/ModernRelay/omnigraph/issues/1589
 supersedes: []
 superseded_by: []
@@ -186,9 +186,8 @@ The deployment operator remains responsible for these conditions.
   removes. An open reader's snapshot can be absent from the durable
   retention roots.
   [Cleanup prerequisites](../user/operations/maintenance.md)
-- **Format upgrades.** Run the stamp-only upgrade and the ledger upgrade
-  with writers stopped. Ledger conversion also requires prior graph and
-  control I/O to have settled. [Ledger conversion](../user/clusters/index.md#direct-deployments-and-conversion)
+- **Graph-format upgrades.** Stop writers before running a stamp-only graph
+  upgrade. Fresh cluster bootstrap initializes the admission ledger.
 - **Raw and older writers.** Exclude them from the cluster root.
 - **Local roots**, which keep their exclusion requirement for the control
   objects.
@@ -446,9 +445,9 @@ stamped record. If another create wins, it validates and preserves the
 winning contents. A foreign or unreadable record stays in place. Recorded
 operations report `operation_record_foreign` or the read error. Ordinary
 graphs can serve, and graph deletion logs and skips that record.
-Only bootstrap creates a missing ledger.
-The stopped-writer format upgrade initializes the stamp on a validated
-predecessor and preserves the records belonging to that ledger.
+Only fresh bootstrap initializes the stamped ledger. Serving and writing
+require that ledger. If an existing operation record lacks a stamp, the server
+preserves its bytes for inspection and refuses recorded operations.
 Local roots retain their existing exclusion requirement because their
 conditional update uses a separate read, compare and put.
 [Operation records](2026-10-29-remote-optimize-through-the-serving-owner.md) ·
@@ -493,15 +492,19 @@ offset before the manifest must protect its file. A freshly uploaded file
 can be selected immediately if the offset alone exceeds seven days.
 [Orphan sweep](../../crates/omnigraph/src/db/omnigraph/collector.rs)
 
-**The graph root** is the exception. Its path is derived from the graph ID
-([cluster store](../../crates/omnigraph-cluster/src/store.rs)), so removing
-a graph and declaring it again reuses every name under it. This RFC makes
-the root a recorded identity. A graph created after the change gets
-`<storage>/graphs/<id>.<incarnation>.omni`, with the incarnation minted at
-creation and recorded in the cluster ledger beside the graph. An existing
-graph keeps the root it has, recorded as it is. Removal deletes the recorded
-root, as it deletes the derived one today, and a later declaration mints a
-new incarnation.
+**The graph root** is recorded in the cluster ledger. On a fresh v5
+cluster, accepting a create allocates `<storage>/graphs/<id>.<incarnation>.omni`
+and persists that exact root before the first graph write. Recovery inspects the
+accepted root. The achieved revision retains the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+storage root the ledger is read from: the ledger records the identity of each
+root and no location for an applied graph. Two things still bind a cluster to
+its path. An outstanding deployment settles only under the canonical root that
+accepted it. A named branch reads the data it inherited at the path where the
+branch was created
+([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)). Removing a
+graph deletes its recorded root. Declaring the same ID again allocates a new
+incarnation.
 
 A late file from the removed graph then lands under a root nothing opens.
 It cannot block the create, become the new catalog's latest version, or be
@@ -735,15 +738,21 @@ raw and older writers. A raw writer can bypass the format check.
   before preparing a release or sending a delete. After attestation, the
   first inventory must open each retained manifest and verify the referenced
   files, including data and managed Blob payloads. An unreadable retained
-  file blocks completion and the sweep. To recover on a fresh prefix, verify
-  the destination's retained history and referenced files against a trusted
-  backup before cutover. An export/import rebuild is another option when
-  new history is acceptable. It starts new branch ancestry and snapshots.
+  file blocks completion and the sweep.
+
+  Before cutting over to a fresh prefix, deny the verifier access to the
+  original prefix and verify every retained manifest and referenced file at
+  the destination against a trusted backup. A named branch can read inherited
+  data from the original prefix and pass verification while that prefix is
+  accessible. If any retained history depends on the original path, keep using
+  that root. If it is missing, stop writers, settle prior I/O and restore the
+  backup at its original path. The first release at that root still requires the
+  attestation above. If new history is acceptable, export from the readable
+  source and rebuild at a fresh prefix with new branch ancestry and snapshots.
   [Rebuild guarantees and managed cutover](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
-- **Layout.** The ledger records each graph's root. An existing graph keeps
-  `<id>.omni`; only a graph created after the change carries an incarnation.
-  The ledger change needs its own version, so that an older binary refuses
-  it instead of deriving a root that is not the graph's.
+- **Layout.** Fresh bootstrap creates ledger v5. Each graph creation has its own
+  physical root. Existing clusters use their originating build. There is no
+  in-place conversion to v5.
 - **Control objects.** Two fields, the owner's lock ID and admission
   generation, in the ledger and in the operation record, under the same
   ledger change. The lock record does not change. `state_revision` keeps its
@@ -984,8 +993,7 @@ and report each result. A missing bucket or role, a skipped case, or a
 fallback to local storage or an emulator fails qualification. Keep the log,
 verified upstream AWS endpoint and region, candidate commit, case outcomes
 and S3 request IDs with the release qualification record. The existing RustFS CI
-job exercises the emulator. [CI workflow](../../.github/workflows/ci.yml) ·
-[Manual qualification precedent](../dev/test-ownership.md#manual-012-cluster-upgrade-qualification)
+job exercises the emulator. [CI workflow](../../.github/workflows/ci.yml)
 
 For the three crash cases, hold the outgoing conditional request in a test
 fixture outside its sender. Once the fixture has the full request, kill the
@@ -1048,7 +1056,7 @@ issue; two have one. The startup refusal can land first.
 ## Rollout
 
 The first implementation PR for [issue #1589](https://github.com/ModernRelay/omnigraph/issues/1589)
-delivers step 1. Its recovery tests cover bounded stamp retries and a crash
+delivers step 1 on freshly bootstrapped clusters. Its recovery tests cover bounded stamp retries and a crash
 after the ledger stamp lands and before the operation-record stamp is sent.
 
 1. **The control-object stamp**, under a new ledger version. It comes first
@@ -1065,9 +1073,10 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    [native S3 qualification](#native-s3-qualification) before publishing
    AWS takeover support. The deployment operator then qualifies the
    deployed serving role before enabling takeover.
-3. **The graph root's incarnation**, under the ledger version of step 1 or a
-   later one. Independent of step 2. From here a graph declared again
-   cannot be reached by its predecessor.
+3. **The graph root's incarnation.** Fresh clusters use ledger v5. The recovery
+   test removes and recreates a graph, then delivers its predecessor's data PUT,
+   manifest PUT and DELETE. The successor retains its files, rows and head and
+   accepts another write.
 4. **The release and the collector as its reconciler**, at or above the
    branch-row stamp. With step 2, a displaced collector is refused on a
    claimed root. Without it, the release still orders the deletes against

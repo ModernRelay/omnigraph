@@ -56,10 +56,13 @@ A durably recorded version-2 prepared schema intent fixes numeric manifest base
 contention. Its ordinary read-only reconciliation reports exact publication or
 `Unknown`; unknown is not permission to reissue it. After prior-owner and
 accepted-I/O quiescence, an authorized recovery owner persists the engine's
-neutral settlement intent before invocation. `settle_prepared_schema_as` can
-prove nonpublication from a verified occupant of `M + 1` or its own exact fence
-receipt. It adds no schema/data changes, never adopts foreign schema, and never
-rebases either contender. Missing evidence stays unresolved, while a stale
+neutral settlement intent before invocation. The cluster's reconciliation
+then reads with `inspect_prepared_schema_settlement_as`, which publishes
+nothing, and proves nonpublication from a verified occupant of `M + 1`: while
+that version is free, the reconciler's claim of `main` under its own admission
+takes it. `settle_prepared_schema_as`, which publishes the exact fence receipt
+instead, remains for a program that embeds the engine. Neither adds
+schema/data changes, adopts foreign schema, or rebases either contender. Missing evidence stays unresolved, while a stale
 no-op certificate can be refused without a fence. Version-1 prepared intents
 are rejected. See [writes.md](writes.md#mutation-and-load) for the two engine
 APIs and [control-plane.md](control-plane.md#deployment-ledger) for their
@@ -79,7 +82,7 @@ do not introduce historical schema-language semantics. See
 
 ## Pending storage conversion
 
-The offline upgrade to stamp 18, from stamp 8, 9 or 13, sets `UPGRADE_PENDING_KEY`
+The offline upgrade to stamp 19, from stamp 8, 9 or 13, sets `UPGRADE_PENDING_KEY`
 (`omnigraph:storage_upgrade_pending`) on main's `__manifest` from its fence
 commit to its activation commit; the value is the `UpgradeIntent`, whose
 `source_format` names the route. Ordinary

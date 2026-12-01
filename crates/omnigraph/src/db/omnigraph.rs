@@ -31,7 +31,7 @@ use crate::storage::{
     storage_kind_for_uri, write_queue_root_identity,
 };
 use crate::storage_layer::SnapshotHandle;
-use crate::table_store::TableStore;
+use crate::table_store::{ExternalSourceProbe, TableStore};
 
 pub(crate) mod collector;
 mod export;
@@ -80,8 +80,8 @@ pub use table_ops::{
 
 use super::commit_graph::GraphCommit;
 use super::manifest::{
-    GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange, SchemaContractRow,
-    TableRegistration, TableTombstone,
+    ClaimPublication, GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange,
+    SchemaContractRow, TableRegistration, TableTombstone,
 };
 use super::schema_state::{
     SchemaContractIdentity, render_schema_contract, snapshot_contract_identity,
@@ -812,6 +812,27 @@ impl Omnigraph {
         Self::open_with_storage_and_mode(uri, storage_for_uri(uri)?, OpenMode::ReadWrite).await
     }
 
+    /// Bind a freshly opened graph to its cluster ledger generation. All branch
+    /// coordinators and write attempts opened by this handle inherit the binding.
+    /// The embedding host is trusted to own the graph's storage and supply its
+    /// verified ledger generation. Cluster clients use `ClusterAdmission::bind_graph`;
+    /// generations supplied in client requests confer no ownership.
+    pub fn with_writer_admission(mut self, generation: u64) -> Self {
+        let coordinator = self
+            .coordinator
+            .load()
+            .capture_for_branch_control()
+            .with_writer_admission(Some(generation));
+        self.coordinator = Arc::new(ArcSwap::from_pointee(coordinator));
+        *self.merge_authority_cache.get_mut() = None;
+        self
+    }
+
+    /// The admission captured by a managed handle. Standalone opens have none.
+    pub fn writer_admission(&self) -> Option<u64> {
+        self.coordinator.load().writer_admission()
+    }
+
     /// Open within a caller-owned storage lifetime, including all Lance writes.
     pub async fn open_with_io_scope(
         uri: &str,
@@ -1106,6 +1127,14 @@ impl Omnigraph {
     ) -> Result<Self> {
         self.table_store = self.table_store.with_external_blob_policy(policy)?;
         Ok(self)
+    }
+
+    /// Probe one `load csv` source under this handle's external Blob policy:
+    /// the authorization, the `HEAD` and one `GET` of the first byte that a
+    /// load of it would start with, as [`ExternalSourceProbe`] reports them.
+    /// No payload is parsed and the graph is untouched.
+    pub async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        self.table_store.probe_external_source(uri).await
     }
 
     /// Policy-aware Blob materializer for internal rewrite/merge paths that
@@ -1443,6 +1472,17 @@ impl Omnigraph {
         schema_apply::prepare_schema_settlement(self, original, actor).await
     }
 
+    /// Inspect the exact base and candidate of a stopped owner's persisted
+    /// schema operation. Missing evidence returns `Unknown` without publishing.
+    pub async fn inspect_prepared_schema_settlement_as(
+        &self,
+        original: &PreparedSchemaApply,
+        settlement: &PreparedSchemaSettlement,
+        actor: Option<&str>,
+    ) -> Result<SchemaApplySettlement> {
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, false).await
+    }
+
     /// Settle a stopped owner's original schema intent without replaying it.
     /// May publish the persisted neutral fence at the original candidate only.
     /// The caller must exclude cleanup/other writers and establish prior native
@@ -1453,7 +1493,7 @@ impl Omnigraph {
         settlement: &PreparedSchemaSettlement,
         actor: Option<&str>,
     ) -> Result<SchemaApplySettlement> {
-        schema_apply::settle_prepared_schema(self, original, settlement, actor).await
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, true).await
     }
 
     /// Apply a schema migration with an explicit actor for engine-layer
@@ -1600,7 +1640,9 @@ impl Omnigraph {
                 .await?
             }
         };
-        Ok(coordinator.sharing_history(self.history.clone()))
+        Ok(coordinator
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history.clone()))
     }
 
     /// Capture a source after the branch-control gates and schema-state checks.
@@ -4244,6 +4286,22 @@ impl Omnigraph {
         self.branch_create_from_as(from, name, None).await
     }
 
+    pub(crate) fn enforce_branch_create_from(
+        &self,
+        source: &str,
+        target: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::BranchCreate,
+            &omnigraph_policy::ResourceScope::BranchTransition {
+                source: source.to_string(),
+                target: target.to_string(),
+            },
+            actor,
+        )
+    }
+
     /// Create `name` from `from` with an explicit actor for engine-layer
     /// policy enforcement (MR-722 fan-out): a branch, whose head the new
     /// branch starts at, or a published graph commit
@@ -4268,23 +4326,13 @@ impl Omnigraph {
     ) -> Result<BranchCreated> {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
-                self.enforce(
-                    omnigraph_policy::PolicyAction::BranchCreate,
-                    &omnigraph_policy::ResourceScope::BranchTransition {
-                        source: branch.clone(),
-                        target: name.to_string(),
-                    },
-                    actor,
-                )?;
+                self.enforce_branch_create_from(&branch, name, actor)?;
                 CreateStart::Head(branch)
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
-                let scope = omnigraph_policy::ResourceScope::BranchTransition {
-                    source: addressed.target_branch().unwrap_or("main").to_string(),
-                    target: name.to_string(),
-                };
-                match self.enforce(omnigraph_policy::PolicyAction::BranchCreate, &scope, actor) {
+                let source = addressed.target_branch().unwrap_or("main");
+                match self.enforce_branch_create_from(source, name, actor) {
                     Err(OmniError::Policy(_)) if actor.is_some() => {
                         return Err(commit_not_found(&id));
                     }
@@ -4551,9 +4599,10 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
     ) -> Result<BranchListing> {
         self.ensure_schema_state_valid().await?;
-        let listing = crate::db::manifest::list_graph_branches_detailed(
+        let listing = crate::db::manifest::list_graph_branches_detailed_for_admission(
             self.uri(),
             &self.control_session(),
+            self.writer_admission(),
             can_read,
         )
         .await?;
@@ -5139,24 +5188,50 @@ impl Omnigraph {
     /// written. Every claim is a takeover: the engine does not decide that
     /// the previous owner is gone.
     pub async fn claim_branch_writer_as(&self, branch: &str, actor: Option<&str>) -> Result<u64> {
+        self.claim_branch_writer_with_outcome_as(branch, actor)
+            .await
+            .map(|(epoch, _)| epoch)
+    }
+
+    /// Claim the writer epoch as [`Self::claim_branch_writer_as`] does,
+    /// returning the held epoch and whether this call published a new version.
+    pub async fn claim_branch_writer_with_outcome_as(
+        &self,
+        branch: &str,
+        actor: Option<&str>,
+    ) -> Result<(u64, ClaimPublication)> {
         self.enforce(
             omnigraph_policy::PolicyAction::BranchClaim,
             &omnigraph_policy::ResourceScope::TargetBranch(branch.to_string()),
             actor,
         )?;
         let target = normalize_branch_name(branch)?;
-        let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        let _schema_permit = self.write_queue().acquire_schema_exclusive().await?;
         let _branch_guard = self.write_queue().acquire_branch(target.as_deref()).await?;
         let installed = self.coordinator.load_full();
         let mut claimed = self
             .open_coordinator_for_branch(target.as_deref())
             .await
             .map_err(OmniError::before_effect)?;
-        let epoch = claimed.claim_writer_epoch().await;
-        if target.as_deref() == installed.current_branch() {
-            self.install_coordinator(claimed, &installed);
+        let claim = claimed.claim_writer_epoch().await;
+        if target.as_deref() == installed.current_branch()
+            && self.install_coordinator(claimed, &installed)
+        {
+            // A schema publication can win the version the claim first tried,
+            // so the handle serves the schema and tables of the head it now
+            // holds, whether or not the claim landed.
+            self.invalidate_read_caches().await;
+            let reloaded = self.reload_schema_view_from_coordinator().await;
+            if let Ok((_, publication)) = claim {
+                reloaded.map_err(|error| match publication {
+                    ClaimPublication::Published => {
+                        error.before_effect().after_earlier_publication()
+                    }
+                    ClaimPublication::AlreadyHeld => error.before_effect(),
+                })?;
+            }
         }
-        epoch
+        claim
     }
 
     /// Drop the unpublished commit `commit_id`, under `commit_drop` on its
@@ -5838,6 +5913,10 @@ pub struct BranchListing {
 /// lifetime's.
 #[derive(Debug, Clone)]
 pub struct BranchDetail {
+    /// The epoch on the current branch incarnation's latest manifest.
+    pub writer_epoch: u64,
+    /// Whether this handle's admission holds that freshly observed epoch.
+    pub held: bool,
     pub name: String,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. `None` while the branch has
@@ -5881,6 +5960,8 @@ impl BranchDetail {
         });
         Self {
             name: detail.name,
+            writer_epoch: detail.writer_epoch,
+            held: detail.held,
             head,
             from: detail.from,
             from_commit_id: detail.from_commit_id,

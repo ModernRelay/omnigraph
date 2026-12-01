@@ -128,6 +128,8 @@ struct ScenarioRow<'a> {
     measured_step_ordinal: Option<u32>,
     measured_step: Option<&'a str>,
     repetitions: Option<u32>,
+    /// The budget, the workload's `timeout_ms` in whole seconds, under the
+    /// projection schema's own name for it.
     deadline_seconds: Option<u64>,
     protocol_json: Option<String>,
     fixture_kind: Option<&'a str>,
@@ -320,6 +322,7 @@ pub async fn export(
                 )?;
                 rows.summary.workloads += 1;
             }
+            let (repetitions, budget_seconds) = workload_run(catalog, scenario, &workload_path)?;
             let (fixture_id, fixture_kind, fixture_path) = fixture_identity(catalog, scenario)?;
             if fixtures_written.insert(fixture_id.clone()) {
                 rows.node(
@@ -343,8 +346,8 @@ pub async fn export(
                     .measured_step
                     .as_ref()
                     .map(|step| step.text.as_str()),
-                repetitions: Some(effective_repetitions(catalog, scenario, &workload_path)?),
-                deadline_seconds: scenario.deadline_seconds(&catalog.definition.defaults),
+                repetitions: Some(repetitions),
+                deadline_seconds: Some(budget_seconds),
                 protocol_json: Some(canonical_json(&scenario.protocol, "protocol")?),
                 fixture_kind: Some(fixture_kind),
             };
@@ -606,14 +609,14 @@ fn spec_levels(spec: &impl Serialize) -> Result<Vec<(String, String)>, Projectio
     Ok(levels)
 }
 
-/// The repetitions the scenario runs when the command line names none, as
-/// `Catalog::repetitions` resolves them: the entry's, else its workload's
-/// `--- bench` section's, else the defaults'.
-fn effective_repetitions(
+/// The repetitions the scenario runs when the command line names none (the
+/// entry's, else its workload's `--- bench` section's, else the defaults')
+/// and its budget in seconds, read off its workload.
+fn workload_run(
     catalog: &Catalog,
     scenario: &Scenario,
     workload_path: &Path,
-) -> Result<u32, ProjectionError> {
+) -> Result<(u32, u64), ProjectionError> {
     let invalid = |message: String| {
         ProjectionError::new("export_workload_invalid", Some(workload_path), message)
     };
@@ -625,7 +628,10 @@ fn effective_repetitions(
         plans: Vec::new(),
         repetitions: workload.bench.as_ref().and_then(|bench| bench.repetitions),
     };
-    Ok(catalog.repetitions(scenario, &points))
+    Ok((
+        catalog.repetitions(scenario, &points),
+        gqt_case::budget_seconds(workload.runner.timeout_ms),
+    ))
 }
 
 /// A fixture's identity: a file's bytes, or a declaration's canonical text.

@@ -28,9 +28,21 @@ The CLI selects the storage root from its captured target. `--config` supplies
 source only; an optional source `storage:` is an equality assertion against that
 root. Relative assertions resolve against the source directory. Server capture
 checks its authenticated canonical root, and the server independently validates
-canonical identity under its admission. Graph roots are derived as
-`graphs/<graph_id>.omni` beneath that root. Embedded/server callers retain their
-existing configuration-owned root selection.
+canonical identity under its admission. Accepting a graph creation records the
+exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
+Recovery uses that root. The achieved revision keeps the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+cluster root the ledger is read from, so the ledger records no location for an
+applied graph. That is all it settles about a cluster read from another path:
+a named branch still reads the data it inherited at the path where the branch
+was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+Every outstanding deployment settles only under the canonical root that
+accepted it, whatever it changes: its stored input records that root, and an
+outstanding create or delete records its exact graph root. Storage-owner
+status can inspect a copied ledger. Reconciliation at the copy returns
+`deployment_root_mismatch` with the original root, where the operator checks
+the ID's current status. Declaring a removed ID again allocates a fresh root.
+Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
 
@@ -81,34 +93,37 @@ scope, response validation and refusal tests.
 
 | Path | Role |
 |---|---|
-| `__cluster/state.json` | Applied ledger; v2 also owns outstanding deployment authority and bounded results |
+| `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the admission stamp |
 | `__cluster/resources/` | Content-addressed queries, policies and immutable deployment bundles |
 | `__cluster/recoveries/` | Legacy evidence, never executed or swept: serving quarantines a graph a sidecar names, plan/status/observe warn, an identity-authorized plan refuses, and ledger conversion requires it resolved |
 | `__cluster/approvals/` | Preserved legacy audit artifacts; no operational approval writer |
-| `__cluster/lock.json` | Persisted control lock; v2 lifetime cluster admission |
+| `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
 | `__cluster/operations.json` | The operation record: each admission scope's active operation, unresolved publications, bounded terminal results, the eviction mark and each kind's state per graph |
-| `graphs/<id>.omni/` | Derived graph roots managed through apply |
+| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded by name in the applied revision |
 
 All stored control objects use the shared storage adapter. Filesystem replacement and object-store PUT/CAS details stay below that boundary; higher layers deal in versioned reads, conditional writes, and normalized roots.
 
 The engine has no ordinary graph recovery sidecar: schema, table pins and
-lineage publish together in `__manifest`. Ledger v2 stores prepared schema and
+lineage publish together in `__manifest`. The deployment ledger stores prepared schema and
 graph-birth and graph-deletion authority in one outstanding record. Legacy control evidence is
 preserved for explicit conversion checks, never executed by a fallback sweep.
 
 ## Operation record
 
 `__cluster/operations.json` (`omnigraph_cluster::OperationRecord`) is
-separate from `state.json`, whose `deny_unknown_fields` ledger older binaries
-must keep reading. It names the cluster's ledger id; a record naming another
-ledger is refused with `operation_record_foreign` and never merged. Only the
-lock holder writes it, and in that process every read a write follows and
-every write hold the admission's record gate (`ClusterAdmission::lock_operations`,
-`update_operations`: read, apply, one conditional put), the server's routes,
-the runs' state changes and the graph deletion's settlement alike; the
-server's live-run set changes under the same gate, so a lookup never meets a
-run that ended while its record was still active. Each write is a conditional put against the version read: at
+separate from the deployment ledger. Each serving admission copies the ledger's
+lock ID and generation into the valid operation record before serving. It
+conditionally creates an empty record on confirmed absence. Every ordinary
+record update checks the stamp and writes against the version it read. A
+late write that wins before transfer survives in the successor's record.
+A foreign, unreadable or unstamped record stays in place. Graph queries can
+still serve. Recorded operations report the reason, and graph deletion skips
+that record. Under the lock, `ClusterAdmission::lock_operations`
+serializes the server routes, run updates and deletion settlement. Each caller
+holds the gate from the initial read through the conditional write. The server
+updates its live-run set under the same gate so a lookup sees a consistent
+record and run state. Each write uses the version read at that transition:
 acceptance, when the run starts, in the optimize run's before-publish hook
 (`publishing`, with the intent nonce, the input head and the per-table
 outcomes), and at the end. The record is generic over `kind`: the header
@@ -137,20 +152,18 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-`deployment.rs` and `deployment/execution.rs` own the sole v2 protocol. Fresh
-apply bootstraps v2 directly; explicit stopped-writer conversion preserves an
-existing v1 cluster's resources, identities and history. Conversion neither
-resets graphs nor migrates their storage format. Unknown versions and
-`state.lock: false` refuse. There is no offline/online mode field and no legacy
-apply, import, refresh or approval executor.
-
-The same explicit `cluster upgrade-ledger --writers-stopped` path removes
-obsolete runtime fields from completed v2 receipts after validating their prior
-shape and consistency. It preserves ledger identity, deployment sequence, exact
-outcomes and applied resources with one conditional replacement. Normal decoding
-uses that same validation to report `ledger_upgrade_required` for a recognized
-prior receipt, never to accept converted state. Malformed or unknown state stays
-invalid; outstanding work must finish under its originating build.
+Fresh apply creates ledger v5 under its bootstrap lock. Each new writer
+admission records its lock ID and advances the admission generation by a
+conditional ledger replacement. Stamping preserves the deployment revision,
+inputs and results. Only a definite version conflict permits another logical
+stamp attempt, up to six submissions per object per admission. An unresolved
+response requires read-back or recovery. When a served deployment or operation-record
+request detects a replaced lock or stamp, it closes process admission before
+returning, including for read-only observations. Only fresh bootstrap initializes
+ledger v5. Ordinary serving and writes refuse earlier ledger versions.
+The historical stopped-writer converter handles v1 and v2 and writes v2.
+Unknown versions and `state.lock: false` refuse. There is no offline/online
+mode field or legacy apply, import, refresh or approval executor.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
 Runtime changes are validated before effects and activated with the achieved
@@ -158,7 +171,7 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v18; server HTTP requires v0.14.
+repair refuse. Normal engine open requires v14 to v19; server HTTP requires v0.14.
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured coherently during conversion and
@@ -170,7 +183,7 @@ adopts foreign schema identity as an implicit correction.
 Config capture reads each source once, preserving exact bytes by digest.
 Immutable bundles and prepared engine intents are bounded before acceptance,
 with ledger/result capacity reserved for completion. Bounded versioned storage
-reads bind bytes and CAS token to the same GET; v2 writes compact JSON matching
+reads bind bytes and CAS token to the same GET. The ledger uses compact JSON matching
 the reservation calculation. Existing digest-named objects are verified before
 reuse. The [configuration reference](../user/clusters/config.md#limits) owns the
 numeric input/result limits; these are encoded control-state bounds, not a
@@ -184,8 +197,11 @@ precedes schema, graph-creation or graph-deletion invocation. Schema and birth
 recovery never replay the original invocation. They record `NotStarted` as not
 attempted, or persist an engine-issued settlement intent before reconciling
 `Started`. Strict numeric publication at the prepared base
-plus one permits a neutral lineage fence or a qualified occupied-version proof
-to establish nonpublication. Missing evidence remains unknown. Such proof
+plus one permits a qualified occupied-version proof to establish
+nonpublication: the reconciler claims `main` under its own admission, and
+that claim occupies the version when nothing else took it. A neutral lineage
+fence already at that version is read as the same proof. Missing evidence
+remains unknown. Such proof
 does not authorize adopting a foreign schema into the applied projection.
 
 Deletion is recorded in that same outstanding record with its exact canonical
@@ -241,7 +257,7 @@ Read-only `plan`, `observe` and deployment status neither acquire writer
 admission nor change the ledger. Live observations are not execution or takeover
 authority. Ledger publication uses the CAS read under the current owner.
 
-V2 requires locking. `admission.rs` issues an opaque canonical-root/exact-lock-ID
+Writable cluster admission requires locking. `admission.rs` issues an opaque canonical-root/exact-lock-ID
 capability only after acquiring that same lock and rechecking ledger/inventory.
 Server, supported direct CLI graph writers, native controls and cleanup hold
 it for their lifetime; outstanding work admits only exact-ID reconciliation.
@@ -249,9 +265,9 @@ Read-only CLI consumers instead validate canonical membership, captured ledger
 CAS and accepted schema through `graph_read.rs`, without taking writer admission.
 This is an observation, not a reclamation lease or a fence against later changes.
 Dropping a guard or returning from writable work, including success, retains its
-persisted lock unless the owner releases it explicitly as described here. Completed read-only preflight refusals during new deployment,
-conversion, admission construction or read-only server settings validation
-explicitly release the exact lock. Recovery
+persisted lock unless the owner releases it explicitly as described here. A refusal before either control stamp is submitted can release the exact lock
+after a completed read-only preflight. A settings refusal after the stamps
+requires the normal checked release of a settled, exclusively held admission. Recovery
 of an accepted invocation retains admission even when its current preparation
 refuses. Other explicit release requires qualified terminal graph and control
 I/O; generic server drain does not establish that proof. A direct deployment
@@ -461,7 +477,7 @@ keep exact-ID unlock.
 Do not bypass the cluster API with direct filesystem writes, edit `state.json`, or derive a second mutable inventory. Content digests and live observations are recomputed from the declared and durable authorities.
 
 The distributed support boundary remains one mutation-capable writer process.
-V2 admission adds cooperative exclusion on all backends without claiming native
+Cluster admission adds cooperative exclusion on all backends without claiming native
 I/O settlement. Azure writers also acquire the external admission lease through
 `omnigraph-azure-admission`.
 
@@ -699,7 +715,7 @@ Ordinary callers use `read_serving_snapshot` or
 trust-disabled boot does not add root canonicalization solely for signed
 credentials.
 
-V2 serving acquires lifetime admission before reading its boot snapshot and
+The server acquires lifetime admission before reading its boot snapshot and
 opening graphs. Settings retain that opaque ownership in `ServerConfig`; a
 hand-built configuration cannot use a deployment/reconciliation capability as
 serving authority. Read-only snapshot APIs alone do not grant serving admission.

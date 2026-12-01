@@ -166,7 +166,7 @@ Graph-scoped actions are:
 | `change` | Mutations, loads, `load csv` (and its `explain` source probe), and Blob put/clear |
 | `schema_apply` | Schema changes: `cluster apply --target` needs it on each existing graph whose schema changes |
 | `branch_create`, `branch_delete`, `branch_merge` | Corresponding branch operation |
-| `branch_claim` | Claim of a branch's writer epoch; no CLI command or HTTP route claims in this release, only a program embedding the engine |
+| `branch_claim` | Explicit claim of a branch's writer epoch by the direct CLI or embedded engine |
 | `commit_publish`, `commit_drop` | Publish or drop an unpublished commit; drop an unattached commit |
 | `maintain` | Optimize, index builds and the full-text rebuild; `change` admits none of them |
 | `reclaim` | Cleanup, which permanently removes unretained history |

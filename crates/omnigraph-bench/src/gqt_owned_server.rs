@@ -16,7 +16,7 @@ use crate::runner::{RunnerError, RunnerResult};
 use crate::store::{FixtureStore, ServerRoot};
 use omnigraph_gqt_core::ServerTarget;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The actor that applies the cluster, provisions the graph and runs the
 /// workload's own steps against a server the run starts.
@@ -56,7 +56,7 @@ pub(crate) fn execute_owned_server(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open(store_text)?;
+    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let inherited = child_environment();
@@ -207,6 +207,7 @@ pub(crate) fn execute_owned_server(
                     expected_worker_executable_sha256: worker.executable_sha256.clone(),
                     expected_machine: machine.clone(),
                     repetition,
+                    repetition_started: Instant::now(),
                     case: bound.clone(),
                     execution,
                     worker_scratch_root: worker_scratch_root.clone(),

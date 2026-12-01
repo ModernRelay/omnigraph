@@ -177,7 +177,7 @@ impl StateLockGuard {
         self.lock.lock_id()
     }
 
-    /// V2 admission must survive cancellation and process abandonment. Only
+    /// Writer admission must survive cancellation and process abandonment. Only
     /// an explicit, settled release may remove its persisted exclusion.
     pub(crate) fn hold_on_drop(&mut self) {
         self.release_on_drop = false;

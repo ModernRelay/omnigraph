@@ -215,7 +215,8 @@ fn original_pairs_and_suites_preserve_pre_migration_identity() {
         serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-identity.json")).unwrap();
     let baseline = baseline.as_object().unwrap();
     assert_eq!(baseline.len(), 40);
-    for (id, old) in baseline {
+    let mut fresh = serde_json::Map::new();
+    for id in baseline.keys() {
         let scenario = catalog
             .definition
             .scenarios
@@ -226,41 +227,40 @@ fn original_pairs_and_suites_preserve_pre_migration_identity() {
             .plan_in(&scenario.id, &recorded_environment())
             .unwrap();
         plan.revalidate().unwrap();
-        assert_eq!(
-            old["planned_sha256"], plan.planned_sha256,
-            "{}",
-            scenario.id
-        );
-        assert_eq!(old["recipe_sha256"], plan.recipe_sha256);
-        assert_eq!(old["workload_sha256"], plan.queries.sha256);
-        assert_eq!(old["needs_indices"], plan.needs_indices);
         let bound = plan
             .bind(
                 &"a".repeat(64),
                 crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
             )
             .unwrap();
-        assert_eq!(old["bound_point_id"], bound.point_id);
-        assert_eq!(
-            old["measured_step"],
-            serde_json::to_value(&plan.definition.workload.measured_step).unwrap()
+        fresh.insert(
+            id.clone(),
+            serde_json::json!({
+                "planned_sha256": plan.planned_sha256,
+                "recipe_sha256": plan.recipe_sha256,
+                "needs_indices": plan.needs_indices,
+                "cache_condition": plan.cache_condition,
+                "workload_sha256": plan.queries.sha256,
+                "measured_step": plan.definition.workload.measured_step,
+                "environment": plan.definition.environment,
+                "protocol": plan.definition.protocol,
+                "repetitions": scenario.repetitions(&catalog.definition.defaults),
+                "bound_point_id": bound.point_id,
+            }),
         );
-        assert_eq!(
-            old["environment"],
-            serde_json::to_value(&plan.definition.environment).unwrap()
-        );
-        assert_eq!(
-            old["protocol"],
-            serde_json::to_value(&plan.definition.protocol).unwrap()
-        );
-        assert_eq!(
-            old["cache_condition"],
-            serde_json::to_value(&plan.cache_condition).unwrap()
-        );
-        assert_eq!(
-            old["repetitions"],
-            scenario.repetitions(&catalog.definition.defaults)
-        );
+    }
+    if fresh != *baseline {
+        let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gqt-catalog-identity.candidate.json");
+        std::fs::write(&candidate, serde_json::to_string_pretty(&fresh).unwrap()).unwrap();
+        for (id, old) in baseline {
+            assert_eq!(
+                *old,
+                fresh[id],
+                "{id}: the recorded identity moved; the recomputed baseline is at {}",
+                candidate.display()
+            );
+        }
     }
     let suites: std::collections::BTreeMap<String, Vec<(String, u32)>> =
         serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-suites.json")).unwrap();
@@ -632,7 +632,7 @@ fn clone_is_a_reset_level_of_its_own_on_local_and_s3_stores() {
 fn an_s3_environment_derives_the_clone_reset() {
     let catalog = crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml")).unwrap();
     assert_eq!(catalog.definition.defaults.protocol.reset, None);
-    assert_eq!(catalog.definition.scenarios.len(), 80);
+    assert_eq!(catalog.definition.scenarios.len(), 82);
     let plan = catalog
         .plan_in("tiny-read", &GqtEnvironment::embedded(s3_backend()))
         .unwrap();
@@ -762,6 +762,8 @@ async fn selected_read_restart_mutation_branch_and_single_load_use_engine_receip
         "tiny-mutate-unattached",
         "tiny-branch",
         "tiny-load",
+        "tiny-optimize",
+        "tiny-read-optimized",
     ] {
         let p = plan(name);
         let (sample, _) = run_sample(&p)
@@ -778,6 +780,40 @@ async fn selected_read_restart_mutation_branch_and_single_load_use_engine_receip
         assert!(sample.verification.following_assertions > 0);
         assert!(sample.merge.is_none());
     }
+}
+/// The two tiny fixtures differ by the `--- optimize` line and hash apart; in
+/// a workload the step is a write, refused as a prefix and admitted as the
+/// measured step, and no verification on its own.
+#[test]
+fn optimize_is_in_the_recipe_identity_and_a_write_in_a_workload() {
+    let loaded = plan("tiny-read");
+    let optimized = plan("tiny-read-optimized");
+    assert_ne!(loaded.recipe_sha256, optimized.recipe_sha256);
+    assert_ne!(loaded.planned_sha256, optimized.planned_sha256);
+    let selected = plan("tiny-optimize");
+    assert_eq!(
+        selected.definition.workload.measured_step.text.trim(),
+        "--- optimize"
+    );
+    let c = selected.queries.parse().unwrap();
+    assert_eq!(c.steps()[0].kind, StepKind::Optimize);
+    let mut later = selected.definition.workload.measured_step.clone();
+    later.ordinal = 2;
+    later.text = loaded.definition.workload.measured_step.text.clone();
+    let refused = admit_queries(&c, &later).unwrap_err();
+    assert!(
+        refused.contains("writes before the measured step are forbidden"),
+        "{refused}"
+    );
+    assert!(!explicit_verification(StepKind::Optimize));
+    let omnigraph_gqt_core::Item::Step(step) = &c.items[0] else {
+        panic!("the workload's first item is its optimize step");
+    };
+    assert!(
+        served_step_refusal(step, 1)
+            .unwrap()
+            .contains("a fixture of its own")
+    );
 }
 /// A fixture's `load csv` steps read under a policy the build installs: a
 /// `--- csv` section written beside the build, a `file://` source, and a second
