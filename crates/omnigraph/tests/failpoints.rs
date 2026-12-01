@@ -13536,6 +13536,7 @@ async fn cleanup_resumes_a_durable_release_after_process_loss_issue_1589() {
         let state = omnigraph_catalog::cleanup_release::CleanupRelease::read(
             &helpers::open_dataset_head_exact(&manifest, None).await,
         )
+        .await
         .unwrap();
         assert_eq!(state.preparing.is_some(), publications == 1, "{crash_at}");
         assert_eq!(state.completed.is_some(), publications == 2, "{crash_at}");

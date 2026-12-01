@@ -3978,6 +3978,68 @@ async fn cleanup_refuses_an_oversized_native_tag_inventory_before_authorizing_is
     assert_eq!(detached_versions(&person).await, before);
 }
 
+/// A named branch inherits only the release descriptor. The number of retired
+/// lifetimes does not change ordinary manifest or completed-decision size.
+#[tokio::test]
+async fn cleanup_release_does_not_copy_retired_history_into_branch_versions_issue_1589() {
+    const HEAD: &str = "omnigraph.cleanup_release";
+    const BODY: &str = "omnigraph.cleanup_release.body";
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().join("__manifest");
+    let uri = uri.to_str().unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let first = Dataset::open(uri).await.unwrap();
+    let first_head = first.config()[HEAD].clone();
+    db.branch_create("feature").await.unwrap();
+    let main = Dataset::open(uri).await.unwrap();
+    let native = helpers::native_ref_for(&main, "feature").await.unwrap();
+    let branch = main.checkout_branch(&native).await.unwrap();
+    assert_eq!(branch.config()[HEAD], first_head);
+    assert!(
+        branch
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY))
+    );
+
+    let mut sizes = Vec::new();
+    for range in [0..3, 3..5] {
+        for index in range {
+            let name = format!("task-{index}");
+            db.branch_create(&name).await.unwrap();
+            db.branch_delete(&name).await.unwrap();
+        }
+        let reports = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(reports.iter().all(|row| row.error.is_none()), "{reports:?}");
+        let latest = Dataset::open(uri).await.unwrap();
+        let head: serde_json::Value = serde_json::from_str(&latest.config()[HEAD]).unwrap();
+        let version = head["completed"]["version"].as_u64().unwrap();
+        let tx = latest
+            .read_transaction_by_version(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = &tx.transaction_properties.as_ref().unwrap()[BODY];
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(body["roots"]["floors"]["main"].get("native").is_none());
+        assert!(
+            body["roots"]["bases"].as_array().unwrap().is_empty(),
+            "feature's inherited base is covered by the main floor"
+        );
+        assert!(!raw.contains("task-") && body["roots"].get("retired").is_none());
+        sizes.push(raw.len());
+    }
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the decision grew as more branches retired"
+    );
+}
+
 /// An unreadable completed decision cannot authorize the sweep, including
 /// when another ordinary graph publication inherited its descriptor.
 #[tokio::test]
