@@ -2411,7 +2411,7 @@ pub struct HealthOutput {
 }
 
 /// The process CPU budget a process reports: the `cpu_threads` setting and the
-/// size of every pool derived from it. The derivation table is
+/// size of every pool derived from it. The derivation lives in
 /// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CpuBudgetOutput {

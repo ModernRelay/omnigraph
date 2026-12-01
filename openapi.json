@@ -15212,7 +15212,7 @@
       },
       "CpuBudgetOutput": {
         "type": "object",
-        "description": "The process CPU budget a process reports: the `cpu_threads` setting and the\nsize of every pool derived from it. The derivation table is\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
+        "description": "The process CPU budget a process reports: the `cpu_threads` setting and the\nsize of every pool derived from it. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
         "required": [
           "pools"
         ],
