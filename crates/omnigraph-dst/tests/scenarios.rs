@@ -3791,6 +3791,33 @@ fn carried_write_cost_rows(replay: &str) -> String {
             .unwrap();
         }
 
+        async fn person_key_index(db: &Omnigraph) -> String {
+            let table = snapshot_main(db)
+                .await
+                .unwrap()
+                .open_dataset("node:Person")
+                .await
+                .unwrap();
+            let column = db.catalog().system_columns.id;
+            assert_eq!(
+                table.index_coverage(column).await.unwrap(),
+                omnigraph::IndexCoverage::Indexed
+            );
+            let key = table.schema().field(column).unwrap().id;
+            let indices = table.load_indices().await.unwrap();
+            let index = indices
+                .iter()
+                .find(|index| index.fields == [key] && index.supports_eager_remap())
+                .expect("Person must have an address-domain key index");
+            assert!(
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty())
+            );
+            index.uuid.to_string()
+        }
+
         /// Compact on the writer's handle, on another thread and runtime,
         /// while the overtaken writer's thread waits: a server's optimize
         /// runs on the handle its writes use.
@@ -3905,13 +3932,36 @@ fn carried_write_cost_rows(replay: &str) -> String {
             Self::insert(&db, "plain").await;
             omnigraph_dst::cost::set_label("_carried_verify");
             assert_eq!(count_rows(&db, "node:Person").await, 12);
+
+            // Settle key coverage over the existing compacted fragments and
+            // the last append. This rewrite must move actual address-index
+            // entries and publish its replacement segment at the graph pin.
+            db.ensure_indices_as(None).await.unwrap();
+            let before = Self::person_key_index(&db).await;
+            omnigraph_dst::cost::set_label("OptimizeWithIndexRemap");
+            let report = db
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap();
+            omnigraph_dst::cost::set_label("_carried_verify");
+            assert!(
+                report
+                    .datasets
+                    .iter()
+                    .any(|stat| stat.type_key == "node:Person" && stat.fragments_removed > 0)
+            );
+            assert_ne!(Self::person_key_index(&db).await, before);
         }
     }
 
     labeled_cost_rows_of(
         format!("shared-memory://dst-carried-write-cost-{replay}"),
         &CarriedWriteCost,
-        &["CarriedInsert", "InsertAfterOptimize"],
+        &[
+            "CarriedInsert",
+            "InsertAfterOptimize",
+            "OptimizeWithIndexRemap",
+        ],
     )
 }
 
