@@ -1,3 +1,3 @@
-- English full-text search now indexes negation, including `not`. Existing full-text indexes built with the earlier analyzer require an explicit rebuild on each live branch that uses search. Historical snapshots retain their original indexes. See [full-text index upgrade][lance15-fts-rebuild].
+- English full-text search now indexes negation such as `not`, and newly appended rows can change BM25 scores of indexed matches. [Rebuild the full-text index][lance15-fts-rebuild] on each live branch that uses the earlier analyzer (historical snapshots retain their original indexes).
 
 [lance15-fts-rebuild]: ../docs/user/operations/upgrade.md#full-text-index-upgrade
