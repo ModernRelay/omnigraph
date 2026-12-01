@@ -1,5 +1,5 @@
-//! Every query text the repository documents or ships outside the GQT
-//! corpus parses: the fenced `gq` blocks of the user and developer guides,
+//! Every query and schema text the repository documents or ships outside
+//! the GQT corpus parses: the fenced `gq` blocks of the user and developer guides,
 //! the agent skill and the README, the inline examples of the MCP tools'
 //! descriptions, and the `.gq` files of the guides and the engine's fixtures; a `.gq` file with a `.pg` beside it also type-checks. The
 //! GQ 3 RFC and its before-and-after corpus read as their labels say
@@ -295,4 +295,46 @@ fn every_gq_3_design_text_reads_as_its_label_says() {
     }
     assert!(checked > 60, "design texts shrank: {checked}");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every fenced `pg` block of the guides, the skill and the README parses as
+/// a schema: a reader copies it into a `.pg` file as written. A block fenced
+/// `pg fragment` is part of a schema (a property line) and is not read.
+#[test]
+fn every_documented_schema_text_parses() {
+    let mut pages = files(&root().join("docs"), "md");
+    pages.extend(files(&root().join("skills/omnigraph"), "md"));
+    pages.push(root().join("README.md"));
+    let mut checked = 0;
+    let mut refused = Vec::new();
+    for file in pages {
+        let origin = relative(&file);
+        if origin.starts_with("docs/rfcs") || origin.starts_with("docs/releases") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut block: Option<(String, usize, String)> = None;
+        for (n, line) in text.lines().enumerate() {
+            let fence = line.trim_start().strip_prefix("```");
+            match (block.as_mut(), fence) {
+                (None, Some(info)) => block = Some((info.trim().to_string(), n + 1, String::new())),
+                (Some(_), Some(_)) => {
+                    let (info, at, source) = block.take().unwrap();
+                    if info == "pg" {
+                        checked += 1;
+                        if let Err(e) = parse_schema(&source) {
+                            refused.push(format!("{origin}:{at}: {e}"));
+                        }
+                    }
+                }
+                (Some((_, _, body)), None) => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    assert!(checked > 20, "schema texts shrank: {checked}");
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
