@@ -41,7 +41,8 @@ edits.
 > id counts its UTF-8 length plus 24 bytes); an `overwrite` that removes more
 > ids than that is refused and cannot be split. The strict NDJSON
 > input path also limits its request body and decoded Arrow memory to 32 MiB,
-> including `overwrite`; ordinary streamed overwrite can exceed the keyed
+> including `overwrite`; a graph batch source over `load_source_max_bytes` (32 MiB default) is refused as
+> `graph_batch_source_bytes` before any of it is parsed; ordinary streamed overwrite can exceed the keyed
 > envelope. Check the selected transport's limits before splitting an import.
 > Each 32 MiB allowance above, except the HTTP request body, is the
 > `write_max_bytes` setting (default 32 MiB). Raise it for a direct load with

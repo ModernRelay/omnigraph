@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Cursor};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -186,7 +186,9 @@ pub use csv::{CSV_SOURCE_BYTES_RESOURCE, CSV_SOURCE_READ_DEADLINE, CsvLoadReques
 #[derive(Clone, Copy)]
 enum LoadInputShape<'a> {
     LoaderCompatible,
-    StrictGraphBatch,
+    /// One graph batch load and the session's `load_source_max_bytes`, the
+    /// source budget its payload is refused under before it is parsed.
+    StrictGraphBatch(u64),
     /// One `load csv` statement, the session's `load_source_max_bytes`, and
     /// the shared graph handle a load plan's write operator owns across its
     /// run; the statement enters only through a `Session`, which holds one.
@@ -198,7 +200,7 @@ enum LoadInputShape<'a> {
 #[derive(Clone, Copy)]
 enum LoadAttemptInput<'a> {
     LoaderCompatible,
-    StrictGraphBatch,
+    StrictGraphBatch(u64),
     Csv(&'a CsvLoadRequest, &'a CsvInput, &'a Arc<Omnigraph>),
 }
 
@@ -231,6 +233,14 @@ impl CsvInput {
 /// one reader batch of a CSV overwrite over `write_max_bytes` refuses with
 /// this name before anything is staged.
 pub const STAGED_WRITE_INPUT_BYTES_RESOURCE: &str = "staged_write_input_bytes";
+
+/// The resource a graph batch (strict NDJSON) source is refused under when
+/// its byte length exceeds the session's `load_source_max_bytes` budget —
+/// the same source budget a `load csv` source is probed under. The refusal
+/// is raised before any of the source is parsed; a streamed source stops
+/// being read at the budget. Bulk data belongs on the CSV path, whose source
+/// is probed and ranged instead of materialized.
+pub const GRAPH_BATCH_SOURCE_BYTES_RESOURCE: &str = "graph_batch_source_bytes";
 
 /// Validation state per loaded row: one id entry and one key or endpoint
 /// entry, charged before the evaluator builds them.
@@ -477,7 +487,7 @@ impl Session {
             data,
             mode,
             actor_id,
-            LoadInputShape::StrictGraphBatch,
+            LoadInputShape::StrictGraphBatch(self.settings().load_source_max_bytes()),
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
@@ -756,7 +766,20 @@ async fn load_jsonl_data(
     let csv_input;
     let input = match input_shape {
         LoadInputShape::LoaderCompatible => LoadAttemptInput::LoaderCompatible,
-        LoadInputShape::StrictGraphBatch => LoadAttemptInput::StrictGraphBatch,
+        LoadInputShape::StrictGraphBatch(source_max_bytes) => {
+            // A graph batch source over the source budget is refused before
+            // any of it is parsed (#1612): without this check the refusal
+            // could only come from a later budget, after the whole source
+            // had been read into row values.
+            if data.len() as u64 > source_max_bytes {
+                return Err(OmniError::resource_limit(
+                    GRAPH_BATCH_SOURCE_BYTES_RESOURCE,
+                    source_max_bytes,
+                    data.len() as u64,
+                ));
+            }
+            LoadAttemptInput::StrictGraphBatch(source_max_bytes)
+        }
         LoadInputShape::Csv(request, source_max_bytes, handle) => {
             csv_input = CsvInput {
                 bytes: Arc::new(csv::probe_csv_source(db, request, source_max_bytes).await?),
@@ -850,6 +873,10 @@ async fn load_jsonl_reader_once<R: BufRead>(
     let mut strict_rows = StrictGraphRows::default();
     let mut keyed_input_budget = KeyedInputBudget {
         write_budget,
+        source_max_bytes: match input {
+            LoadAttemptInput::StrictGraphBatch(source_max_bytes) => source_max_bytes,
+            _ => u64::MAX,
+        },
         ..KeyedInputBudget::default()
     };
     // Strict syntax is independent of the keyed-write transaction ceiling.
@@ -916,7 +943,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
             csv_buffers.hold(batch)?;
         }
         csv_batch = Some(prepared);
-    } else if matches!(input, LoadAttemptInput::StrictGraphBatch) {
+    } else if matches!(input, LoadAttemptInput::StrictGraphBatch(_)) {
         strict_rows = parse_strict_graph_rows(
             reader,
             &catalog,
@@ -1870,17 +1897,86 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
     }
 }
 
+/// A `BufRead` that counts the bytes it serves and stops serving once
+/// `limit` bytes have been consumed, so a streamed graph batch source is
+/// held to its byte budget while it is read. [`Self::refusal`] returns the
+/// typed refusal once the limit has been crossed, with the total served as
+/// the actual.
+struct SourceBudgetReader<R> {
+    inner: R,
+    limit: u64,
+    served: u64,
+    exceeded: Option<u64>,
+}
+
+impl<R> SourceBudgetReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            limit,
+            served: 0,
+            exceeded: None,
+        }
+    }
+
+    fn track(&mut self, consumed: usize) {
+        self.served = self.served.saturating_add(consumed as u64);
+        if self.exceeded.is_none() && self.served > self.limit {
+            self.exceeded = Some(self.served);
+        }
+    }
+
+    fn refusal(&self) -> Option<OmniError> {
+        self.exceeded.map(|actual| {
+            OmniError::resource_limit(GRAPH_BATCH_SOURCE_BYTES_RESOURCE, self.limit, actual)
+        })
+    }
+}
+
+impl<R: BufRead> Read for SourceBudgetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded.is_some() {
+            return Ok(0);
+        }
+        let read = self.inner.read(buf)?;
+        self.track(read);
+        Ok(read)
+    }
+}
+
+impl<R: BufRead> BufRead for SourceBudgetReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.exceeded.is_some() {
+            return Ok(&[]);
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+        self.track(amt);
+    }
+}
+
 fn parse_strict_graph_rows<R: BufRead>(
-    mut reader: R,
+    reader: R,
     catalog: &Catalog,
     bounded_keyed_input: bool,
     keyed_input_budget: &mut KeyedInputBudget,
 ) -> Result<StrictGraphRows> {
     let mut rows = StrictGraphRows::default();
     let mut line_number = 0_usize;
+    // A streamed source is held to the same budget while it is read: the
+    // reader stops serving once the budget is crossed, and the crossing is
+    // refused before the line that crossed it is parsed (#1612). A sized
+    // source is refused earlier, in `load_jsonl_data`.
+    let mut reader = SourceBudgetReader::new(reader, keyed_input_budget.source_max_bytes);
 
     while let Some(frame) = read_bounded_graph_batch_line(&mut reader, GRAPH_BATCH_MAX_LINE_BYTES)?
     {
+        if let Some(error) = reader.refusal() {
+            return Err(error);
+        }
         line_number = line_number.saturating_add(1);
         let line = match frame {
             BoundedGraphBatchLine::Line(line) => line,
@@ -2000,6 +2096,9 @@ fn parse_strict_graph_rows<R: BufRead>(
                 )));
             }
         }
+    }
+    if let Some(error) = reader.refusal() {
+        return Err(error);
     }
 
     Ok(rows)
@@ -2125,6 +2224,9 @@ struct KeyedInputBudget {
     bytes: u64,
     payload_bytes: u64,
     write_budget: WriteBudget,
+    /// The `load_source_max_bytes` a streamed graph batch source is held to
+    /// while it is read; `u64::MAX` for shapes with no source budget.
+    source_max_bytes: u64,
 }
 
 #[derive(Default)]
@@ -4983,6 +5085,111 @@ node Doc {
                 .is_null(0),
             "strict graph loading must preserve ordinary nullable-vector semantics"
         );
+    }
+
+    /// Issue #1612: a graph batch source over the `load_source_max_bytes`
+    /// budget is refused before any of it is parsed, so a source whose first
+    /// line is not a strict graph row still draws the typed budget refusal
+    /// rather than a parse error, and nothing is committed.
+    #[tokio::test]
+    async fn graph_batch_source_over_budget_is_refused_before_parsing_issue_1612() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = Session::from_defaults(
+            Arc::new(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap()),
+            SessionSettings::default()
+                .with("load_source_max_bytes", "256")
+                .unwrap(),
+        );
+        let before = db.snapshot().await.graph_manifest_version();
+        let over = format!("this is not a graph row\n{}", "x".repeat(256));
+        let error = db
+            .load_graph_batch("main", &over, LoadMode::Append)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OmniError::ResourceLimitExceeded { ref resource, limit: 256, actual }
+                    if resource == "graph_batch_source_bytes" && actual == over.len() as u64
+            ),
+            "an over-budget source must be refused before parsing, got {error:?}"
+        );
+        assert_eq!(db.snapshot().await.graph_manifest_version(), before);
+    }
+
+    /// Issue #1612: a graph batch source exactly at the
+    /// `load_source_max_bytes` budget loads; one byte over is refused with
+    /// the typed budget error. The padding is blank lines, which add source
+    /// bytes but no rows, so the source check is the only one that can
+    /// refuse the over-budget payload.
+    #[tokio::test]
+    async fn graph_batch_source_at_budget_loads_and_one_byte_over_is_refused_issue_1612() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = Session::from_defaults(
+            Arc::new(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap()),
+            SessionSettings::default()
+                .with("load_source_max_bytes", "4096")
+                .unwrap(),
+        );
+        let mut exact =
+            String::from("{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":30}}");
+        while exact.len() < 4096 {
+            exact.push('\n');
+        }
+        assert_eq!(exact.len(), 4096);
+        let loaded = db
+            .load_graph_batch("main", &exact, LoadMode::Append)
+            .await
+            .unwrap();
+        assert_eq!(loaded.nodes_loaded["Person"], 1);
+
+        let over = format!("{exact}\n");
+        let error = db
+            .load_graph_batch("main", &over, LoadMode::Append)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OmniError::ResourceLimitExceeded { ref resource, limit: 4096, actual: 4097 }
+                    if resource == "graph_batch_source_bytes"
+            ),
+            "one byte over the budget must be refused before parsing, got {error:?}"
+        );
+    }
+
+    /// Issue #1612: the streamed-source reader stops serving at the byte
+    /// budget and reports the typed refusal, leaving the rest of the source
+    /// unread.
+    #[test]
+    fn source_budget_reader_stops_serving_at_the_budget_issue_1612() {
+        let mut cursor = Cursor::new(b"aaaa\nbbbb\ncccc\n".to_vec());
+        let mut reader = SourceBudgetReader::new(&mut cursor, 8);
+        let first = read_bounded_graph_batch_line(&mut reader, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, BoundedGraphBatchLine::Line(b"aaaa".to_vec()));
+        assert!(reader.refusal().is_none());
+        let second = read_bounded_graph_batch_line(&mut reader, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, BoundedGraphBatchLine::Line(b"bbbb".to_vec()));
+        assert!(
+            matches!(
+                reader.refusal(),
+                Some(OmniError::ResourceLimitExceeded { ref resource, limit: 8, actual: 10 })
+                    if resource == GRAPH_BATCH_SOURCE_BYTES_RESOURCE
+            ),
+            "the crossing must be reported as the typed budget refusal"
+        );
+        assert_eq!(
+            read_bounded_graph_batch_line(&mut reader, 1024).unwrap(),
+            None,
+            "nothing more is served once the budget is crossed"
+        );
+        assert_eq!(cursor.position(), 10, "the rest of the source stays unread");
     }
 
     #[tokio::test]

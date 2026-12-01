@@ -255,12 +255,14 @@ touched types. Blob payloads have a separate allowance of the same size,
 including inline bytes, copied external bytes and carried update values.
 A later write of an entity in one mutation replaces its pending version, so it
 counts once; an update's scan holds both, so rewriting N of them needs 2 × N.
-Keyed loads also bound their parser estimate independently. A strict JSONL
-load retains its projected input check, `strict_input_arrow_bytes`.
+Keyed loads also bound their parser estimate independently. A strict JSONL load retains
+its projected input check, `strict_input_arrow_bytes`, and refuses its source first, as
+`graph_batch_source_bytes`, when its byte length exceeds `load_source_max_bytes`, before any of
+it is parsed; a streamed source stops being read at the budget. Bulk data over that budget
+goes through `load csv`, whose source is probed and ranged instead of materialized.
 A vector counts its full width (dimension × 4 bytes), present or null: 12 KiB for `Vector(3072)`.
 A CSV load has no whole-statement input check; it applies `write_max_bytes` to each staged-write input instead.
-An overwrite stages the reader's 8,192-row batches, and a batch over the
-allowance refuses as `staged_write_input_bytes`.
+An overwrite stages the reader's 8,192-row batches, and a batch over the allowance refuses as `staged_write_input_bytes`.
 An overwrite writes a fragment per parse partition, up to 1 Mi rows each, as
 the rows drain; nothing commits before the publish, a refusal deletes them all.
 An append or merge keeps the keyed adapter's ceilings
@@ -274,18 +276,16 @@ An overwrite admits that memory once, before any partition reads, one share per
 parse partition that only its own reader charges, so a refusal and its `actual`
 (the smallest admitting limit) are the same on every run (the shares: the
 settings reference); a statement it cannot hold refuses before any fragment write.
-The source object is bounded by `load_source_max_bytes` before it is read
-(refused as `csv_source_bytes`).
+The source object is bounded by `load_source_max_bytes` before it is read (refused as `csv_source_bytes`).
 An overwrite probes the object's metadata once, then each parse partition reads
 its own byte range in 8 MiB pieces, every read conditional on the etag and size
 the probe captured; a refusal of the partitioned run reads the ranges once more
 as one partition. An append or merge reads the object once per statement under
 the same validators, and every reprepare attempt reuses those bytes.
-An object replaced between the probe and the read refuses as an
-external-source error, and nothing is staged.
+An object replaced between the probe and the read refuses as an external-source error, and nothing is staged.
 Raising `write_max_bytes` lifts `strict_input_arrow_bytes` and
 `staged_write_input_bytes`; raising `query_memory_bytes` admits a larger
-statement; raising `load_source_max_bytes` lifts `csv_source_bytes`. No setting
+statement; raising `load_source_max_bytes` lifts `csv_source_bytes` and `graph_batch_source_bytes`. No setting
 lifts a merge's [validation limit](../branching/merge.md#validation-limit),
 which counts a branch's commits together. See [Blob limits](../blobs.md#limits).
 

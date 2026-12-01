@@ -1,0 +1,1 @@
+- A JSONL `load` source over the `load_source_max_bytes` budget is now refused before any of it is parsed, as `graph_batch_source_bytes`; use `load csv` for larger data.
