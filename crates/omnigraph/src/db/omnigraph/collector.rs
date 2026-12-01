@@ -20,7 +20,6 @@ use crate::seams::{decide_seam, fail};
 use crate::storage_layer::SnapshotHandle;
 use crate::table_store::{DeletedIdsRecord, StagingWitness, deleted_ids_record};
 
-use super::optimize::CleanupPolicyOptions;
 use super::promotion::{open_at, table_location};
 
 decide_seam! {
@@ -1156,11 +1155,10 @@ async fn fork_point_snapshot(
 /// alone (RFC "Branch existence in the catalog" §The collector).
 pub(crate) async fn plan_collection(
     db: &Omnigraph,
-    options: &CleanupPolicyOptions,
+    keep_versions: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
     branches: &[Option<String>],
 ) -> Result<CollectorReport> {
-    let now = crate::dst_clock::now_utc();
-    let cutoff = options.cutoff(|| now)?;
     let mut report = CollectorReport::default();
     let mut views = Vec::new();
     let mut captured_lineages = Vec::new();
@@ -1206,7 +1204,7 @@ pub(crate) async fn plan_collection(
         let head_version = opened.head_version();
         let (retained, would_prune) = retained_versions(
             &opened,
-            options.keep_versions,
+            keep_versions,
             cutoff,
             branch.is_some(),
             &mut report.cost,
@@ -2822,6 +2820,7 @@ mod overlay_retention_tests {
     use crate::db::manifest::{
         DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
     };
+    use crate::db::omnigraph::optimize::CleanupPolicyOptions;
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, Int32Array};
@@ -3135,6 +3134,7 @@ mod native_table_tag_tests {
     use crate::db::manifest::{
         DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
     };
+    use crate::db::omnigraph::optimize::CleanupPolicyOptions;
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, StringArray};
