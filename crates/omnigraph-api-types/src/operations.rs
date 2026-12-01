@@ -526,11 +526,11 @@ pub const HTTP_OPERATIONS: &[HttpOperation] = &[
         None,
         Surface::restricted(
             &["query", "mutate"],
-            "query invokes a stored read; mutate with name, no query and no if_graph_commit invokes a stored mutation.",
+            "Legacy additive stored-query invocation route; CLI uses the strict variant.",
         ),
         Surface::restricted(
             &["query", "mutate", "alias"],
-            "Named query or mutation without source invokes this route; alias resolves a stored-read binding. Mutations with --if-commit use its conditional variant.",
+            "Legacy additive stored-query invocation route.",
         ),
     ),
     operation(
@@ -541,11 +541,41 @@ pub const HTTP_OPERATIONS: &[HttpOperation] = &[
         None,
         Surface::restricted(
             &["mutate"],
-            "mutate with name, no query and if_graph_commit selects this fail-closed route.",
+            "Legacy additive conditional stored-mutation route; CLI uses the strict variant.",
         ),
         Surface::restricted(
             &["mutate"],
-            "A named stored mutation with --if-commit selects this route.",
+            "Legacy additive conditional stored-mutation route.",
+        ),
+    ),
+    operation(
+        "query invoke strict",
+        HttpMethod::Post,
+        "/graphs/{graph_id}/queries/{query_name}/strict",
+        Capability::Write,
+        None,
+        Surface::restricted(
+            &["query", "mutate"],
+            "query invokes a stored read; mutate with name, no query and no if_graph_commit invokes a stored mutation (fail-closed on unknown body or param keys).",
+        ),
+        Surface::restricted(
+            &["query", "mutate", "alias"],
+            "Named query or mutation without source invokes this strict route; alias resolves a stored-read binding. Mutations with --if-commit use its conditional variant.",
+        ),
+    ),
+    operation(
+        "query invoke strict if graph commit",
+        HttpMethod::Post,
+        "/graphs/{graph_id}/queries/{query_name}/strict/if-graph-commit",
+        Capability::ConditionalWrite,
+        None,
+        Surface::restricted(
+            &["mutate"],
+            "mutate with name, no query and if_graph_commit selects this fail-closed strict route.",
+        ),
+        Surface::restricted(
+            &["mutate"],
+            "A named stored mutation with --if-commit selects this fail-closed strict route.",
         ),
     ),
     operation(

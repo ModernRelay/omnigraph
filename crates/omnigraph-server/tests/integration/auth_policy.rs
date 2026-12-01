@@ -539,6 +539,8 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
         (Method::GET, "/queries"),
         (Method::POST, "/queries/find_person"),
         (Method::POST, "/queries/find_person/if-graph-commit"),
+        (Method::POST, "/queries/find_person/strict"),
+        (Method::POST, "/queries/find_person/strict/if-graph-commit"),
         (Method::GET, "/schema"),
         (Method::POST, "/load"),
         (Method::POST, "/load/ndjson"),

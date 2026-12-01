@@ -807,21 +807,111 @@ async fn invoke_stored_query_bad_param_is_400() {
 #[tokio::test(flavor = "multi_thread")]
 async fn invoke_stored_query_rejects_unknown_fields_issue_528() {
     let (_temp, app) = app_with_stored_queries(
-        &[("find_person", FIND_PERSON_GQ, false)],
-        &[("act-invoke", "t-invoke")],
+        &[
+            ("find_person", FIND_PERSON_GQ, false),
+            (
+                "find_optional",
+                "query find_optional($name: String?) { match { $p: Person { name: $name } } return { $p.name } }",
+                false,
+            ),
+            (
+                "add_person",
+                "query add_person($name: String?) { insert Person { name: $name } }",
+                false,
+            ),
+        ],
+        &[("act-full", "t-full")],
         INVOKE_POLICY_YAML,
     )
     .await;
+
+    async fn head_commit(app: &axum::Router) -> String {
+        let req = axum::http::Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/commits?limit=1"))
+            .method(axum::http::Method::GET)
+            .header("authorization", "Bearer t-full")
+            .body(Body::empty())
+            .unwrap();
+        let (status, commits_body) = json_response(app, req).await;
+        assert_eq!(status, StatusCode::OK, "commits: {commits_body}");
+        commits_body["commits"][0]["graph_commit_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    let head = head_commit(&app).await;
+
+    // Legacy /queries/{name} preserves the additive envelope for older callers.
     let (status, body) = json_response(
         &app,
         invoke_request(
             "find_person",
-            "t-invoke",
+            "t-full",
             json!({
                 "params": { "name": "Alice" },
                 "branch": "main",
-                "unknown": "val",
+                "future_field": "ignored",
             }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legacy route must stay additive: {body}"
+    );
+
+    let post_strict = |path: &str, body: Value, if_commit: Option<&str>| {
+        let mut builder = axum::http::Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(path))
+            .method(axum::http::Method::POST)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer t-full");
+        if let Some(commit) = if_commit {
+            builder = builder.header("omnigraph-if-graph-commit", commit);
+        }
+        builder
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    // Strict route rejects misspelled top-level `branchh`, `paramz`, and `expect_mutaton`.
+    for (payload, expected_substr) in [
+        (json!({ "branchh": "main" }), "unknown field `branchh`"),
+        (
+            json!({ "paramz": { "name": "Alice" } }),
+            "unknown field `paramz`",
+        ),
+        (
+            json!({ "expect_mutaton": false }),
+            "unknown field `expect_mutaton`",
+        ),
+    ] {
+        let (status, body) = json_response(
+            &app,
+            post_strict("/queries/find_optional/strict", payload, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], "bad_request", "body: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected_substr),
+            "body: {body}"
+        );
+    }
+
+    // Strict route rejects undeclared nested `params` keys even when declared params are nullable.
+    let (status, body) = json_response(
+        &app,
+        post_strict(
+            "/queries/find_optional/strict",
+            json!({ "params": { "naem": "Alice" } }),
+            None,
         ),
     )
     .await;
@@ -831,9 +921,47 @@ async fn invoke_stored_query_rejects_unknown_fields_issue_528() {
         body["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("unknown field `unknown`"),
+            .contains("unknown parameter 'naem'"),
         "body: {body}"
     );
+
+    // Conditional stored mutation rejects misspelled top-level and nested `params` keys
+    // with HTTP 400, disposition.effects == "none", and no commit.
+    for payload in [
+        json!({ "branchh": "main", "params": { "name": "Refused" } }),
+        json!({ "params": { "naem": "Refused" } }),
+    ] {
+        let (status, body) = json_response(
+            &app,
+            post_strict(
+                "/queries/add_person/strict/if-graph-commit",
+                payload,
+                Some(&head),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["code"], "bad_request", "body: {body}");
+        assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
+        assert_eq!(
+            head_commit(&app).await,
+            head,
+            "rejected conditional stored mutation must not advance head"
+        );
+    }
+
+    // Valid conditional strict stored mutation succeeds.
+    let (status, body) = json_response(
+        &app,
+        post_strict(
+            "/queries/add_person/strict/if-graph-commit",
+            json!({ "params": { "name": "StrictAdded" }, "expect_mutation": true }),
+            Some(&head),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["affected_nodes"], 1, "body: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

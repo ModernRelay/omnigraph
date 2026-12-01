@@ -1,5 +1,1 @@
-- Branch creation, merge, stored query, load, and baseline requests
-  reject unknown fields with HTTP 400 Bad Request. See
-  [server operations][server-ops].
-
-[server-ops]: ../docs/user/operations/server.md
+- Fail-closed stored-query routes (`/queries/{name}/strict`) reject unknown body and `params` keys with HTTP 400 while `/queries/{name}` stays additive.

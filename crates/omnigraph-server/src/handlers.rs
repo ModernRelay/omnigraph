@@ -2331,6 +2331,19 @@ pub(crate) fn parse_optional_invoke_body(
         })
 }
 
+pub(crate) fn parse_optional_invoke_body_strict(
+    body: Bytes,
+) -> std::result::Result<InvokeStoredQueryRequest, ApiError> {
+    if body.is_empty() {
+        return Ok(InvokeStoredQueryRequest::default());
+    }
+    serde_json::from_slice::<Option<StrictInvokeStoredQueryRequest>>(&body)
+        .map(|request| request.unwrap_or_default().into())
+        .map_err(|err| {
+            ApiError::bad_request(format!("invalid stored-query invocation body: {err}"))
+        })
+}
+
 #[utoipa::path(
     post,
     path = "/queries/{query_name}",
@@ -2375,7 +2388,48 @@ pub(crate) async fn server_invoke_query(
     body: Bytes,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     reject_graph_commit_expected_head(&headers, &format!("/queries/{name}/if-graph-commit"))?;
-    invoke_stored_query(state, handle, ingress, actor, name, body, None).await
+    invoke_stored_query(state, handle, ingress, actor, name, body, None, false).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/queries/{query_name}/strict",
+    tag = "queries",
+    params(
+        ("query_name" = String, Path, description = "Stored query name (the registry key)"),
+    ),
+    request_body = Option<StrictInvokeStoredQueryRequest>,
+    responses(
+        (status = 200, description = "Read envelope (ReadOutput) or mutation envelope (ChangeOutput), serialized untagged", body = InvokeStoredQueryOutput),
+        (status = 400, description = "Bad request (unknown field, undeclared parameter key, param type error, or snapshot on a stored mutation)", body = ErrorOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden (the inner `change` gate for a stored mutation)", body = ErrorOutput),
+        (status = 404, description = "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant", body = ErrorOutput),
+        (status = 409, description = "Stored mutation write-authority conflict, or a full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required); neither is cleared by retrying", body = ErrorOutput),
+        (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
+        (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
+        (status = 503, description = "A stored mutation is blocked by a durable recovery intent", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Fail-closed variant of `POST /queries/{query_name}`: rejects unknown body
+/// fields and undeclared `params` keys with HTTP 400 before execution.
+pub(crate) async fn server_invoke_query_strict(
+    State(state): State<AppState>,
+    Extension(handle): Extension<GraphRequest>,
+    Extension(ingress): Extension<IngressLease>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
+    reject_graph_commit_expected_head(
+        &headers,
+        &format!("/queries/{name}/strict/if-graph-commit"),
+    )?;
+    invoke_stored_query(state, handle, ingress, actor, name, body, None, true).await
 }
 
 #[utoipa::path(
@@ -2425,10 +2479,62 @@ pub(crate) async fn server_invoke_query_if_graph_commit(
         name,
         body,
         Some(expected_head),
+        false,
     )
     .await
 }
 
+#[utoipa::path(
+    post,
+    path = "/queries/{query_name}/strict/if-graph-commit",
+    tag = "queries",
+    params(
+        ("query_name" = String, Path, description = "Stored mutation name (the registry key)"),
+        ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The stored mutation runs only while the branch's effective head still equals it."),
+    ),
+    request_body = Option<StrictInvokeStoredQueryRequest>,
+    responses(
+        (status = 200, description = "Stored conditional mutation result", body = ChangeOutput),
+        (status = 400, description = "Missing, duplicate, malformed, unknown field, undeclared parameter key, read-only, or invalid invocation", body = ErrorOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden (the inner `change` gate)", body = ErrorOutput),
+        (status = 404, description = "Unknown stored mutation, or `invoke_query` denied", body = ErrorOutput),
+        (status = 409, description = "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 412, description = "Stored mutation graph-commit precondition failed; the write had no effect", body = ErrorOutput),
+        (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
+        (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
+        (status = 503, description = "A stored mutation is blocked by a durable recovery intent", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Fail-closed conditional stored-mutation variant: rejects unknown body
+/// fields and undeclared `params` keys with HTTP 400 before execution.
+pub(crate) async fn server_invoke_query_strict_if_graph_commit(
+    State(state): State<AppState>,
+    Extension(handle): Extension<GraphRequest>,
+    Extension(ingress): Extension<IngressLease>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
+    let expected_head = require_graph_commit_expected_head(&headers)?;
+    invoke_stored_query(
+        state,
+        handle,
+        ingress,
+        actor,
+        name,
+        body,
+        Some(expected_head),
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn invoke_stored_query(
     state: AppState,
     handle: GraphRequest,
@@ -2437,8 +2543,13 @@ async fn invoke_stored_query(
     name: String,
     body: Bytes,
     expected_head: Option<String>,
+    strict: bool,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
-    let req = parse_optional_invoke_body(body)?;
+    let req = if strict {
+        parse_optional_invoke_body_strict(body)?
+    } else {
+        parse_optional_invoke_body(body)?
+    };
     // A caller without `invoke_query` can't tell a denial from a missing
     // query: both 404 with this exact message, so the catalog can't be
     // probed without the grant. (A caller that holds invoke_query may still
@@ -2460,6 +2571,15 @@ async fn invoke_stored_query(
     let source = Arc::clone(&stored.source);
     let query_name = stored.name.clone();
     let is_mutation = stored.is_mutation();
+    if strict && let Some(serde_json::Value::Object(map)) = req.params.as_ref() {
+        for key in map.keys() {
+            if !stored.decl.params.iter().any(|param| param.name == *key) {
+                return Err(ApiError::bad_request(format!(
+                    "unknown parameter '{key}' for stored query '{query_name}'"
+                )));
+            }
+        }
+    }
 
     // RFC-011 D3: the CLI verb asserts the stored query's kind. `query <name>`
     // sends `expect_mutation: false`, `mutate <name>` sends `true`; a mismatch

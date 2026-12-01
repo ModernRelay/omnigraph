@@ -60,7 +60,8 @@ use api::{
     GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IngestOutput,
     IngestRequest, InvokeStoredQueryOutput, InvokeStoredQueryRequest, QueriesCatalogOutput,
     QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery,
-    graph_batch_load_receipt_output, ingest_receipt_output, snapshot_payload,
+    StrictInvokeStoredQueryRequest, graph_batch_load_receipt_output, ingest_receipt_output,
+    snapshot_payload,
 };
 pub use auth::{AWS_SECRET_ENV, EnvOrFileTokenSource, TokenSource, resolve_token_source};
 use axum::body::{Body, Bytes};
@@ -156,6 +157,8 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_list_queries,
         handlers::server_invoke_query,
         handlers::server_invoke_query_if_graph_commit,
+        handlers::server_invoke_query_strict,
+        handlers::server_invoke_query_strict_if_graph_commit,
         handlers::server_schema_get,
         handlers::server_load,
         handlers::server_load_ndjson,

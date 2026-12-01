@@ -9017,6 +9017,7 @@ async fn request_dtos_reject_unknown_fields_issue_528() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
     assert!(
         body["error"]
             .as_str()
@@ -9040,6 +9041,7 @@ async fn request_dtos_reject_unknown_fields_issue_528() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
     assert!(
         body["error"]
             .as_str()
@@ -9069,6 +9071,7 @@ async fn request_dtos_reject_unknown_fields_issue_528() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
     assert!(
         body["error"]
             .as_str()
@@ -9082,7 +9085,28 @@ async fn request_dtos_reject_unknown_fields_issue_528() {
         "main must not advance on rejected ingest request"
     );
 
-    // 4. ChangeBaselineRequest: unknown field must return 400 Bad Request
+    // 4. GraphBatchLoadQuery (/load/ndjson): misspelled query parameter must return 400
+    // instead of silently loading into main.
+    let ndjson_req = axum::http::Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(g("/load/ndjson?branchh=feature"))
+        .method(axum::http::Method::POST)
+        .header("content-type", "application/x-ndjson")
+        .header("authorization", "Bearer test-token")
+        .body(axum::body::Body::from(
+            "{\"type\":\"Person\",\"data\":{\"name\":\"X\",\"age\":1}}",
+        ))
+        .unwrap();
+    let (status, body) = json_response(&app, ndjson_req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
+    assert_eq!(
+        main_head_commit_id(&app).await,
+        before,
+        "main must not advance on rejected ndjson load query"
+    );
+
+    // 5. ChangeBaselineRequest: unknown field must return 400 Bad Request
     let (status, body) = json_response(
         &app,
         json_post(
@@ -9092,6 +9116,7 @@ async fn request_dtos_reject_unknown_fields_issue_528() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["disposition"]["effects"], "none", "body: {body}");
     assert!(
         body["error"]
             .as_str()

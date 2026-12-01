@@ -2227,9 +2227,13 @@ impl GraphClient {
                     http,
                     Method::POST,
                     if expected_head.is_some() {
-                        remote_url(base_url, &["queries", name, "if-graph-commit"], &[])?
+                        remote_url(
+                            base_url,
+                            &["queries", name, "strict", "if-graph-commit"],
+                            &[],
+                        )?
                     } else {
-                        remote_url(base_url, &["queries", name], &[])?
+                        remote_url(base_url, &["queries", name, "strict"], &[])?
                     },
                     Some(serde_json::to_value(body)?),
                     token.as_deref(),
@@ -3498,7 +3502,7 @@ mod tests {
                 assert!(!pair[0].headers.contains_key("authorization"));
                 assert_eq!(
                     pair[1].path,
-                    "/proxy/graphs/front/graphs/knowledge/queries/read"
+                    "/proxy/graphs/front/graphs/knowledge/queries/read/strict"
                 );
                 assert_eq!(pair[1].headers["authorization"], "Bearer data-bearer");
                 assert_eq!(

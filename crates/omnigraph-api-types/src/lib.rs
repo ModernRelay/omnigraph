@@ -1870,8 +1870,11 @@ pub struct ChangeRequest {
 /// Body for `POST /queries/{name}` — invokes the server-side stored query
 /// named in the path. The query source and name come from the registry,
 /// never the body; only the runtime inputs are supplied here.
+///
+/// Preserves the additive legacy envelope for older callers; strict callers
+/// use `POST /queries/{name}/strict` (`StrictInvokeStoredQueryRequest`), which
+/// rejects unknown top-level keys and undeclared `params` keys with HTTP 400.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
     /// JSON object whose keys match the stored query's declared parameters.
     #[serde(default)]
@@ -1891,6 +1894,41 @@ pub struct InvokeStoredQueryRequest {
     /// (the default) skips the check — preserving older clients and aliases.
     #[serde(default)]
     pub expect_mutation: Option<bool>,
+}
+
+/// Fail-closed body for `POST /queries/{name}/strict` and
+/// `POST /queries/{name}/strict/if-graph-commit`: rejects unknown top-level
+/// fields so misspelled `branch`, `params`, `snapshot`, or `expect_mutation`
+/// keys fail with HTTP 400 instead of silently altering target or parameters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StrictInvokeStoredQueryRequest {
+    /// JSON object whose keys match the stored query's declared parameters.
+    #[serde(default)]
+    pub params: Option<Value>,
+    /// Branch to run against. Defaults to `main`; for a stored mutation the
+    /// write targets this branch.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Snapshot id to read from (read queries only — rejected for a stored
+    /// mutation). Mutually exclusive with `branch`.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// The kind the caller expects (`Some(false)` for read, `Some(true)` for
+    /// mutation).
+    #[serde(default)]
+    pub expect_mutation: Option<bool>,
+}
+
+impl From<StrictInvokeStoredQueryRequest> for InvokeStoredQueryRequest {
+    fn from(req: StrictInvokeStoredQueryRequest) -> Self {
+        Self {
+            params: req.params,
+            branch: req.branch,
+            snapshot: req.snapshot,
+            expect_mutation: req.expect_mutation,
+        }
+    }
 }
 
 /// Response for `POST /queries/{name}`: the read envelope for a stored
@@ -2089,6 +2127,7 @@ pub struct IngestRequest {
 
 /// Query parameters for `POST /load/ndjson`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct GraphBatchLoadQuery {
     /// Target branch. Defaults to `main`. Without `from`, it must exist.
@@ -4486,13 +4525,25 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("unknown field `unknown`"));
 
-        // InvokeStoredQueryRequest
-        let err = serde_json::from_value::<InvokeStoredQueryRequest>(json!({
+        // StrictInvokeStoredQueryRequest rejects unknown fields; legacy InvokeStoredQueryRequest stays additive.
+        let err = serde_json::from_value::<StrictInvokeStoredQueryRequest>(json!({
+            "branchh": "probe",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `branchh`"));
+        let legacy = serde_json::from_value::<InvokeStoredQueryRequest>(json!({
             "branch": "main",
             "unknown": "val",
         }))
+        .unwrap();
+        assert_eq!(legacy.branch.as_deref(), Some("main"));
+
+        // GraphBatchLoadQuery rejects unknown query parameters.
+        let err = serde_json::from_value::<GraphBatchLoadQuery>(json!({
+            "branchh": "probe",
+        }))
         .unwrap_err();
-        assert!(err.to_string().contains("unknown field `unknown`"));
+        assert!(err.to_string().contains("unknown field `branchh`"));
 
         // IngestRequest
         let err = serde_json::from_value::<IngestRequest>(json!({
