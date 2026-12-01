@@ -370,7 +370,7 @@ pub(crate) struct RawClusterConfig {
     #[serde(default)]
     pub(crate) metadata: Metadata,
     /// Storage root URI for everything the cluster stores: the state
-    /// ledger, catalog, sidecars, approvals, and derived graph roots.
+    /// ledger, catalog, sidecars, approvals, and graph roots.
     /// Absent ⇒ `file://<config-dir>` (the original layout, byte-compatible).
     /// `s3://bucket/prefix` or `az://container/prefix` puts the whole cluster
     /// on object storage.
@@ -578,8 +578,11 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
-/// Current writable format: admission stamps and per-creation graph roots.
-pub(crate) const STAMPED_LEDGER_VERSION: u32 = 4;
+/// Current writable format: admission stamps and per-creation graph roots,
+/// each recorded by name. v4 recorded each root's location under the same
+/// field, so the two take different versions: a build refuses the other's
+/// ledger before it changes it.
+pub(crate) const STAMPED_LEDGER_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -634,7 +637,12 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
-    /// Exact canonical roots of the currently applied graph lifetimes.
+    /// The root of each applied graph lifetime, by its name under `graphs/`
+    /// (`<id>.<incarnation>.omni`). The cluster's own location is not
+    /// recorded: [`ClusterStore::applied_graph_root`] resolves a name under
+    /// the root the ledger is read from.
+    ///
+    /// [`ClusterStore::applied_graph_root`]: crate::store::ClusterStore::applied_graph_root
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,7 +684,7 @@ pub(crate) struct StateResource {
 }
 
 impl ClusterState {
-    pub(crate) fn graph_root(&self, graph: &str) -> Result<&str, Diagnostic> {
+    pub(crate) fn graph_root_name(&self, graph: &str) -> Result<&str, Diagnostic> {
         self.applied_revision
             .graph_roots
             .get(graph)

@@ -131,6 +131,16 @@ async fn unlock_offline(root: &Path) {
         .unwrap();
 }
 
+fn copy_cluster(root: &Path) -> tempfile::TempDir {
+    let copy = tempdir().unwrap();
+    for (name, bytes) in file_bytes(root) {
+        let file = copy.path().join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    copy
+}
+
 /// Existing apply failure owner, now proving the durable ledger's publication
 /// boundary. GQT cannot kill/restart the cluster executor or inspect receipts.
 #[tokio::test]
@@ -220,9 +230,52 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
         fs::remove_file(dir.path().join("cluster.yaml")).unwrap();
         fs::remove_file(dir.path().join("people.pg")).unwrap();
         fs::remove_file(dir.path().join("people.gq")).unwrap();
+        // Keep the pending backup while the original finishes. Restoring it
+        // over the original would discard the terminal receipt.
+        let backup = status
+            .outstanding_id
+            .as_ref()
+            .map(|_| copy_cluster(dir.path()));
         let recovered = Box::pin(reconcile_deployment(root, &id, true, &deployment_owner()))
             .await
             .unwrap();
+        if let Some(backup) = backup {
+            let copy = backup.path().to_str().unwrap();
+            let copied = file_bytes(backup.path());
+            let observed =
+                omnigraph_cluster::deployment_status(copy, Some(&id), &deployment_owner())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(observed.lookup, Some(DeploymentLookup::Outstanding { id: pending, .. }) if pending == id)
+            );
+            let refused = Box::pin(reconcile_deployment(copy, &id, true, &deployment_owner()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code,
+                "deployment_root_mismatch",
+                "{}: {refused:?}",
+                seam.name()
+            );
+            let accepted = format!("file://{}", dir.path().canonicalize().unwrap().display());
+            assert!(
+                refused.message.contains(&id)
+                    && refused.message.contains(&accepted)
+                    && refused.message.contains("check cluster status")
+                    && refused.message.contains("if the original root is missing"),
+                "{}: {refused:?}",
+                seam.name()
+            );
+            let origin =
+                omnigraph_cluster::deployment_status(&accepted, Some(&id), &deployment_owner())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(origin.lookup, Some(DeploymentLookup::Complete { result }) if result.id == id)
+            );
+            assert_eq!(file_bytes(backup.path()), copied, "{}", seam.name());
+        }
         let DeploymentLookup::Complete { result } = recovered else {
             panic!("{recovered:?}");
         };
@@ -1207,6 +1260,38 @@ async fn authenticated_bootstrap_reconciles_only_its_original_identity() {
     omnigraph_cluster::force_unlock_storage_root(root, status.lock_id.as_deref().unwrap())
         .await
         .unwrap();
+    // One actor can hold grants for two different initial configurations.
+    // Only the grant for the pending invocation may see its original root.
+    let copy = copy_cluster(dir.path());
+    fs::write(copy.path().join("people.pg"), SCHEMA_V2).unwrap();
+    let different_grant = DeploymentCaller::AuthenticatedIdentity(
+        IdentityAuthorization::bootstrap_config_dir("creator", copy.path()).unwrap(),
+    );
+    let copied = file_bytes(copy.path());
+    let original = file_bytes(dir.path());
+    let copy_root = copy.path().to_str().unwrap();
+    let accepted = format!("file://{}", dir.path().canonicalize().unwrap().display());
+    for (grant, expected) in [
+        (&different_grant, "bootstrap_authority_mismatch"),
+        (&caller, "deployment_root_mismatch"),
+    ] {
+        let observed = omnigraph_cluster::deployment_status(copy_root, Some(&id), grant)
+            .await
+            .unwrap_err();
+        let refused = omnigraph_cluster::reconcile_deployment(copy_root, &id, true, grant)
+            .await
+            .unwrap_err();
+        for error in [observed, refused] {
+            assert_eq!(error.code, expected, "{error:?}");
+            assert_eq!(
+                error.message.contains(&accepted),
+                expected == "deployment_root_mismatch",
+                "{error:?}"
+            );
+        }
+        assert!(file_bytes(copy.path()) == copied);
+        assert!(file_bytes(dir.path()) == original);
+    }
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
     let graph = Path::new(

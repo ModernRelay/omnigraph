@@ -31,7 +31,7 @@ use crate::storage::{
     storage_kind_for_uri, write_queue_root_identity,
 };
 use crate::storage_layer::SnapshotHandle;
-use crate::table_store::TableStore;
+use crate::table_store::{ExternalSourceProbe, TableStore};
 
 pub(crate) mod collector;
 mod export;
@@ -1127,6 +1127,14 @@ impl Omnigraph {
     ) -> Result<Self> {
         self.table_store = self.table_store.with_external_blob_policy(policy)?;
         Ok(self)
+    }
+
+    /// Probe one `load csv` source under this handle's external Blob policy:
+    /// the authorization, the `HEAD` and one `GET` of the first byte that a
+    /// load of it would start with, as [`ExternalSourceProbe`] reports them.
+    /// No payload is parsed and the graph is untouched.
+    pub async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        self.table_store.probe_external_source(uri).await
     }
 
     /// Policy-aware Blob materializer for internal rewrite/merge paths that

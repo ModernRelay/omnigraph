@@ -490,21 +490,41 @@ impl ClusterStore {
         ))
     }
 
-    /// Allocate a physical root for a new graph lifetime. The deployment
-    /// records the result before its first graph write and reuses it on recovery.
-    pub(crate) fn new_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+    /// Name a new graph lifetime. The name is the leaf of its root under
+    /// `graphs/`. The achieved revision records the name and never where the
+    /// cluster itself is stored.
+    pub(crate) fn new_managed_graph_root_name(graph: &str) -> Result<String, Diagnostic> {
         if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
             return Err(Diagnostic::error("invalid_graph_id", graph, reason));
         }
+        Ok(format!("{graph}.{}.omni", ulid::Ulid::new()))
+    }
+
+    /// Allocate a physical root for a new graph lifetime. The deployment
+    /// records the result before its first graph write and reuses it on recovery.
+    pub(crate) fn new_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, &Self::new_managed_graph_root_name(graph)?)
+    }
+
+    /// The root a recorded name selects under this cluster. A name carries no
+    /// location, so one ledger resolves wherever its cluster is read from.
+    pub(crate) fn managed_graph_root(&self, graph: &str, name: &str) -> Result<String, Diagnostic> {
         let cluster = self.canonical_root()?;
         let cluster = cluster.trim_start_matches("file://").trim_end_matches('/');
-        let root = format!("{cluster}/graphs/{graph}.{}.omni", ulid::Ulid::new());
+        let root = format!("{cluster}/graphs/{name}");
         self.validate_managed_graph_root(graph, &root)?;
         Ok(root)
     }
 
-    /// Accept only the recorded incarnation under this exact cluster. Check
-    /// local path identity too, including when only an ancestor exists.
+    /// The name the achieved revision records for an exact root, which its
+    /// create validated before the first graph write.
+    pub(crate) fn managed_graph_root_name(root: &str) -> &str {
+        root.rsplit_once('/').map_or(root, |(_, name)| name)
+    }
+
+    /// Accept only an exact root that is an incarnation of `graph` under this
+    /// exact cluster. An outstanding create or delete records such a root.
+    /// Check local path identity too, including when only an ancestor exists.
     pub(crate) fn validate_managed_graph_root(
         &self,
         graph: &str,
@@ -551,14 +571,13 @@ impl ClusterStore {
         Ok(())
     }
 
-    pub(crate) fn applied_graph_root<'a>(
+    /// The applied root of `graph`: its recorded name, under this cluster.
+    pub(crate) fn applied_graph_root(
         &self,
-        state: &'a ClusterState,
+        state: &ClusterState,
         graph: &str,
-    ) -> Result<&'a str, Diagnostic> {
-        let root = state.graph_root(graph)?;
-        self.validate_managed_graph_root(graph, root)?;
-        Ok(root)
+    ) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, state.graph_root_name(graph)?)
     }
 
     pub(crate) async fn delete_managed_graph_root(

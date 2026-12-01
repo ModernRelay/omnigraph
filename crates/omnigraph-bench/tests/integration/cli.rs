@@ -930,11 +930,12 @@ fn a_suite_with_every_scenario_finished_reports_no_not_finished() {
     assert!(!stdout.contains("not finished"), "{stdout}");
 }
 
-/// A setup step that runs past the workload's budget before the measured step
-/// begins is a defect, `gqt_prepare_failed`, and no not-finished row.
+/// A setup step is not held to the workload's budget: one that runs past it
+/// before the measured step begins runs on under the harness's own ceiling,
+/// and the scenario finishes with its measured step within the budget.
 #[test]
 #[cfg(not(debug_assertions))]
-fn a_setup_step_past_the_budget_is_a_defect_not_a_not_finished_row() {
+fn a_setup_step_past_the_budget_is_not_held_to_it() {
     let directory = tempfile::tempdir().unwrap();
     let catalog = budget_catalog(directory.path(), "setup-slow", "tiny-read");
     let header = "# issue: none\n# notes: A slow preparation read before the measured count.\n\n--- runner\ntimeout_ms: 1000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
@@ -953,8 +954,37 @@ fn a_setup_step_past_the_budget_is_a_defect_not_a_not_finished_row() {
     fs::write(&yaml_path, yaml).unwrap();
     let output = run_read_through_json(&catalog, directory.path(), "setup-slow");
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(!output.status.success(), "{result}");
-    assert_eq!(result["error"]["code"], "gqt_prepare_failed", "{result}");
+    assert!(output.status.success(), "{result}");
+    assert_eq!(result["completed_run_count"], 1, "{result}");
+    assert!(result.get("not_finished").is_none(), "{result}");
+}
+
+/// A verification read after the measured step is not held to the budget
+/// either: slower than the budget and under the harness's ceiling, it runs on
+/// and the scenario finishes.
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_verification_read_past_the_budget_is_not_held_to_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = budget_catalog(directory.path(), "verify-slow", "tiny-read");
+    let header = "# issue: none\n# notes: A fast measured count, then a slow verification read.\n\n--- runner\ntimeout_ms: 1000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
+    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n\n";
+    let slow = "--- query branch: main\nquery quadruples() {\n    match { $a: Item $b: Item $c: Item $d: Item $a.key != $b.key $c.key != $d.key }\n    return { count($a) as n }\n}\n--- expect unordered\n{\"n\":998001000000}\n--- expect shape\nn: I64\n";
+    fs::write(
+        catalog.join("workloads/verify_slow.gqt"),
+        format!("{header}{count}{slow}"),
+    )
+    .unwrap();
+    let yaml_path = catalog.join("benchmarks.yaml");
+    let yaml = fs::read_to_string(&yaml_path).unwrap().replace(
+        "suites:\n  verify-slow: [tiny-read]\nrun: [verify-slow]\n",
+        "- id: tiny-verify-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/verify_slow.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as n }\n      }\nsuites:\n  verify-slow: [tiny-verify-slow]\nrun: [verify-slow]\n",
+    );
+    fs::write(&yaml_path, yaml).unwrap();
+    let output = run_read_through_json(&catalog, directory.path(), "verify-slow");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{result}");
+    assert_eq!(result["completed_run_count"], 1, "{result}");
     assert!(result.get("not_finished").is_none(), "{result}");
 }
 

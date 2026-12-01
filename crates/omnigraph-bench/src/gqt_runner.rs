@@ -17,6 +17,7 @@ use crate::gqt_evidence::{
     CloneInput, LocalRoute, LocalRouteKind, OwnedServerInput, PreparationProofV2, RepetitionInputV2,
 };
 use crate::gqt_served::{ServedInput, ServerDeploymentReceiptV1};
+use crate::gqt_supervisor::{outside_the_step, whole_file_ceiling};
 use crate::preparation::{PreparationWriteGate, guard_preparation_writes};
 use crate::record::ObservedBackendV1;
 use crate::reset::{
@@ -26,7 +27,7 @@ use crate::runner::{
     BuildEvidence, ControlCallObservation, ControlSnapshot, LogicalStoreCallObservation,
     MeasurementSignals, RunnerError, RunnerResult, WallClockSummary,
 };
-use crate::store::{BaseManifestV1, FixtureStore, StorageFormatV1, StoreLocation};
+use crate::store::{BaseManifestV1, ContentVerified, FixtureStore, StorageFormatV1, StoreLocation};
 use futures::{FutureExt, future::BoxFuture};
 use lance::io::WrappingObjectStore;
 use omnigraph::db::Omnigraph;
@@ -64,6 +65,7 @@ pub enum GqtOperationKind {
     Show,
     BranchRead,
     Restart,
+    Optimize,
     Concurrent,
 }
 impl From<StepKind> for GqtOperationKind {
@@ -82,6 +84,7 @@ impl From<StepKind> for GqtOperationKind {
             StepKind::Show => Self::Show,
             StepKind::BranchRead => Self::BranchRead,
             StepKind::Restart => Self::Restart,
+            StepKind::Optimize => Self::Optimize,
             StepKind::Concurrent => Self::Concurrent,
         }
     }
@@ -175,6 +178,10 @@ pub struct RunOptions {
     /// The `omnigraph-server` a `reset: rebuild` run starts per repetition,
     /// over a cluster the product binary applies under the store.
     pub server_product: Option<ServerProduct>,
+    /// The base manifests whose content this run has digested already, shared
+    /// by every scenario: the whole-graph export runs once per base, and the
+    /// listing against the manifest guards every scenario after it.
+    pub content_verified: ContentVerified,
 }
 /// Where a `reset: rebuild` run finds the `omnigraph-server` it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -823,7 +830,7 @@ pub(crate) async fn execute_gqt_rep_signaled<S: MeasurementSignals + Send>(
     with_query_io_probes(probes, async {
         let generation = generation(uri, route, true)?;
         let db = tokio::time::timeout(
-            Duration::from_millis(case.runner.timeout_ms),
+            file_ceiling(bound, &case),
             Omnigraph::open_with_storage(uri, generation.storage.clone()),
         )
         .await
@@ -874,10 +881,7 @@ pub(crate) async fn execute_gqt_rep_signaled<S: MeasurementSignals + Send>(
             executed
         };
         let result = tokio::time::timeout(
-            bound
-                .plan
-                .past_declared_run(Duration::from_millis(case.runner.timeout_ms))
-                .saturating_sub(whole_file_started.elapsed()),
+            file_ceiling(bound, &case).saturating_sub(whole_file_started.elapsed()),
             executed,
         )
         .await
@@ -908,7 +912,7 @@ pub(crate) async fn execute_served_rep_signaled<S: MeasurementSignals + Send>(
     if bound.identity.environment.target != Target::Server {
         return Err(failure("served input requires a server point"));
     }
-    let case = bound.plan.queries.parse().map_err(failure)?;
+    let case = with_client_timeout(bound.plan.queries.parse().map_err(failure)?, bound);
     let host = BenchHost {
         signals: Mutex::new(signals),
         selected: bound.plan.definition.workload.measured_step.ordinal,
@@ -925,7 +929,7 @@ pub(crate) async fn execute_served_rep_signaled<S: MeasurementSignals + Send>(
         state: Mutex::new(HostState::new(None)),
     };
     let result = tokio::time::timeout(
-        Duration::from_millis(case.runner.timeout_ms),
+        file_ceiling(bound, &case),
         omnigraph_gqt_core::execute_measured_served(
             &case,
             &input.target,
@@ -979,7 +983,7 @@ pub(crate) async fn execute_owned_server_rep_signaled<S: MeasurementSignals + Se
     )
     .await
     .map_err(|message| failure(redact(message)))?;
-    let case = bound.plan.queries.parse().map_err(failure)?;
+    let case = with_client_timeout(bound.plan.queries.parse().map_err(failure)?, bound);
     let selected = bound.plan.definition.workload.measured_step.ordinal;
     let host = BenchHost {
         signals: Mutex::new(signals),
@@ -1004,9 +1008,7 @@ pub(crate) async fn execute_owned_server_rep_signaled<S: MeasurementSignals + Se
         state: Mutex::new(HostState::new(None)),
     };
     let result = tokio::time::timeout(
-        bound
-            .plan
-            .past_declared_run(Duration::from_millis(case.runner.timeout_ms)),
+        file_ceiling(bound, &case),
         omnigraph_gqt_core::execute_measured_served(&case, &input.target, &host, &host, selected),
     )
     .await
@@ -1147,7 +1149,7 @@ pub(crate) async fn execute_clone_rep_signaled<S: MeasurementSignals + Send>(
             ),
         ));
     }
-    let case = bound.plan.queries.parse().map_err(failure)?;
+    let case = with_client_timeout(bound.plan.queries.parse().map_err(failure)?, bound);
     let host = BenchHost {
         signals: Mutex::new(signals),
         selected: bound.plan.definition.workload.measured_step.ordinal,
@@ -1179,7 +1181,7 @@ pub(crate) async fn execute_clone_rep_signaled<S: MeasurementSignals + Send>(
         environment,
     };
     let result = tokio::time::timeout(
-        Duration::from_millis(case.runner.timeout_ms),
+        file_ceiling(bound, &case),
         omnigraph_gqt_core::execute_measured_process(
             &case,
             &target,
@@ -1207,12 +1209,38 @@ fn sha256_file(path: &Path) -> RunnerResult<String> {
     Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
-/// The worker's own stop when the file runs past the workload's `timeout_ms`.
+/// The worker's own stop when the file runs past its ceiling.
 pub(crate) const WHOLE_FILE_TIMEOUT: &str = "queries whole-file timeout exceeded";
 
-/// The code the worker's whole-file stop reports during the measured step:
-/// the scenario's budget, the same number the supervisor holds the step to.
+/// The code the worker's whole-file stop reports during the measured step: a
+/// backstop under the supervisor's deadline, which holds the step to the budget.
 pub(crate) const BUDGET_EXCEEDED: &str = "gqt_budget_exceeded";
+
+/// The measured step's ceiling as the supervisor holds it: the plan's budget in
+/// whole seconds, past a block's declared run.
+fn supervised_step(bound: &BoundGqt, case: &Case) -> Duration {
+    let budget = bound.plan.definition.protocol.deadline_seconds.map_or(
+        Duration::from_millis(case.runner.timeout_ms),
+        Duration::from_secs,
+    );
+    bound.plan.past_declared_run(budget)
+}
+
+/// The worker's ceiling over the whole file (`gqt_supervisor::whole_file_ceiling`):
+/// the budget bounds the measured step alone, and a store open or a
+/// verification read is never charged to it.
+fn file_ceiling(bound: &BoundGqt, case: &Case) -> Duration {
+    whole_file_ceiling(supervised_step(bound, case))
+}
+
+/// The case with a GQT client's per-request timeout set to the ceiling of a
+/// phase outside the step, never the budget: a request past the budget then
+/// ends on the supervisor's deadline, a not-finished row, not on the client.
+fn with_client_timeout(mut case: Case, bound: &BoundGqt) -> Case {
+    let ceiling = outside_the_step(supervised_step(bound, &case));
+    case.runner.timeout_ms = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
+    case
+}
 
 /// The whole-file timer fired: the stop is marked on the host's state, typed,
 /// and the message is what the step's error carries.
@@ -2360,7 +2388,7 @@ fn execute_clone_owned(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open(store_text)?;
+    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let child_environment = child_environment();
@@ -2467,7 +2495,7 @@ fn execute_clone_owned(
                 }
             }
         }
-        block_on_own_thread(store.verify_base(&base))??;
+        block_on_own_thread(store.verify_base_once(&base))??;
         Ok(())
     })();
     if !contained {
@@ -2785,6 +2813,69 @@ mod budget_stop_tests {
             stop(&bound, true, false, true, "redacted: the message changed").code,
             BUDGET_EXCEEDED,
             "the code is keyed on the stop, not on the message's text"
+        );
+        assert_eq!(
+            stop(&bound, false, false, false, WHOLE_FILE_TIMEOUT).code,
+            "gqt_prepare_failed",
+            "the whole-file text before Begin without the flag is a setup defect too"
+        );
+        assert_ne!(
+            stop(&bound, true, false, false, WHOLE_FILE_TIMEOUT).code,
+            BUDGET_EXCEEDED,
+            "the whole-file text during the step without the flag is not the budget code"
+        );
+    }
+
+    /// On a catalog plan the worker's ceiling is the supervisor's three, built
+    /// from the plan's whole-second budget, and the GQT client's per-request
+    /// timeout is the ceiling of a phase outside the step, never the budget.
+    #[test]
+    fn the_workers_ceilings_follow_the_supervisors_on_the_catalog_plan() {
+        use crate::gqt_supervisor::{AUXILIARY_DEADLINE_FLOOR, outside_the_step};
+        let bound = bound();
+        let case = bound.plan.queries.parse().unwrap();
+        assert!(
+            bound.plan.block.is_none(),
+            "tiny-read measures one operation"
+        );
+        let declared = Duration::from_secs(
+            bound
+                .plan
+                .definition
+                .protocol
+                .deadline_seconds
+                .expect("every workload declares a budget"),
+        );
+        assert_eq!(declared, Duration::from_secs(600));
+        for budget in [
+            Duration::from_millis(1),
+            declared,
+            Duration::from_millis(600_000),
+        ] {
+            assert_eq!(bound.plan.past_declared_run(budget), budget, "{budget:?}");
+        }
+        let step = bound.plan.past_declared_run(declared);
+        let outside = outside_the_step(step);
+        assert_eq!(supervised_step(&bound, &case), step);
+        assert_eq!(file_ceiling(&bound, &case), outside + step + outside);
+        assert!(
+            file_ceiling(&bound, &case)
+                >= whole_file_ceiling(Duration::from_millis(case.runner.timeout_ms))
+        );
+        let timed = with_client_timeout(case, &bound);
+        assert_eq!(Duration::from_millis(timed.runner.timeout_ms), outside);
+        assert!(
+            timed.runner.timeout_ms >= u64::try_from(AUXILIARY_DEADLINE_FLOOR.as_millis()).unwrap()
+        );
+        assert!(timed.runner.timeout_ms >= u64::try_from(declared.as_millis()).unwrap());
+        assert_eq!(
+            timed.steps().len(),
+            bound.plan.queries.parse().unwrap().steps().len()
+        );
+        assert_eq!(
+            supervised_step(&bound, &timed),
+            step,
+            "the ceiling is read off the plan, not the client timeout"
         );
     }
 }
