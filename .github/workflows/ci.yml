@@ -1055,7 +1055,7 @@ jobs:
       # comparison).
       - name: Build the GQ 2 GQT runner and CLI
         env:
-          GQ_2_SOURCE_COMMIT: 2b33b492c7550c7ef3d0d629ce5fef14504734f5
+          GQ_2_SOURCE_COMMIT: 8cc95667b3360b8642e5b196c615251a963b89c6
         run: |
           set -euo pipefail
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
