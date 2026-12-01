@@ -1331,7 +1331,8 @@ impl ReadGen<'_, '_, '_> {
         name
     }
 
-    /// A lexical query with a searchable term: a stop word alone is `T20`.
+    /// A lexical query with a searchable term: a stop word alone matches
+    /// nothing.
     fn text_query(&mut self) -> String {
         let n = 1 + self.c.below(2);
         let words: Vec<&str> = (0..n)
