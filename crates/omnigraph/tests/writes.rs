@@ -871,6 +871,9 @@ async fn keyed_bytes_summed_across_tables_refuse_mutation_and_every_load_door_be
     for mode in [LoadMode::Append, LoadMode::Merge] {
         for strict in [false, true] {
             let outcome = if strict {
+                // The strict door enforces the source budget too; lift it so
+                // the keyed parse limit is the refusal this test exercises.
+                let db = helpers::with_setting(&db, "load_source_max_bytes", "67108864");
                 with_stage_write_probes(probes.clone(), db.load_graph_batch("main", &input, mode))
                     .await
             } else {
