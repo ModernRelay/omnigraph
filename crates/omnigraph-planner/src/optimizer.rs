@@ -3132,6 +3132,28 @@ impl Lowering<'_> {
         Ok(scan)
     }
 
+    /// The filtered table scan a traversal destination `dst` is read from, a
+    /// `HashJoin` build side with a pushed filter; `None` when the far side
+    /// is unfiltered (narrows nothing) or an id lookup (cannot run first).
+    fn far_scan(&self, dst: &str) -> Option<NodeId> {
+        self.physical.live().find_map(|(_, node)| match node {
+            PhysicalNode::HashJoin { build, binding, .. } if binding == dst => {
+                match self.physical.node(*build) {
+                    Some(PhysicalNode::Scan {
+                        source: ScanInput::Table,
+                        spec,
+                        ranked: None,
+                        ..
+                    }) if spec.binding.as_deref() == Some(dst) && spec.filter.is_some() => {
+                        Some(*build)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
     /// The pre-pass the top-level nodes `top` admit for `binding` (scanned by
     /// `scan`, feeding `feeds`): the `Expand`s leaving it with `min_hops > 0`,
     /// none when an `Expand` introduces it (the gate's shape fence).
@@ -3175,8 +3197,10 @@ impl Lowering<'_> {
                 }
                 Some(PhysicalNode::Expand {
                     src,
+                    dst,
                     edges,
                     min_hops,
+                    max_hops,
                     ..
                 }) if src == binding && *min_hops > 0 => {
                     let Some(member) = edges.named() else {
@@ -3184,9 +3208,11 @@ impl Lowering<'_> {
                             "an unbudgeted prefilter contains an edge selection".to_string(),
                         ));
                     };
+                    let single_hop = *min_hops == 1 && max_hops.unwrap_or(1) == 1;
                     hops.push(Hop {
                         edge_type: member.edge_type.clone(),
                         direction: member.direction,
+                        far: single_hop.then(|| self.far_scan(dst)).flatten(),
                     });
                 }
                 _ => {}

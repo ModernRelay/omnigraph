@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use arrow_array::{Array, StringArray};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::functions_aggregate::count::count_udaf;
@@ -20,6 +21,7 @@ use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::execution_plan::EmissionType;
+use futures::StreamExt;
 use omnigraph_compiler::ir::core::ScoreKind;
 use omnigraph_compiler::ir::{DeltaClass, SubqueryPredicate};
 use omnigraph_compiler::query::file::LoadStmtMode;
@@ -150,6 +152,57 @@ impl<'a> Lowering<'a> {
 
     fn params(&self) -> &'a Arc<ParamMap> {
         &self.values.params
+    }
+
+    /// The ids the filtered far scan `node` keeps, for a pre-pass before the
+    /// tree runs: the scan lowered alone and drained for its id column;
+    /// `None` past `cap` rows, a set the gate would not admit anyway.
+    pub(super) async fn far_scan_ids(
+        &self,
+        node: NodeId,
+        ctx: &QueryContext,
+        cap: usize,
+    ) -> Result<Option<Vec<String>>> {
+        let PhysicalNode::Scan {
+            source: ScanInput::Table,
+            spec,
+            ranked: None,
+            ..
+        } = self.node(node)?
+        else {
+            return Err(OmniError::manifest_internal(format!(
+                "far scan {node} is not an unranked table scan"
+            )));
+        };
+        let source = ScanSource::Table {
+            mode: Box::new(SearchMode::default()),
+            report: Arc::new(Mutex::new(ScanReports::default())),
+            node,
+        };
+        let id_column = self.lookup(spec)?.id_column();
+        let scan: Plan = Arc::new(self.scan(source, spec)?);
+        let mut stream = scan
+            .execute(0, ctx.task_ctx())
+            .map_err(|error| ctx.classify(error))?;
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|error| ctx.classify(error))?;
+            let column = batch
+                .column_by_name(&id_column)
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                .ok_or_else(|| {
+                    OmniError::manifest_internal(format!(
+                        "far scan {node} returned no `{id_column}` string column"
+                    ))
+                })?;
+            for id in column.iter().flatten() {
+                if ids.len() >= cap {
+                    return Ok(None);
+                }
+                ids.push(id.to_string());
+            }
+        }
+        Ok(Some(ids))
     }
 
     /// The whole tree for one pass, executable under the query's context.

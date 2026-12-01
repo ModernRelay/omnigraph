@@ -10,6 +10,7 @@ use crate::case::{Backend, ResetMode};
 use crate::counting::LogicalCallCounter;
 use crate::dataset_cache::DatasetManifestV1;
 use crate::driver::{ConcurrentObservation, Driven, Driver, ReadbackObservation};
+use crate::executable::Executable;
 use crate::gqt_case::{
     BlockRun, BoundGqt, DatasetBuildPlan, PlannedGqt, SERVED_READ_KINDS, Target, engine_preparation,
 };
@@ -1853,7 +1854,7 @@ fn execute_owned(
             let scratch = lease.root.join(format!("worker-scratch-{repetition:08}"));
             std::fs::create_dir(&scratch).map_err(|e| failure(e.to_string()))?;
             let input = crate::gqt_supervisor::SupervisionInput {
-                worker_executable: worker.executable.clone(),
+                worker_executable: Executable::at(&worker.executable),
                 expected_worker_executable_sha256: worker.executable_sha256.clone(),
                 expected_machine: machine.clone(),
                 repetition,
@@ -2090,7 +2091,7 @@ fn execute_served_owned(
             std::fs::create_dir(&worker_scratch_root).map_err(failure)?;
             let observed = crate::gqt_supervisor::supervise_repetition(
                 crate::gqt_supervisor::SupervisionInput {
-                    worker_executable: worker.executable.clone(),
+                    worker_executable: Executable::at(&worker.executable),
                     expected_worker_executable_sha256: worker.executable_sha256.clone(),
                     expected_machine: machine.clone(),
                     repetition,
@@ -2475,7 +2476,7 @@ fn execute_clone_owned(
             let proof = execution.proof().map_err(failure)?;
             let observed = crate::gqt_supervisor::supervise_repetition(
                 crate::gqt_supervisor::SupervisionInput {
-                    worker_executable: worker.executable.clone(),
+                    worker_executable: Executable::at(&worker.executable),
                     expected_worker_executable_sha256: worker.executable_sha256.clone(),
                     expected_machine: machine.clone(),
                     repetition,

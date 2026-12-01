@@ -11565,7 +11565,7 @@
             }
           },
           "202": {
-            "description": "Cancellation requested; a `publishing` operation is unchanged",
+            "description": "The operation had not ended and its record holds the first accepted caller request as `cancellation_request`, which stays through every ending; the state keeps its usual meaning (`cancelled` means the run stopped). A cancel while the record shows `publishing` is recorded without signalling the live run",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11586,7 +11586,7 @@
             }
           },
           "400": {
-            "description": "api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "description": "The actor id is longer than 256 bytes (`[cancellation_actor_too_long]`); nothing changed; api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {

@@ -1097,6 +1097,8 @@ impl From<RankedMirror> for RankedAccess {
 pub struct HopMirror {
     pub edge_type: String,
     pub direction: DirectionMirror,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1116,6 +1118,7 @@ impl From<&Prefilter> for PrefilterMirror {
                 .map(|hop| HopMirror {
                     edge_type: hop.edge_type.clone(),
                     direction: DirectionMirror::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: prefilter.feeds.clone(),
@@ -1133,6 +1136,7 @@ impl From<PrefilterMirror> for Prefilter {
                 .map(|hop| Hop {
                     edge_type: hop.edge_type,
                     direction: Direction::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: mirror.feeds,

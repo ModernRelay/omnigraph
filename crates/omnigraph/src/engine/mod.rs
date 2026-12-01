@@ -22,8 +22,8 @@ use omnigraph_compiler::types::Direction;
 use omnigraph_compiler::types::ScalarType;
 use omnigraph_planner::PatternStep;
 use omnigraph_planner::{
-    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, NodeId,
-    OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankScope,
+    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, GatePolicy,
+    NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankScope,
 };
 
 use crate::db::{DatasetEntry, Omnigraph, Snapshot};
@@ -338,6 +338,26 @@ fn nearest_scans(plan: &PhysicalPlan) -> Vec<NearestScan<'_>> {
     scans
 }
 
+/// The ids each hop's filtered far scan keeps, one entry per hop of
+/// `prefilter` (`None` for a hop read unfiltered or whose far set outgrew
+/// the policy's id bound), read before the gate decides.
+async fn far_sets(
+    lowering: &Lowering<'_>,
+    prefilter: &Prefilter,
+    ctx: &QueryContext,
+    policy: GatePolicy,
+) -> Result<Vec<Option<Vec<String>>>> {
+    let cap = usize::try_from(policy.max_ids).unwrap_or(usize::MAX);
+    let mut sets = Vec::with_capacity(prefilter.hops.len());
+    for hop in &prefilter.hops {
+        sets.push(match hop.far {
+            Some(node) => Box::pin(lowering.far_scan_ids(node, ctx, cap)).await?,
+            None => None,
+        });
+    }
+    Ok(sets)
+}
+
 /// The rows the query's `limit` clause admits: the `Limit` at the plan's
 /// root.
 fn declared_limit(plan: &PhysicalPlan) -> Option<usize> {
@@ -619,7 +639,9 @@ async fn execute_with_context(
         let Some(prefilter) = scan.prefilter else {
             continue;
         };
-        let (plan, verdict) = Box::pin(nearest_prefilter_gate(context, prefilter, policy)).await;
+        let far = far_sets(&lowering, prefilter, ctx, policy).await?;
+        let (plan, verdict) =
+            Box::pin(nearest_prefilter_gate(context, prefilter, &far, policy)).await;
         let (taken, next) = match plan {
             NearestGatePlan::Prefilter(ids) => ("prefilter", pass.prefiltered(scan.id, ids)),
             NearestGatePlan::Postfilter => ("postfilter", pass),
@@ -922,6 +944,7 @@ mod traversal_admission_tests {
             hops: vec![Hop {
                 edge_type: "Knows".into(),
                 direction: Direction::Out,
+                far: None,
             }],
             feeds,
         };

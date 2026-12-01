@@ -9,10 +9,12 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use omnigraph::seams::{Behavior, Decide, Decision, Hold};
 use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
 use omnigraph_server::{AppState, OperationSettings, build_app};
 use serde_json::{Value, json};
@@ -24,6 +26,10 @@ const ROOT: &str = "OMNIGRAPH_OPERATIONS_TEST_ROOT";
 /// When set, the served child parks the first optimize run at its
 /// authority-capture seam until this file exists.
 const HOLD_RELEASE: &str = "OMNIGRAPH_OPERATIONS_TEST_HOLD_RELEASE";
+/// When set, the served child parks the first run after it decided its
+/// ending and before it takes the record gate, until this file exists, and
+/// creates the file's `reached` sibling when it parks.
+const HOLD_TERMINAL: &str = "OMNIGRAPH_OPERATIONS_TEST_HOLD_TERMINAL";
 const OPERATION_ID: &str = "01JC0000000000000000000001";
 
 const POLICY: &str = r#"
@@ -141,7 +147,18 @@ fn applied_cluster() -> tempfile::TempDir {
 }
 
 fn spawn_server(root: &Path, hold_release: Option<&Path>) -> (ContainedChild, String) {
+    spawn_server_holding(root, hold_release, None)
+}
+
+fn spawn_server_holding(
+    root: &Path,
+    hold_release: Option<&Path>,
+    hold_terminal: Option<&Path>,
+) -> (ContainedChild, String) {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    if let Some(release) = hold_terminal {
+        command.env(HOLD_TERMINAL, release);
+    }
     if let Some(release) = hold_release {
         command.env(HOLD_RELEASE, release);
     }
@@ -198,9 +215,46 @@ async fn served_child() {
         });
         installed
     });
+    let _terminal_hold = std::env::var_os(HOLD_TERMINAL).map(|release| {
+        let release = PathBuf::from(release);
+        let behavior = Arc::new(ReachedHold {
+            hold: Hold::default(),
+            reached: release.with_extension("reached"),
+        });
+        let installed = omnigraph_server::seams::catalog::RECORDED_OPERATION_BEFORE_TERMINAL_WRITE
+            .install(behavior.clone() as Arc<dyn Decide>);
+        std::thread::spawn(move || {
+            while !release.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            behavior.hold.release();
+        });
+        installed
+    });
     let mut config = cluster_settings(&root).await.unwrap();
     config.bind = "127.0.0.1:0".into();
     omnigraph_server::serve(config).await.unwrap();
+}
+
+/// Parks the first crossing until released, marking it reached first.
+struct ReachedHold {
+    hold: Hold,
+    reached: PathBuf,
+}
+
+impl Behavior for ReachedHold {
+    fn uninstalling(&self) {
+        self.hold.release();
+    }
+}
+
+impl Decide for ReachedHold {
+    fn decide(&self, name: &'static str) -> Decision {
+        if !self.hold.reached() {
+            fs::write(&self.reached, b"").unwrap();
+        }
+        self.hold.decide(name)
+    }
 }
 
 struct Client {
@@ -545,6 +599,13 @@ async fn recorded_ending_fixture(displace: bool) {
         assert_eq!(found["operation"]["nonce"], nonce, "{found}");
         assert_eq!(found["in_progress"], false, "{found}");
 
+        // A cancel on the successor is kept on the record, though no run in
+        // this process holds the publication, and the settlement keeps it.
+        let (status, requested) = next.cancel(OPERATION_ID).await;
+        assert_eq!(status, 202, "{requested}");
+        assert!(holds_the_request(&requested["operation"]), "{requested}");
+        let request = requested["operation"]["cancellation_request"].clone();
+
         // A fresh accepted main commit settles whether the saved nonce landed.
         let (status, changed) = next
             .send(
@@ -562,6 +623,10 @@ async fn recorded_ending_fixture(displace: bool) {
         assert_eq!(found["operation"]["operation_id"], OPERATION_ID, "{found}");
         assert_eq!(found["operation"]["state"], "failed", "{found}");
         assert_eq!(found["operation"]["reason"], "not_committed", "{found}");
+        assert_eq!(
+            found["operation"]["cancellation_request"], request,
+            "{found}"
+        );
         assert_eq!(found["in_progress"], false, "{found}");
         return;
     }
@@ -722,5 +787,172 @@ async fn a_failed_control_read_answers_by_its_storage_class_issue_1356() {
     let (status, accepted) = client.submit("op-secret", body).await;
     assert!(matches!(status, 200 | 202), "{status}: {accepted}");
     assert_eq!(accepted["lookup"], "found", "{accepted}");
+    drop(child);
+}
+
+/// Wait until the run's record has ended and the run is no longer in
+/// progress; return the record.
+async fn wait_terminal(client: &Client, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, found) = client.lookup(id).await;
+        assert_eq!(status, 200, "{found}");
+        if found["in_progress"] == false
+            && matches!(
+                found["operation"]["state"].as_str(),
+                Some("succeeded" | "failed" | "cancelled" | "interrupted" | "unsettled")
+            )
+        {
+            return found["operation"].clone();
+        }
+        assert!(Instant::now() < deadline, "the run never finished: {found}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether a record holds the operator's cancellation request.
+fn holds_the_request(operation: &Value) -> bool {
+    operation["cancellation_request"]["by"] == "operator"
+        && operation["cancellation_request"]["at"].is_string()
+}
+
+/// A cancel answered 202 is never lost: the request is on the record the 202
+/// answers and on the operation's ending, whichever way it ends. The 202 and
+/// the ending are decided under one hold of the record gate, so no ordering
+/// of a cancel and the end of a run leaves an accepted cancel without a
+/// trace. A run on a graph with nothing to compact takes a few milliseconds,
+/// so the trials sweep the cancel across it in quarter-millisecond steps; on
+/// the defect most 202 answers were lost. A stress test only: how many
+/// cancels land before the end depends on the host, so it asserts nothing
+/// about that count. The record's own transitions are pinned by
+/// `a_cancellation_request_survives_every_way_an_operation_ends_issue_1554`
+/// in `omnigraph-cluster`.
+// contract: E4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_answered_202_reaches_the_terminal_record_issue_1554() {
+    const TRIALS: u32 = 90;
+    let temp = applied_cluster();
+    apply_cluster_fixture(temp.path()).await;
+    let (mut child, address) = spawn_server(temp.path(), None);
+    let client = Client {
+        http: reqwest::Client::new(),
+        base: format!("http://{address}"),
+    };
+    client.wait_ready(&mut child.0).await;
+
+    let mut answered_202 = 0;
+    let mut lost = Vec::new();
+    for trial in 0..TRIALS {
+        // Each id has its own time, so an evicted one never expires the next.
+        let id = format!("01JC000{trial:03}0000000000001554");
+        let (status, accepted) = client
+            .submit("op-secret", json!({ "operation_id": id }))
+            .await;
+        assert!(matches!(status, 200 | 202), "{status}: {accepted}");
+        tokio::time::sleep(Duration::from_micros(u64::from(trial % 30) * 250)).await;
+        let (cancel_status, cancelled) = client.cancel(&id).await;
+        let terminal = wait_terminal(&client, &id).await;
+        match cancel_status {
+            202 => {
+                answered_202 += 1;
+                assert!(holds_the_request(&cancelled["operation"]), "{cancelled}");
+                if !holds_the_request(&terminal) {
+                    lost.push(terminal);
+                }
+            }
+            // Too late for the route: it answered the ended record, unchanged.
+            200 => {
+                assert_eq!(cancelled["operation"], terminal, "{cancelled}");
+                assert!(terminal.get("cancellation_request").is_none(), "{terminal}");
+            }
+            _ => panic!("{cancel_status}: {cancelled}"),
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{} of {answered_202} cancels answered 202 are missing from the ending: {lost:#?}",
+        lost.len()
+    );
+    drop(child);
+}
+
+/// With the run parked after its `running` write, a cancel is answered 202
+/// with the request on the record at once, a second cancel keeps the first
+/// request, and the run the request reached ends `cancelled` still holding it.
+// contract: E4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_is_on_the_record_before_the_run_ends_issue_1554() {
+    let temp = applied_cluster();
+    apply_cluster_fixture(temp.path()).await;
+    let release = temp.path().join("release-the-run");
+    let (mut child, address) = spawn_server(temp.path(), Some(&release));
+    let client = Client {
+        http: reqwest::Client::new(),
+        base: format!("http://{address}"),
+    };
+    client.wait_ready(&mut child.0).await;
+
+    let (status, accepted) = client
+        .submit("op-secret", json!({ "operation_id": OPERATION_ID }))
+        .await;
+    assert_eq!(status, 202, "{accepted}");
+    let (status, answered) = client.cancel(OPERATION_ID).await;
+    assert_eq!(status, 202, "{answered}");
+    assert_eq!(answered["in_progress"], true, "{answered}");
+    assert!(holds_the_request(&answered["operation"]), "{answered}");
+    let first = answered["operation"]["cancellation_request"].clone();
+
+    let (_, found) = client.lookup(OPERATION_ID).await;
+    assert_eq!(found["operation"]["cancellation_request"], first, "{found}");
+    let (status, again) = client.cancel(OPERATION_ID).await;
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["operation"]["cancellation_request"], first, "{again}");
+
+    fs::write(&release, b"").unwrap();
+    let terminal = wait_terminal(&client, OPERATION_ID).await;
+    assert_eq!(terminal["state"], "cancelled", "{terminal}");
+    assert_eq!(terminal["cancellation_request"], first, "{terminal}");
+    drop(child);
+}
+
+/// A cancel answered 202 after the run decided its ending, and before the run
+/// takes the record gate for its terminal write, is on the successful
+/// terminal record in full: the 202 and the ending are one transition.
+// contract: E4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_between_a_decided_ending_and_its_write_is_kept_issue_1554() {
+    let temp = applied_cluster();
+    apply_cluster_fixture(temp.path()).await;
+    let release = temp.path().join("release-the-terminal-write");
+    let (mut child, address) = spawn_server_holding(temp.path(), None, Some(&release));
+    let client = Client {
+        http: reqwest::Client::new(),
+        base: format!("http://{address}"),
+    };
+    client.wait_ready(&mut child.0).await;
+
+    let (status, accepted) = client
+        .submit("op-secret", json!({ "operation_id": OPERATION_ID }))
+        .await;
+    assert_eq!(status, 202, "{accepted}");
+    let reached = release.with_extension("reached");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reached.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the run never decided its ending"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, answered) = client.cancel(OPERATION_ID).await;
+    assert_eq!(status, 202, "{answered}");
+    assert!(holds_the_request(&answered["operation"]), "{answered}");
+    let request = answered["operation"]["cancellation_request"].clone();
+
+    fs::write(&release, b"").unwrap();
+    let terminal = wait_terminal(&client, OPERATION_ID).await;
+    assert_eq!(terminal["state"], "succeeded", "{terminal}");
+    assert_eq!(terminal["cancellation_request"], request, "{terminal}");
     drop(child);
 }

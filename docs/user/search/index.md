@@ -127,8 +127,8 @@ the whole type (every row with an embedding ranked, no cap), taken sooner
 once a rung would cover the whole type anyway, so `limit` is
 filled whenever that many survivors exist; a query whose survivors are permanently fewer than
 `limit` pays that whole-type pass on every execution. A `nearest` ranking constrained by a traversal is first restricted
-to the entities that can satisfy the traversal's first hop when few entities
-can, and ranks only those. A `nearest` arm of `rrf` takes the same gate,
+to the entities that can satisfy the traversal's first hop, the destination's
+property filter included, when few entities can, and ranks only those. A `nearest` arm of `rrf` takes the same gate,
 probe ladder and overfetch over its own population, so its window fills
 its `k` from the targets its population admits. As with every
 IVF search, a full candidate count does not make the ANN ranking exact; the

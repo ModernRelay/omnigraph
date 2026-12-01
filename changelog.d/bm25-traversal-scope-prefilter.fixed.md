@@ -1,0 +1,1 @@
+- A `nearest()` ordering scoped by a single-hop traversal to a filtered destination ranks only the entities with a neighbor that filter keeps, not every entity with a neighbor; same rows.

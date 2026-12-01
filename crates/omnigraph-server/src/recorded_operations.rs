@@ -39,10 +39,12 @@ use omnigraph::db::{
     RunCancellation, TableCeilings, TableOptimizeOutcome,
 };
 use omnigraph_cluster::{
-    AdmissionRefusal, AdmissionScope, Admitted, ClusterAdmission, Operation, OperationKind,
-    OperationRecord, OperationRequest, OperationState, OperationWrite, OperationsLock,
-    OperationsUpdate, OptimizeOptions, Resolution, ResolutionProgress, TableOutcome, TailOutcome,
+    AdmissionRefusal, AdmissionScope, Admitted, CancellationOutcome, ClusterAdmission, Operation,
+    OperationKind, OperationRecord, OperationRequest, OperationState, OperationWrite,
+    OperationsLock, OperationsUpdate, OptimizeOptions, Resolution, ResolutionProgress,
+    TableOutcome, TailOutcome,
 };
+use omnigraph_seams::decide_seam;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::Instant;
@@ -313,6 +315,12 @@ impl RecordedOperations {
             }
             run.cancel_reason.get_or_insert_with(|| reason.to_string());
             run.cancellation.cancel();
+            tracing::info!(
+                operation_id = %run.operation_id,
+                graph = %run.graph,
+                reason,
+                "recorded operation told to cancel"
+            );
             told = true;
         }
         told
@@ -960,6 +968,12 @@ async fn owner_record(
     }))
 }
 
+decide_seam! {
+    /// After a run decided its ending, before it takes the record gate for
+    /// the terminal write: the window a cancel's 202 must still be kept in.
+    pub static RECORDED_OPERATION_BEFORE_TERMINAL_WRITE = ("recorded_operation.before_terminal_write", Unreachable, [Fail]);
+}
+
 /// Apply `change` to the active operation and write the record once.
 async fn transition(
     state: &AppState,
@@ -1175,6 +1189,9 @@ async fn run(
             tracing::warn!("recorded operation's publishing write is in doubt");
         }
     }
+    // The ending is decided; a cancel that arrives from here to the record
+    // gate is still kept on the record by that gate's own transition.
+    let _ = crate::seams::fail(&RECORDED_OPERATION_BEFORE_TERMINAL_WRITE);
     {
         // The run leaves the live set in the same step as its final write, so
         // a lookup under the gate never meets an ended run still marked active.
@@ -1286,23 +1303,8 @@ fn terminal_from_report(
             operation.state = OperationState::Cancelled;
             operation.reason = Some(cancel_reason.unwrap_or_else(|| "cancelled".to_string()));
         }
-        RunCancellation::ArrivedLate => {
-            operation.state = OperationState::Succeeded;
-            // The engine reports a late cancellation for every run that
-            // passed its last cancellation point, a run that staged nothing
-            // included: only a run with a commit started a publication.
-            let passed = if report.graph_commit_id.is_some() {
-                "after the publication started"
-            } else {
-                "after the run had finished its tables, with nothing to publish"
-            };
-            operation.reason = Some(format!(
-                "a cancellation arrived {passed}{}",
-                cancel_reason
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
-            ));
-        }
+        // A cancellation that came too late leaves the run `succeeded`; the
+        // request, when a caller made one, is on the record.
         _ => operation.state = OperationState::Succeeded,
     }
     operation
@@ -1371,21 +1373,45 @@ async fn find_authorized(
         (false, record.find(&graph, operation_id).cloned())
     })
     .await?;
-    let operation = updated.value;
+    let mut operation = updated.value;
     let kind = operation
         .as_ref()
         .map_or(OperationKind::Optimize, Operation::kind);
     authorize(handle, actor, kind)?;
-    if let (Some(actor), Some(op)) = (cancel_by, &operation)
-        && !op.state.is_terminal()
-        && op.state != OperationState::Publishing
+    if let Some(actor) = cancel_by
+        && operation.is_some()
     {
-        state.recorded.cancel_under(
-            &lock,
-            Some(&op.operation_id),
-            None,
-            &format!("cancelled by {actor}"),
-        );
+        // The answer and the record are one transition under the gate the run
+        // also takes for its terminal write: the request is on the record
+        // before anything says 202, and the run's ending carries it.
+        let requested = update(state, &owner, &lock, &[], |record| {
+            match record.request_cancellation(&graph, operation_id, actor) {
+                CancellationOutcome::Requested { operation, first } => (first, Ok(Some(*operation))),
+                CancellationOutcome::Ended(operation) => (false, Ok(Some(*operation))),
+                CancellationOutcome::Unknown => (false, Ok(None)),
+                CancellationOutcome::ActorTooLong => (false, Err(())),
+            }
+        })
+        .await?
+        .value
+        .map_err(|()| {
+            ApiError::bad_request(format!(
+                "[cancellation_actor_too_long] the actor id is longer than {} bytes, so a cancellation request cannot record it; nothing changed",
+                omnigraph_cluster::MAX_CANCELLATION_ACTOR_BYTES
+            ))
+        })?;
+        if let Some(op) = &requested
+            && !op.state.is_terminal()
+            && op.state != OperationState::Publishing
+        {
+            state.recorded.cancel_under(
+                &lock,
+                Some(&op.operation_id),
+                None,
+                "cancelled by a caller",
+            );
+        }
+        operation = requested;
     }
     Ok(operation)
 }
@@ -1421,7 +1447,8 @@ pub(crate) async fn get_operation(
     params(("operation_id" = String, Path, description = "The id the caller submitted")),
     responses(
         (status = 200, description = "The operation is terminal, unchanged; or `lookup: unknown`", body = OperationOutput),
-        (status = 202, description = "Cancellation requested; a `publishing` operation is unchanged", body = OperationOutput),
+        (status = 202, description = "The operation had not ended and its record holds the first accepted caller request as `cancellation_request`, which stays through every ending; the state keeps its usual meaning (`cancelled` means the run stopped). A cancel while the record shows `publishing` is recorded without signalling the live run", body = OperationOutput),
+        (status = 400, description = "The actor id is longer than 256 bytes (`[cancellation_actor_too_long]`); nothing changed", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): a record from another ledger at this root, the record changed during resolution, or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing changed), or a resolution write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
@@ -1613,33 +1640,20 @@ mod tests {
         )
     }
 
-    /// The engine reports a late cancellation for every run that passed its
-    /// last cancellation point, so the record says a publication started
-    /// only when the run has a commit.
+    /// A cancellation that arrived after the run's last cancellation point
+    /// leaves the run `succeeded` with no reason of its own: whether a caller
+    /// asked is the record's `cancellation_request`, never prose.
     #[tokio::test]
-    async fn a_late_cancellation_names_a_publication_only_when_one_started() {
+    async fn a_late_cancellation_leaves_the_run_succeeded_without_a_reason() {
         let (_dir, mut report) = report_with_one_table().await;
         report.cancellation = RunCancellation::ArrivedLate;
-
-        report.graph_commit_id = None;
-        let idle = terminal_from_report(accepted(), &report, Some("shutdown".to_string()));
-        assert_eq!(idle.state, OperationState::Succeeded);
-        assert_eq!(idle.published_commit, None);
-        assert_eq!(
-            idle.reason.as_deref(),
-            Some(
-                "a cancellation arrived after the run had finished its tables, with nothing to publish: shutdown"
-            )
-        );
-
-        report.graph_commit_id = Some("hb1.child".to_string());
-        let published = terminal_from_report(accepted(), &report, None);
-        assert_eq!(published.state, OperationState::Succeeded);
-        assert_eq!(published.published_commit.as_deref(), Some("hb1.child"));
-        assert_eq!(
-            published.reason.as_deref(),
-            Some("a cancellation arrived after the publication started")
-        );
+        for commit in [None, Some("hb1.child".to_string())] {
+            report.graph_commit_id = commit.clone();
+            let ended = terminal_from_report(accepted(), &report, Some("shutdown".to_string()));
+            assert_eq!(ended.state, OperationState::Succeeded);
+            assert_eq!(ended.published_commit, commit);
+            assert_eq!(ended.reason, None);
+        }
     }
 
     /// An optimized table whose index link failed after its rewrite keeps its

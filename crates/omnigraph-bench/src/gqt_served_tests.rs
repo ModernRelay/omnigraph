@@ -1631,6 +1631,7 @@ async fn served_evidence_budget_refuses_oversized_combined_sut() {
 #[cfg(unix)]
 mod process_supervision {
     use super::{receipt_for, served_plan};
+    use crate::executable::Executable;
     use crate::gqt_protocol::{
         ChildFrameV2, PreparationProofV2, RepetitionInputV2, WORKER_PROTOCOL_VERSION,
         digest_worker_executable, write_frame,
@@ -1661,13 +1662,13 @@ printf '%s\n' "$frame"
 exit 0
 "#;
 
-    fn sidecar(worker: &Path, suffix: &str) -> PathBuf {
-        let mut path = worker.as_os_str().to_owned();
+    fn sidecar(worker: &Executable, suffix: &str) -> PathBuf {
+        let mut path = worker.name().as_os_str().to_owned();
         path.push(format!(".{suffix}"));
         PathBuf::from(path)
     }
 
-    fn input(worker: &Path, root: &Path) -> SupervisionInput {
+    fn input(worker: &Executable, root: &Path) -> SupervisionInput {
         let planned = served_plan("e2e-query-count");
         let receipt = receipt_for(&planned, "http://127.0.0.1:9");
         let bound = receipt.bind(&planned).unwrap();
@@ -1685,8 +1686,8 @@ exit 0
         let scratch = root.join("worker-scratch-00000001");
         std::fs::create_dir_all(&scratch).unwrap();
         SupervisionInput {
-            worker_executable: worker.to_owned(),
-            expected_worker_executable_sha256: digest_worker_executable(worker).unwrap(),
+            worker_executable: worker.clone(),
+            expected_worker_executable_sha256: digest_worker_executable(worker.path()).unwrap(),
             expected_machine: None,
             execution,
             repetition: 1,
@@ -1749,7 +1750,8 @@ exit 0
     }
 
     fn prepare_frames(input: &SupervisionInput, proof: PreparationProofV2) {
-        let digest = crate::model::sha256_bytes(&std::fs::read(&input.worker_executable).unwrap());
+        let digest =
+            crate::model::sha256_bytes(&std::fs::read(input.worker_executable.path()).unwrap());
         assert_eq!(input.expected_worker_executable_sha256, digest);
         let mut build = worker_build();
         build.executable_sha256 = digest.clone();
@@ -1797,7 +1799,7 @@ exit 0
         assert_eq!(observed.machine, machine_identity());
     }
 
-    fn pids(worker: &Path) -> Vec<u32> {
+    fn pids(worker: &Executable) -> Vec<u32> {
         std::fs::read_to_string(sidecar(worker, "pids"))
             .unwrap_or_default()
             .split_inclusive('\n')

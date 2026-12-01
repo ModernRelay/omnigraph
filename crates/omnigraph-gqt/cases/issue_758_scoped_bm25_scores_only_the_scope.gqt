@@ -1,0 +1,112 @@
+# issue: 758
+# red_on: local, 2026-12-01, the base runner at 8cc95667: `scan Passage as $p: sent <= 8` on the traversal-scoped step, the ranked scan sent 2,000 rows.
+# traversal: auto
+# notes: A bm25 order scoped by a traversal to a filtered destination scores every passage of the
+# notes: type and drops the rest at the join, so its work grows with the type, not with the scope.
+# notes: 2,000 Passages over 1,000 SourceRevisions in 250 matters (matter_number = ordinal mod 250);
+# notes: passage i hangs on revision i mod 1000, so matter 7 holds revisions 7, 257, 507, 757 and the
+# notes: 8 passages 7, 257, 507, 757, 1007, 1257, 1507, 1757. Every passage holds 'contract'; lengths
+# notes: vary by ordinal band so the scores are not one plateau (3, 2, 4 and 6 tokens).
+# notes: The own-property spelling scans the 8 and is the shape the first step pins as the bound;
+# notes: the traversal spelling returns the same 8 rows. In GQ 3 a bm25 is an exact score over its
+# notes: population, which reads no full-text index and, until stage L, the type's whole field
+# notes: corpus on every call (the GQ 3 RFC's Cost bullet), so the scoped population's scan of
+# notes: every Passage is that design's cost, and only the own-property step pins a work bound.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Passage {
+    slug: String @key
+    text: String @index(fulltext)
+    matter_number: I64 @index
+}
+node SourceRevision {
+    slug: String @key
+    matter_number: I64 @index
+}
+edge PassageOfRevision: Passage -> SourceRevision
+
+--- seed generate: v1 seed: 758
+tables:
+  - kind: node
+    name: SourceRevision
+    rows: 1000
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: r, width: 5}
+      matter_number: {kind: modulo, modulus: 250}
+  - kind: node
+    name: Passage
+    rows: 2000
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: p, width: 7}
+      matter_number: {kind: modulo, modulus: 250}
+      text:
+        kind: ranges
+        ranges:
+          - {end: 80, value: "indemnity contract clause"}
+          - {end: 160, value: "contract clause"}
+          - {end: 1000, value: "contract clause filler filler"}
+        fallback: "contract clause filler filler filler filler"
+  - kind: edge
+    name: PassageOfRevision
+    rows: 2000
+    commits: 1
+    id: {kind: key, prefix: e, width: 7}
+    from: {kind: key, prefix: p, width: 7}
+    to: {kind: endpoint, prefix: r, width: 5, population: 1000, distribution: {kind: ordinal}}
+    columns: {}
+
+--- query
+query own_property($q: String, $m: I64) {
+    match { let $pop = { match { $p: Passage } where $p.matter_number = $m return { $p } }, from bm25($pop, $p.text, $q) as $score }
+    return { $p.slug }
+    order { $score desc }
+    limit 10
+}
+--- params
+{"q": "contract", "m": 7}
+--- expect unordered
+{"p.slug": "p0000007"}
+{"p.slug": "p0000257"}
+{"p.slug": "p0000507"}
+{"p.slug": "p0000757"}
+{"p.slug": "p0001007"}
+{"p.slug": "p0001257"}
+{"p.slug": "p0001507"}
+{"p.slug": "p0001757"}
+--- expect shape
+p.slug: String
+--- expect plan
+score $p: bm25
+scan Passage as $p: sent <= 8
+
+--- query
+query scoped($q: String, $m: I64) {
+    match { let $pop = { match { $p: Passage, $p passageOfRevision $r, $r: SourceRevision } where $r.matter_number = $m return { $p, $r } }, from bm25($pop, $p.text, $q) as $score }
+    return { $p.slug }
+    order { $score desc }
+    limit 10
+}
+--- params
+{"q": "contract", "m": 7}
+--- expect unordered
+{"p.slug": "p0000007"}
+{"p.slug": "p0000257"}
+{"p.slug": "p0000507"}
+{"p.slug": "p0000757"}
+{"p.slug": "p0001007"}
+{"p.slug": "p0001257"}
+{"p.slug": "p0001507"}
+{"p.slug": "p0001757"}
+--- expect shape
+p.slug: String
+--- expect plan
+score $p: bm25
+scan SourceRevision as $r: access index_probe matter_number
