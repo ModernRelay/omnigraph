@@ -56,7 +56,7 @@ pub(crate) fn execute_owned_server(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open(store_text)?;
+    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let inherited = child_environment();

@@ -39,7 +39,23 @@ plans and executes, in seconds and before any fixture is built; exit 1 names
 each scenario that did not. The workload's own loads run. A step whose success
 needs the seed (an edge between seeded nodes, an `error:` the data causes, a
 `bind` on a write that matches nothing) fails under `check` and is the run's to
-prove. `init --help` explains config generation. All support JSON output.
+prove. `check NAME --sources` probes every `load csv` source of the selected
+scenarios instead of running them: the engine authorizes each URI under the
+policy its load runs under (a fixture's URI under the fixture's source policy
+exactly as the fixture build installs it, so a URI spelled through a symlink of
+its directory is outside the base here as it is there; a workload's URI as the
+run's product binary authorizes a `load csv` of its own, a `file://` source under
+its own directory and any other scheme refused), sends the `HEAD` every external
+read starts from, then one `GET` of the first byte pinned to the version the
+`HEAD` saw, with the process's own credentials, so an object store authorizes the
+exact requests a fixture build sends; no row is loaded. One row per distinct URI
+(`ok` with the object's size and whether a version id was seen, `denied`,
+`missing` or `error` with the engine's text) names the scenarios that load it;
+exit 0 when every source is `ok`, 1 otherwise, 2 on a selection that names
+nothing. A `--- csv` section is staged by the runner and is no source. A fixture
+source whose directory does not exist fails the scenario's source policy, as it
+fails the fixture build. `init --help` explains config generation. All support
+JSON output.
 `cache status NAME` and paginated `cache list` are read-only: `present` validates
 published evidence, while `--verify` audits bytes before reporting `cached`.
 Missing sources and absent cache entries remain distinct. See `help config`,
@@ -106,8 +122,10 @@ execution; legacy case/suite file readers remain supported. File paths and sourc
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
 Generated selected loads must make one loader call. Prefix writes are refused,
-and at least one following step must carry an explicit verification
-expectation. A restart alone does not meet that requirement.
+an `--- optimize` among them (the optimized store is a fixture of its own, a
+recipe ending in the step, never a workload's prefix), and at least one
+following step must carry an explicit verification expectation. A restart or
+an optimize alone does not meet that requirement.
 
 For embedded execution, the prefix derives process-cold, warmed-by-program,
 or reopened-after-program treatment. Settings/show are neutral. Warming requires observed engine-read
@@ -119,7 +137,11 @@ storage-cold is representable.
 For embedded execution, the engine operation timer and logical counters close
 before expectations and verification. Reads materialize results within the interval. A selected
 restart installs fresh counting storage before timing, measures the engine
-open, and validates its preparation gate after the interval. Generated load
+open, and validates its preparation gate after the interval. A selected
+optimize is measured like a mutation, the run's elapsed time and the logical
+calls it made, and its report (the commit published, each table's outcome,
+the artifact's refresh) is the step's `optimize` evidence; served it is
+refused, since it republishes the graph every repetition shares. Generated load
 rows are prepared outside a single-call measurement. Optional merge probes
 exist only for selected merges with per-phase attribution. The result carries
 operation-kind/ordinal/occurrence receipts, selected elapsed time, verification
@@ -130,8 +152,9 @@ absent unless the record explicitly says otherwise.
 A later assertion, timeout, protocol, or process-exit failure rejects the
 repetition. Accepted Settled timing can survive as diagnostic evidence without
 becoming a valid sample. The parent enforces a separate measured-operation
-watchdog and preparation/verification bounds; the authored whole-file GQT
-budget also applies. The operation alone owns the benchmark clock. Parsing,
+watchdog (the workload's `timeout_ms`) and preparation/verification bounds
+(that budget or 300 seconds, whichever is larger); the worker's whole-file
+timer is the three in a row. The operation alone owns the benchmark clock. Parsing,
 building, restore, warm-up, assertions, archival work, and cleanup are excluded.
 
 Embedded dataset construction runs in a bounded child process. The cache builds at its
@@ -542,8 +565,16 @@ If a later repetition fails after at least one earlier repetition was fully
 measured and verified, archive mode publishes exactly that verified prefix as
 a `censored` record, persists the failed repetition index plus a closed stable
 stage and canonical error-code token,
-and still exits nonzero. A repetition that merely reached `Settled` is never
-included. A failure before the first verified sample publishes no record.
+and still exits nonzero, unless the failure is the scenario's budget. A
+repetition that ran past the scenario's budget, the workload's `timeout_ms`
+(`operation_deadline_exceeded` from the supervisor, `gqt_budget_exceeded` from
+the worker's own stop), is not a defect:
+the censored prefix is published the same way, the scenario is recorded under
+`not_finished` in the summary with the budget it ran past and the repetitions
+it completed, and the run goes on to the next scenario and exits 0 unless a
+scenario failed for another reason. A repetition that merely reached `Settled`
+is never included. A failure before the first verified sample publishes no
+record, and a budget stop before it leaves only the `not_finished` row.
 Censored records are permanently ineligible for performance claims. A complete
 acquisition is necessary but not sufficient: `claim_eligible` also requires
 every record-level proof gate, including effective-codegen proof. The current
@@ -717,9 +748,14 @@ execution projection whose runs have `durable_record: false`; it must not be
 copied into the archive. With `--archive`, each complete run is canonically
 encoded, published, and then dropped from CLI memory. A failed run may publish
 one censored verified prefix under the rules above, while the command remains a
-failure. The success output omits
-the raw `runs` array and carries only `completed_run_count` plus authoritative
-content addresses and invocation pointers. Archive-mode failures likewise
+failure; a run stopped by its budget publishes the same prefix and the command
+goes on. The success output omits
+the raw `runs` array and carries only `completed_run_count`, the `not_finished`
+rows when any scenario ran past its budget (case id, the budget and its kind,
+the requested and completed repetitions, the settled time of each completed
+repetition, the runner's code and message), plus
+authoritative content addresses and invocation pointers; the human summary
+prints one line per not-finished scenario after the runs. Archive-mode failures likewise
 report the completed count and known receipts without duplicating previously
 published raw samples. A complete execution or censored verified prefix whose
 record could not be published is retained once as state-neutral
@@ -758,7 +794,10 @@ beside them.
 `run --store <directory | s3://bucket/prefix>` runs an engine-target scenario
 at the `clone` reset level over a fixture store: the scenario's frozen base is
 acquired from the store (built there by this harness when absent, under a
-lease; the key names the recipe and the storage format, never the commit), and
+lease; the key names the recipe and the storage format, never the commit; its
+listing is checked against the manifest before and after every scenario, and
+its content re-read and digested once per run, at the first check that meets
+that manifest, the one after the scenario that built it included), and
 every repetition hands a worker an empty clone root under `clones/` that the
 product's `omnigraph` opens with `--target <clone> --base <base>`. Every step
 of the program is its own `omnigraph` process (`query`, `mutate`, `load`, a
@@ -933,8 +972,9 @@ server (next section) and puts its record into the store. `report`, which
 reads a store, prints a concurrent record it finds there with its run and,
 per label, every repetition's rate, p50, p99 and conflicts in repetition
 order. It summarizes nothing across repetitions, and its `*_us` columns time
-whole blocks. The supervisor's deadline and the worker's whole-file timeout
-both count past the block's declared warmup and duration.
+whole blocks. The supervisor's deadline is the workload's `timeout_ms` counted
+past the block's declared warmup and duration; the worker's whole-file timeout
+is the harness's ceiling around it (`benchmarks/README.md`, The budget).
 
 ### A server per repetition
 

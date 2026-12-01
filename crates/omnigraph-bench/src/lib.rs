@@ -50,6 +50,7 @@ pub mod gqt_worker;
 pub mod legacy;
 pub mod machine;
 pub mod model;
+pub mod not_finished;
 mod preparation;
 pub mod projection;
 pub mod real_graph;
@@ -78,6 +79,7 @@ pub use fixture_reference::{
     normalize_fixture_reference, parse_fixture_reference,
 };
 pub use model::{Diagnostic, DiagnosticSeverity, ValidationOutcome};
+pub use not_finished::{NotFinishedBudget, NotFinishedRun};
 pub use runner::{BuildEvidence, RUNNER_OUTPUT_VERSION, RunnerError};
 pub use suite::{
     ResolvedRun, ResolvedSuite, SuiteRunV1, SuiteV1, load_suite, parse_suite, validate_suite,

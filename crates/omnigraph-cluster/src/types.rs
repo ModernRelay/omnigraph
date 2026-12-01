@@ -187,7 +187,7 @@ pub enum PlanOperation {
 
 /// Expected disposition of a plan change; this is not an execution receipt.
 /// `Derived` is a graph composite that follows its accepted child resources;
-/// `Blocked` means v2 preflight forbids the complete proposed deployment.
+/// `Blocked` means preflight forbids the complete proposed deployment.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyDisposition {
@@ -370,7 +370,7 @@ pub(crate) struct RawClusterConfig {
     #[serde(default)]
     pub(crate) metadata: Metadata,
     /// Storage root URI for everything the cluster stores: the state
-    /// ledger, catalog, sidecars, approvals, and derived graph roots.
+    /// ledger, catalog, sidecars, approvals, and graph roots.
     /// Absent ⇒ `file://<config-dir>` (the original layout, byte-compatible).
     /// `s3://bucket/prefix` or `az://container/prefix` puts the whole cluster
     /// on object storage.
@@ -578,13 +578,41 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
+/// Current writable format: admission stamps and per-creation graph roots,
+/// each recorded by name. v4 recorded each root's location under the same
+/// field, so the two take different versions: a build refuses the other's
+/// ledger before it changes it.
+pub(crate) const STAMPED_LEDGER_VERSION: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionStamp {
+    pub(crate) lock_id: String,
+    pub(crate) generation: u64,
+}
+
+impl AdmissionStamp {
+    pub(crate) fn first(lock_id: &str) -> Self {
+        Self {
+            lock_id: lock_id.to_owned(),
+            generation: 1,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.generation != 0 && crate::deployment::canonical_ulid(&self.lock_id)
+    }
+}
+
 // Historical audit sections survive explicit v1 conversion as data only.
-// No approval or recovery sidecar authorizes a v2 operation.
+// No approval or recovery sidecar authorizes a deployment operation.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClusterState {
     pub(crate) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission_stamp: Option<AdmissionStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,6 +637,14 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
+    /// The root of each applied graph lifetime, by its name under `graphs/`
+    /// (`<id>.<incarnation>.omni`). The cluster's own location is not
+    /// recorded: [`ClusterStore::applied_graph_root`] resolves a name under
+    /// the root the ledger is read from.
+    ///
+    /// [`ClusterStore::applied_graph_root`]: crate::store::ClusterStore::applied_graph_root
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_contracts: Option<BTreeMap<String, omnigraph::db::SchemaContractDigest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +684,20 @@ pub(crate) struct StateResource {
 }
 
 impl ClusterState {
+    pub(crate) fn graph_root_name(&self, graph: &str) -> Result<&str, Diagnostic> {
+        self.applied_revision
+            .graph_roots
+            .get(graph)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "graph_not_applied",
+                    graph_address(graph),
+                    "no applied graph root for this graph",
+                )
+            })
+    }
+
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }

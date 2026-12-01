@@ -4065,7 +4065,7 @@ async fn stamps_11_and_12_are_refused_by_open_read_and_publish() {
             let message = error.to_string();
             assert!(
                 message.contains(&format!("internal schema v{stamp}"))
-                    && message.contains("reads only v14 to v18")
+                    && message.contains("reads only v14 to v19")
                     && !message.contains("omnigraph upgrade"),
                 "{what} of a stamp {stamp} manifest: {message}"
             );
@@ -14317,7 +14317,7 @@ async fn stamps_13_is_refused_by_open_read_and_publish_naming_the_upgrade() {
         .to_string();
     for clause in [
         "internal schema v13",
-        "reads only v14 to v18",
+        "reads only v14 to v19",
         "For a standalone root, stop all readers, writers and maintenance",
         "run `omnigraph upgrade <graph> --check` and then `omnigraph upgrade <graph>`",
         "A cluster-managed graph has no in-place route yet: with a main development build from \
@@ -15795,6 +15795,7 @@ async fn v17_a_publish_below_the_current_stamp_keeps_cold_registry_fragments() {
 fn probe_writer_epoch(epoch: u64, native: Option<&str>) -> super::state::WriterEpochRow {
     super::state::WriterEpochRow {
         epoch,
+        admission: None,
         native: native.map(str::to_string),
         attempt_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
     }
@@ -15823,8 +15824,11 @@ fn publisher_holding(uri: &str, row: &super::state::WriterEpochRow) -> GraphName
     holders.record_claim(
         &HolderKey::resolve(uri, None).unwrap(),
         row.native.as_deref(),
+        row.admission,
         row.epoch,
         0,
+        holders.next_claim_order(),
+        None,
     );
     GraphNamespacePublisher::new_holding(uri, None, holders)
 }
@@ -16248,34 +16252,44 @@ fn v17_the_writer_epoch_check_outcomes() {
 }
 
 /// A holder counts only on the native ref its claim was published on, and the
-/// lookup that finds another native ref drops it.
+/// lookup on another native ref leaves the claim intact.
 #[test]
 fn v17_a_holder_counts_only_on_the_native_ref_of_its_claim() {
     use super::writer_epoch::{HolderKey, WriterEpochHolders};
     let holders = WriterEpochHolders::default();
     assert!(holders.holds_nothing());
     let key = HolderKey::resolve("/graphs/a", Some("feature")).unwrap();
-    holders.record_claim(&key, Some("feature.01"), 4, 7);
+    let first_claim = holders.next_claim_order();
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
     assert!(!holders.holds_nothing());
     for (other_root, other_branch) in [("/graphs/a", None), ("/graphs/b", Some("feature"))] {
         let other = HolderKey::resolve(other_root, other_branch).unwrap();
-        assert_eq!(holders.held(&other, Some("feature.01")), None);
+        assert_eq!(holders.held(&other, Some("feature.01"), None), None);
     }
-    assert_eq!(holders.held(&key, Some("feature.01")), Some(4));
-    assert_eq!(holders.held(&key, Some("feature.02")), None);
+    assert_eq!(holders.held(&key, Some("feature.01"), None), Some(4));
+    assert_eq!(holders.held(&key, Some("feature.02"), None), None);
     assert_eq!(
-        holders.held(&key, Some("feature.01")),
-        None,
-        "the lookup on another native ref dropped the entry"
+        holders.held(&key, Some("feature.01"), None),
+        Some(4),
+        "a delayed lookup cannot erase a different incarnation"
     );
-    holders.record_claim(&key, Some("feature.02"), 1, 9);
-    holders.clear(&key, 4);
+    holders.record_claim(
+        &key,
+        Some("feature.02"),
+        None,
+        1,
+        9,
+        holders.next_claim_order(),
+        None,
+    );
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
+    holders.release(&key, Some("feature.01"), None, Some(4));
     assert_eq!(
-        holders.held(&key, Some("feature.02")),
+        holders.held(&key, Some("feature.02"), None),
         Some(1),
         "a refusal that read another epoch leaves a newer claim's entry"
     );
-    holders.clear(&key, 1);
+    holders.release(&key, Some("feature.02"), None, Some(1));
     assert!(holders.holds_nothing());
 }
 
@@ -16763,7 +16777,7 @@ async fn v17_a_holder_of_a_deleted_branch_is_refused_on_the_branch_recreated_und
 /// any write and names the upgrade.
 #[tokio::test]
 async fn v17_a_claim_below_the_control_fact_stamp_is_refused_naming_the_upgrade() {
-    for stamp in [14, 15, 16] {
+    for stamp in [14, 15, 16, 17, 18] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         ManifestCoordinator::init(uri, &build_test_catalog())
@@ -16775,6 +16789,45 @@ async fn v17_a_claim_below_the_control_fact_stamp_is_refused_naming_the_upgrade(
             .unwrap();
         let version = dataset.version().version;
         let holders = Arc::default();
+        let mut managed = publisher_in(uri, None, &holders);
+        managed.admission = Some(1);
+        let refusal = managed
+            .claim_writer_epoch(&live_identifier(uri, None).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("managed branch claims require graph format v19"),
+            "{refusal}"
+        );
+        assert_eq!(
+            open_manifest_dataset(uri, None)
+                .await
+                .unwrap()
+                .version()
+                .version,
+            version
+        );
+        if stamp >= super::migrations::CONTROL_FACTS_STAMP {
+            let standalone = publisher_in(uri, None, &holders)
+                .claim_writer_epoch(&live_identifier(uri, None).await)
+                .await
+                .unwrap();
+            assert_eq!(
+                super::migrations::read_stamp(&standalone.published.dataset),
+                Some(stamp)
+            );
+            assert!(
+                standalone
+                    .published
+                    .writer_epoch
+                    .unwrap()
+                    .admission
+                    .is_none()
+            );
+            continue;
+        }
         let error = publisher_in(uri, None, &holders)
             .claim_writer_epoch(&live_identifier(uri, None).await)
             .await
@@ -16897,13 +16950,19 @@ async fn v17_a_coordinator_claims_installs_the_version_and_publishes_above_it() 
     let base = coordinator.version();
     let head = coordinator.head().clone();
 
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::Published)
+    );
     assert_eq!(
         (coordinator.version(), coordinator.known_state.writer_epoch),
         (base + 1, 1)
     );
     assert_eq!(coordinator.head(), &head);
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::AlreadyHeld)
+    );
     assert_eq!(coordinator.version(), base + 1);
 
     let committed = coordinator
@@ -17034,6 +17093,144 @@ async fn v17_a_claim_that_lost_its_version_to_an_ordinary_publish_is_not_fenced(
     );
 }
 
+/// A new admission in the same process must take a version. A delayed claim
+/// or publication from the old handle can neither use nor clear the new one.
+#[tokio::test]
+async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let main = live_identifier(uri, None).await;
+    let holders = super::writer_epoch::WriterEpochHolders::of_process();
+    let mut first = publisher_in(uri, None, &holders);
+    first.admission = Some(40);
+    let mut next = publisher_in(uri, None, &holders);
+    next.admission = Some(41);
+    let unbound = publisher_in(uri, None, &holders);
+
+    let first_claim = first.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(first_claim.epoch, 1);
+    let before = first_claim.published.dataset.version().version;
+    let key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
+    let first_order = holders
+        .claim_order_for(&key, None, first.admission, Some(1))
+        .unwrap();
+    let second_claim = next
+        .claim_writer_epoch_interleaved(&main, async {
+            // An old publish wins the very version the new claim was about to take.
+            assert_eq!(
+                publish_a_commit(&first, None)
+                    .await
+                    .unwrap()
+                    .dataset
+                    .version()
+                    .version,
+                before + 1
+            );
+        })
+        .await
+        .unwrap();
+    let version = second_claim.published.dataset.version().version;
+    assert_eq!((second_claim.epoch, version), (2, before + 2));
+    assert_eq!(
+        next.claim_writer_epoch(&main)
+            .await
+            .unwrap()
+            .published
+            .dataset
+            .version()
+            .version,
+        version
+    );
+    let session = crate::lance_access::control_session();
+    for (admission, expected_held) in [(Some(40), false), (None, false), (Some(41), true)] {
+        let listing = crate::list_graph_branches_detailed_for_admission(
+            uri,
+            &session,
+            admission,
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (listing.details[0].writer_epoch, listing.details[0].held),
+            (2, expected_held)
+        );
+    }
+    for displaced in [&first, &unbound] {
+        let claim = displaced.claim_writer_epoch(&main).await.unwrap_err();
+        let publish = publish_a_commit(displaced, None).await.unwrap_err();
+        for refusal in [claim, publish] {
+            assert_eq!(
+                refusal.is_writer_admission_superseded(),
+                displaced.admission.is_some()
+            );
+            assert!(!crate::publisher::is_retryable_publish_conflict(&refusal));
+            let OmniError::Manifest(error) = refusal else {
+                panic!("unexpected refusal: {refusal:?}")
+            };
+            assert!(
+                matches!(
+                    error.details, Some(ManifestConflictDetails::WriterAdmissionSuperseded { admission, current_admission: 41, current: 2, .. })
+                    if admission == displaced.admission
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    assert_eq!(next.held_writer_version(None), Some(version));
+    holders.record_claim(&key, None, first.admission, 1, before, first_order, None);
+    holders.settle_claim_version(&key, first_order, Some(version + 20));
+    holders.settle_claim_version(&key, first_order, None);
+    assert_eq!(next.held_writer_version(None), Some(version));
+    assert_eq!(first.held_writer_version(None), None);
+    let landed = publish_a_commit(&next, None).await.unwrap();
+    assert_eq!(landed.dataset.version().version, version + 1);
+
+    // A delayed write from the same admission and native branch still names
+    // the specific claim it used. Neither its success nor its cancellation
+    // can change the version held after this process reclaims the branch.
+    let old_order = holders
+        .claim_order_for(&key, None, next.admission, Some(2))
+        .unwrap();
+    let mut other_process = publisher_in(uri, None, &Arc::default());
+    other_process.admission = next.admission;
+    assert_eq!(
+        other_process.claim_writer_epoch(&main).await.unwrap().epoch,
+        3
+    );
+    let reclaimed = next.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(reclaimed.epoch, 4);
+    let current = reclaimed.published.dataset.version().version;
+    assert_eq!(
+        holders.claim_order_for(&key, None, next.admission, Some(2)),
+        None
+    );
+    let older_load = super::writer_epoch::check_writer_epoch(
+        Some(4),
+        2,
+        super::writer_epoch::EpochAssertion::Publish,
+    )
+    .unwrap_err();
+    holders.release_fenced(&key, None, next.admission, older_load, Some(old_order));
+    assert_eq!(next.held_writer_version(None), Some(current));
+    holders.settle_claim_version(&key, old_order, Some(current + 1));
+    assert_eq!(next.held_writer_version(None), Some(current));
+    holders.settle_claim_version(&key, old_order, None);
+    assert_eq!(next.held_writer_version(None), Some(current));
+
+    let accepted = publish_a_commit(&next, None)
+        .await
+        .unwrap()
+        .dataset
+        .version()
+        .version;
+    holders.record_claim(&key, None, next.admission, 4, current, old_order, None);
+    assert_eq!(next.held_writer_version(None), Some(accepted));
+}
+
 /// A fenced owner claims again: it takes the epoch above its successor's, its
 /// publishes land, and the successor's next publish is refused in its turn.
 #[tokio::test]
@@ -17141,7 +17338,7 @@ async fn v17_two_claims_of_one_process_hold_one_epoch() {
         landed.published.writer_epoch
     );
     let key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
-    assert_eq!(holders.held(&key, None), Some(1));
+    assert_eq!(holders.held(&key, None, None), Some(1));
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     assert_eq!(latest.version().version, version);
 }
@@ -17282,6 +17479,90 @@ async fn v17_a_main_entry_above_a_recreated_roots_epoch_is_refused_once_and_clea
         ),
         (version + 1, 0)
     );
+}
+
+/// Binding a coordinator to a cluster admission keeps the image its open
+/// read, so the first publish under the admission rereads none of those rows.
+#[tokio::test]
+async fn binding_an_admission_keeps_the_image_the_open_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let session = crate::lance_access::control_session();
+    let (mut coordinator, _, _) =
+        ManifestCoordinator::open_with_lineage_and_contract(uri, None, &session)
+            .await
+            .unwrap();
+    let image = coordinator
+        .publisher
+        .cached_rows(&coordinator.dataset)
+        .expect("the open holds the image it read");
+
+    coordinator.bind_writer_admission(7);
+
+    assert_eq!(coordinator.writer_admission(), Some(7));
+    assert_eq!(
+        coordinator.publisher.cached_rows(&coordinator.dataset),
+        Some(image)
+    );
+}
+
+/// A graph created again at its root reads epoch 0 on main while this process
+/// still holds an epoch from the root before it, equal to or above what a
+/// claim there publishes. The claim lands on rows that hold no epoch, so it
+/// is what the process holds from here on and its publishes land: `main` has
+/// no native name to tell the two roots apart, with or without an admission.
+#[tokio::test]
+async fn a_claim_on_a_recreated_root_replaces_what_the_process_held_before_it() {
+    for (admission, earlier_claims) in [(None, 0), (None, 1), (Some(41u64), 0), (Some(41u64), 1)] {
+        let case = format!("admission={admission:?} earlier_claims={earlier_claims}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        // Another process's owners raise the epoch first, so this process
+        // holds an epoch above the one its claim on the new root publishes.
+        for _ in 0..earlier_claims {
+            let mut earlier = publisher_in(uri, None, &Arc::default());
+            earlier.admission = admission.map(|generation| generation - 1);
+            earlier.claim_writer_epoch(&main).await.unwrap();
+        }
+        let holders = Arc::default();
+        let mut owner = publisher_in(uri, None, &holders);
+        owner.admission = admission;
+        let held = owner.claim_writer_epoch(&main).await.unwrap().epoch;
+        assert_eq!(held, earlier_claims + 1, "{case}");
+        publish_a_commit(&owner, None).await.unwrap();
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        let mut again = publisher_in(uri, None, &holders);
+        again.admission = admission;
+        let claim = again.claim_writer_epoch(&main).await.unwrap();
+        let claimed = claim.published.dataset.version().version;
+        assert_eq!(claim.epoch, 1, "{case}");
+        assert_eq!(again.held_writer_version(None), Some(claimed), "{case}");
+
+        let landed = publish_a_commit(&again, None)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the claim's owner is refused: {error}"));
+        assert_eq!(
+            (
+                landed.dataset.version().version,
+                landed.known_state.writer_epoch
+            ),
+            (claimed + 1, 1),
+            "{case}"
+        );
+        assert_eq!(again.held_writer_version(None), Some(claimed + 1), "{case}");
+    }
 }
 
 /// The branch row of `native` forked from main at `parent_version`, as a

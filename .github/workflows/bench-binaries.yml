@@ -40,7 +40,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     container:
       image: public.ecr.aws/amazonlinux/amazonlinux:2023
-    timeout-minutes: 90
+    # A run that misses both caches took 82 minutes before sccache. rust-cache
+    # keys on the RUST* environment, so the first run with RUSTC_WRAPPER set
+    # misses it and fills sccache, uploading every compile; the limit leaves
+    # room for that run and no artifact is lost to the limit itself.
+    timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
@@ -48,6 +52,9 @@ jobs:
       # A set RUSTFLAGS, empty included, replaces the workspace `[build]
       # rustflags` (.cargo/config.toml): the lab's binaries build without the cfg.
       RUSTFLAGS: ""
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       # Before the checkout: with git in the container the checkout keeps
@@ -92,6 +99,19 @@ jobs:
             . -> target
           shared-key: bench-binaries-aarch64-al2023
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # rust-cache restores the dependency tree and drops the workspace
+      # crates, and each of the three builds below compiles them under its
+      # own feature set, about sixteen minutes each on this runner. sccache
+      # keeps every compiled crate across runs keyed on its sources, flags,
+      # dependencies and the env values it reads, so a merge recompiles what
+      # it changed and the crates above it, a lock change the crates it moved
+      # and theirs, never the whole tree; the action's post step prints the
+      # hit and miss counts (docs/dev/ci.md, Full correctness graphs).
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+        with:
+          version: "v0.16.0"
 
       - name: Build omnigraph
         run: cargo build --release --locked -p omnigraph-cli

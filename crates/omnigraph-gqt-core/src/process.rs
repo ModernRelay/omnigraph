@@ -118,7 +118,8 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
             | Step::Load(_)
             | Step::List(_)
             | Step::Show(_)
-            | Step::BranchRead(_) => {}
+            | Step::BranchRead(_)
+            | Step::Optimize { .. } => {}
         }
     }
     if refused.is_empty() {
@@ -224,6 +225,9 @@ async fn execute_process_inner<H: ExecutionHost, O: Observer>(
                             "restart: the next step is a fresh process; no door opened".to_string()
                         });
                         Ok(())
+                    }
+                    Step::Optimize { ordinal } => {
+                        optimize(observer, &client, *ordinal, binding).await
                     }
                     Step::Settings(_) | Step::Concurrent(_) => Err(StepFail::new(
                         step_label(ordinal, step_kind(step), binding),
@@ -492,6 +496,33 @@ fn params_argument(params: Option<Value>) -> Result<Vec<String>, String> {
             serde_json::to_string(&value).map_err(|e| e.to_string())?,
         ]),
         None => Ok(Vec::new()),
+    }
+}
+
+/// `--- optimize` as one `omnigraph optimize` child: the CLI's own door, its
+/// JSON document the step's `optimize` evidence.
+async fn optimize(
+    observer: &impl Observer,
+    client: &ProcessClient<'_>,
+    ordinal: usize,
+    binding: Option<(&str, &str)>,
+) -> Result<(), StepFail> {
+    let label = step_label(ordinal, "optimize", binding);
+    let fail = |message: String| StepFail::new(label.clone(), message);
+    let outcome = operation(
+        observer,
+        ordinal,
+        client.run::<Value>(observer, ordinal, "", &["optimize".into()]),
+    )
+    .await
+    .map_err(&fail)?
+    .map_err(&fail)?;
+    match outcome {
+        Ok(document) => {
+            observer.record("optimize", || document);
+            Ok(())
+        }
+        Err(error) => Err(fail(format!("optimize failed: {error}"))),
     }
 }
 
