@@ -46,9 +46,9 @@ fn install_sizes_the_pools_lance_and_tokio_read_and_the_runtime_issue_1608() {
     let runtime = cpu_budget::runtime(installed).unwrap();
     assert_eq!(runtime.metrics().num_workers(), 3);
 
-    // A second install changes nothing and returns the first budget, whatever
-    // it is asked for.
-    let other = cpu_budget::resolve(NonZeroUsize::new(2), &lookup, Machine::detect()).unwrap();
+    // A second install changes nothing and returns the first budget. A larger
+    // budget resolves: the variables the first install wrote (3) are below it.
+    let other = cpu_budget::resolve(NonZeroUsize::new(9), &lookup, Machine::detect()).unwrap();
     // SAFETY: as above; the second call writes nothing.
     let again = unsafe { cpu_budget::install(other) }.unwrap();
     assert!(std::ptr::eq(again, installed));
