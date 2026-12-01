@@ -623,7 +623,10 @@ validate before deletion. Valid staging witnesses are judged against captured
 heads and a complete post-list live-identity cut; ambiguous ownership stays.
 Unneeded retired trees and their archives are collectible after dependency
 closure. Foreign linear versions remain untouched; orphan objects require their
-own seven-day age. A failed trace keeps its table, and incomplete origin tracing
+own seven-day age on the store's clock, read by writing
+`_omnigraph/collector_clock` in each table location before its manifests are
+listed, and a writer refuses to publish a commit whose added objects the store
+no longer holds or dates past that age (`collector::verify_staged_objects`). A failed trace keeps its table, and incomplete origin tracing
 prevents physical-file deletion across the run.
 
 `--keep N` retains the newest N `__manifest` versions per live branch, which is

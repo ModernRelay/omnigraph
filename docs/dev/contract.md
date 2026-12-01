@@ -710,7 +710,8 @@ says so in its contract line.
   they are guarded by consent.
 - **Time.** No promise about what is seen or in what order depends on a
   clock. Clocks are used for timestamps, for `now()` in a query, for
-  `cleanup --older-than` and the seven-day orphan rule, and for a server's
+  `cleanup --older-than`, for the seven-day orphan rule, which reads the
+  store's clock, and for a server's
   hold on its cluster. A skewed clock can make `cleanup --older-than` drop
   or keep a commit early, never a live head, a merge ancestor or a live
   proposal.

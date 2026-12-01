@@ -1,0 +1,1 @@
+- A write whose staged files `cleanup` collected as old orphans is refused before it publishes, instead of leaving an unreadable head; the seven-day orphan age uses the storage's clock.
