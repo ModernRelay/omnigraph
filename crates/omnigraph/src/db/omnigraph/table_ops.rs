@@ -331,7 +331,7 @@ async fn classify_index(
             .fragments()
             .iter()
             .filter(|fragment| !coverage.covered.contains(&(fragment.id)))
-            .map(|fragment| fragment_entities(fragment))
+            .map(fragment_entities)
             .sum();
         return Ok(status(
             IndexState::Lagging,

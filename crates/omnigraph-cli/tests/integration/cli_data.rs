@@ -399,39 +399,109 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     assert!(human.contains("0 of"), "{human}");
 }
 
-/// `upgrade --check` also reads the graph's indexes through this binary and reports their states
-/// (and names any index this binary will refuse to serve), without writing anything. The
-/// incompatible classification itself is covered at the engine
-/// (`scalar_indexes::index_status_reports_each_state_issue_1607`).
+/// `upgrade --check --json` also reads the graph's indexes through this binary and reports their
+/// states, and names any index this binary will refuse to serve; the human report stays as it was
+/// unless an index is incompatible (what an engine upgrade breaks). Neither writes anything. The
+/// graph here has a full-text index whose analyzer certificate is removed, the same stand-in a
+/// changed analyzer generation produces.
 // contract: E7
 #[test]
 fn upgrade_check_reports_index_states_issue_1607() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
-    init_graph(&graph);
-    load_fixture(&graph);
-    let head = resolved_snapshot_id(&graph, "main");
-    let report = parse_stdout_json(&output_success(
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
         cli()
-            .args(["upgrade", "--check", "--json", "--target"])
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
             .arg(&graph),
-    ));
-    let indexes = &report["indexes"];
-    assert_eq!(indexes["checked"], true, "{report}");
+    );
+    let head = resolved_snapshot_id(&graph, "main");
+    let check = |json: bool| {
+        let mut command = cli();
+        command.args(["upgrade", "--check", "--target"]).arg(&graph);
+        if json {
+            command.arg("--json");
+        }
+        command
+    };
+
+    // Missing indexes are not an upgrade concern: the JSON names them, the human report is silent.
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    assert_eq!(report["indexes"]["checked"], true, "{report}");
     assert!(
-        indexes["states"]["missing"].as_u64().unwrap() > 0,
+        report["indexes"]["states"]["missing"].as_u64().unwrap() > 0,
         "{report}"
     );
-    assert_eq!(indexes["incompatible"], serde_json::json!([]), "{report}");
-    let human = stdout_string(&output_success(
-        cli().args(["upgrade", "--check", "--target"]).arg(&graph),
-    ));
-    assert!(human.contains("indexes on main:"), "{human}");
+    assert_eq!(
+        report["indexes"]["incompatible"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(!human.contains("indexes"), "{human}");
     assert_eq!(
         resolved_snapshot_id(&graph, "main"),
         head,
         "a check writes nothing"
     );
+
+    // Build, then remove the full-text index's certificate: the check names it.
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let built = resolved_snapshot_id(&graph, "main");
+    let certificate = walk_files(&graph)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+        })
+        .expect("the built full-text index carries a certificate");
+    fs::remove_file(&certificate).unwrap();
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    let incompatible = report["indexes"]["incompatible"].as_array().unwrap();
+    assert_eq!(incompatible.len(), 1, "{report}");
+    // Both string properties (`@key` and `@index`) carry a full-text index; the walk removed one.
+    let property = incompatible[0]["property"].as_str().unwrap().to_owned();
+    assert!(["slug", "body"].contains(&property.as_str()), "{report}");
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(
+        human.contains("1 index(es) this binary will refuse to serve"),
+        "{human}"
+    );
+    assert!(human.contains(&format!("property {property}")), "{human}");
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        built,
+        "a check writes nothing"
+    );
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }
 
 #[test]

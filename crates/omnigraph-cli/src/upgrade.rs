@@ -108,7 +108,14 @@ fn finish_report(
         write_json(&value, stdout)?;
     } else {
         write_human(report, stdout)?;
-        if let Some(indexes) = indexes {
+        // The upgrade's own report stays as it was unless an index needs
+        // attention: an incompatible index is what an engine upgrade breaks.
+        // (`--json` always carries the section.)
+        if let Some(indexes) = indexes.filter(|indexes| {
+            indexes["incompatible"]
+                .as_array()
+                .is_some_and(|incompatible| !incompatible.is_empty())
+        }) {
             write_index_check_human(indexes, stdout)?;
         }
     }
