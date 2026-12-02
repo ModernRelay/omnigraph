@@ -3325,13 +3325,15 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
     );
 
     // Model coverage withdrawn from one of two compatible segments. Lance
-    // validates the actual vector files when it commits the segment list.
+    // validates the actual vector files when it commits the segment list, and
+    // refuses segments of two metrics in one index, so the empty segment is
+    // built for the fixture's cosine distance.
     use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
     use lance_index::{IndexParams, IndexType, scalar::ScalarIndexParams};
     let scalar = ScalarIndexParams::default();
     let vector = VectorIndexParams::ivf_flat(
         super::ENGINE_VECTOR_PARTITIONS,
-        lance_linalg::distance::MetricType::L2,
+        lance_linalg::distance::MetricType::Cosine,
     );
     let cases: [(_, _, &dyn IndexParams); 2] = [
         ("id", IndexType::BTree, &scalar),
