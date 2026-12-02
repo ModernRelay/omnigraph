@@ -15,7 +15,10 @@ use crate::branch_rows::BranchRow;
 use crate::error::{OmniError, Result};
 use crate::history::ExtentCache;
 use crate::instrumentation::VersionResolution;
-use crate::layout::{branch_open_error, has_branch_rows, open_manifest_dataset_with_session};
+use crate::layout::{
+    branch_open_error, checkout_manifest_branch, has_branch_rows,
+    open_manifest_dataset_with_session,
+};
 use crate::state::{GraphLineageRow, exact_head, read_manifest_rows_projected};
 
 /// One branch lifetime as its record states it: a `branch` row of main at or
@@ -310,7 +313,7 @@ async fn read_branch(
     lifetime: &BranchLifetime,
     admission: Option<u64>,
 ) -> Result<TreeRead> {
-    let branch = match main.checkout_branch(native).await {
+    let branch = match checkout_manifest_branch(main, native, VersionResolution::Latest).await {
         Ok(branch) => branch,
         Err(error) => {
             return match branch_open_error(main, VersionResolution::Latest, error, logical) {

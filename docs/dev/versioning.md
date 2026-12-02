@@ -15,12 +15,12 @@ version axes. Never derive one axis from another.
 
 ## Current storage contract
 
-The current binary serves **internal manifest schema v14 to v19**, with v19
+The current binary serves **internal manifest schema v14 to v20**, with v20
 current. `MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION` is 14 and
-`INTERNAL_MANIFEST_SCHEMA_VERSION` is 19. A branch below 19 is served as it
+`INTERNAL_MANIFEST_SCHEMA_VERSION` is 20. A branch below 19 is served as it
 is: the first publish of this binary stamps a v14 or v15 branch 16, a publish
 on any other branch writes back the stamp it loaded, and no publish stamps a
-branch 17, 18 or 19. A graph this binary creates is born at 19; an existing v14 to v18 graph
+branch 17, 18 or 19. A graph this binary creates starts at 20; an existing v14 to v18 graph
 reaches 19 only by the stamp-only route of `omnigraph upgrade`. Each live branch's `__manifest`
 carries one `schema_contract` row containing the accepted schema source,
 compiled IR and identity. Fresh initialization writes it in the genesis
@@ -37,7 +37,7 @@ refuses a graph at any other stamp. The one in-place storage conversion is
 the offline `omnigraph upgrade`, from stamps 8 and 9 (release 0.11.x) and
 from stamp 13. The same command stamps a v14 to v18 graph to v19 in
 place, rewriting no row: main's stamp commit carries the branch rows and the
-branch ref files are unlinked after it.
+native refs remain available to Lance.
 
 - v4 was the last released pre-identity format, used by Omnigraph 0.8.x.
 - v5 was an unreleased development format that introduced SchemaIR v2,
@@ -185,17 +185,22 @@ branch ref files are unlinked after it.
   `created_at`, attempt id), a `-` under a retired branch's key, and a
   tombstone on a deleted branch's own chain. `supports_branch_rows` keys on
   `main`'s stamp: at or above 18 the binary reads the branch set from the rows,
-  writes no ref file, and refuses to write a row on a main stamped below 18
+  writes the corresponding native ref after registration, and refuses to write a row on a main stamped below 18
   (`require_branch_rows`); a tombstone lands on a chain whatever its stamp,
   since a branch forked from a version of main written before the upgrade
   carries that version's; below 18 the ref protocol runs untouched. A v17 binary refuses the stamp before any open. No publication
   raises a branch to 18. When upgrading a graph below v18, main's stamp commit carries a `branch` row per live ref
   and a retired row per retired ref, each other live ref takes its own
-  metadata commit, and every ref file is unlinked as the route's follow-up.
+  metadata commit. The native refs continue to address the same trees.
 - v19 allows a cluster claim to record the admission generation in the
-  branch's writer-epoch row. New graphs start at 19. Ordinary publications
+  branch's writer-epoch row. Ordinary publications
   preserve an existing v18 graph's format. Serving a cluster graph requires
   the v19 claim. A standalone claim can still use the v17 epoch row.
+- v20 records cleanup preparation and completion on `main`. The inherited
+  catalog entry identifies the exact publication, its phase and its body
+  digest. Each immutable release transaction owns one bounded proposal or
+  completed decision. Its registry supplies the live native branch lifetimes.
+  Only a fresh graph starts at v20.
 - the unreleased v7–v19 stamps of the rejected MemWAL experiment never shipped
   and are not supported migration inputs. Reuse of a numeric stamp by another
   design (RFC 0062, RFC 0042 or RFC 0040) does not make an experimental graph
@@ -211,18 +216,18 @@ the route, and the report names it per source:
 `history-lance-files-v13-to-v19`. A stop before any route is chosen (an
 unreadable intent, or recovery sidecars on a stamp no route converts) names
 `history-lance-files-to-v19` as its failed handler. A graph whose live
-branches are all at stamp 19 and whose `_refs/branches/` holds no ref file
+branches are all at stamp 19
 reports `already_current`; a graph with a live branch at 14 to 18 takes
-`stamp-v14-to-v19`. A stamp above 19 is the finding
+`stamp-v14-to-v19`. A fresh v20 graph reports `already_current` for the default or explicit target 20. A stamp above 20 is the finding
 `newer_than_binary`, any other stamp outside `UPGRADE_SOURCE_FORMATS` is
 `unsupported_source` with the open guard's refusal text, and a `--to-format`
-other than 19 is `unsupported_target`, checked before the stamp. A graph
+other than 19 for an in-place conversion is `unsupported_target`. A graph
 carrying `UPGRADE_PENDING_KEY` (`omnigraph:storage_upgrade_pending`) stays
 refused by normal open; `--check` reports it `recovery_required` and a run
 without `--check` resumes the attempt its intent names.
 
 The stamp-only route `stamp-v14-to-v19` runs when main is served and any live
-branch is stamped below 19, or a ref file is left under `_refs/branches/`. It
+branch is stamped below 19. It
 lists the live branches (the refs below 18, the rows at or above it, less a
 row whose tree was never written), main first, checks `SchemaApply` policy per branch when a policy is installed
 (embedded callers; the CLI installs none), and writes one metadata-only commit
@@ -230,15 +235,12 @@ per branch still below 19: no fence, no pending key, no table row rewrite, and
 no commit on a retired ref. Two live refs under one logical name are refused
 before any commit. Main's commit carries a `branch` row per live ref and a
 retired row per retired ref (`rows_of_refs`), so `work.rows_written` counts
-both, and once every behind branch is stamped the route unlinks every ref file
-(`unlink_refs`), the follow-up of main's commit. The commit keeps the branch's fragments, cold
-block registry fragments included. An ordinary graph publication preserves
-the existing stamp on formats 16 and later. `--check` reports
-`check_passed` with that route, `work.live_refs`, `work.rows_written` and
-`work.refs_unlinked`. A rerun stamps whatever an interrupted run left,
-unlinks the refs it left, and reports `already_current` once no live branch
-is behind and no ref file remains. Its boundaries are `stamped:main`,
-`stamped:ref '<native>'` and `unlinked:ref '<native>'`.
+both, and the existing Lance refs keep addressing their trees. The commit keeps the
+branch's fragments, including cold block registry fragments. Ordinary publications
+preserve the existing stamp on formats 16 and later. `--check` reports the route,
+`work.live_refs` and `work.rows_written`. A rerun stamps each remaining branch
+and reports `already_current` when all branches have been stamped. Its boundaries
+are `stamped:main` and `stamped:ref '<native>'`.
 
 The two kinds of source differ only in where the schema contract comes from
 and in the shape of the `__manifest` rows read (`legacy::LegacyManifestSource`):
@@ -301,8 +303,7 @@ The run, in order (`crates/omnigraph/src/db/upgrade.rs`):
    the intent, and every converted ref is compared with its source version.
 6. Activation: main drops the pending key, in the commit that carries a
    `branch` row per live ref and a retired row per retired ref
-   (`publish_activation`); the route then unlinks every ref file
-   (`unlink_refs`), its last durable step.
+   (`publish_activation`). This is the final durable step.
 
 A stopped run is resumed from the intent. Before the directory exists the
 census is rerun at the pinned versions under the intent's `LegacyLayout` and
@@ -422,17 +423,18 @@ and skipped required cases fail the job.
 
 | Source format | Normal open | `omnigraph upgrade` | Required coverage owner |
 |---|---|---|---|
-| Current / v19 | Accepted | `already_current` for the default or target 19; any other target is `unsupported_target` | `upgrade/tests.rs` and CLI `crossversion_upgrade.rs::storage_upgrade_current_binary_reports_already_current_on_a_fresh_graph`; stamp tests in `migrations.rs` |
-| v18 (release 0.17.x) | Accepted for standalone access. Ordinary writes preserve v18. | `stamp-v14-to-v19` stamps each live branch on a stopped standalone graph: one metadata commit per live branch, no row written and no ref file to unlink. | `upgrade/tests.rs::a_v18_graph_is_stamped_current_per_live_branch`; the lower-format managed-claim refusal in `omnigraph-catalog` `tests.rs` |
-| v17 (release 0.16.0) | Accepted; a publish keeps it at 17, branches as ref files | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, then every ref file unlinked; `check_passed` then `completed` | `upgrade/tests.rs` (the stamp route's row and unlink tests); stamp tests in `migrations.rs` |
-| v16 (releases 0.14.x and 0.15.0) | Accepted; a publish keeps it at 16 | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, then every ref file unlinked; `check_passed` then `completed` | `upgrade/tests.rs::a_v16_graph_is_stamped_current_per_live_ref` and `a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them`; `omnigraph-catalog` `tests.rs::v17_a_publish_writes_back_the_stamp_it_loaded`; CLI `crossversion_upgrade.rs::genuine_lance11_storage_upgrade_round_trip`, whose predecessor reads what the candidate published |
+| Current / v20 | Accepted | `already_current` for the default or target 20 | `upgrade/tests.rs` and CLI `crossversion_upgrade.rs::storage_upgrade_current_binary_reports_already_current_on_a_fresh_graph`; stamp tests in `migrations.rs` |
+| v19 | Named branch trees require their native refs. | `already_current` once all live branches are stamped v19. Target 20 requires a fresh graph. | `upgrade/tests.rs` |
+| v18 (release 0.17.x) | Standalone access requires native refs for named branch trees. Export branches created without refs with the originating binary. Ordinary writes preserve v18. | `stamp-v14-to-v19` stamps each live branch on a stopped standalone graph: one metadata commit per live branch, the native refs preserved. | `upgrade/tests.rs::a_v18_graph_is_stamped_current_per_live_branch`; the lower-format managed-claim refusal in `omnigraph-catalog` `tests.rs` |
+| v17 (release 0.16.0) | Accepted; a publish keeps it at 17, branches as ref files | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, the native refs preserved; `check_passed` then `completed` | `upgrade/tests.rs` (the stamp route's registration tests); stamp tests in `migrations.rs` |
+| v16 (releases 0.14.x and 0.15.0) | Accepted; a publish keeps it at 16 | `stamp-v14-to-v19`: one metadata commit per live ref, main first with the branch rows, the native refs preserved; `check_passed` then `completed` | `upgrade/tests.rs::a_v16_graph_is_stamped_current_per_live_ref` and `a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them`; `omnigraph-catalog` `tests.rs::v17_a_publish_writes_back_the_stamp_it_loaded`; CLI `crossversion_upgrade.rs::genuine_lance11_storage_upgrade_round_trip`, whose predecessor reads what the candidate published |
 | v15 (main builds 2026-10-10 to 2026-10-11) | Accepted; stamped 16 by its first publish | `stamp-v14-to-v19`: as v16; `check_passed` then `completed` | `upgrade/tests.rs::a_v15_graph_is_stamped_current_per_live_ref` and `a_v15_graph_is_served_and_stamped_by_its_first_publish`; stamp tests in `migrations.rs` |
 | v14 (releases 0.12.x and 0.13.x; main builds 2026-10-04 to 2026-10-10) | Accepted; stamped 16 by its first publish | `stamp-v14-to-v19`: as v16; `check_passed` then `completed` | `upgrade/tests.rs::a_v14_graph_is_stamped_current_per_live_ref` and `a_live_ref_left_at_v14_is_stamped_alone`; stamp tests in `migrations.rs` |
 | v13 (main builds 2026-10-01 to 2026-10-04), standalone | Refused, naming `omnigraph upgrade` | Converted in place: `check_passed`, then `completed`; branches and history kept | CLI `crossversion_upgrade.rs::genuine_v13_storage_upgrade_preserves_history` against the genuine `stamp-13` predecessor; `upgrade/tests.rs` over `legacy::write::LegacyHistory` fixtures; `omnigraph-catalog` `legacy_` tests |
 | v9 (release 0.11.x), standalone | Refused, naming `omnigraph upgrade` | Converted in place; branches and history kept, one schema contract for every pre-upgrade commit, root schema objects left in place | CLI `crossversion_upgrade.rs::genuine_v0_11_0_storage_upgrade_preserves_history` and `genuine_v0_11_0_storage_upgrade_after_predecessor_cleanup` against the released 0.11.0 binary, `genuine_v0_10_0_to_stamp_9_by_default_storage_upgrade_preserves_history` against the released 0.10.0 and 0.11.0 binaries; `upgrade/tests.rs` over `LegacyHistory::create_stamped` fixtures (`a_stamp_9_root_reached_from_6_by_the_released_upgrade_converts_its_retained_versions` for the retained stamp-6/7/8 versions); `omnigraph-catalog` `RootContractSource` tests |
 | v8 (release 0.11.x, legacy system column spellings), standalone | Refused, naming `omnigraph upgrade` | Converted in place, as v9 | CLI `crossversion_upgrade.rs::genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history` against the released 0.10.0 and 0.11.0 binaries; the stamp-8 cases of `upgrade/tests.rs` |
 | v8, v9 or v13, cluster-managed | Refused | Refused before any read; export and rebuild | `crossversion_upgrade.rs::storage_upgrade_refuses_cluster_path_aliases` |
-| Any other stamp | Refused | `unsupported_source` (`newer_than_binary` above 19); export and rebuild | `upgrade/tests.rs`, the format fences and the refuse-and-rebuild tests in `crossversion_upgrade.rs` |
+| Any other stamp | Refused | `unsupported_source` (`newer_than_binary` above 20); export and rebuild | `upgrade/tests.rs`, the format fences and the refuse-and-rebuild tests in `crossversion_upgrade.rs` |
 | Pending conversion marker | Refused | `--check`: `recovery_required`; execute: resumes its own intent, refuses another's | `upgrade/tests.rs` |
 
 These tests cover local standalone roots. Object-store backend qualification

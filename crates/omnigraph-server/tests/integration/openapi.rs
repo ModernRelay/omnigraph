@@ -203,6 +203,7 @@ const EXPECTED_PATHS: &[&str] = &[
     "/cluster/deployments",
     "/cluster/deployments/{deployment_id}",
     "/graphs/{graph_id}/snapshot",
+    "/graphs/{graph_id}/index-status",
     "/graphs/{graph_id}/blob",
     "/graphs/{graph_id}/query",
     "/graphs/{graph_id}/export",
@@ -1490,8 +1491,7 @@ fn error_output_schema_has_expected_fields() {
             .iter()
             .any(|field| field == "full_text_index_rebuild_required")
     );
-    // A refused branch start is an optional detail; `POST /branches` declares
-    // its 409 and its 410 (a commit cleanup no longer retains) with it.
+    // A commit-specific refusal carries its reason. A released snapshot has its own code.
     let branch_start = &props["branch_start_refusal"];
     assert!(
         branch_start["oneOf"]
@@ -1503,7 +1503,6 @@ fn error_output_schema_has_expected_fields() {
     assert_eq!(
         doc["components"]["schemas"]["BranchStartRefusalReason"]["enum"],
         serde_json::json!([
-            "not_retained",
             "schema_changed",
             "earlier_storage_format",
             "branch_deleted",
@@ -1520,12 +1519,15 @@ fn error_output_schema_has_expected_fields() {
             "POST /branches {status}"
         );
     }
-    for status in ["409", "410"] {
+    for (status, code) in [
+        ("409", "branch_start_refusal"),
+        ("410", "snapshot_released"),
+    ] {
         assert!(
             create[status]["description"]
                 .as_str()
                 .unwrap()
-                .contains("branch_start_refusal"),
+                .contains(code),
             "POST /branches {status} must name the refusal detail"
         );
     }
@@ -1807,6 +1809,7 @@ fn error_code_schema_has_expected_variants() {
             "request_timeout",
             "conflict",
             "branch_start_refusal",
+            "snapshot_released",
             "unattached_cannot_publish",
             "writer_fenced",
             "staged_object_expired",

@@ -34,6 +34,7 @@ query settings_with_defaults() {
 {"s.name":"ann_nprobes","s.kind":"integer(0..)","s.default":"20","s.scope":"request"}
 {"s.name":"cpu_threads","s.kind":"integer(0..=1024)","s.default":"0","s.scope":"process"}
 {"s.name":"compute_inflight_max","s.kind":"integer(0..=4096)","s.default":"0","s.scope":"process"}
+{"s.name":"bulk_compute_max","s.kind":"integer(0..=4096)","s.default":"0","s.scope":"process"}
 {"s.name":"stage_write_concurrency","s.kind":"integer(1..=64)","s.default":"8","s.scope":"process"}
 {"s.name":"traversal_work_limit","s.kind":"integer(1..=9223372036854775807)","s.default":"1000000","s.scope":"request"}
 {"s.name":"write_max_bytes","s.kind":"integer(1..)","s.default":"33554432","s.scope":"request"}
@@ -56,7 +57,7 @@ query engine_formats() {
 }
 
 --- expect unordered
-{"e.current_internal_schema_version":19,"e.min_supported_internal_schema_version":14}
+{"e.current_internal_schema_version":20,"e.min_supported_internal_schema_version":14}
 
 --- expect shape
 e.current_internal_schema_version: I64
@@ -105,6 +106,7 @@ query process_settings() {
 }
 
 --- expect ordered
+{"s.name":"bulk_compute_max"}
 {"s.name":"compute_inflight_max"}
 {"s.name":"cpu_threads"}
 {"s.name":"explain_dump_dir"}

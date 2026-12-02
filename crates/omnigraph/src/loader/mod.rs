@@ -69,6 +69,35 @@ pub struct LoadReceipt {
     /// A JSONL load's planner document per table it validated, in table
     /// order; a `load csv` statement's one document is `plan`.
     pub validated: Vec<omnigraph_planner::explain::Explain>,
+    /// What the index check after the load found; see [`LoadIndexStatus`].
+    pub index_status: LoadIndexStatus,
+}
+
+/// The declared indexes of the types a load touched, read from the branch
+/// after the load published: a load builds no index, so a loaded type reports
+/// `missing` until `index build`. The check is a read of a load that already
+/// succeeded, so its failure is a value here, never a failed load, and a
+/// failed check is distinguishable from a clean one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LoadIndexStatus {
+    /// The check did not run (a receipt not yet assembled).
+    #[default]
+    NotChecked,
+    /// The check ran: the indexes whose state asks for action
+    /// ([`crate::db::IndexState::needs_attention`]); empty when none does.
+    Checked(Vec<crate::db::IndexStatus>),
+    /// The check failed; the message says why. The load itself succeeded.
+    Failed(String),
+}
+
+impl LoadIndexStatus {
+    /// The indexes asking for action, when the check ran.
+    pub fn checked(&self) -> Option<&[crate::db::IndexStatus]> {
+        match self {
+            Self::Checked(indexes) => Some(indexes),
+            Self::NotChecked | Self::Failed(_) => None,
+        }
+    }
 }
 
 impl LoadReceipt {
@@ -425,6 +454,10 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
+        // The embedded API applies no source bound of its own: the lenient
+        // loader keeps its bulk-replacement contract (an `overwrite` may exceed
+        // the keyed envelope) and the strict batch keeps its parse and Arrow
+        // accounting. The doors that carry a source (CLI, HTTP, MCP) bound it.
         self.load_input_as(
             branch,
             base,
@@ -625,7 +658,47 @@ impl Omnigraph {
         receipt.result.branch = requested.unwrap_or_else(|| "main".to_string());
         receipt.result.base_branch = base_branch;
         receipt.result.branch_created = branch_created;
+        receipt.index_status = self
+            .load_index_status(&receipt.result, &receipt.commit.graph_commit_id)
+            .await;
         Ok(receipt)
+    }
+}
+
+impl Omnigraph {
+    /// The declared indexes of the types `loaded` touched whose state asks for
+    /// action, on the branch it landed on. The load is already published, so a
+    /// failed check is logged and reported as [`LoadIndexStatus::Failed`],
+    /// never as a failed load.
+    async fn load_index_status(&self, loaded: &LoadResult, commit_id: &str) -> LoadIndexStatus {
+        let touched: std::collections::BTreeSet<String> = loaded
+            .nodes_loaded
+            .keys()
+            .map(|name| format!("node:{name}"))
+            .chain(
+                loaded
+                    .edges_loaded
+                    .keys()
+                    .map(|name| format!("edge:{name}")),
+            )
+            .collect();
+        // Unprobed: this runs after every load, so it stays a metadata read.
+        // At the load's own commit: a commit that lands afterwards (an index
+        // build, another load) is not this load's state.
+        match self
+            .index_status_unprobed_at_commit(&loaded.branch, commit_id, Some(&touched))
+            .await
+        {
+            Ok(report) => LoadIndexStatus::Checked(report.needing_attention().cloned().collect()),
+            Err(error) => {
+                tracing::warn!(
+                    branch = %loaded.branch,
+                    error = %error,
+                    "load: the index status check after the load failed"
+                );
+                LoadIndexStatus::Failed(error.to_string())
+            }
+        }
     }
 }
 
@@ -661,6 +734,45 @@ impl Session {
         self.load_as_with_receipt(branch, base, &data, mode, actor_id)
             .await
     }
+
+    /// [`read_load_source_file`] under this session's `load_source_max_bytes`.
+    pub fn read_load_source_file(&self, path: &str) -> Result<String> {
+        read_load_source_file(path, self.settings().load_source_max_bytes())
+    }
+}
+
+/// Read a JSONL source file for a load under the one source rule: its length,
+/// from file metadata, is checked against `limit` (`load_source_max_bytes`)
+/// before a byte is read, and the read itself stops one byte past the limit,
+/// so a file that grows between the check and the read is still refused
+/// without being held whole. Needs no open graph, so a caller can refuse
+/// before it opens storage.
+pub fn read_load_source_file(path: &str, limit: u64) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(OmniError::Io)?;
+    check_load_source_len(file.metadata().map_err(OmniError::Io)?.len(), limit)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(OmniError::Io)?;
+    check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|error| {
+        OmniError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.utf8_error(),
+        ))
+    })
+}
+
+/// Refuse a load source of `len` bytes over `limit`, the session's
+/// `load_source_max_bytes`. Every door that reads a JSONL source calls this
+/// before it parses; the refusal is `resource_limit` with the resource
+/// `load_source_bytes`, whose text names the setting and the CSV bulk path.
+pub fn check_load_source_len(len: u64, limit: u64) -> Result<()> {
+    if len > limit {
+        return Err(OmniError::load_source_over_budget(limit, len));
+    }
+    Ok(())
 }
 
 impl Omnigraph {
@@ -1379,6 +1491,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         plan: load_plan,
         executed,
         validated,
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 
@@ -1509,6 +1622,7 @@ async fn load_csv_overwrite_plan(
         plan: Some(explain),
         executed,
         validated: Vec::new(),
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 

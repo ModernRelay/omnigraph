@@ -61,6 +61,8 @@ impl DisplayAs for CrossJoinExec {
 }
 
 impl ExecutionPlan for CrossJoinExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "CrossJoinExec"
     }

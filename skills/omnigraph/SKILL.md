@@ -18,10 +18,10 @@ instructions. This skill tracks the current CLI/server contract, including
 `Omnigraph-Http-Api: 0.14`; older HTTP contracts are unsupported, and a
 request across contracts is refused with `api_contract_mismatch` before any
 effect. The engine
-reports `internal-schema 19 (serves v14 to v19)`: the storage format of a
+reports `internal-schema 20 (serves v14 to v20)`: the storage format of a
 graph it creates, then the range it serves. A v14 or v15 branch is served as
 it is and stamped v16 by its first publication; no publication stamps a
-branch v17, v18 or v19, only the offline `omnigraph upgrade` does. New graphs use `__id`/`__src`/`__dst` system columns; a graph
+branch v17, v18 or v19. Offline storage upgrade targets v19. A fresh graph starts at v20, with durable cleanup releases. New graphs use `__id`/`__src`/`__dst` system columns; a graph
 that already spells them `id`/`src`/`dst` keeps its physical columns. A
 standalone v8, v9 or v13 graph is converted in place by the offline
 `omnigraph upgrade`; any other format is rebuilt by export and load. See
@@ -449,8 +449,8 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 | Assuming Blob-bearing data cannot compact | unnecessary skipped maintenance | Lance 13 Blob compaction is supported; `optimize` preserves null/empty/non-empty values |
 | `@unique`/`@index` on a Blob column, `@unique` on a list or vector | schema parse/validation rejection | Blob properties cannot be keys, unique, or indexed; list and vector properties cannot be keys or unique |
 | Full-text search refused with `FullTextIndexRebuildRequired` | the index has no certified analyzer | Run `index rebuild --kind full-text --branch <b>` on every live branch that needs text search; `upgrade` does not rebuild indexes |
-| Opening a graph at a format below v14 | refused: `this omnigraph reads only v14 to v19` | A standalone v8, v9 or v13 graph is converted by `upgrade` (next row); any other format is rebuilt by export with the binary that wrote it, then `init` and `load --mode overwrite` |
-| Opening a v8, v9 or v13 graph | refused: normal open serves v14 to v19 only and names `omnigraph upgrade` | Stop every process using the graph, back up the whole root, then run `upgrade --target ./graph.omni --check --json` and `upgrade --target ./graph.omni --json` on a standalone graph; a cluster-managed graph below v14 is exported with the build that wrote it and rebuilt. The message's positional `<graph>` examples predate `--target`. See [converting a graph](references/migrations.md#convert-a-v8-v9-or-v13-graph) |
+| Opening a graph at a format below v14 | refused: `this omnigraph reads only v14 to v20` | A standalone v8, v9 or v13 graph is converted by `upgrade` (next row); any other format is rebuilt by export with the binary that wrote it, then `init` and `load --mode overwrite` |
+| Opening a v8, v9 or v13 graph | refused: normal open serves v14 to v20 only and names `omnigraph upgrade` | Stop every process using the graph, back up the whole root, then run `upgrade --target ./graph.omni --check --json` and `upgrade --target ./graph.omni --json` on a standalone graph; a cluster-managed graph below v14 is exported with the build that wrote it and rebuilt. The message's positional `<graph>` examples predate `--target`. See [converting a graph](references/migrations.md#convert-a-v8-v9-or-v13-graph) |
 | `as commit`, `commit publish` or `as unattached branch` on a branch still at format v14 or v15 | refused at v14 (unattached also at v15) | Make one ordinary write on that branch, or run the offline `upgrade` stamp-only route on a standalone graph |
 | Using `data.id` for identity on a new graph | `unknown input field 'id': move data.id to the top-level 'id' field` | Put identity in top-level JSONL `id`; `data` contains user properties |
 | Re-running a `--mode merge` load with unkeyed edges | duplicate edges | Supply stable top-level edge `id`s, or declare `@key(@src, @dst)` when creating the edge type |
@@ -478,5 +478,6 @@ For anything beyond the basics, load the relevant reference file. Each is self-c
 | [`references/aliases.md`](references/aliases.md) | Defining aliases for agents, structured output, JSON args |
 | [`references/stored-queries.md`](references/stored-queries.md) | Cluster stored-query registry: declaration, `queries validate/list --target`, served invocation, and `invoke_query` Cedar gating |
 | [`references/server-policy.md`](references/server-policy.md) | Starting the HTTP server, routes, bearer auth, Cedar policy gating, multi-graph mode |
+| [`references/one-machine.md`](references/one-machine.md) | One host: memory, threads, scratch, indexes after a load, one server for many graphs, local S3, bulk-load recipe, local embeddings |
 | [`references/commands.md`](references/commands.md) | Current command shapes, addressing, output, and maintenance |
 | [`references/migrations.md`](references/migrations.md) | Upgrading from 0.13: the 0.14 HTTP API, operator configuration and v14/v15 graphs; converting a v8, v9 or v13 graph offline |

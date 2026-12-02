@@ -16,6 +16,7 @@ pub(crate) use omnigraph_core::{
 };
 pub mod branch_detail;
 pub mod branch_rows;
+pub mod cleanup_release;
 pub mod commit_graph;
 
 mod commit;
@@ -35,6 +36,7 @@ use crate::branch_control::list_live_manifest_branch_contents;
 use crate::commit_graph::{CommitGraph, HistoryCache};
 use crate::error::{OmniError, Result, missing_graph_type_at_snapshot};
 use crate::handle_cache::TableHandleCache;
+use crate::instrumentation::VersionResolution;
 use crate::seams::{decide_seam, fail};
 use datafusion::logical_expr::Expr;
 use lance::Dataset;
@@ -848,6 +850,42 @@ impl Snapshot {
         }
     }
 
+    /// The `T` that `derive` computes from the dataset `type_key` pins in this
+    /// snapshot. With read caches (a live branch read) it is computed once per
+    /// pinned version and shared: `derive` must be a pure function of that
+    /// immutable version, and an error is never stored. Without them it runs
+    /// on every call.
+    #[doc(hidden)]
+    pub async fn derived_from_table<T, F, Fut>(&self, type_key: &str, derive: F) -> Result<Arc<T>>
+    where
+        T: std::any::Any + Send + Sync,
+        F: FnOnce(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let entry = self
+            .entries
+            .get(type_key)
+            .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(type_key)))?;
+        let Some(caches) = &self.read_caches else {
+            return Ok(Arc::new(
+                derive(self.open_lance_dataset(type_key).await?).await?,
+            ));
+        };
+        let key = omnigraph_core::handle_cache::TableHandleKey::new(
+            &entry.dataset_path,
+            entry.native_dataset_branch.as_deref(),
+            entry.published_dataset_version,
+            entry.version_metadata.staged_version(),
+            entry.version_metadata.e_tag(),
+        );
+        if let Some(held) = caches.handles.derived::<T>(&key) {
+            return Ok(held);
+        }
+        let derived = Arc::new(derive(self.open_lance_dataset(type_key).await?).await?);
+        caches.handles.set_derived(&key, Arc::clone(&derived));
+        Ok(derived)
+    }
+
     /// Attach per-graph read caches (shared `Session` + handle cache) so this
     /// snapshot's dataset opens reuse handles and the session. Set by
     /// `Omnigraph::resolved_target` for live Branch reads only.
@@ -1163,10 +1201,10 @@ async fn probe_latest_incarnation_by_rows(
         .ok_or_else(|| OmniError::BranchNotFound {
             branch: branch.to_string(),
         })?;
-    let replacement = main
-        .checkout_branch(&row.native)
-        .await
-        .map_err(|error| layout::branch_tree_error(error, branch))?;
+    let replacement =
+        layout::checkout_manifest_branch(&main, &row.native, VersionResolution::Latest)
+            .await
+            .map_err(|error| layout::branch_tree_error(error, branch))?;
     Ok(ManifestIncarnation {
         version: replacement.version().version,
         e_tag: None,
@@ -1346,19 +1384,13 @@ impl CollectorBranch {
             .io_parallelism();
         futures::stream::iter(versions.iter().copied())
             .map(|version| async move {
-                let read = self
-                    .dataset
-                    .checkout_version(version)
-                    .await
-                    .map_err(OmniError::storage)?
-                    .version();
-                if read.version != version {
-                    return Err(OmniError::manifest_internal(format!(
-                        "__manifest version {version} holds a manifest of version {}",
-                        read.version
-                    )));
-                }
-                Ok(read)
+                let dataset = retention::open_exact_manifest_version(
+                    &self.dataset,
+                    self.dataset.manifest().branch.as_deref(),
+                    version,
+                )
+                .await?;
+                Ok(dataset.version())
             })
             .buffered(concurrency.max(1))
             .try_collect()
@@ -1393,11 +1425,12 @@ impl CollectorBranch {
         let branch = self.branch.as_deref();
         // The opened branch checks the version out itself: no reopen from the
         // root, and the version belongs to the incarnation this run holds.
-        let dataset = self
-            .dataset
-            .checkout_version(version)
-            .await
-            .map_err(OmniError::storage)?;
+        let dataset = retention::open_exact_manifest_version(
+            &self.dataset,
+            self.dataset.manifest().branch.as_deref(),
+            version,
+        )
+        .await?;
         let state = graph::version_state(
             &self.root_uri,
             &dataset,
@@ -1637,6 +1670,12 @@ decide_seam! {
 }
 
 decide_seam! {
+    /// The accepted registration's native ref is durable. Its shallow clone
+    /// still has no head, so this branch remains not ready.
+    pub static BRANCH_CREATE_POST_REF = ("branch_create.post_ref", BranchCreate, [Fail]);
+}
+
+decide_seam! {
     /// After a create's tree is written and before main is probed for a
     /// delete that overtook the row: the branch exists; only the probe and
     /// the acknowledgement are lost.
@@ -1672,7 +1711,7 @@ enum ForkPoint {
     Fixed {
         version: u64,
         contract: Option<SchemaContractHead>,
-        commit: String,
+        snapshot: cleanup_release::ReleaseSnapshot,
     },
 }
 
@@ -1708,11 +1747,19 @@ impl CreateRow {
             ForkPoint::Fixed {
                 version,
                 contract,
-                commit,
+                snapshot,
             } => {
+                attempt.release.check_snapshot(snapshot, None)?;
+                if attempt.release.preparing.is_some() {
+                    return Err(OmniError::manifest_read_set_changed(
+                        "cleanup_release",
+                        Some("completed".to_string()),
+                        Some("preparing".to_string()),
+                    ));
+                }
                 if attempt.schema_contract != contract.as_ref() {
                     return Err(OmniError::branch_start_refused(
-                        commit.clone(),
+                        snapshot.commit.clone(),
                         crate::error::BranchStartRefusal::SchemaChanged,
                     ));
                 }
@@ -2980,12 +3027,16 @@ impl ManifestCoordinator {
         for native in natives {
             let branch = match &native {
                 None => main.clone(),
-                Some(native) => match main.checkout_branch(native).await {
-                    Ok(branch) => branch,
-                    Err(lance::Error::RefNotFound { .. }) => continue,
-                    Err(error) if layout::tree_never_written(&error) => continue,
-                    Err(error) => return Err(OmniError::storage(error)),
-                },
+                Some(native) => {
+                    match layout::checkout_manifest_branch(&main, native, VersionResolution::Latest)
+                        .await
+                    {
+                        Ok(branch) => branch,
+                        Err(lance::Error::RefNotFound { .. }) => continue,
+                        Err(error) if layout::tree_never_written(&error) => continue,
+                        Err(error) => return Err(OmniError::storage(error)),
+                    }
+                }
             };
             let rows = state::read_manifest_rows_projected(&branch).await?;
             if let Some(record) = rows.record(graph_commit_id) {
@@ -3006,9 +3057,8 @@ impl ManifestCoordinator {
     /// since), or its tree is gone (`cleanup` reclaims a retired branch's tree
     /// after its commits reached `__history`); the hint is then dropped and
     /// the caller looks as before. A deleted branch keeps its hint while its
-    /// tree is on disk: the checkout opens the tree without reading the ref,
-    /// the retired tree still holds the commit and answers it, at one open
-    /// and one scan per lookup, until `cleanup` reclaims it. A stop-gap until a durable
+    /// tree and its native ref are on disk: checkout and one scan answer the
+    /// commit until `cleanup` reclaims the tree and its ref. A stop-gap until a durable
     /// commit-to-branch address (#972) removes both the hint and the scan.
     pub async fn record_in_hinted_branch(
         &self,
@@ -3038,9 +3088,8 @@ impl ManifestCoordinator {
             None => main,
             Some(native) => match main.checkout_branch(native).await {
                 Ok(branch) => branch,
-                // `NotFound`: the tree has no `_versions` listing, as after
-                // `cleanup` reclaims a retired tree. The checkout does not
-                // read the ref.
+                // Cleanup can reclaim a retired tree and its ref. A missing
+                // physical target invalidates the hint, so read settled history.
                 Err(lance::Error::RefNotFound { .. } | lance::Error::NotFound { .. }) => {
                     self.history.forget_block_home(block);
                     return Ok(None);
@@ -3234,7 +3283,7 @@ impl ManifestCoordinator {
                 Some(_) => ForkPoint::Fixed {
                     version,
                     contract: self.known_state.schema_contract.clone(),
-                    commit: self.head().graph_commit_id.clone(),
+                    snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
                 },
             };
             return self.create_branch_by_row(source, fork, name, binding).await;
@@ -3291,7 +3340,7 @@ impl ManifestCoordinator {
             let fork = ForkPoint::Fixed {
                 version,
                 contract: rows.schema_contract_head.clone(),
-                commit: graph_commit_id.to_string(),
+                snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
             };
             return self
                 .create_branch_by_row(dataset, fork, name, binding)
@@ -3357,6 +3406,16 @@ impl ManifestCoordinator {
                 .map_err(OmniError::storage)?,
             _ => source,
         };
+        crate::branch_control::install_branch_ref(
+            &source,
+            &native,
+            row.parent_version,
+            &row.identifier,
+            row.created_at,
+        )
+        .await
+        .map_err(OmniError::storage)?;
+        fail(&BRANCH_CREATE_POST_REF)?;
         crate::lance_clone::create_branch_tree(&source, &native, row.parent_version, binding)
             .await
             .map_err(OmniError::storage)?;
@@ -3590,7 +3649,13 @@ impl ManifestCoordinator {
         let held = self.native_branch.as_deref() == Some(row.native.as_str());
         let ready = held
             || chain.is_some()
-            || match self.main_manifest().checkout_branch(&row.native).await {
+            || match layout::checkout_manifest_branch(
+                self.main_manifest(),
+                &row.native,
+                VersionResolution::Latest,
+            )
+            .await
+            {
                 Ok(_) => true,
                 Err(error) if layout::tree_has_no_head(&error) => false,
                 Err(error) => return Err(OmniError::storage(error).before_effect()),

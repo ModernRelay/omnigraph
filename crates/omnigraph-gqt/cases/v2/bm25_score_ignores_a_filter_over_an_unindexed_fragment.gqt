@@ -1,9 +1,9 @@
 # issue: none
 # notes: A BM25 score is the retrieval's, not the filter's (RFC 0047, "Checked rewrites for exact
 # notes: search"). The seed is indexed, so the filter may run before scoring. The insert lands in a
-# notes: fragment no full-text segment covers, which Lance scores flat from statistics over the rows
-# notes: its prefilter admits; under that partial coverage the plan applies the filter after scoring,
-# notes: so `t1` scores the same with and without a filter that excludes `t2`, the other new row.
+# notes: fragment no full-text segment covers. Lance 15 includes the uncovered rows in the score
+# notes: statistics for indexed hits too. Filtering out `t2` after scoring must preserve all three
+# notes: remaining scores and their order across the indexed and unindexed fragments.
 
 --- runner
 timeout_ms: 10000
@@ -58,9 +58,9 @@ query unfiltered() {
 
 --- expect ordered
 {"d.slug":"t2","score":0.46573505}
-{"d.slug":"d1","score":0.43445715}
-{"d.slug":"d2","score":0.43445715}
 {"d.slug":"t1","score":0.3903352}
+{"d.slug":"d1","score":0.32575768}
+{"d.slug":"d2","score":0.32575768}
 
 --- expect shape
 d.slug: String
@@ -74,9 +74,9 @@ query filtered() {
 }
 
 --- expect ordered
-{"d.slug":"d1","score":0.43445715}
-{"d.slug":"d2","score":0.43445715}
 {"d.slug":"t1","score":0.3903352}
+{"d.slug":"d1","score":0.32575768}
+{"d.slug":"d2","score":0.32575768}
 
 --- expect shape
 d.slug: String

@@ -158,18 +158,18 @@ struct DetailedListingCost {
     written_reads: u64,
 }
 
-/// A local store counts the listing, the ref read and the version resolution of
-/// each checkout; Lance reads the local files themselves without the counting
-/// wrapper.
+/// Lance checks the native identity at checkout and scan. Local and remote
+/// providers resolve a manifest differently, so each budget uses its measured
+/// per-branch slope.
 const LOCAL_DETAILED_LISTING: DetailedListingCost = DetailedListingCost {
-    unwritten_reads: 1,
-    written_reads: 3,
+    unwritten_reads: 11,
+    written_reads: 21,
 };
 
 /// Every read is a request on an object store; measured on an S3 emulator.
 const S3_DETAILED_LISTING: DetailedListingCost = DetailedListingCost {
-    unwritten_reads: 5,
-    written_reads: 8,
+    unwritten_reads: 7,
+    written_reads: 14,
 };
 
 async fn insert_on(db: &omnigraph::Session, branch: &str, name: &str) {

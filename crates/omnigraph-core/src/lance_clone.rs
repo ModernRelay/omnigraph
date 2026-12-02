@@ -29,6 +29,7 @@ pub(crate) use tests::fresh_dataset;
 
 tokio::task_local! {
     static CLONE_CONTEXT: CloneContext;
+    static MANIFEST_REQUEST: (Arc<dyn CommitHandler>, ManifestRequestProbe);
 }
 
 struct CloneContext {
@@ -74,7 +75,7 @@ impl CloneContext {
 /// The manifest object a table pin's registration recorded when its version
 /// was written: the object path, its size and the store's generation token.
 ///
-/// Lance 13 resolves a detached version with neither size nor token
+/// Lance resolves a detached version with neither size nor token
 /// (`default_resolve_version`), so a cold open asks the store for the size
 /// (a HEAD) before it reads, and `Dataset::get_manifest` skips the session
 /// metadata cache. A manifest object is written once with a put-if-absent and
@@ -117,6 +118,7 @@ impl RecordedManifest {
             naming_scheme: ManifestNamingScheme::V2,
             e_tag: Some(self.e_tag.clone()),
             identity: None,
+            last_modified: None,
         })
     }
 }
@@ -131,10 +133,11 @@ struct ManifestLocationCommitHandler {
     reuse_main_source_location: bool,
     normalize_local_discovery_etag: bool,
     recorded: Option<RecordedManifest>,
+    single_conditional_put: bool,
     probe: Option<ManifestRequestProbe>,
 }
 
-// Lance 13's direct local discovery still uses its unquoted inode-mtime-size
+// Lance's direct local discovery still uses its unquoted inode-mtime-size
 // helper, while object_store 0.14 returns that same generation token quoted.
 // Normalize only this known native representation; opaque provider tokens and
 // missing or malformed tokens keep their exact meaning.
@@ -154,19 +157,20 @@ fn normalize_local_discovery_etag(location: &mut ManifestLocation) {
 }
 
 pub fn wrap_commit_handler(inner: Arc<dyn CommitHandler>) -> Arc<dyn CommitHandler> {
-    Arc::new(wrapped(inner, None))
+    Arc::new(wrapped(inner, false))
 }
 
 fn wrapped(
     inner: Arc<dyn CommitHandler>,
-    probe: Option<ManifestRequestProbe>,
+    single_conditional_put: bool,
 ) -> ManifestLocationCommitHandler {
     ManifestLocationCommitHandler {
         inner,
         reuse_main_source_location: false,
         normalize_local_discovery_etag: false,
         recorded: None,
-        probe,
+        single_conditional_put,
+        probe: None,
     }
 }
 
@@ -175,9 +179,10 @@ pub async fn configured_commit_handler(
     params: &Option<lance::io::ObjectStoreParams>,
     existing: Option<Arc<dyn CommitHandler>>,
 ) -> Result<Arc<dyn CommitHandler>> {
-    Ok(Arc::new(
-        configured_handler(uri, params, existing, None).await?,
-    ))
+    if let Some(handler) = existing {
+        return Ok(wrap_commit_handler(handler));
+    }
+    Ok(Arc::new(configured_handler(uri, params).await?))
 }
 
 /// The configured handler for a dataset opened at a registered pin: it
@@ -195,60 +200,47 @@ pub(crate) async fn pinned_commit_handler(
     params: &Option<lance::io::ObjectStoreParams>,
     recorded: RecordedManifest,
 ) -> Result<Arc<dyn CommitHandler>> {
-    let mut handler = configured_handler(uri, params, None, None).await?;
+    let mut handler = configured_handler(uri, params).await?;
     handler.recorded = Some(recorded);
     Ok(Arc::new(handler))
-}
-
-/// The configured handler for one commit of `dataset`, recording what its
-/// manifest requests establish in `probe`. Pass it to that commit's
-/// `CommitBuilder::with_commit_handler`; the dataset keeps its own handler.
-pub async fn probed_commit_handler(
-    dataset: &Dataset,
-    probe: ManifestRequestProbe,
-) -> Result<Arc<dyn CommitHandler>> {
-    let params = dataset.store_params().cloned();
-    Ok(Arc::new(
-        configured_handler(dataset.uri(), &params, None, Some(probe)).await?,
-    ))
 }
 
 async fn configured_handler(
     uri: &str,
     params: &Option<lance::io::ObjectStoreParams>,
-    existing: Option<Arc<dyn CommitHandler>>,
-    probe: Option<ManifestRequestProbe>,
 ) -> Result<ManifestLocationCommitHandler> {
-    if let Some(handler) = existing {
-        return Ok(wrapped(handler, probe));
-    }
-    let reuse_main_source_location = url::Url::parse(uri).map_or(true, |url| {
+    let url = url::Url::parse(uri).ok();
+    let remote_conditional_put = url.as_ref().is_some_and(|url| {
         matches!(
             url.scheme(),
-            "file"
-                | "file-object-store"
-                | "s3"
-                | "gs"
-                | "az"
-                | "abfss"
-                | "memory"
-                | "oss"
-                | "tos"
-                | "shared-memory"
-                | "goosefs"
+            "s3" | "gs" | "az" | "abfss" | "memory" | "oss" | "tos" | "shared-memory" | "goosefs"
         )
     });
-    let normalize_local_discovery_etag = url::Url::parse(uri).map_or(true, |url| {
+    let local = url.as_ref().is_none_or(|url| {
         matches!(url.scheme(), "file" | "file-object-store")
             || (cfg!(windows) && url.scheme().len() == 1)
     });
     Ok(ManifestLocationCommitHandler {
         inner: lance_table::io::commit::commit_handler_from_url(uri, params).await?,
-        reuse_main_source_location,
-        normalize_local_discovery_etag,
+        reuse_main_source_location: local || remote_conditional_put,
+        normalize_local_discovery_etag: local,
         recorded: None,
-        probe,
+        // Windows' native rename publishes before obtaining its final ETag.
+        single_conditional_put: remote_conditional_put || (local && !cfg!(windows)),
+        probe: None,
     })
+}
+
+/// Observe this commit on the dataset's installed backend, including a raw
+/// handler supplied by a caller. A dataset-destination commit keeps the
+/// original handle and handler on its result.
+pub fn probed_commit_handler(
+    dataset: &Dataset,
+    probe: ManifestRequestProbe,
+) -> Arc<dyn CommitHandler> {
+    let mut handler = wrapped(dataset.commit_handler(), false);
+    handler.probe = Some(probe);
+    Arc::new(handler)
 }
 
 pub async fn write_params(
@@ -289,11 +281,8 @@ pub async fn create_branch(
         .await
 }
 
-/// The tree of `native` as a shallow clone of `source` at `source_version`,
-/// and nothing else: the commit Lance's `create_branch` makes before it
-/// writes the branch's ref file, for a store whose branch set is the rows on
-/// main (RFC "Branch existence in the catalog" §Create). The clone context
-/// serves the new tree's manifest requests as [`create_branch`]'s does.
+/// Materialize the accepted catalog registration at its exact fork point.
+/// The caller has installed the native ref naming this same registration.
 pub async fn create_branch_tree(
     source: &Dataset,
     native: &str,
@@ -323,7 +312,6 @@ pub async fn create_branch_tree(
     };
     let transaction = Transaction::new(source_version, operation, None);
     let object_store = source.object_store(None).await?;
-    let handler = probed_commit_handler(source, ManifestRequestProbe::new()).await?;
     let storage_format = source
         .manifest()
         .data_storage_format
@@ -339,7 +327,7 @@ pub async fn create_branch_tree(
             })
             .with_store_params(store_params)
             .with_object_store(object_store)
-            .with_commit_handler(handler)
+            .with_commit_handler(source.commit_handler())
             .with_storage_format(storage_format)
             .execute(transaction),
         )
@@ -347,6 +335,16 @@ pub async fn create_branch_tree(
 }
 
 impl ManifestLocationCommitHandler {
+    fn request_probe(&self) -> Option<ManifestRequestProbe> {
+        MANIFEST_REQUEST
+            .try_with(|(handler, probe)| {
+                std::ptr::addr_eq(Arc::as_ptr(handler), self as *const Self).then(|| probe.clone())
+            })
+            .ok()
+            .flatten()
+            .or_else(|| self.probe.clone())
+    }
+
     /// Send the commit's manifest put-if-absent until the store answers it,
     /// by the shared conditional-request policy
     /// ([`omnigraph_storage::conditional`]).
@@ -369,7 +367,7 @@ impl ManifestLocationCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let attempt = self.probe.as_ref().map(ManifestRequestProbe::attempt);
+        let attempt = self.request_probe().map(|probe| probe.attempt());
         let finish = |attempt: Option<ManifestRequestAttempt>, outcome| {
             if let Some(attempt) = attempt {
                 attempt.finish(outcome);
@@ -379,29 +377,46 @@ impl ManifestLocationCommitHandler {
         // the first copy's conflict ends the request.
         let mut request = ConditionalRequest::new(true);
         loop {
-            let answer = match self
-                .inner
-                .commit(
-                    manifest,
-                    indices.clone(),
-                    base_path,
-                    object_store,
-                    manifest_writer,
-                    naming_scheme,
-                    transaction.clone(),
-                )
-                .await
-            {
+            let dispatch = self.inner.commit(
+                manifest,
+                indices.clone(),
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction.clone(),
+            );
+            let result = if !self.single_conditional_put {
+                // An installed controller already resolves this request. Pass down
+                // one dispatch record at every wrapper boundary so only the
+                // innermost controller applies the physical retry budget.
+                let delegated = ManifestRequestProbe::new();
+                let result = MANIFEST_REQUEST
+                    .scope((self.inner.clone(), delegated.clone()), dispatch)
+                    .await;
+                let outcome = delegated.outcome();
+                if outcome != ManifestRequest::NotSent {
+                    finish(attempt, outcome);
+                    return result;
+                }
+                result
+            } else {
+                dispatch.await
+            };
+            let answer = match result {
                 Ok(location) => RequestAnswer::Applied(location),
                 Err(CommitError::CommitConflict) => {
                     RequestAnswer::Conflict(CommitError::CommitConflict)
                 }
-                Err(CommitError::OtherError(error)) => match classify_failed_request(&error) {
-                    FailedRequest::Refused => {
-                        RequestAnswer::Refused(CommitError::OtherError(error))
-                    }
-                    FailedRequest::Ambiguous => RequestAnswer::Lost(CommitError::OtherError(error)),
-                },
+                Err(CommitError::OtherError(error))
+                    if self.single_conditional_put
+                        && matches!(classify_failed_request(&error), FailedRequest::Refused) =>
+                {
+                    RequestAnswer::Refused(CommitError::OtherError(error))
+                }
+                // A compound handler can fail after the manifest is durable,
+                // even if its last request reports a definite storage refusal.
+                Err(error) => RequestAnswer::Lost(error),
             };
             let resolution = match request.answer(answer) {
                 Step::Done(resolution) => resolution,
@@ -485,20 +500,17 @@ fn commit_error_class(error: &CommitError) -> &'static str {
 impl CommitHandler for ManifestLocationCommitHandler {
     /// Whether a version read back as missing after a failed commit proves
     /// the commit absent, which lets Lance delete the attempt's transaction
-    /// file. Only the commit's own request record can say so: a handler built
-    /// for one commit answers from its probe, and a request that may still
-    /// land keeps the file its manifest would name. A dataset's shared handler
-    /// holds no record of which attempt Lance is reading back, so it never
-    /// calls a missing version definitive; Lance then reports the commit
-    /// status unknown and leaves the file to the collector's orphan sweep.
+    /// file. Outside this commit's observation scope, a shared handler cannot
+    /// prove which request failed. An unresolved request keeps the file a
+    /// late manifest would name even if the version is missing on read-back.
     fn is_version_not_found_definitive(&self) -> bool {
-        match &self.probe {
-            Some(probe) => {
-                probe.outcome() != ManifestRequest::Unresolved
-                    && self.inner.is_version_not_found_definitive()
-            }
-            None => false,
-        }
+        let Some(probe) = self.request_probe() else {
+            return false;
+        };
+        !probe.outcome().may_have_landed()
+            && MANIFEST_REQUEST.sync_scope((self.inner.clone(), probe), || {
+                self.inner.is_version_not_found_definitive()
+            })
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
@@ -553,6 +565,18 @@ impl CommitHandler for ManifestLocationCommitHandler {
     ) -> Result<bool> {
         self.inner
             .version_exists(base_path, version, object_store, naming_scheme)
+            .await
+    }
+
+    async fn is_manifest_path_authoritative(
+        &self,
+        base_path: &Path,
+        version: u64,
+        path: &Path,
+        object_store: &dyn RawObjectStore,
+    ) -> Result<bool> {
+        self.inner
+            .is_manifest_path_authoritative(base_path, version, path, object_store)
             .await
     }
 
@@ -747,8 +771,19 @@ mod tests {
                 size: Some(128),
                 naming_scheme: ManifestNamingScheme::V1,
                 e_tag: Some("1a-2b-3c".to_string()),
+                last_modified: None,
                 identity: Some("configured latest".to_string()),
             })
+        }
+
+        async fn is_manifest_path_authoritative(
+            &self,
+            base_path: &Path,
+            version: u64,
+            path: &Path,
+            _store: &dyn RawObjectStore,
+        ) -> Result<bool> {
+            Ok(version == 3 && path == &base_path.clone().join("external"))
         }
 
         async fn resolve_version_location(
@@ -793,6 +828,7 @@ mod tests {
                 size: Some(128),
                 naming_scheme: ManifestNamingScheme::V1,
                 e_tag: before.map(str::to_string),
+                last_modified: None,
                 identity: Some("retained record".to_string()),
             };
             let mut expected = location.clone();
@@ -854,15 +890,6 @@ mod tests {
             true
         }
 
-        async fn resolve_version_location(
-            &self,
-            _base_path: &Path,
-            _version: u64,
-            _object_store: &dyn RawObjectStore,
-        ) -> Result<ManifestLocation> {
-            Err(Error::io("scripted resolver"))
-        }
-
         async fn commit(
             &self,
             manifest: &mut Manifest,
@@ -891,6 +918,7 @@ mod tests {
                     size: None,
                     naming_scheme,
                     e_tag: None,
+                    last_modified: None,
                     identity: None,
                 }),
                 Answer::Held => Err(CommitError::CommitConflict),
@@ -928,15 +956,16 @@ mod tests {
     async fn resolve(answers: &[Answer]) -> (bool, usize, ManifestRequest) {
         let backend = Arc::new(ScriptedBackend::new(answers));
         let probe = ManifestRequestProbe::new();
-        let handler = wrapped(backend.clone(), Some(probe.clone()));
+        let installed: Arc<dyn CommitHandler> = Arc::new(wrapped(backend.clone(), true));
+        let handler = ManifestLocationCommitHandler {
+            probe: Some(probe.clone()),
+            ..wrapped(installed, false)
+        };
         let succeeded = commit_once(&handler).await;
         let outcome = probe.outcome();
-        // Lance reads the version back through this flag after a failure: a
-        // missing version is proof of absence unless the request may still
-        // land, which keeps the transaction file its manifest would name.
         assert_eq!(
             handler.is_version_not_found_definitive(),
-            outcome != ManifestRequest::Unresolved,
+            !outcome.may_have_landed(),
             "{answers:?}"
         );
         (
@@ -947,7 +976,7 @@ mod tests {
     }
 
     /// Send one manifest commit through `handler`; returns whether it succeeded.
-    async fn commit_once(handler: &ManifestLocationCommitHandler) -> bool {
+    async fn commit_once(handler: &dyn CommitHandler) -> bool {
         let directory = tempfile::tempdir().unwrap();
         let dataset = fresh_dataset(directory.path().to_str().unwrap()).await;
         let mut manifest = dataset.manifest().clone();
@@ -1018,11 +1047,81 @@ mod tests {
     /// version definitive, whatever its last commit did: a request that may
     /// still land keeps the transaction file its manifest would name.
     #[tokio::test]
+    async fn stacked_configured_handlers_share_one_physical_retry_budget() {
+        const ATTEMPTS: usize = 1 + omnigraph_storage::CONDITIONAL_REQUEST_REISSUES as usize;
+        for depth in [1, 2] {
+            for observed in [false, true] {
+                let backend = Arc::new(ScriptedBackend::new(&[Answer::Ambiguous; ATTEMPTS]));
+                let mut params = WriteParams {
+                    commit_handler: Some(backend.clone()),
+                    ..Default::default()
+                };
+                for _ in 0..depth {
+                    params = write_params("memory://stacked", params).await.unwrap();
+                }
+                let mut handler = params.commit_handler.unwrap();
+                let probe = ManifestRequestProbe::new();
+                if observed {
+                    handler = Arc::new(ManifestLocationCommitHandler {
+                        probe: Some(probe.clone()),
+                        ..wrapped(handler, false)
+                    });
+                }
+                assert!(!commit_once(handler.as_ref()).await);
+                assert_eq!(
+                    backend.sent.load(std::sync::atomic::Ordering::SeqCst),
+                    ATTEMPTS
+                );
+                if observed {
+                    assert_eq!(probe.outcome(), ManifestRequest::Unresolved);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_and_nested_publications_keep_their_own_request_evidence() {
+        use Answer::{Held, Landed};
+
+        let backend = Arc::new(ScriptedBackend::new(&[Held, Landed]));
+        let installed: Arc<dyn CommitHandler> = Arc::new(wrapped(backend.clone(), true));
+        let concurrent = ManifestRequestProbe::new();
+        let outer = ManifestRequestProbe::new();
+        let nested = ManifestRequestProbe::new();
+        let rendezvous = tokio::sync::Barrier::new(2);
+        tokio::join!(
+            MANIFEST_REQUEST.scope((installed.clone(), concurrent.clone()), async {
+                rendezvous.wait().await;
+                rendezvous.wait().await;
+                assert_eq!(concurrent.outcome(), ManifestRequest::NotSent);
+                assert!(commit_once(installed.as_ref()).await);
+            }),
+            MANIFEST_REQUEST.scope((installed.clone(), outer.clone()), async {
+                rendezvous.wait().await;
+                // Another dataset commits in this task but does not own this receipt.
+                let other = wrapped(Arc::new(ScriptedBackend::new(&[Landed])), true);
+                assert!(commit_once(&other).await);
+                // A nested publication through the same backend supplies its own receipt.
+                let handler = ManifestLocationCommitHandler {
+                    probe: Some(nested.clone()),
+                    ..wrapped(installed.clone(), false)
+                };
+                assert!(!commit_once(&handler).await);
+                rendezvous.wait().await;
+            })
+        );
+        assert_eq!(outer.outcome(), ManifestRequest::NotSent);
+        assert_eq!(concurrent.outcome(), ManifestRequest::Landed);
+        assert_eq!(nested.outcome(), ManifestRequest::Held);
+        assert_eq!(backend.sent.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn a_shared_handler_never_calls_a_missing_version_definitive_issue_1067() {
         let unanswered =
             [Answer::Ambiguous; 1 + omnigraph_storage::CONDITIONAL_REQUEST_REISSUES as usize];
         for answers in [&[Answer::Landed][..], &[Answer::Refused], &unanswered] {
-            let handler = wrapped(Arc::new(ScriptedBackend::new(answers)), None);
+            let handler = wrapped(Arc::new(ScriptedBackend::new(answers)), true);
             assert!(!handler.is_version_not_found_definitive(), "{answers:?}");
             commit_once(&handler).await;
             assert!(!handler.is_version_not_found_definitive(), "{answers:?}");
@@ -1100,6 +1199,12 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("configured retirement"));
         let backend = object_store::memory::InMemory::new();
+        assert!(
+            handler
+                .is_manifest_path_authoritative(&path, 3, &path.clone().join("external"), &backend)
+                .await
+                .unwrap()
+        );
         let error = handler
             .resolve_version_location(&Path::from("dataset"), 1, &backend)
             .await
@@ -1160,6 +1265,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_materialization_and_control_discovery_use_the_installed_handler() {
+        use lance::dataset::DatasetRuntimeConfig;
+        use lance::dataset::refs::BranchIdentifier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = fresh_dataset(dir.path().join("source.lance").to_str().unwrap()).await;
+        let version = source.version().version;
+        let backend = Arc::new(ScriptedBackend::new(&[Answer::NativeConditionalPut]));
+        let source = source
+            .reconfigure(DatasetRuntimeConfig {
+                commit_handler: Some(wrap_commit_handler(backend.clone())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let identifier = BranchIdentifier::new(&BranchIdentifier::main(), version);
+        crate::branch_control::install_branch_ref(&source, "child", version, &identifier, 100)
+            .await
+            .unwrap();
+        create_branch_tree(&source, "child", version, None)
+            .await
+            .unwrap();
+        assert_eq!(backend.sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The configured discovery handler reports another version and identity.
+        // Reusing the local store's latest location would falsely validate the retained image.
+        let source = engine_open(source.uri()).await;
+        assert!(
+            crate::instrumentation::current_control_dataset(&source, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let source = source
+            .reconfigure(DatasetRuntimeConfig {
+                commit_handler: Some(wrap_commit_handler(Arc::new(ConfiguredBackend))),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let retained = crate::instrumentation::retain_control_dataset(&source, usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            crate::instrumentation::current_control_dataset(&retained, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn newly_created_dataset_can_fork_twice_without_reopening() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().join("fresh.lance");
@@ -1180,11 +1337,8 @@ mod tests {
             .unwrap();
         for dataset in [&source, &first, &second] {
             let store = dataset.object_store(None).await.unwrap();
-            let handler =
-                configured_commit_handler(dataset.uri(), &dataset.store_params().cloned(), None)
-                    .await
-                    .unwrap();
-            let discovered = handler
+            let discovered = dataset
+                .commit_handler()
                 .resolve_latest_location(&dataset.branch_location().path, &store)
                 .await
                 .unwrap();
@@ -1632,7 +1786,10 @@ mod tests {
         let error = create_branch(&mut source, "missing_source", version, None)
             .await
             .unwrap_err();
-        assert!(error.is_not_found(), "{error:?}");
+        assert!(
+            matches!(error, lance::Error::VersionNotFound { .. }),
+            "{error:?}"
+        );
         assert!(source.list_branches().await.unwrap().is_empty());
     }
 }
