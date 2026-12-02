@@ -15714,7 +15714,7 @@ async fn adopt_manifest_handler(
     session: Arc<lance::session::Session>,
     handler: Arc<dyn lance_table::io::commit::CommitHandler>,
 ) {
-    let dataset = DatasetBuilder::from_uri(&manifest_uri(uri))
+    let dataset = DatasetBuilder::from_uri(manifest_uri(uri))
         .with_session(session)
         .with_store_params(Default::default())
         .with_commit_handler(handler)
