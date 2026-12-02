@@ -4012,16 +4012,12 @@ fn source_directory(source: &str) -> Result<String, String> {
         .map(|at| authority_end + at + 1)
         .ok_or_else(|| format!("`load csv \"{source}\"`: the URI has no path"))?;
     let directory = &source[..path_cut];
-    let Some(local) = directory.strip_prefix("file://") else {
+    if !directory.starts_with("file://") {
         return Ok(directory.to_string());
-    };
-    let canonical = std::path::Path::new(local)
-        .canonicalize()
+    }
+    let local = omnigraph::storage::LocalRoot::parse(directory)
         .map_err(|error| format!("`load csv \"{source}\"`: {error}"))?;
-    let canonical = canonical
-        .to_str()
-        .ok_or_else(|| format!("`load csv \"{source}\"`: the directory is not UTF-8"))?;
-    Ok(format!("file://{}/", canonical.trim_end_matches('/')))
+    Ok(format!("{}/", local.to_file_uri().trim_end_matches('/')))
 }
 
 fn normalize_number(n: &serde_json::Number) -> String {

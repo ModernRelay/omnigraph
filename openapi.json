@@ -15220,6 +15220,81 @@
           }
         }
       },
+      "CpuAllowanceOutput": {
+        "type": "object",
+        "description": "The CPUs a process may use, and who chose that number.",
+        "required": [
+          "threads",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`configured` (the `cpu_threads` setting), `container` (a CPU quota or\naffinity mask leaves fewer CPUs than the host has) or `host`."
+          },
+          "threads": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "CpuBudgetOutput": {
+        "type": "object",
+        "description": "The process CPU budget a process reports: the `cpu_threads` setting, the\nCPUs the process may use and who chose them, and the size of every pool\nderived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
+        "required": [
+          "allowance",
+          "pools"
+        ],
+        "properties": {
+          "allowance": {
+            "$ref": "#/components/schemas/CpuAllowanceOutput",
+            "description": "The CPUs this process may use."
+          },
+          "cpu_threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default.",
+            "minimum": 0
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CpuPoolOutput"
+            }
+          }
+        }
+      },
+      "CpuPoolOutput": {
+        "type": "object",
+        "description": "One pool's effective size.",
+        "required": [
+          "pool",
+          "source"
+        ],
+        "properties": {
+          "pool": {
+            "type": "string",
+            "description": "`tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,\n`maintenance_concurrency` or `load_concurrency`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`budget`, `environment` or `default`."
+          },
+          "threads": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absent when the library chooses the size per use.",
+            "minimum": 0
+          }
+        }
+      },
       "DeploymentOutput": {
         "type": "object",
         "required": [
@@ -16913,6 +16988,26 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
+          },
+          "compute_inflight_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `compute_inflight_max` setting: how many compute operations (read\nqueries, mutations, loads, merges) the server runs at once; absent when\nunlimited.",
+            "minimum": 0
+          },
+          "cpu_budget": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CpuBudgetOutput",
+                "description": "The process CPU budget and the pool sizes derived from it. Absent when\nthe host embedding the server did not install one."
+              }
+            ]
           },
           "loading_graph_count": {
             "type": "integer",

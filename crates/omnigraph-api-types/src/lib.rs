@@ -2458,6 +2458,52 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
+/// The process CPU budget a process reports: the `cpu_threads` setting, the
+/// CPUs the process may use and who chose them, and the size of every pool
+/// derived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in
+/// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuBudgetOutput {
+    /// The `cpu_threads` setting; absent when no budget is set, in which case
+    /// every pool keeps its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u64>,
+    /// The CPUs this process may use.
+    pub allowance: CpuAllowanceOutput,
+    pub pools: Vec<CpuPoolOutput>,
+}
+
+/// The CPUs a process may use, and who chose that number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuAllowanceOutput {
+    pub threads: u64,
+    /// `configured` (the `cpu_threads` setting), `container` (a CPU quota or
+    /// affinity mask leaves fewer CPUs than the host has) or `host`.
+    pub source: String,
+}
+
+impl CpuBudgetOutput {
+    /// The output of an engine budget report, which serializes to this shape
+    /// (`omnigraph::cpu_budget::CpuBudget`); `None` if the shapes ever drift,
+    /// which the engine's report test pins.
+    pub fn from_report(report: &impl Serialize) -> Option<Self> {
+        serde_json::from_value(serde_json::to_value(report).ok()?).ok()
+    }
+}
+
+/// One pool's effective size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuPoolOutput {
+    /// `tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,
+    /// `maintenance_concurrency` or `load_concurrency`.
+    pub pool: String,
+    /// Absent when the library chooses the size per use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
+    /// `budget`, `environment` or `default`.
+    pub source: String,
+}
+
 /// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
@@ -2497,6 +2543,15 @@ pub struct ReadinessOutput {
     /// Ready graphs with at least one such index; absent when the count is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unindexed_graph_count: Option<usize>,
+    /// The `compute_inflight_max` setting: how many compute operations (read
+    /// queries, mutations, loads, merges) the server runs at once; absent when
+    /// unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_inflight_max: Option<u64>,
+    /// The process CPU budget and the pool sizes derived from it. Absent when
+    /// the host embedding the server did not install one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_budget: Option<CpuBudgetOutput>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
