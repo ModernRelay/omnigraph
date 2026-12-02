@@ -669,7 +669,8 @@ async fn explain_records_frontier_estimates_and_honors_the_traversal_pin() {
     assert_eq!(recorded[0]["chosen"], expand["mode"]);
     assert_eq!(recorded[0]["frontier_rows"], expand["frontier_estimate"]);
     assert_eq!(recorded[0]["rows_of"], expand["inputs"][0]["id"]);
-    let one_hop = "explain query one_hop() { match { $a: Person $a knows $b } return { $b.name } }";
+    let one_hop =
+        "explain query one_hop() { match { $a: Person, $a knows $b } return { $b.name } }";
     let rows = query_main(&auto, one_hop, "one_hop", &params(&[]))
         .await
         .unwrap()

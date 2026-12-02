@@ -55,6 +55,8 @@ use crate::loader::csv::target_arrow_schema;
 use crate::validate::load::{JudgedSide, JudgedTable, RepeatRule, Report, WriteJudge};
 
 type Plan = Arc<dyn ExecutionPlan>;
+/// Named physical expressions: an aggregate's group keys or a projection.
+type NamedExprs = Vec<(Arc<dyn PhysicalExpr>, String)>;
 
 /// The prefix of a column the return projection carries for the sort above
 /// it and the sort drops; no GQ alias or `binding.property` name starts with
@@ -1284,7 +1286,7 @@ impl Lower for Walk<'_, '_> {
                     Arc::clone(&slot),
                     Arc::clone(&rows_schema),
                 ));
-                let mut groups: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::new();
+                let mut groups: NamedExprs = Vec::new();
                 if let Some(scope) = &scope {
                     let index = rows_schema
                         .index_of(&scope.tag_column)
@@ -1549,8 +1551,7 @@ impl Lower for Walk<'_, '_> {
             .iter()
             .flat_map(|binding| binding.columns.iter().map(|column| column.position))
             .collect();
-        let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
-            Vec::with_capacity(return_exprs.len() + hydrated.len());
+        let mut exprs: NamedExprs = Vec::with_capacity(return_exprs.len() + hydrated.len());
         for (position, proj) in return_exprs.iter().enumerate() {
             if deferred.contains(&position) {
                 continue;
@@ -1617,7 +1618,7 @@ impl Lower for Walk<'_, '_> {
             return Err(Self::not_a_pipeline_node("Aggregate"));
         }
         let input_schema = input.schema();
-        let mut groups: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::new();
+        let mut groups: NamedExprs = Vec::new();
         let mut aggregates = Vec::new();
         if fields.return_exprs.len() != fields.aggregates.len() {
             return Err(OmniError::manifest_internal(
@@ -2134,12 +2135,9 @@ pub(super) fn return_order(plan: &PhysicalPlan) -> Option<Vec<String>> {
 /// the value type `restore_identity_groups` maps it back to, `None` for a
 /// key grouped as it is.
 fn identity_groups(
-    groups: Vec<(Arc<dyn PhysicalExpr>, String)>,
+    groups: NamedExprs,
     schema: &Schema,
-) -> Result<(
-    Vec<(Arc<dyn PhysicalExpr>, String)>,
-    Vec<Option<arrow_schema::DataType>>,
-)> {
+) -> Result<(NamedExprs, Vec<Option<arrow_schema::DataType>>)> {
     let mut keyed = Vec::with_capacity(groups.len());
     let mut restored = Vec::with_capacity(groups.len());
     for (expr, name) in groups {
