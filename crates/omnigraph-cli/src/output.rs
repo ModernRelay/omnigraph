@@ -703,11 +703,11 @@ pub(crate) fn finish_cluster_state_sync(
 /// The load route's body carries no address, so the caller names the graph.
 pub(crate) fn write_load_human(
     uri: &str,
-    payload: &GraphBatchLoadOutput,
+    payload: &LoadReportOutput,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    if payload.check {
-        writeln!(
+    match payload.status {
+        omnigraph_api_types::LoadStatus::Checked => writeln!(
             writer,
             "checked {} on branch {} with {}: {} entities across {} node types and {} edge types would load; nothing was written",
             uri,
@@ -716,9 +716,13 @@ pub(crate) fn write_load_human(
             payload.total_entities,
             payload.nodes.len(),
             payload.edges.len()
-        )?;
-    } else {
-        writeln!(
+        )?,
+        omnigraph_api_types::LoadStatus::NothingPublished => writeln!(
+            writer,
+            "loaded nothing into {} on branch {}: every record was rejected, so no commit was made",
+            uri, payload.branch
+        )?,
+        omnigraph_api_types::LoadStatus::Published => writeln!(
             writer,
             "loaded {} on branch {} with {}: {} entities across {} node types and {} edge types",
             uri,
@@ -727,7 +731,7 @@ pub(crate) fn write_load_human(
             payload.total_entities,
             payload.nodes.len(),
             payload.edges.len()
-        )?;
+        )?,
     }
     if payload.rejected_count > 0 {
         writeln!(writer, "{} records rejected:", payload.rejected_count)?;
@@ -2636,7 +2640,8 @@ mod tests {
 
     #[test]
     fn load_human_preserves_branch_and_embedding_diagnostics() {
-        let mut output = omnigraph_api_types::GraphBatchLoadOutput {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
             branch: "work".to_string(),
             base_branch: Some("main".to_string()),
             branch_created: true,
@@ -2649,9 +2654,9 @@ mod tests {
             total_entities: 2,
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Published,
             commit: None,
             indexes_not_current: None,
-            check: false,
             rejected_count: 0,
             rejected: Vec::new(),
             timings: Default::default(),
@@ -2690,7 +2695,8 @@ mod tests {
 
     #[test]
     fn load_human_reports_a_check_the_rejected_records_and_the_timings() {
-        let mut output = omnigraph_api_types::GraphBatchLoadOutput {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
             branch: "main".to_string(),
             base_branch: None,
             branch_created: false,
@@ -2703,9 +2709,9 @@ mod tests {
             total_entities: 2,
             embedding_generation: None,
             actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Checked,
             commit: None,
             indexes_not_current: None,
-            check: true,
             rejected_count: 1,
             rejected: vec![omnigraph_api_types::RejectedRecordOutput {
                 line: 3,
@@ -2725,7 +2731,17 @@ mod tests {
              timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
-        output.check = false;
+        output.status = omnigraph_api_types::LoadStatus::NothingPublished;
+        output.total_entities = 0;
+        output.rejected_count = 1;
+        assert_human_format(
+            "loaded nothing into graph on branch main: every record was rejected, so no commit was made\n\
+             1 records rejected:\n\
+             \x20 line 3: unknown node type 'Nope'\n\
+             timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.status = omnigraph_api_types::LoadStatus::Published;
         output.rejected_count = 25;
         let text = {
             let mut bytes = Vec::new();

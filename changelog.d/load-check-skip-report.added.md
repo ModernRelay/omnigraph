@@ -1,1 +1,1 @@
-- `load --check` validates without writing; `--on-error skip` sets bad records aside, bounded; every load door answers one report; first `load csv` loads are admitted by memory-derived defaults.
+- `load --check` validates without writing; `--on-error skip` sets aside each faulty record and the edges to it, bounded; one report answers every load door; a load's memory is derived at start.

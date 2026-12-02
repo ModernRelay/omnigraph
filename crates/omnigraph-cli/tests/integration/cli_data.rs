@@ -601,7 +601,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
         "--on-error",
         "skip",
     ])));
-    assert_eq!(report["check"], true, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
     assert_eq!(report["total_entities"], 2, "{report}");
     assert_eq!(report["rejected_count"], 2, "{report}");
@@ -614,7 +614,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
 
     // The load itself: one commit of the accepted records.
     let report = parse_stdout_json(&output_success(&mut load(&["--on-error", "skip"])));
-    assert_eq!(report["check"], false);
+    assert_eq!(report["status"], "published", "{report}");
     assert!(report["commit"].is_object(), "{report}");
     assert_eq!(report["rejected_count"], 2);
     assert!(report["timings"]["total_ms"].is_u64());
@@ -643,7 +643,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
         "{human}"
     );
 
-    // skip with overwrite is refused before anything runs.
+    // skip with overwrite is refused (by the engine's own rule, the one text) and changes nothing.
     let refused = output_failure(
         cli()
             .args([
@@ -664,7 +664,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
         String::from_utf8_lossy(&refused.stdout),
         String::from_utf8_lossy(&refused.stderr)
     );
-    assert!(text.contains("refused with --mode overwrite"), "{text}");
+    assert!(text.contains("refused with mode overwrite"), "{text}");
 }
 
 #[test]
@@ -2541,7 +2541,7 @@ fn load_json_outputs_summary_for_main_branch() {
     assert_eq!(payload.get("base_branch"), Some(&Value::Null));
     assert_eq!(payload.get("actor_id"), Some(&Value::Null));
     assert_eq!(payload["actor_id"], payload["commit"]["actor_id"]);
-    let body: omnigraph_api_types::GraphBatchLoadOutput =
+    let body: omnigraph_api_types::LoadReportOutput =
         serde_json::from_value(payload.clone()).unwrap();
     assert_eq!(serde_json::to_value(&body).unwrap(), payload);
 

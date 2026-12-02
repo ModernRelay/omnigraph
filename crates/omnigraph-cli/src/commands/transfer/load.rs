@@ -41,12 +41,6 @@ pub(crate) async fn run_load(
     } = args;
     let settings = client::parse_set_flags(&settings)?;
     let skip_max = (on_error == CliOnError::Skip).then_some(max_rejected);
-    if skip_max.is_some() && matches!(mode, CliLoadMode::Overwrite) {
-        color_eyre::eyre::bail!(
-            "--on-error skip is refused with --mode overwrite: overwrite makes each type exactly the \
-             batch's rows, so a rejected record would delete the stored entity it was meant to replace"
-        );
-    }
     let client = GraphClient::from_target(
         scope.operator,
         scope.target,

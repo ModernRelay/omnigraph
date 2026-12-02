@@ -30,17 +30,19 @@ pub(crate) struct LoadArgs {
     #[arg(long)]
     pub(crate) check: bool,
     /// What a faulty record does: `fail` refuses the whole load (the default);
-    /// `skip` rejects record-level faults (an unparseable line, an unknown
-    /// type, a value of the wrong type), loads the rest as one atomic commit
-    /// and lists the rejected records. A fault of the set as a whole (a
-    /// duplicate key, an edge with no endpoint) is never skipped. Refused
-    /// with `--mode overwrite`, which would delete the entity a rejected
-    /// record was meant to replace.
+    /// `skip` rejects each fault one record carries (an unparseable line, an
+    /// unknown type or property, a missing required property or key, a value
+    /// its type or a `@range`, `@check` or enum constraint refuses) and every
+    /// edge to a rejected node, loads the rest as one atomic commit and lists
+    /// the rejected records; a load that rejects every record makes no commit.
+    /// A fault of the set as a whole (a duplicate key, an edge with no
+    /// endpoint) is never skipped. Refused with `--mode overwrite`, which would
+    /// delete the entity a rejected record was meant to replace.
     #[arg(long, value_enum, default_value_t = CliOnError::Fail)]
     pub(crate) on_error: CliOnError,
     /// With `--on-error skip`, the most records a load may reject before it
     /// refuses entirely and loads nothing.
-    #[arg(long, default_value_t = 100, value_name = "N")]
+    #[arg(long, default_value_t = omnigraph_api_types::DEFAULT_MAX_REJECTED, value_name = "N")]
     pub(crate) max_rejected: usize,
     #[arg(long)]
     pub(crate) json: bool,

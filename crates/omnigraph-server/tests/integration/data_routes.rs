@@ -21,7 +21,7 @@ use omnigraph::{
 };
 use omnigraph_server::api::{
     BranchCreateRequest, BranchMergeRequest, ChangeRequest, ErrorCode, ErrorOutput, ExportRequest,
-    GraphBatchLoadOutput, IngestRequest, QueryRequest,
+    IngestRequest, LoadReportOutput, QueryRequest,
 };
 use omnigraph_server::{AppState, ProcessDefaults, build_app};
 use serde_json::{Value, json};
@@ -4442,6 +4442,7 @@ async fn request_budgets_stop_at_the_server_ceiling() {
     for (setting, above) in [
         ("traversal_work_limit", "9223372036854775807"),
         ("query_memory_bytes", "1099511627776"),
+        ("load_memory_bytes", "1099511627776"),
         ("write_max_bytes", "1099511627776"),
         ("load_source_max_bytes", "1099511627776"),
     ] {
@@ -4848,6 +4849,13 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row(
+                "load_memory_bytes",
+                "157286400",
+                "157286400",
+                "default",
+                "request"
+            ),
+            show_row(
                 "history_release_bytes",
                 "262144",
                 "262144",
@@ -5208,12 +5216,14 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
     }
 }
 
-/// Every JSONL door answers one load report: counts per type, the commit (null for a check),
-/// index states, rejected records and stage timings. `check` runs the load's validations and
-/// writes nothing (the head does not move) at both doors; `on_error=skip` at the strict door
-/// rejects record faults by line and commits the rest; the ordinary JSON door refuses `skip`'s
-/// premise by not offering it. Rust: the property is the wire shape and the unmoved head.
-// contract: write:5, E2
+/// Every JSONL door answers one load report: counts per type, the status and the commit (null for
+/// a check or a load that rejected everything), index states, rejected records and stage timings.
+/// `check` runs the load's validations and writes nothing (the head does not move) at both doors;
+/// `on_error=skip` at the strict door rejects record faults by line and commits the rest, or
+/// publishes no commit when it rejected them all; the ordinary JSON door refuses `skip`'s premise
+/// by not offering it. The two doors' reports have the same keys (one type), so a field dropped
+/// at one is seen. Rust: the property is the wire shape and the unmoved head.
+// contract: write:8, E2
 #[tokio::test(flavor = "multi_thread")]
 async fn load_doors_answer_one_report_with_check_and_skip() {
     let (_temp, app) = app_for_loaded_graph().await;
@@ -5232,7 +5242,7 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     // Strict door, check: no commit, the would-be counts, the report fields.
     let (status, report) = json_response(&app, ndjson("mode=merge&check=true", valid)).await;
     assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["check"], true, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
     assert_eq!(report["total_entities"], 1);
     assert_eq!(report["rejected_count"], 0);
@@ -5254,9 +5264,28 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["check"], true, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
     assert_eq!(main_head_commit_id(&app).await, head);
+    // One report type: the same keys at both doors (the JSON door also echoes the graph's `uri`).
+    let keys = |report: &Value| {
+        let mut keys: Vec<String> = report.as_object().unwrap().keys().cloned().collect();
+        keys.retain(|key| key != "uri");
+        keys.sort();
+        keys
+    };
+    let (_, strict_report) = json_response(&app, ndjson("mode=merge&check=true", valid)).await;
+    assert_eq!(keys(&report), keys(&strict_report));
+    assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
+    for field in [
+        "status",
+        "rejected_count",
+        "timings",
+        "total_entities",
+        "nodes",
+    ] {
+        assert!(report.get(field).is_some(), "the JSON door reports {field}");
+    }
 
     // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
     let source = format!(
@@ -5270,7 +5299,7 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
-    assert_eq!(report["check"], false);
+    assert_eq!(report["status"], "published", "{report}");
     assert_eq!(report["total_entities"], 2, "{report}");
     assert_eq!(report["rejected_count"], 2, "{report}");
     let lines: Vec<u64> = report["rejected"]
@@ -5283,8 +5312,23 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     assert!(report["commit"].is_object(), "{report}");
     assert_ne!(main_head_commit_id(&app).await, head);
 
-    // Past the bound: nothing is published.
+    // Every record rejected: no commit, and the report says so.
     let head = main_head_commit_id(&app).await;
+    let (status, report) = json_response(
+        &app,
+        ndjson(
+            "mode=merge&on_error=skip&max_rejected=5",
+            "not json\n{\"type\":\"Nope\",\"data\":{}}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "nothing_published", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head, "no commit was made");
+
+    // Past the bound: nothing is published.
     let (status, refused) = json_response(
         &app,
         ndjson("mode=merge&on_error=skip&max_rejected=1", &source),
@@ -6145,7 +6189,7 @@ async fn raw_graph_batch_load_publishes_mixed_declarations_in_one_commit() {
         !text.contains("table_key"),
         "graph-batch responses must not expose physical table identity: {text}"
     );
-    let output: GraphBatchLoadOutput = serde_json::from_slice(&body).unwrap();
+    let output: LoadReportOutput = serde_json::from_slice(&body).unwrap();
     assert_eq!(output.branch, "main");
     assert_eq!(output.total_entities, 3);
     let receipt = output

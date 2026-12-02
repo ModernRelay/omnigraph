@@ -937,7 +937,7 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
                         .unwrap(),
                 );
                 db.load_jsonl(PEOPLE, LoadMode::Overwrite).await.unwrap();
-                db.set(SettingId::QueryMemoryBytes, &SettingValue::Integer(budget), Source::File).unwrap();
+                db.set(SettingId::LoadMemoryBytes, &SettingValue::Integer(budget), Source::File).unwrap();
                 let request = CsvLoadRequest {
                     source: format!("file://{}", csv_path.display()),
                     target: LoadTarget::Edge("Knows".into()),

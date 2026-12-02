@@ -33,7 +33,9 @@ use omnigraph_planner::{
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::db::{Omnigraph, Snapshot, WriteTxn};
 use crate::engine::{EngineContext, GraphIndexHandle, LoadFacts, LoadWrite};
-use crate::error::{OmniError, Result, missing_graph_type_at_snapshot};
+use crate::error::{
+    ManifestError, ManifestErrorKind, OmniError, Result, missing_graph_type_at_snapshot,
+};
 use crate::exec::staging::{MutationStaging, PendingMode, StagedMutation};
 use crate::seams::{catalog, decide_seam, fail};
 use crate::session::Session;
@@ -60,11 +62,10 @@ pub struct LoadResult {
 }
 
 /// What a load does when a record is faulty. `Fail` (the default) is
-/// all-or-nothing: the first fault refuses the whole load. `Skip` rejects a
-/// record-level fault (unparseable, unknown type, a value of the wrong type)
-/// and loads the rest as one atomic commit, up to `max_rejected` of them: a
-/// load with more refuses entirely. A fault of the set as a whole (a duplicate
-/// key, an edge with no endpoint, a cardinality) is never skipped.
+/// all-or-nothing: the first fault refuses the whole load. `Skip` rejects each
+/// fault one record carries (see [`Fault`]) and loads the rest as one atomic
+/// commit, up to `max_rejected` of them: a load with more refuses entirely. A
+/// fault of the set as a whole is never skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnError {
     #[default]
@@ -117,39 +118,77 @@ pub struct LoadDiagnostics {
 /// The rejected records a report lists; the count is always exact.
 pub const REJECTED_LISTED_MAX: usize = 1000;
 
-/// What a `check` load found: the counts it would have loaded, and no commit.
+/// What a load that published nothing found: the counts it would have loaded
+/// (a check) or nothing (every record rejected), the planner's documents, and
+/// no commit.
 #[derive(Debug, Clone)]
-pub struct LoadCheckReceipt {
+pub struct UnpublishedLoad {
     pub result: LoadResult,
     pub validated: Vec<omnigraph_planner::explain::Explain>,
     pub diagnostics: LoadDiagnostics,
 }
 
-/// The outcome of a load that may only be checked. One value per load, built
-/// once and consumed at once, so the receipt's size is not boxed.
+/// What a load did. One value per load, built once and consumed at once, so
+/// the receipt's size is not boxed.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum LoadOutcome {
+    /// One commit published the accepted records.
     Published(LoadReceipt),
-    Checked(LoadCheckReceipt),
+    /// A check ran every validation and published nothing.
+    Checked(UnpublishedLoad),
+    /// A `skip` load rejected every record, so there was nothing to publish
+    /// and no commit was made.
+    NothingAccepted(UnpublishedLoad),
 }
 
 impl LoadOutcome {
     fn result_mut(&mut self) -> &mut LoadResult {
         match self {
             Self::Published(receipt) => &mut receipt.result,
-            Self::Checked(receipt) => &mut receipt.result,
+            Self::Checked(load) | Self::NothingAccepted(load) => &mut load.result,
         }
     }
 
-    /// The receipt of a load that was not a check.
+    /// The receipt of a load that published. Only a check or a `skip` load can
+    /// end otherwise, and the wrappers that call this ask for neither.
     fn published(self) -> Result<LoadReceipt> {
         match self {
             Self::Published(receipt) => Ok(receipt),
-            Self::Checked(_) => Err(OmniError::manifest_internal(
-                "a load that was not a check returned a check report",
+            Self::Checked(_) | Self::NothingAccepted(_) => Err(OmniError::manifest_internal(
+                "a load that asked for neither a check nor skip published nothing",
             )),
         }
+    }
+}
+
+/// Whose fault an error in the typing of one record is. A `skip` load rejects
+/// a [`Fault::Record`] and refuses on a [`Fault::Set`]. One function decides
+/// ([`classify`]); the places that type a record alone call it and add no rule
+/// of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// A bad request about the record's own content: it does not parse, names
+    /// an unknown type, lacks or misspells a property, carries a value its type
+    /// or a constraint on one entity refuses (`@range`, `@check`, an enum).
+    Record,
+    /// Anything else: a limit, a storage fault, a conflict, an engine fault.
+    /// Skipping it would turn a fault of the load or of the engine into a
+    /// plausible partial load.
+    Set,
+}
+
+/// The one rule: an error is a record's fault only when it is a
+/// [`ManifestErrorKind::BadRequest`], which the per-record steps raise for the
+/// record's own content. An `Internal`, `Conflict` or `NotFound` manifest error,
+/// a resource limit and every other error propagate.
+pub(crate) fn classify(error: &OmniError) -> Fault {
+    match error {
+        OmniError::Manifest(ManifestError {
+            kind: ManifestErrorKind::BadRequest,
+            ..
+        }) => Fault::Record,
+        _ => Fault::Set,
     }
 }
 
@@ -744,7 +783,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        query_memory_bytes: u64,
+        load_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         // Engine-layer policy gate (MR-722 fan-out / PR #3). Scope is
         // `Branch(branch)` to match the HTTP-layer Change convention.
@@ -767,7 +806,7 @@ impl Omnigraph {
             stage_write_concurrency,
             history_release_bytes,
             write_budget,
-            query_memory_bytes,
+            load_memory_bytes,
         ))
         .await
     }
@@ -785,7 +824,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        query_memory_bytes: u64,
+        load_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         // Schema/catalog authority is captured once via the `WriteTxn` (plus its
         // cheap trailing identity-marker fence); the only second full validation
@@ -833,7 +872,7 @@ impl Omnigraph {
                 stage_write_concurrency,
                 history_release_bytes,
                 write_budget,
-                query_memory_bytes,
+                load_memory_bytes,
             )
             .await
             .map_err(|error| {
@@ -973,7 +1012,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        query_memory_bytes: u64,
+        load_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         load_jsonl_data(
             self,
@@ -986,7 +1025,7 @@ impl Omnigraph {
             stage_write_concurrency,
             history_release_bytes,
             write_budget,
-            query_memory_bytes,
+            load_memory_bytes,
         )
         .await
     }
@@ -1047,13 +1086,43 @@ async fn load_jsonl_data(
     stage_write_concurrency: usize,
     history_release_bytes: HistoryReleaseBytes,
     write_budget: WriteBudget,
-    query_memory_bytes: u64,
+    load_memory_bytes: u64,
+) -> Result<LoadOutcome> {
+    load_jsonl_data_attempts(
+        db,
+        branch,
+        data,
+        mode,
+        actor_id,
+        input_shape,
+        options,
+        stage_write_concurrency,
+        history_release_bytes,
+        write_budget,
+        load_memory_bytes,
+    )
+    .await
+    .map_err(OmniError::into_load_limit)
+}
+
+async fn load_jsonl_data_attempts(
+    db: &Omnigraph,
+    branch: Option<&str>,
+    data: &str,
+    mode: LoadMode,
+    actor_id: Option<&str>,
+    input_shape: LoadInputShape<'_>,
+    options: LoadOptions,
+    stage_write_concurrency: usize,
+    history_release_bytes: HistoryReleaseBytes,
+    write_budget: WriteBudget,
+    load_memory_bytes: u64,
 ) -> Result<LoadOutcome> {
     // Every public load entry point already owns a stable `&str` payload
     // (`load_file_as` reads its file once). Replay that slice directly on a
     // pre-effect retry; copying it into a second raw byte buffer would double
     // peak input memory before the parser's per-type materialization.
-    let memory = crate::engine::LoadMemory::new(query_memory_bytes)?;
+    let memory = crate::engine::LoadMemory::new(load_memory_bytes)?;
     let csv_input;
     let input = match input_shape {
         LoadInputShape::LoaderCompatible => LoadAttemptInput::LoaderCompatible,
@@ -1384,20 +1453,13 @@ async fn load_jsonl_reader_once<R: BufRead>(
         node_lines,
         edge_lines,
     } = strict_rows;
-    // A `skip` load types each record alone, so a record whose value is of the
-    // wrong type is rejected by its line instead of failing the whole batch.
+    // A `skip` load types each record alone, so a fault one record carries is
+    // rejected by its line instead of failing the whole batch.
     if rejects.skipping() {
-        drop_invalid_strict_rows(
+        reject_faulty_strict_records(
             &catalog,
-            "node",
             &mut strict_nodes,
             &node_lines,
-            &mut rejects,
-            write_budget,
-        )?;
-        drop_invalid_strict_rows(
-            &catalog,
-            "edge",
             &mut strict_edges,
             &edge_lines,
             &mut rejects,
@@ -1682,18 +1744,27 @@ async fn load_jsonl_reader_once<R: BufRead>(
     let validate_elapsed = validate_started.elapsed();
     // A check ends here: every validation and resolution has run against the
     // pinned base, and nothing has been staged or published.
-    if options.check {
+    // A load that rejected every record has nothing to publish: it makes no
+    // commit and says so, where an empty load of no records still publishes
+    // its empty commit (`G6`).
+    let nothing_accepted = rejects.total() > 0 && loaded_rows == 0;
+    if options.check || nothing_accepted {
         let timings = LoadTimings {
             parse_ms: parse_elapsed.as_millis() as u64,
             validate_ms: validate_elapsed.as_millis() as u64,
             commit_ms: 0,
             total_ms: started.elapsed().as_millis() as u64,
         };
-        return Ok(LoadOutcome::Checked(LoadCheckReceipt {
+        let unpublished = UnpublishedLoad {
             result,
             validated,
             diagnostics: rejects.into_diagnostics(timings),
-        }));
+        };
+        return Ok(if options.check {
+            LoadOutcome::Checked(unpublished)
+        } else {
+            LoadOutcome::NothingAccepted(unpublished)
+        });
     }
     let commit_started = std::time::Instant::now();
 
@@ -1738,47 +1809,164 @@ async fn load_jsonl_reader_once<R: BufRead>(
     }))
 }
 
-/// Drop every record of `rows` (node or edge, by `kind`) whose values the
-/// type refuses, rejecting each by its source line. Only a record's own fault is
-/// skipped; a fault of the set is the judge's, later, and is never skipped.
-fn drop_invalid_strict_rows(
+/// Type each strict record alone and reject the ones that carry a fault of
+/// their own ([`Fault::Record`]), by source line: a value its type refuses, a
+/// constraint on the entity's own values (`@range`, `@check`, an enum), a
+/// missing required property or key, an unknown property. Then reject each edge
+/// whose endpoint was rejected, with the reason `endpoint rejected at line N`:
+/// the edge cannot load without its node, and the rejected node is the cause,
+/// so the edge counts against the bound too. A fault of the set (a duplicate
+/// key, an endpoint that exists nowhere, a cardinality) is the judge's, later,
+/// and is never skipped; an error that is not a record's propagates.
+///
+/// An endpoint is identified only when the rejected record named it (its `id`,
+/// or its `@key` values): a record rejected before its identity was read (a
+/// line that does not parse) leaves its edges to the judge, which refuses the
+/// load for an endpoint that exists nowhere. An edge to a rejected record is
+/// rejected even if an older node of that id is stored: the load asked to
+/// replace that node and did not.
+fn reject_faulty_strict_records(
     catalog: &Catalog,
-    kind: &str,
-    rows: &mut HashMap<String, Vec<JsonValue>>,
-    lines: &HashMap<String, Vec<usize>>,
+    nodes: &mut HashMap<String, Vec<JsonValue>>,
+    node_lines: &HashMap<String, Vec<usize>>,
+    edges: &mut HashMap<String, Vec<JsonValue>>,
+    edge_lines: &HashMap<String, Vec<usize>>,
     rejects: &mut RejectCollector,
     write_budget: WriteBudget,
 ) -> Result<()> {
-    let mut names: Vec<String> = rows.keys().cloned().collect();
+    let line_of = |lines: &HashMap<String, Vec<usize>>, name: &str, index: usize| {
+        lines
+            .get(name)
+            .and_then(|lines| lines.get(index))
+            .copied()
+            .unwrap_or(0)
+    };
+    // (node type, id) of every rejected node, with the line it sat on.
+    let mut rejected_nodes: HashMap<(String, String), usize> = HashMap::new();
+
+    let mut names: Vec<String> = nodes.keys().cloned().collect();
     names.sort();
     for name in names {
-        let table_key = format!("{kind}:{name}");
-        let originals = rows.remove(&name).unwrap_or_default();
+        let originals = nodes.remove(&name).unwrap_or_default();
         let mut kept = Vec::with_capacity(originals.len());
         for (index, row) in originals.into_iter().enumerate() {
-            match normalize_strict_json_rows(
-                catalog,
-                &table_key,
-                std::slice::from_ref(&row),
-                write_budget,
-            ) {
-                Ok(_) => kept.push(row),
-                Err(error) if is_record_fault(&error) => {
-                    let line = lines
-                        .get(&name)
-                        .and_then(|lines| lines.get(index))
-                        .copied()
-                        .unwrap_or(0);
-                    rejects.reject(line, error.to_string())?;
+            match record_fault(catalog, &format!("node:{name}"), &row, write_budget)? {
+                None => kept.push(row),
+                Some(reason) => {
+                    let line = line_of(node_lines, &name, index);
+                    if let Some(id) = rejected_node_id(catalog, &name, &row, write_budget) {
+                        rejected_nodes.entry((name.clone(), id)).or_insert(line);
+                    }
+                    rejects.reject(line, reason)?;
                 }
-                Err(error) => return Err(error),
             }
         }
         if !kept.is_empty() {
-            rows.insert(name, kept);
+            nodes.insert(name, kept);
+        }
+    }
+
+    let columns = catalog.system_columns;
+    let mut names: Vec<String> = edges.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        let edge_type = catalog.edge_types.get(&name);
+        let originals = edges.remove(&name).unwrap_or_default();
+        let mut kept = Vec::with_capacity(originals.len());
+        for (index, row) in originals.into_iter().enumerate() {
+            let line = line_of(edge_lines, &name, index);
+            if let Some(reason) =
+                record_fault(catalog, &format!("edge:{name}"), &row, write_budget)?
+            {
+                rejects.reject(line, reason)?;
+                continue;
+            }
+            let rejected_endpoint = edge_type.and_then(|edge_type| {
+                [
+                    (columns.src, &edge_type.from_type),
+                    (columns.dst, &edge_type.to_type),
+                ]
+                .into_iter()
+                .find_map(|(column, node_type)| {
+                    let id = row.get(column)?.as_str()?;
+                    rejected_nodes
+                        .get(&(node_type.clone(), id.to_string()))
+                        .copied()
+                })
+            });
+            match rejected_endpoint {
+                Some(endpoint_line) => {
+                    rejects.reject(line, format!("endpoint rejected at line {endpoint_line}"))?
+                }
+                None => kept.push(row),
+            }
+        }
+        if !kept.is_empty() {
+            edges.insert(name, kept);
         }
     }
     Ok(())
+}
+
+/// The fault of one record typed alone, if it carries one: the error of its
+/// typing or of a constraint on its own values, as long as [`classify`] calls
+/// it the record's. `Err` is an error that is not.
+fn record_fault(
+    catalog: &Catalog,
+    table_key: &str,
+    row: &JsonValue,
+    write_budget: WriteBudget,
+) -> Result<Option<String>> {
+    match normalize_strict_json_rows(catalog, table_key, std::slice::from_ref(row), write_budget) {
+        Ok(batch) => {
+            let type_name = table_key
+                .split_once(':')
+                .map_or(table_key, |(_, name)| name);
+            Ok(
+                crate::validate::load::value_check(table_key, type_name, catalog, &batch)
+                    .into_iter()
+                    .min_by_key(|(declaration, _, _)| *declaration)
+                    .map(|(_, _, error)| error.to_string()),
+            )
+        }
+        Err(error) if classify(&error) == Fault::Record => Ok(Some(error.to_string())),
+        Err(error) => Err(error),
+    }
+}
+
+/// The id a rejected node would have had, when its record names it: the
+/// `@key` values of a keyed type, else the id the record gave. `None` when it
+/// cannot be told (a key value that does not type).
+fn rejected_node_id(
+    catalog: &Catalog,
+    type_name: &str,
+    row: &JsonValue,
+    write_budget: WriteBudget,
+) -> Option<String> {
+    let node_type = catalog.node_types.get(type_name)?;
+    let explicit = row
+        .get(catalog.system_columns.id)
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let Some(key) = &node_type.key else {
+        return explicit;
+    };
+    let columns = key
+        .iter()
+        .map(|property| {
+            let field = node_type.arrow_schema.field_with_name(property).ok()?;
+            build_column_from_json(
+                property,
+                field.data_type(),
+                true,
+                std::slice::from_ref(row),
+                JsonConversionMode::Strict,
+                write_budget,
+            )
+            .ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    canonical_key_id(&columns, 0).ok().flatten().or(explicit)
 }
 
 /// A CSV overwrite as a plan: the operators read, parse, judge and stage, the
@@ -2065,6 +2253,10 @@ struct StrictGraphRows {
 /// collects none and fails on its first fault.
 struct RejectCollector {
     max: Option<usize>,
+    /// The rejects seen so far, kept to the lowest lines: pruned to
+    /// [`REJECTED_LISTED_MAX`] whenever twice that many are held, and sorted by
+    /// line when the report is built, so the list is the first records of the
+    /// source whichever stage found them.
     listed: Vec<RejectedRecord>,
     total: usize,
 }
@@ -2085,39 +2277,52 @@ impl RejectCollector {
         self.max.is_some()
     }
 
+    fn total(&self) -> usize {
+        self.total
+    }
+
     /// Reject one record, or refuse the whole load once more than the bound
     /// are rejected: nothing has been staged, so the refusal publishes nothing.
+    /// A reason is the fault's text without its own `line N:` prefix, which the
+    /// record's `line` already says, so every stage reports one shape.
     fn reject(&mut self, line: usize, reason: String) -> Result<()> {
+        let prefix = format!("line {line}: ");
+        let reason = reason
+            .strip_prefix(&prefix)
+            .map(str::to_string)
+            .unwrap_or(reason);
         self.total += 1;
-        if self.listed.len() < REJECTED_LISTED_MAX {
-            self.listed.push(RejectedRecord { line, reason });
+        self.listed.push(RejectedRecord { line, reason });
+        if self.listed.len() >= REJECTED_LISTED_MAX.saturating_mul(2) {
+            self.listed.sort_by_key(|record| record.line);
+            self.listed.truncate(REJECTED_LISTED_MAX);
         }
         if let Some(max) = self.max
             && self.total > max
         {
-            let first = &self.listed[0];
+            let first = self
+                .listed
+                .iter()
+                .min_by_key(|record| record.line)
+                .expect("invariant: a reject was just listed");
             return Err(OmniError::manifest(format!(
-                "more than {max} records were rejected (the --max-rejected / max_rejected bound); \
-                 nothing was loaded. First: line {}: {}",
+                "more than {max} records were rejected (the `--max-rejected` / `max_rejected` \
+                 bound; raise it or fix the source); nothing was loaded. First: line {}: {}",
                 first.line, first.reason
             )));
         }
         Ok(())
     }
 
-    fn into_diagnostics(self, timings: LoadTimings) -> LoadDiagnostics {
+    fn into_diagnostics(mut self, timings: LoadTimings) -> LoadDiagnostics {
+        self.listed.sort_by_key(|record| record.line);
+        self.listed.truncate(REJECTED_LISTED_MAX);
         LoadDiagnostics {
             rejected: self.listed,
             rejected_total: self.total,
             timings,
         }
     }
-}
-
-/// Whether `error` is a fault of one record, which a `skip` load rejects: a
-/// bad request about the record's own content, not a limit or a storage fault.
-fn is_record_fault(error: &OmniError) -> bool {
-    matches!(error, OmniError::Manifest(_))
 }
 
 const GRAPH_BATCH_MAX_LINE_BYTES: usize = KEYED_WRITE_MAX_BYTES as usize;
@@ -2484,7 +2689,7 @@ fn parse_strict_graph_rows<R: BufRead>(
         })();
         match outcome {
             Ok(()) => {}
-            Err(error) if rejects.skipping() && is_record_fault(&error) => {
+            Err(error) if rejects.skipping() && classify(&error) == Fault::Record => {
                 rejects.reject(line_number, error.to_string())?;
             }
             Err(error) => return Err(error),
@@ -4880,6 +5085,69 @@ fn integer_cmp_float(integer: i128, float: f64) -> Option<Ordering> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One rule says whose fault an error is, and cases are data: only a
+    /// `BadRequest` about a record's content is the record's. An `Internal`,
+    /// `Conflict` or `NotFound` manifest fault, a resource limit, a storage
+    /// fault and an arrow fault are the set's (or the engine's), whatever the
+    /// stage that raised them, so a `skip` load refuses on them.
+    // contract: write:8
+    #[test]
+    fn classify_calls_only_a_bad_request_a_record_fault() {
+        let cases: Vec<(&str, OmniError, Fault)> = vec![
+            (
+                "bad request",
+                OmniError::manifest("bad value"),
+                Fault::Record,
+            ),
+            (
+                "internal invariant",
+                OmniError::manifest_internal("@key property is missing from its schema"),
+                Fault::Set,
+            ),
+            (
+                "conflict",
+                OmniError::manifest_conflict("the head moved"),
+                Fault::Set,
+            ),
+            (
+                "not found",
+                OmniError::manifest_not_found("no such branch"),
+                Fault::Set,
+            ),
+            (
+                "resource limit",
+                OmniError::resource_limit("load_memory_bytes", 1, 2),
+                Fault::Set,
+            ),
+        ];
+        for (label, error, fault) in cases {
+            assert_eq!(classify(&error), fault, "{label}: {error}");
+        }
+    }
+
+    /// A rejected record is listed by line whichever stage found it, its reason
+    /// carries no `line N:` prefix of its own, the list keeps the lowest lines
+    /// when more than the listed bound are rejected, and the count stays exact.
+    #[test]
+    fn rejects_list_by_line_without_a_line_prefix_and_keep_the_first_lines() {
+        let mut rejects = RejectCollector::new(OnError::Skip {
+            max_rejected: usize::MAX,
+        });
+        let total = REJECTED_LISTED_MAX * 3;
+        for line in (1..=total).rev() {
+            rejects.reject(line, format!("line {line}: bad")).unwrap();
+        }
+        let diagnostics = rejects.into_diagnostics(LoadTimings::default());
+        assert_eq!(diagnostics.rejected_total, total);
+        assert_eq!(diagnostics.rejected.len(), REJECTED_LISTED_MAX);
+        assert_eq!(diagnostics.rejected[0].line, 1);
+        assert_eq!(diagnostics.rejected[0].reason, "bad");
+        assert_eq!(
+            diagnostics.rejected.last().unwrap().line,
+            REJECTED_LISTED_MAX
+        );
+    }
     use crate::Session;
     use crate::db::Omnigraph;
     use arrow_array::Array;

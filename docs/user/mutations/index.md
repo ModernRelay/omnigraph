@@ -185,7 +185,7 @@ with the kind named; an unmapped one stores null when nullable.
 
 Float values must be finite and representable by their declared `F32` or
 `F64` type; NaN, infinity and overflow refuse the load. Each decoded batch
-is held against the statement's `query_memory_bytes` allowance before it
+is held against the statement's `load_memory_bytes` allowance before it
 is retained, and each staged-write input against `write_max_bytes`.
 
 Node ids derive from the `@key` as in a JSONL load; an edge's `from` and `to`
@@ -268,7 +268,7 @@ the rows drain; nothing commits before the publish, a refusal deletes them all.
 An append or merge keeps the keyed adapter's ceilings
 (`retained keyed batch bytes per operation`, `keyed entities for <table>`,
 `keyed entity bytes for <table>`).
-The [`query_memory_bytes`](../queries/settings.md) setting bounds one
+The [`load_memory_bytes`](../queries/settings.md) setting bounds one
 `load csv` statement's tracked memory as a whole: the retained source, every
 decoded batch, validation state and the staging working set; a streaming
 overwrite's working set is its open fragments and the writers in flight.
@@ -284,7 +284,7 @@ the same validators, and every reprepare attempt reuses those bytes.
 An object replaced between the probe and the read refuses as an
 external-source error, and nothing is staged.
 Raising `write_max_bytes` lifts `strict_input_arrow_bytes` and
-`staged_write_input_bytes`; raising `query_memory_bytes` admits a larger
+`staged_write_input_bytes`; raising `load_memory_bytes` admits a larger
 statement; raising `load_source_max_bytes` lifts `csv_source_bytes`. No setting
 lifts a merge's [validation limit](../branching/merge.md#validation-limit),
 which counts a branch's commits together. See [Blob limits](../blobs.md#limits).
@@ -305,7 +305,7 @@ Oversized work returns a resource-limit error before its data is staged or
 published. These checks do not bound total engine memory. The setting can
 change each allowance from its 32 MiB default; a CSV overwrite stages its
 input as a vector of reader batches, each bounded by the allowance, under
-the statement's `query_memory_bytes`. Split larger inserts, updates, keyed
+the statement's `load_memory_bytes`. Split larger inserts, updates, keyed
 loads and deletes into explicit commits. An overwrite replaces each
 represented type as one image and cannot be split: it keeps its bulk-input
 behavior and remains subject to its removed-ID check.

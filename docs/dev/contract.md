@@ -480,19 +480,22 @@ Full rules: [queries](../user/queries/index.md),
    disconnects or stops waiting. A caller cannot cancel it, and nothing
    bounds how much later it lands. A caller that stopped waiting holds an
    unknown outcome (`E4`).
-8. `write:8` A `load` can be checked: it runs every validation and key and
-   edge resolution the load would run, writes nothing, moves no head and
+8. `write:8` A `load` can be checked: it runs every validation and every key
+   and edge resolution the load would run, writes nothing, moves no head and
    creates no branch, and reports what it would load and no commit. A check
-   refuses with the error the load would. A load can set aside record-level
-   faults (a line that does not parse, an unknown type, a value of the wrong
-   type) up to a bound and still publish one commit of the accepted records;
-   with more rejects than the bound, or any fault of the set as a whole (a
-   duplicate key, an edge with no endpoint, a cardinality), it refuses and
-   publishes nothing. It is refused with `overwrite`. Every JSONL door
-   answers one report: counts per type, the commit, the rejected records by
-   line, the index states and stage timings. A bound the operator
-   left unset follows the memory the process can use, and a refusal names the
-   setting and the value that would admit the request.
+   refuses with the error the load would for everything it runs; the errors of
+   staging and publication, and a commit that lands between the check and the
+   load, are outside it. A load can set aside the faults one record carries
+   (a line that does not parse; an unknown type or property; a missing
+   required property or key; a value its type, `@range`, `@check` or an enum
+   refuses), and each edge to a node it set aside, up to a bound, and still
+   publish one commit of the accepted records; a load that sets aside every
+   record publishes none and says so. With more rejects than the bound, or with
+   any fault of the set as a whole (a duplicate key, an edge whose endpoint
+   exists nowhere, a cardinality), it refuses and publishes nothing. It is
+   refused with `overwrite`. Every JSONL door answers one report: how the load
+   ended, counts per type, the commit, the rejected records by line, the
+   index states and stage timings.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 
@@ -656,7 +659,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G3` | `E7`, `maintain.changes` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7 |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
-| `G6` | `write.changes` | A write that changes no value still publishes a commit, and so does a load with no rows | No design yet |
+| `G6` | `write.changes` | A write that changes no value still publishes a commit, and so does a load with no rows; a `skip` load that rejected every record publishes none (`write:8`) | No design yet |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
 | `G8` | `write:4` | There is no revert. Undo is a hand-written inverse commit, or a branch started at the earlier commit | No design yet |
 | `G9` | Definitions, Commit | A commit records its actor only | No design yet |
@@ -693,7 +696,7 @@ says so in its contract line.
 | `D12` | `E4`, Kinds | A stream that fails after its headers ends in a cut-off body. A merge that deletes its source can report success when the delete failed | Every failure typed? |
 | `D14` | Kinds | A load onto a new branch is two steps | One commit? |
 | `D15` | `E4` | The CLI's direct `schema apply` reports a version number and no commit id; the engine and a served deployment name the commit | Name the commit at every door? |
-| `D16` | `E5` | A served request can raise four resource settings up to the larger of the server's value and the built-in default, so a budget an operator set below the default can be raised back to it | The server's value as the ceiling? |
+| `D16` | `E5` | A served request can raise five resource settings (`traversal_work_limit`, `query_memory_bytes`, `load_memory_bytes`, `write_max_bytes`, `load_source_max_bytes`) up to the larger of the server's value and the built-in default, so a budget an operator set below the default can be raised back to it. A process whose `load_memory_bytes` nobody set derives it once at start from the memory it can use, so that value is the server's own and the ceiling; the allowance is per load, and the server's workload admission reserves a load's source length plus `load_source_max_bytes`, not its allowance | The server's value as the ceiling? A load's allowance reserved at admission? |
 | `D17` | `maintain:3` | Maintenance runs only when asked, so at a steady write rate the debt grows until an operator acts, and `optimize` then makes writers on `main` wait | Who runs maintenance when the work never stops: a reconciler started by a threshold, or only the operator? |
 | `D18` | `read:3` | A past read is refused when a property it asks for was added or renamed since | Resolve a past read through identity: a renamed property under its new name, one added since as null, refusing only one created again? |
 | `D19` † | `merge:3`, `write:3` | A claim is a write with a named head, so claimants on a busy branch refuse each other and unrelated writers refuse them | A claim on a task or entity that exactly one of several claimants wins, that tells the others who holds it, and that no unrelated commit refuses? One that expires needs a version its holder's later writes must name, not only an expiry |

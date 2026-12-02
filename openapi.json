@@ -9620,7 +9620,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IngestOutput"
+                  "$ref": "#/components/schemas/LoadReportOutput"
                 }
               }
             }
@@ -10053,7 +10053,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GraphBatchLoadOutput"
+                  "$ref": "#/components/schemas/LoadReportOutput"
                 }
               }
             }
@@ -16303,112 +16303,6 @@
           }
         }
       },
-      "GraphBatchLoadOutput": {
-        "type": "object",
-        "description": "Terminal result for the raw graph-level NDJSON load surface.",
-        "required": [
-          "branch",
-          "branch_created",
-          "mode",
-          "nodes",
-          "edges",
-          "total_entities",
-          "embedding_generation"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "base_branch": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Base branch a fork was requested from, even when the target already\nexisted. `null` when the request omitted `from`."
-          },
-          "branch": {
-            "type": "string"
-          },
-          "branch_created": {
-            "type": "boolean"
-          },
-          "check": {
-            "type": "boolean",
-            "description": "True when the load only checked: every validation ran, nothing was\nwritten, `commit` is `null`, and the counts are what it would load."
-          },
-          "commit": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/CommitOutput"
-              }
-            ]
-          },
-          "edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical edge declarations touched by this batch, sorted by name."
-          },
-          "embedding_generation": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
-                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
-              }
-            ]
-          },
-          "indexes_not_current": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/IndexStatusOutput"
-            },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
-          },
-          "mode": {
-            "$ref": "#/components/schemas/LoadMode"
-          },
-          "nodes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical node declarations touched by this batch, sorted by name."
-          },
-          "rejected": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RejectedRecordOutput"
-            },
-            "description": "The rejected records, at most the first 1000, by source line."
-          },
-          "rejected_count": {
-            "type": "integer",
-            "description": "Records the load rejected (`on_error=skip`); always exact.",
-            "minimum": 0
-          },
-          "timings": {
-            "$ref": "#/components/schemas/LoadTimingsOutput",
-            "description": "How long each stage of the load took."
-          },
-          "total_entities": {
-            "type": "integer",
-            "minimum": 0
-          }
-        }
-      },
       "GraphDiscoveryEntry": {
         "type": "object",
         "description": "A graph's existence, without storage, schema, data, or serving metadata.",
@@ -16673,115 +16567,6 @@
           }
         }
       },
-      "IngestOutput": {
-        "type": "object",
-        "required": [
-          "uri",
-          "branch",
-          "branch_created",
-          "mode",
-          "nodes",
-          "edges",
-          "total_entities",
-          "embedding_generation"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "base_branch": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Base branch a fork was requested from (the request's `from`), echoed\neven when the branch already existed. `null` when `from` was absent."
-          },
-          "branch": {
-            "type": "string"
-          },
-          "branch_created": {
-            "type": "boolean"
-          },
-          "check": {
-            "type": "boolean",
-            "description": "True when the load only checked: every validation ran, nothing was\nwritten, `commit` is `null`, and the counts are what it would load."
-          },
-          "commit": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/CommitOutput"
-              }
-            ]
-          },
-          "edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical edge declarations touched by this load, sorted by name."
-          },
-          "embedding_generation": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
-                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
-              }
-            ]
-          },
-          "indexes_not_current": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/IndexStatusOutput"
-            },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
-          },
-          "mode": {
-            "$ref": "#/components/schemas/LoadMode"
-          },
-          "nodes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical node declarations touched by this load, sorted by name."
-          },
-          "rejected": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RejectedRecordOutput"
-            },
-            "description": "The rejected records, at most the first 1000, by source line."
-          },
-          "rejected_count": {
-            "type": "integer",
-            "description": "Records the load rejected (`on_error=skip`); always exact.",
-            "minimum": 0
-          },
-          "timings": {
-            "$ref": "#/components/schemas/LoadTimingsOutput",
-            "description": "How long each stage of the load took."
-          },
-          "total_entities": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "uri": {
-            "type": "string"
-          }
-        }
-      },
       "IngestRequest": {
         "type": "object",
         "required": [
@@ -17010,6 +16795,120 @@
           }
         }
       },
+      "LoadReportOutput": {
+        "type": "object",
+        "description": "The one report every load door answers (the CLI's `--json`, `POST /load`,\n`POST /load/ndjson` and the MCP `load` tool), built from the engine's\noutcome by [`load_report`]: the counts per type, the commit, the index\nstates, the records a `skip` load rejected and the stage timings.",
+        "required": [
+          "branch",
+          "branch_created",
+          "mode",
+          "nodes",
+          "edges",
+          "total_entities",
+          "embedding_generation",
+          "status"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base branch a fork was requested from (the request's `from`), echoed\neven when the branch already existed. `null` when `from` was absent."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "branch_created": {
+            "type": "boolean"
+          },
+          "commit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CommitOutput",
+                "description": "The commit the load published; `null` unless `status` is `published`."
+              }
+            ]
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
+            },
+            "description": "Logical edge declarations touched by this load, sorted by name."
+          },
+          "embedding_generation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
+                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
+              }
+            ]
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent unless the load published,\nand when the check could not run."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LoadMode"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
+            },
+            "description": "Logical node declarations touched by this load, sorted by name."
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RejectedRecordOutput"
+            },
+            "description": "The rejected records, at most the first 1000, by source line."
+          },
+          "rejected_count": {
+            "type": "integer",
+            "description": "Records the load rejected (`on_error=skip`); always exact.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoadStatus"
+          },
+          "timings": {
+            "$ref": "#/components/schemas/LoadTimingsOutput",
+            "description": "How long each stage of the load took."
+          },
+          "total_entities": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The graph the load ran on, as the door was asked for it; absent where\nthe route addresses the graph by its path."
+          }
+        }
+      },
       "LoadSliceExecutedOutput": {
         "type": "object",
         "description": "What one slice of a `CsvSource` measured: a byte range of the capture\nparsed whole by one partition.",
@@ -17065,6 +16964,15 @@
             "minimum": 0
           }
         }
+      },
+      "LoadStatus": {
+        "type": "string",
+        "description": "How a load ended.",
+        "enum": [
+          "published",
+          "checked",
+          "nothing_published"
+        ]
       },
       "LoadTimingsOutput": {
         "type": "object",
@@ -17869,9 +17777,14 @@
             "maximum": 262144,
             "minimum": 1024
           },
+          "load_memory_bytes": {
+            "type": "integer",
+            "description": "the memory one load tracks, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused; left unset, a process derives it once when it starts from the memory it can use (an eighth of what its own cgroup and the host leave available, between this default and 4 GiB), and `show` reports the derived value with source `derived`; a value set by the environment, a file or a request is used as given; for `load csv`, left unset, `load_source_max_bytes` is raised to a tenth of it and `write_max_bytes` to a sixteenth of it",
+            "minimum": 1
+          },
           "load_source_max_bytes": {
             "type": "integer",
-            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `query_memory_bytes`), and a larger source is refused by the memory admission, which names `query_memory_bytes` and the value that would admit it",
+            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `load_memory_bytes`), and a larger source is refused by the memory admission, which names `load_memory_bytes` and the value that would admit it",
             "minimum": 1
           },
           "merge_lineage": {
@@ -17885,7 +17798,7 @@
           },
           "query_memory_bytes": {
             "type": "integer",
-            "description": "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold; a load statement's allowance, when this setting is left unset, is derived from the memory the process can use (an eighth of it, between this default and 4 GiB, so an ordinary first `load csv` is admitted); a value set by the environment, a file or a request is used as given",
+            "description": "the memory pool one read query runs under; tracked work past it is refused, and a raised value is memory one query may hold; a load has its own allowance, `load_memory_bytes`",
             "minimum": 1
           },
           "traversal_work_limit": {
@@ -17896,7 +17809,7 @@
           },
           "write_max_bytes": {
             "type": "integer",
-            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance, so entities wider than 4 KiB are staged, not refused",
+            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance (see `load_memory_bytes`), so entities wider than 4 KiB are staged, not refused",
             "minimum": 1
           }
         },

@@ -30,13 +30,19 @@ edits.
 > the CLI never picks a mode for you.
 
 > **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
-> validation and writes nothing, reporting what would load with `commit: null`. `load --on-error
-> skip [--max-rejected N]` (`POST /load/ndjson?on_error=skip`) rejects record-level faults by line
-> and loads the rest as one commit, refusing entirely past `N`; a fault of the set (duplicate key,
-> missing edge endpoint) is never skipped, and `skip` is refused with `--mode overwrite`. Every
-> JSONL door answers one report: counts per type, `commit`, `rejected_count`/`rejected`,
-> `indexes_not_current`, `timings`. A `load csv` allowance, source bound and overwrite-batch bound
-> derive from host memory when unset; a refusal names the setting and the value that would pass.
+> validation and resolution (not staging or publication) and writes nothing, reporting what would
+> load with `status: checked` and `commit: null`. `load --on-error skip [--max-rejected N]`
+> (`POST /load/ndjson?on_error=skip`) rejects each fault one record carries by line (a bad line, an
+> unknown type or property, a missing required property or key, a value its type or `@range`,
+> `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
+> and loads the rest as one commit, refusing entirely past `N`. A load that rejects every record
+> makes no commit (`status: nothing_published`): read `status`, not the exit code, to know data
+> loaded. A fault of the set (duplicate key, an edge whose endpoint exists nowhere) is never
+> skipped, and `skip` is refused with `--mode overwrite`. Every JSONL door answers one report:
+> `status`, counts per type, `commit`, `rejected_count`/`rejected`, `indexes_not_current`,
+> `timings`. A load's memory is its own setting, `load_memory_bytes`, which a process derives once
+> at start from the memory it can use when unset (`show` says `derived`); a refusal names the
+> setting and a value that would pass.
 
 > **Per-load bounds.** One keyed load (`append`/`merge`)
 > stages at most **8,192 entities and 32 MiB of Arrow memory per touched type**; a larger

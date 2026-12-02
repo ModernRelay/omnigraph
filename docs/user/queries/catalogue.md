@@ -166,6 +166,7 @@ binary's rows.
 | engine | enum(v2) | v2 | request |
 | explain_dump_dir | text |  | process |
 | history_release_bytes | integer(1024..=262144) | 262144 | request |
+| load_memory_bytes | integer(1..) | 157286400 | request |
 | load_source_max_bytes | integer(1..) | 33554432 | request |
 | merge_lineage | enum(off, on, verify) | on | request |
 | query_memory_bytes | integer(1..) | 157286400 | request |

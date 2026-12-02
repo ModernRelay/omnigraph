@@ -11,6 +11,7 @@ guide links to it instead of copying its value.
 | Resource | What bounds it | Owner |
 |---|---|---|
 | Read query memory | `query_memory_bytes`, the pool one read query runs under | [settings table](../queries/settings.md) |
+| Load memory | `load_memory_bytes`, derived once at start from the memory the process can use when unset | [settings table](../queries/settings.md) |
 | Write input | `write_max_bytes`, `load_source_max_bytes` | [settings table](../queries/settings.md) |
 | Served write input | `OMNIGRAPH_GLOBAL_BYTES_MAX`, `OMNIGRAPH_PER_ACTOR_BYTES_MAX`, `OMNIGRAPH_INGRESS_BYTES_MAX` | [admission limits](../deployment.md#admission-limits) |
 | Lance caches | a fixed capacity per open graph, see below | this page |
@@ -208,12 +209,12 @@ single run, not a benchmark):
 
 | Route | Result |
 |---|---|
-| `load csv … mode overwrite` of one 22.8 MB CSV, with `--set query_memory_bytes=2147483648` | 2.1 s wall, 609 MiB peak resident memory |
-| The same CSV at the default `query_memory_bytes` | refused before any write: `resource limit exceeded for query_memory_bytes`, `actual 588618359`, `limit 157286400`; a limit a little above `actual` was still refused, because the shares change with the limit |
+| `load csv … mode overwrite` of one 22.8 MB CSV, with `--set load_memory_bytes=2147483648` | 2.1 s wall, 609 MiB peak resident memory |
+| The same CSV at a `load_memory_bytes` of 150 MiB (the old fixed default; a process now derives a larger one from its host's memory) | refused before any write: `resource limit exceeded for load_memory_bytes`, `actual 588618359`, `limit 157286400`; a limit a little above `actual` was still refused, because the shares change with the limit |
 | 123 CLI `load --mode append` commands of 8,192 JSONL rows each (one process per commit) | 217 s wall in total, 764 MiB peak resident memory in the largest process; a commit took 0.15 s for the first chunk, 1.1 s for the 30th and about 2.5 s for the 60th and 90th |
 
-The default memory pool is the setting to raise for a CSV overwrite of a
-million rows; see the [settings table](../queries/settings.md) for its shares.
+The load allowance is the setting to raise for a CSV overwrite of a
+million rows on a host that reports no memory; see the [settings table](../queries/settings.md) for its shares.
 Other row widths, vector columns, object storage and the server route are not
 measured.
 
@@ -223,7 +224,7 @@ measured.
 |---|---|---|
 | `load_source_max_bytes` | The CSV object size, checked before a byte is read | The object is over the default; see the table |
 | `write_max_bytes` | Each staged-write input: an overwrite refuses a reader batch over it | A batch of wide rows or vectors is refused as `staged_write_input_bytes` |
-| `query_memory_bytes` | The statement's tracked memory: source pieces, decoded batches, validation | The load is refused with a memory resource limit |
+| `load_memory_bytes` | The statement's tracked memory: source pieces, decoded batches, validation | The load is refused with a memory resource limit |
 
 Pass them with `--set name=value` or a `set` line
 ([settings](../queries/settings.md)); defaults and the exact share arithmetic are
@@ -254,7 +255,7 @@ overwrite at 32 s, 31 CPU-s and 2.9 GB, on main commit `cc67600e`.
    `external_blobs.allow` policy lists, or, for a direct CLI run, in a local
    directory (the run admits it for that statement).
 2. Create the graph and apply the schema; declare `@index` where queries filter.
-3. Raise `load_source_max_bytes`, `write_max_bytes` and `query_memory_bytes`, and
+3. Raise `load_source_max_bytes`, `write_max_bytes` and `load_memory_bytes`, and
    on a server the matching `OMNIGRAPH_*` variables, only as far as the host's
    memory allows.
 4. Load each node type with `mode overwrite`, then each edge type.

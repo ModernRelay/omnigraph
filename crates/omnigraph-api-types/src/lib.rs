@@ -7,10 +7,7 @@ use omnigraph::db::{
     GraphCommit, GraphCommitKind, MergeOutcome, ReadTarget, SchemaApplyResult, Snapshot,
 };
 use omnigraph::error::{MergeConflict, MergeConflictKind as EngineMergeConflictKind};
-use omnigraph::loader::{
-    LoadCheckReceipt, LoadDiagnostics, LoadExecuted, LoadMode, LoadOperatorExecuted, LoadReceipt,
-    LoadResult,
-};
+use omnigraph::loader::{LoadExecuted, LoadMode, LoadOperatorExecuted, LoadOutcome, LoadResult};
 use omnigraph_compiler::SchemaMigrationStep;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::error::CompilerError;
@@ -263,12 +260,16 @@ pub struct SettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = load_source_max_bytes_schema)]
     pub load_source_max_bytes: Option<i64>,
-    /// `query_memory_bytes`: the memory pool one read query runs under, and
-    /// the allowance a load statement's read-reuse buffers are admitted
-    /// against, at least `1`; an `i64` like `traversal_work_limit`.
+    /// `query_memory_bytes`: the memory pool one read query runs under, at
+    /// least `1`; an `i64` like `traversal_work_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = query_memory_bytes_schema)]
     pub query_memory_bytes: Option<i64>,
+    /// `load_memory_bytes`: the memory one load tracks, at least `1`; an `i64`
+    /// like `traversal_work_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = load_memory_bytes_schema)]
+    pub load_memory_bytes: Option<i64>,
     /// `history_release_bytes`: the byte budget of a branch's buffer of
     /// unreleased commits for this request's mutate or merge publishes, `1024..=262144`; an
     /// `i64` like `traversal_work_limit`.
@@ -314,6 +315,9 @@ impl SettingsRequest {
         }
         if let Some(bytes) = self.query_memory_bytes {
             assignments.push((SettingId::QueryMemoryBytes, SettingValue::Integer(bytes)));
+        }
+        if let Some(bytes) = self.load_memory_bytes {
+            assignments.push((SettingId::LoadMemoryBytes, SettingValue::Integer(bytes)));
         }
         if let Some(bytes) = self.history_release_bytes {
             assignments.push((SettingId::HistoryReleaseBytes, SettingValue::Integer(bytes)));
@@ -371,6 +375,10 @@ fn load_source_max_bytes_schema() -> utoipa::openapi::schema::Object {
 
 fn query_memory_bytes_schema() -> utoipa::openapi::schema::Object {
     setting_schema(SettingId::QueryMemoryBytes)
+}
+
+fn load_memory_bytes_schema() -> utoipa::openapi::schema::Object {
+    setting_schema(SettingId::LoadMemoryBytes)
 }
 
 fn history_release_bytes_schema() -> utoipa::openapi::schema::Object {
@@ -908,50 +916,6 @@ impl LoadEmbeddingGeneration {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct IngestOutput {
-    pub uri: String,
-    pub branch: String,
-    /// Base branch a fork was requested from (the request's `from`), echoed
-    /// even when the branch already existed. `null` when `from` was absent.
-    pub base_branch: Option<String>,
-    pub branch_created: bool,
-    #[schema(value_type = LoadModeSchema)]
-    pub mode: LoadMode,
-    /// Logical node declarations touched by this load, sorted by name.
-    pub nodes: Vec<GraphBatchDeclarationOutput>,
-    /// Logical edge declarations touched by this load, sorted by name.
-    pub edges: Vec<GraphBatchDeclarationOutput>,
-    pub total_entities: usize,
-    /// `unsupported` when a loaded node type declares `@embed`, including
-    /// when all vectors were supplied; `null` otherwise.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schema(required = true)]
-    pub embedding_generation: Option<LoadEmbeddingGeneration>,
-    pub actor_id: Option<String>,
-    pub commit: Option<CommitOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. Absent when the check could not run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
-    /// True when the load only checked: every validation ran, nothing was
-    /// written, `commit` is `null`, and the counts are what it would load.
-    #[serde(default)]
-    pub check: bool,
-    /// Records the load rejected (`on_error=skip`); always exact.
-    #[serde(default)]
-    pub rejected_count: usize,
-    /// The rejected records, at most the first 1000, by source line.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rejected: Vec<RejectedRecordOutput>,
-    /// How long each stage of the load took.
-    #[serde(default)]
-    pub timings: LoadTimingsOutput,
-}
-
 /// The state of one declared index. `lagging` costs time (entities written
 /// since the build are read by a scan); `incompatible` refuses full-text
 /// searches until the index is rebuilt.
@@ -1078,41 +1042,117 @@ pub struct LoadTimingsOutput {
     pub total_ms: u64,
 }
 
-/// What every load door reports beside its counts, commit and index states: a
-/// check's marker, the records a `skip` load rejected and the stage timings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LoadReportDetails {
-    /// True when the load only checked: every validation ran, nothing was
-    /// written, `commit` is `null`, and the counts are what it would load.
-    pub check: bool,
+/// How a load ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadStatus {
+    /// One commit published the accepted records; `commit` names it.
+    Published,
+    /// The load only checked: every validation ran, nothing was written,
+    /// `commit` is `null`, and the counts are what it would load.
+    Checked,
+    /// The load rejected every record, so it made no commit: `commit` is
+    /// `null` and the counts are zero.
+    NothingPublished,
+}
+
+/// The one report every load door answers (the CLI's `--json`, `POST /load`,
+/// `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+/// outcome by [`load_report`]: the counts per type, the commit, the index
+/// states, the records a `skip` load rejected and the stage timings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LoadReportOutput {
+    /// The graph the load ran on, as the door was asked for it; absent where
+    /// the route addresses the graph by its path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    pub branch: String,
+    /// Base branch a fork was requested from (the request's `from`), echoed
+    /// even when the branch already existed. `null` when `from` was absent.
+    pub base_branch: Option<String>,
+    pub branch_created: bool,
+    #[schema(value_type = LoadModeSchema)]
+    pub mode: LoadMode,
+    /// Logical node declarations touched by this load, sorted by name.
+    pub nodes: Vec<GraphBatchDeclarationOutput>,
+    /// Logical edge declarations touched by this load, sorted by name.
+    pub edges: Vec<GraphBatchDeclarationOutput>,
+    pub total_entities: usize,
+    /// `unsupported` when a loaded node type declares `@embed`, including
+    /// when all vectors were supplied; `null` otherwise.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    pub embedding_generation: Option<LoadEmbeddingGeneration>,
+    pub actor_id: Option<String>,
+    pub status: LoadStatus,
+    /// The commit the load published; `null` unless `status` is `published`.
+    pub commit: Option<CommitOutput>,
+    /// The declared indexes of the touched types that are not current
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
+    /// load published. A load builds no index, so a loaded type lists its
+    /// indexes as `missing` until `index build` (or a served `optimize`)
+    /// builds them; answers are unchanged. Absent unless the load published,
+    /// and when the check could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
     /// Records the load rejected (`on_error=skip`); always exact.
+    #[serde(default)]
     pub rejected_count: usize,
     /// The rejected records, at most the first 1000, by source line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<RejectedRecordOutput>,
+    /// How long each stage of the load took.
+    #[serde(default)]
     pub timings: LoadTimingsOutput,
 }
 
-impl IngestOutput {
-    fn apply_report(&mut self, report: LoadReportDetails) {
-        self.check = report.check;
-        self.rejected_count = report.rejected_count;
-        self.rejected = report.rejected;
-        self.timings = report.timings;
-    }
-}
-
-impl GraphBatchLoadOutput {
-    fn apply_report(&mut self, report: LoadReportDetails) {
-        self.check = report.check;
-        self.rejected_count = report.rejected_count;
-        self.rejected = report.rejected;
-        self.timings = report.timings;
-    }
-}
-
-pub fn load_report_details(diagnostics: &LoadDiagnostics, check: bool) -> LoadReportDetails {
-    LoadReportDetails {
-        check,
+/// Build the report of a load from what the engine returned, the one place
+/// any door does so. `uri` is the graph a route echoes back, if it does.
+pub fn load_report(
+    uri: Option<&str>,
+    outcome: &LoadOutcome,
+    catalog: &Catalog,
+    mode: LoadMode,
+    actor_id: Option<String>,
+) -> LoadReportOutput {
+    let (result, diagnostics, status, commit, indexes_not_current) = match outcome {
+        LoadOutcome::Published(receipt) => (
+            &receipt.result,
+            &receipt.diagnostics,
+            LoadStatus::Published,
+            Some(commit_output(&receipt.commit)),
+            indexes_not_current_output(&receipt.index_status),
+        ),
+        LoadOutcome::Checked(load) => (
+            &load.result,
+            &load.diagnostics,
+            LoadStatus::Checked,
+            None,
+            None,
+        ),
+        LoadOutcome::NothingAccepted(load) => (
+            &load.result,
+            &load.diagnostics,
+            LoadStatus::NothingPublished,
+            None,
+            None,
+        ),
+    };
+    let (nodes, edges, total_entities) = load_declaration_outputs(result);
+    LoadReportOutput {
+        uri: uri.map(str::to_string),
+        branch: result.branch.clone(),
+        base_branch: result.base_branch.clone(),
+        branch_created: result.branch_created,
+        mode,
+        nodes,
+        edges,
+        total_entities,
+        embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
+        actor_id,
+        status,
+        commit,
+        indexes_not_current,
         rejected_count: diagnostics.rejected_total,
         rejected: diagnostics
             .rejected
@@ -1211,50 +1251,6 @@ pub struct LoadSliceExecutedOutput {
 pub struct GraphBatchDeclarationOutput {
     pub name: String,
     pub entities_loaded: usize,
-}
-
-/// Terminal result for the raw graph-level NDJSON load surface.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct GraphBatchLoadOutput {
-    pub branch: String,
-    /// Base branch a fork was requested from, even when the target already
-    /// existed. `null` when the request omitted `from`.
-    pub base_branch: Option<String>,
-    pub branch_created: bool,
-    #[schema(value_type = LoadModeSchema)]
-    pub mode: LoadMode,
-    /// Logical node declarations touched by this batch, sorted by name.
-    pub nodes: Vec<GraphBatchDeclarationOutput>,
-    /// Logical edge declarations touched by this batch, sorted by name.
-    pub edges: Vec<GraphBatchDeclarationOutput>,
-    pub total_entities: usize,
-    /// `unsupported` when a loaded node type declares `@embed`, including
-    /// when all vectors were supplied; `null` otherwise.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schema(required = true)]
-    pub embedding_generation: Option<LoadEmbeddingGeneration>,
-    pub actor_id: Option<String>,
-    pub commit: Option<CommitOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. Absent when the check could not run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
-    /// True when the load only checked: every validation ran, nothing was
-    /// written, `commit` is `null`, and the counts are what it would load.
-    #[serde(default)]
-    pub check: bool,
-    /// Records the load rejected (`on_error=skip`); always exact.
-    #[serde(default)]
-    pub rejected_count: usize,
-    /// The rejected records, at most the first 1000, by source line.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rejected: Vec<RejectedRecordOutput>,
-    /// How long each stage of the load took.
-    #[serde(default)]
-    pub timings: LoadTimingsOutput,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -4032,99 +4028,6 @@ pub fn show_read_output(rows: &[SettingRow]) -> Result<ReadOutput, serde_json::E
     })
 }
 
-pub fn ingest_output(
-    uri: &str,
-    result: &LoadResult,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> IngestOutput {
-    let (nodes, edges, total_entities) = load_declaration_outputs(result);
-    IngestOutput {
-        uri: uri.to_string(),
-        branch: result.branch.clone(),
-        base_branch: result.base_branch.clone(),
-        branch_created: result.branch_created,
-        mode,
-        nodes,
-        edges,
-        total_entities,
-        embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
-        actor_id,
-        commit: None,
-        indexes_not_current: None,
-        check: false,
-        rejected_count: 0,
-        rejected: Vec::new(),
-        timings: LoadTimingsOutput::default(),
-    }
-}
-
-pub fn ingest_receipt_output(
-    uri: &str,
-    receipt: &LoadReceipt,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> IngestOutput {
-    let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
-    output.commit = Some(commit_output(&receipt.commit));
-    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
-    output.apply_report(load_report_details(&receipt.diagnostics, false));
-    output
-}
-
-/// The report of a `check` load through the ordinary JSON door: no commit.
-pub fn ingest_check_output(
-    uri: &str,
-    receipt: &LoadCheckReceipt,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> IngestOutput {
-    let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
-    output.apply_report(load_report_details(&receipt.diagnostics, true));
-    output
-}
-
-/// The report of a `check` load through the strict NDJSON door: no commit.
-pub fn graph_batch_load_check_output(
-    receipt: &LoadCheckReceipt,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> GraphBatchLoadOutput {
-    let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
-    output.apply_report(load_report_details(&receipt.diagnostics, true));
-    output
-}
-
-pub fn graph_batch_load_output(
-    result: &LoadResult,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> GraphBatchLoadOutput {
-    let (nodes, edges, total_entities) = load_declaration_outputs(result);
-    GraphBatchLoadOutput {
-        branch: result.branch.clone(),
-        base_branch: result.base_branch.clone(),
-        branch_created: result.branch_created,
-        mode,
-        nodes,
-        edges,
-        total_entities,
-        embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
-        actor_id,
-        commit: None,
-        indexes_not_current: None,
-        check: false,
-        rejected_count: 0,
-        rejected: Vec::new(),
-        timings: LoadTimingsOutput::default(),
-    }
-}
-
 fn load_declaration_outputs(
     result: &LoadResult,
 ) -> (
@@ -4132,45 +4035,25 @@ fn load_declaration_outputs(
     Vec<GraphBatchDeclarationOutput>,
     usize,
 ) {
-    let mut nodes = result
-        .nodes_loaded
-        .iter()
-        .map(|(name, entities_loaded)| GraphBatchDeclarationOutput {
-            name: name.clone(),
-            entities_loaded: *entities_loaded,
-        })
-        .collect::<Vec<_>>();
-    nodes.sort_by(|left, right| left.name.cmp(&right.name));
-
-    let mut edges = result
-        .edges_loaded
-        .iter()
-        .map(|(name, entities_loaded)| GraphBatchDeclarationOutput {
-            name: name.clone(),
-            entities_loaded: *entities_loaded,
-        })
-        .collect::<Vec<_>>();
-    edges.sort_by(|left, right| left.name.cmp(&right.name));
-
+    let declarations = |counts: &std::collections::HashMap<String, usize>| {
+        let mut declarations = counts
+            .iter()
+            .map(|(name, entities_loaded)| GraphBatchDeclarationOutput {
+                name: name.clone(),
+                entities_loaded: *entities_loaded,
+            })
+            .collect::<Vec<_>>();
+        declarations.sort_by(|left, right| left.name.cmp(&right.name));
+        declarations
+    };
+    let nodes = declarations(&result.nodes_loaded);
+    let edges = declarations(&result.edges_loaded);
     let total_entities = nodes
         .iter()
         .chain(&edges)
         .map(|declaration| declaration.entities_loaded)
         .sum();
     (nodes, edges, total_entities)
-}
-
-pub fn graph_batch_load_receipt_output(
-    receipt: &LoadReceipt,
-    catalog: &Catalog,
-    mode: LoadMode,
-    actor_id: Option<String>,
-) -> GraphBatchLoadOutput {
-    let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
-    output.commit = Some(commit_output(&receipt.commit));
-    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
-    output.apply_report(load_report_details(&receipt.diagnostics, false));
-    output
 }
 
 pub fn read_target_output(target: &ReadTarget) -> ReadTargetOutput {
@@ -4274,6 +4157,86 @@ pub struct GraphDiscoveryOutput {
 
 #[cfg(test)]
 mod tests {
+    /// The one report carries every field of the engine's outcome, whichever
+    /// way the load ended: the status, the commit, the counts, the rejected
+    /// records (exact count and the listed lines) and each stage's timing.
+    // contract: write:8
+    #[test]
+    fn load_report_carries_the_outcome_whichever_way_the_load_ended() {
+        use omnigraph::loader::{
+            LoadDiagnostics, LoadOutcome, LoadTimings, RejectedRecord, UnpublishedLoad,
+        };
+        let catalog = omnigraph_compiler::catalog::build_catalog(
+            &omnigraph_compiler::schema::parser::parse_schema("node Doc { slug: String @key }")
+                .unwrap(),
+        )
+        .unwrap();
+        let unpublished = UnpublishedLoad {
+            result: LoadResult {
+                branch: "main".to_string(),
+                nodes_loaded: [("Doc".to_string(), 3)].into(),
+                ..LoadResult::default()
+            },
+            validated: Vec::new(),
+            diagnostics: LoadDiagnostics {
+                rejected: vec![RejectedRecord {
+                    line: 7,
+                    reason: "bad".to_string(),
+                }],
+                rejected_total: 9,
+                timings: LoadTimings {
+                    parse_ms: 1,
+                    validate_ms: 2,
+                    commit_ms: 0,
+                    total_ms: 4,
+                },
+            },
+        };
+        for (outcome, status) in [
+            (
+                LoadOutcome::Checked(unpublished.clone()),
+                LoadStatus::Checked,
+            ),
+            (
+                LoadOutcome::NothingAccepted(unpublished),
+                LoadStatus::NothingPublished,
+            ),
+        ] {
+            let report = load_report(
+                Some("graph"),
+                &outcome,
+                &catalog,
+                LoadMode::Merge,
+                Some("actor".to_string()),
+            );
+            assert_eq!(report.status, status);
+            assert!(report.commit.is_none() && report.indexes_not_current.is_none());
+            assert_eq!(report.uri.as_deref(), Some("graph"));
+            assert_eq!(report.total_entities, 3);
+            assert_eq!(report.rejected_count, 9);
+            assert_eq!(
+                report.rejected,
+                [RejectedRecordOutput {
+                    line: 7,
+                    reason: "bad".to_string()
+                }]
+            );
+            assert_eq!(
+                (
+                    report.timings.parse_ms,
+                    report.timings.validate_ms,
+                    report.timings.commit_ms,
+                    report.timings.total_ms
+                ),
+                (1, 2, 0, 4)
+            );
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["rejected_count"], 9);
+            assert_eq!(json["timings"]["total_ms"], 4);
+            assert_eq!(json["rejected"][0]["line"], 7);
+        }
+    }
+
     /// Every code says what it means and whether a server sends it, under
     /// which status; one that no HTTP response carries names the surface that
     /// sends it. The published enum lists every code once, in its wire
@@ -4598,10 +4561,11 @@ mod tests {
             write_max_bytes: Some(4093),
             load_source_max_bytes: Some(8186),
             query_memory_bytes: Some(524288),
+            load_memory_bytes: Some(1048576),
             history_release_bytes: Some(2048),
         };
         let expected = format!(
-            "{{\"{}\":\"v2\",\"{}\":\"off\",\"{}\":\"off\",\"{}\":7,\"{}\":123,\"{}\":4093,\"{}\":8186,\"{}\":524288,\"{}\":2048}}",
+            "{{\"{}\":\"v2\",\"{}\":\"off\",\"{}\":\"off\",\"{}\":7,\"{}\":123,\"{}\":4093,\"{}\":8186,\"{}\":524288,\"{}\":1048576,\"{}\":2048}}",
             request_rows[0],
             request_rows[1],
             request_rows[2],
@@ -4610,9 +4574,10 @@ mod tests {
             request_rows[5],
             request_rows[6],
             request_rows[7],
-            request_rows[8]
+            request_rows[8],
+            request_rows[9]
         );
-        assert_eq!(request_rows.len(), 9);
+        assert_eq!(request_rows.len(), 10);
         assert_eq!(serde_json::to_string(&populated).unwrap(), expected);
         assert_eq!(
             populated

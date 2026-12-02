@@ -14,13 +14,13 @@ use omnigraph_api_types::{
     BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, BranchOutcomeOutput,
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
-    EntityKind, ExportRequest, GraphBatchLoadOutput, GraphDiscoveryOutput, GraphListOutput,
-    InvokeStoredQueryRequest, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
+    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
-    change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, indexes_not_current_output, load_executed_output,
-    merge_base_output, read_output, schema_apply_output, show_read_output, snapshot_payload,
+    change_scope, commit_changes_output, commit_output, diff_output, indexes_not_current_output,
+    load_executed_output, merge_base_output, read_output, schema_apply_output, show_read_output,
+    snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -176,6 +176,21 @@ fn validate_merge_output(
 /// byte is read, and the read stops one byte past it. The engine owns the
 /// parsed-table limits; this bound covers only the exact UTF-8 body sent to
 /// the existing server route, before any request.
+/// The process defaults every command starts from: the environment's values
+/// (`OMNIGRAPH_*`), then the defaults that depend on the host (a load's memory,
+/// derived from what this process can use when nothing set it).
+fn process_defaults() -> Result<(
+    omnigraph::settings::SessionSettings,
+    omnigraph::settings::Sources,
+)> {
+    let (settings, sources) = omnigraph::settings::from_env()?;
+    Ok(omnigraph::memory_budget::with_host_defaults(
+        settings,
+        sources,
+        omnigraph::memory_budget::usable_memory_bytes(),
+    )?)
+}
+
 fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
@@ -458,7 +473,7 @@ impl GraphClient {
     fn catalogue_scope(
         settings: &[(SettingId, SettingValue)],
     ) -> Result<omnigraph::catalogue::CatalogueScope> {
-        let (defaults, _) = omnigraph::settings::from_env()?;
+        let (defaults, _) = process_defaults()?;
         let mut scope = omnigraph::catalogue::CatalogueScope::new(defaults)?;
         for (id, value) in settings {
             scope.set(*id, value)?;
@@ -503,7 +518,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
     ) -> Result<Session> {
-        let (defaults, sources) = omnigraph::settings::from_env()?;
+        let (defaults, sources) = process_defaults()?;
         if let Some(policy) = &external_blob_policy {
             crate::admission::refuse_source_over_holding_root(binding, policy).await?;
         }
@@ -542,7 +557,7 @@ impl GraphClient {
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         stderr: &mut dyn Write,
     ) -> Result<Session> {
-        let (defaults, sources) = omnigraph::settings::from_env()?;
+        let (defaults, sources) = process_defaults()?;
         let storage = crate::admission::embedded_storage(binding, base);
         let db =
             crate::admission::open_writable(binding, storage, external_blob_policy, stderr).await?;
@@ -586,6 +601,9 @@ impl GraphClient {
                 SettingId::QueryMemoryBytes => {
                     request.query_memory_bytes =
                         Some(given.get(SettingId::QueryMemoryBytes).parse()?)
+                }
+                SettingId::LoadMemoryBytes => {
+                    request.load_memory_bytes = Some(given.get(SettingId::LoadMemoryBytes).parse()?)
                 }
                 SettingId::HistoryReleaseBytes => {
                     request.history_release_bytes =
@@ -1363,7 +1381,7 @@ impl GraphClient {
         mode: CliLoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
-    ) -> Result<GraphBatchLoadOutput> {
+    ) -> Result<LoadReportOutput> {
         self.load_with_options(
             branch,
             from,
@@ -1388,7 +1406,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         options: LoadRequestOptions,
         stderr: &mut dyn Write,
-    ) -> Result<GraphBatchLoadOutput> {
+    ) -> Result<LoadReportOutput> {
         match self {
             GraphClient::Remote {
                 http,
@@ -1439,7 +1457,7 @@ impl GraphClient {
                 // The effective `load_source_max_bytes` (environment, then
                 // `--set`) refuses an oversized file from its metadata, and
                 // the file is read, before storage is opened or claimed.
-                let mut effective = omnigraph::settings::from_env()?.0;
+                let mut effective = process_defaults()?.0;
                 for (id, value) in settings {
                     effective.set(*id, value)?;
                 }
@@ -1478,24 +1496,13 @@ impl GraphClient {
                     )
                     .await
                     .engine_write()?;
-                Ok(match outcome {
-                    omnigraph::loader::LoadOutcome::Published(receipt) => {
-                        graph_batch_load_receipt_output(
-                            &receipt,
-                            &session.catalog(),
-                            mode.into(),
-                            actor.clone(),
-                        )
-                    }
-                    omnigraph::loader::LoadOutcome::Checked(receipt) => {
-                        omnigraph_api_types::graph_batch_load_check_output(
-                            &receipt,
-                            &session.catalog(),
-                            mode.into(),
-                            actor.clone(),
-                        )
-                    }
-                })
+                Ok(omnigraph_api_types::load_report(
+                    None,
+                    &outcome,
+                    &session.catalog(),
+                    mode.into(),
+                    actor.clone(),
+                ))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load")),
         }
