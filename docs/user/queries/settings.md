@@ -45,8 +45,8 @@ environment, its `--set` values and the file; a served caller's `settings`
 field, `set` query parameter or `set` line naming one is refused.
 
 A setting also has a `read` time, defined once in the settings table. Most are
-read for each operation. `cpu_threads` and `compute_inflight_max` are read once,
-when the process starts, from the environment: a `--set` flag, a `set` line or a
+read for each operation. `cpu_threads`, `compute_inflight_max` and
+`bulk_compute_max` are read once, when the process starts, from the environment: a `--set` flag, a `set` line or a
 request naming one is refused at every door, a direct run included, because the
 value would show in `show` without being in force. `show` reports the
 environment's value, which is the one in force.
@@ -90,7 +90,8 @@ refuses startup; no default is substituted.
 | `change_lineage` | enum `off`, `on`, `verify` | `on` (a debug build defaults to `verify`) | request | `OMNIGRAPH_CHANGE_LINEAGE` | how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared |
 | `ann_nprobes` | integer, at least `0` | `20` | request | `OMNIGRAPH_ANN_NPROBES` | the partition cap per index delta of a `nearest` scan; `0` is no cap |
 | `cpu_threads` | integer `0..=1024` | `0` (no budget) | process | `OMNIGRAPH_CPU_THREADS` | the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from; `0` sets no budget and every pool keeps its own default; read once when the process starts; see [CPU budget](../operations/cpu-budget.md); admission is `compute_inflight_max` |
-| `compute_inflight_max` | integer `0..=4096` | `0` (unlimited) | process | `OMNIGRAPH_COMPUTE_INFLIGHT_MAX` | how many compute operations a server runs at once: read queries, mutations, loads and merges; one more is refused with 429; `0` is unlimited; read once when the server starts; a count of operations, not of cores, and not per actor; see [compute admission](../operations/compute-admission.md) |
+| `compute_inflight_max` | integer `0..=4096` | `0` (unlimited) | process | `OMNIGRAPH_COMPUTE_INFLIGHT_MAX` | the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; a claim and not a measurement of cores, and not per actor; read once when the server starts |
+| `bulk_compute_max` | integer `0..=4096` | `0` (the derived share) | process | `OMNIGRAPH_BULK_COMPUTE_MAX` | the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts |
 | `stage_write_concurrency` | integer `1..=64` | `8` | process | `OMNIGRAPH_LOAD_CONCURRENCY` | the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many) |
 | `traversal_work_limit` | integer `1..=9223372036854775807` | `1000000` | request | `OMNIGRAPH_TRAVERSAL_WORK_LIMIT` | shared traversal row-work cap for statements containing alternatives or wildcard |
 | `write_max_bytes` | integer, at least `1` | `33554432` (32 MiB) | request | `OMNIGRAPH_WRITE_MAX_BYTES` | independent row-data and Blob-payload allowances for bounded writes; changes the existing mutate, load and materializing branch-merge limits; a value raised above the default is held in memory as one typed batch at an overwrite load's commit; a `load csv` statement applies it to each staged-write input: an overwrite stages the reader's 8,192-row batches and refuses a batch over it as `staged_write_input_bytes`, while append and merge keep the keyed adapter's ceilings; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance, so entities wider than 4 KiB are staged, not refused |
@@ -180,7 +181,7 @@ settings line's refusal as `ERROR line <n>, column <c>: <message>`.
 set merge_lineage = fast;
 error: unknown value `fast` for setting `merge_lineage`; expected one of off, on, verify
 set traversal = csr;                      (likewise reset traversal; and show traversal;)
-error: unknown setting `traversal`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir
+error: unknown setting `traversal`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir
 set ann_nprobes = "many";
 error: setting `ann_nprobes` takes an integer of at least 0, got a string
 set stage_write_concurrency = 0;

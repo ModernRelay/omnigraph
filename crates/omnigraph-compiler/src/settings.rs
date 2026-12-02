@@ -146,7 +146,19 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
-        doc: "how many compute operations a server runs at once: read queries, mutations, loads and merges; one more is refused with 429; `0` is unlimited; read once when the server starts; a count of operations, not of cores, and not per actor",
+        doc: "the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; `0` is unlimited; read once when the server starts; a claim and not a measurement of cores, and not per actor",
+    },
+    SettingSpec {
+        name: "bulk_compute_max",
+        kind: SettingKind::Integer {
+            min: 0,
+            max: Some(4096),
+        },
+        default: "0",
+        scope: SettingScope::Process,
+        read: ReadAt::Start,
+        env: "OMNIGRAPH_BULK_COMPUTE_MAX",
+        doc: "the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts",
     },
     SettingSpec {
         name: "stage_write_concurrency",
@@ -232,6 +244,7 @@ pub enum SettingId {
     AnnNprobes,
     CpuThreads,
     ComputeInflightMax,
+    BulkComputeMax,
     StageWriteConcurrency,
     TraversalWorkLimit,
     WriteMaxBytes,
@@ -251,6 +264,7 @@ impl SettingId {
         SettingId::AnnNprobes,
         SettingId::CpuThreads,
         SettingId::ComputeInflightMax,
+        SettingId::BulkComputeMax,
         SettingId::StageWriteConcurrency,
         SettingId::TraversalWorkLimit,
         SettingId::WriteMaxBytes,
@@ -500,6 +514,7 @@ pub struct SessionSettings {
     ann_nprobes: Option<usize>,
     cpu_threads: Option<std::num::NonZeroUsize>,
     compute_inflight_max: Option<std::num::NonZeroU32>,
+    bulk_compute_max: Option<std::num::NonZeroU32>,
     stage_write_concurrency: usize,
     traversal_work_limit: u64,
     write_max_bytes: u64,
@@ -522,6 +537,7 @@ impl Default for SessionSettings {
             ann_nprobes: None,
             cpu_threads: None,
             compute_inflight_max: None,
+            bulk_compute_max: None,
             stage_write_concurrency: 1,
             traversal_work_limit: 1,
             write_max_bytes: 1,
@@ -600,6 +616,10 @@ impl SessionSettings {
                 self.compute_inflight_max =
                     u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
             }
+            SettingId::BulkComputeMax => {
+                let cap = parse_integer(id, value)?;
+                self.bulk_compute_max = u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
+            }
             SettingId::TraversalWorkLimit => {
                 self.traversal_work_limit = u64::try_from(parse_integer(id, value)?)
                     .expect("invariant: the row's range is 1..=i64::MAX");
@@ -641,6 +661,7 @@ impl SessionSettings {
             SettingId::AnnNprobes => self.ann_nprobes = from.ann_nprobes,
             SettingId::CpuThreads => self.cpu_threads = from.cpu_threads,
             SettingId::ComputeInflightMax => self.compute_inflight_max = from.compute_inflight_max,
+            SettingId::BulkComputeMax => self.bulk_compute_max = from.bulk_compute_max,
             SettingId::TraversalWorkLimit => self.traversal_work_limit = from.traversal_work_limit,
             SettingId::StageWriteConcurrency => {
                 self.stage_write_concurrency = from.stage_write_concurrency;
@@ -673,6 +694,7 @@ impl SessionSettings {
             SettingId::ComputeInflightMax => {
                 self.compute_inflight_max.map_or(0, |n| n.get()).to_string()
             }
+            SettingId::BulkComputeMax => self.bulk_compute_max.map_or(0, |n| n.get()).to_string(),
             SettingId::StageWriteConcurrency => self.stage_write_concurrency.to_string(),
             SettingId::TraversalWorkLimit => self.traversal_work_limit.to_string(),
             SettingId::WriteMaxBytes => self.write_max_bytes.to_string(),
@@ -732,6 +754,11 @@ impl SessionSettings {
     /// `0`).
     pub fn compute_inflight_max(&self) -> Option<std::num::NonZeroU32> {
         self.compute_inflight_max
+    }
+
+    /// The `bulk_compute_max` setting; `None` is the derived share.
+    pub fn bulk_compute_max(&self) -> Option<std::num::NonZeroU32> {
+        self.bulk_compute_max
     }
 
     /// The process CPU budget; `None` is no budget (spelled `0`).
@@ -1122,6 +1149,12 @@ mod tests {
                 "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
                 4096,
             ),
+            (
+                SettingId::BulkComputeMax,
+                "bulk_compute_max",
+                "OMNIGRAPH_BULK_COMPUTE_MAX",
+                4096,
+            ),
         ] {
             let spec = id.spec();
             assert_eq!(spec.scope, SettingScope::Process);
@@ -1156,7 +1189,10 @@ mod tests {
         }
         // Every other row is read for each operation.
         for id in SettingId::ALL {
-            if !matches!(id, SettingId::CpuThreads | SettingId::ComputeInflightMax) {
+            if !matches!(
+                id,
+                SettingId::CpuThreads | SettingId::ComputeInflightMax | SettingId::BulkComputeMax
+            ) {
                 assert_eq!(id.spec().read, ReadAt::Operation, "{}", id.name());
                 id.refuse_per_command().unwrap();
             }
@@ -1270,7 +1306,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(
