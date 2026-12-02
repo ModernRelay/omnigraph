@@ -3592,11 +3592,17 @@ fn remote_if_commit_fails_closed_against_an_older_server() {
             )],
         ),
     ] {
-        let server = IntentApiFixture::new(vec![IntentReply {
+        // A differing contract makes the CLI read the server's declaration.
+        let reads_declaration = !headers.is_empty();
+        let mut replies = vec![IntentReply {
             status,
             headers,
             body: br#"{"error":"untrusted body"}"#.to_vec(),
-        }]);
+        }];
+        if reads_declaration {
+            replies.push(IntentReply::json(404, serde_json::json!({})));
+        }
+        let server = IntentApiFixture::new(replies);
 
         let output = cli()
             .arg("mutate")
@@ -3627,11 +3633,11 @@ fn remote_if_commit_fails_closed_against_an_older_server() {
         let requests = server.requests();
         assert_eq!(
             requests.len(),
-            1,
+            if reads_declaration { 2 } else { 1 },
             "the CLI must not send any data request to an older server"
         );
         assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
+        assert!(requests.iter().all(|request| request.path == "/healthz"));
         server.assert_complete();
     }
 }
@@ -5020,11 +5026,16 @@ fn as_on_a_served_write_asserts_the_actor() {
         // A server on the contract before the header would ignore it and run
         // the write as the credential's actor; discovery refuses its contract,
         // so nothing is sent.
-        let older = IntentApiFixture::new(vec![IntentReply {
-            status: 200,
-            headers: vec![(HEADER.into(), "0.13".into())],
-            body: vec![],
-        }]);
+        // The CLI then reads the server's declaration, which a server on that
+        // contract does not have; the answer is not a declaration it can use.
+        let older = IntentApiFixture::new(vec![
+            IntentReply {
+                status: 200,
+                headers: vec![(HEADER.into(), "0.13".into())],
+                body: vec![],
+            },
+            IntentReply::json(404, json!({})),
+        ]);
         let output = cli()
             .args(write)
             .args(["--target"])
@@ -5038,7 +5049,11 @@ fn as_on_a_served_write_asserts_the_actor() {
         assert_eq!(error["code"], "api_contract_mismatch", "{write:?}: {error}");
         assert_eq!(error["request_dispatched"], false, "{write:?}: {error}");
         let requests = older.requests();
-        assert_eq!(requests.len(), 1, "{write:?}: only discovery: {requests:?}");
+        assert_eq!(requests.len(), 2, "{write:?}: only discovery: {requests:?}");
+        assert!(
+            requests.iter().all(|request| request.path == "/healthz"),
+            "{write:?}: {requests:?}"
+        );
         older.assert_complete();
     }
 }
