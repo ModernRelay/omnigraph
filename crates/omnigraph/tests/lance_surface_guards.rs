@@ -6124,6 +6124,17 @@ async fn indexed_route_concurrent_same_key_insert_conflicts() {
     }
 }
 
+/// The planner prices an index lookup at one BTREE page of rows per key
+/// (`BTREE_PAGE_ROWS`), which is Lance's default BTREE batch size.
+#[test]
+fn btree_page_rows_matches_lance_default_batch_size() {
+    assert_eq!(
+        omnigraph_planner::cost::BTREE_PAGE_ROWS,
+        lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE,
+        "Lance changed its BTREE page size; re-price `choose_keyed_merge_route`"
+    );
+}
+
 /// The key-existence filter is a fixed 16 KiB split-block Bloom filter sized
 /// for 8,192 keys (`BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS`) whatever the batch.
 /// A Bloom filter has no false negatives at any load, so conflict detection

@@ -790,10 +790,13 @@ exact-`id`, filter-bearing MergeInsert adapter:
   (`KNOWN_PRESENT_TAIL_MAX_BYTES`): that indexed merge scans each uncovered
   fragment for every source column (Lance 13), so the fragment rule bounds
   its requests and the byte budget bounds its bytes whatever the row width.
-  A mixed batch takes the same indexed merge under the same tail rule: Lance
-  15 builds the inserted-row key filter on the indexed route as on the join
-  (lance-format/lance#10606), and `validate_exact_id_filter` refuses a staged
-  merge whose transaction lacks it. Otherwise the upsert takes Lance's
+  A mixed batch takes the same indexed merge under the same tail rule when
+  the planner's lookup price favors it (`choose_keyed_merge_route`: the
+  batch's keys times `BTREE_PAGE_ROWS`, 4,096, below the table's rows, since
+  an index lookup reads a whole page per scattered key). Lance 15 builds the inserted-row key filter
+  on the indexed route as on the join (lance-format/lance#10606), and
+  `validate_exact_id_filter` refuses a staged merge whose transaction lacks
+  it. Otherwise the upsert takes Lance's
   full-table merge join (`use_index(false)`), which builds the same filter;
 - an `update` whose predicate has `<key> = v` on a single String `@key` adds
   the derived `id = v` conjunct to its match scan when the table has an id

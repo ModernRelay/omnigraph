@@ -4188,8 +4188,18 @@ impl TableStore {
                     // the inserted-key conflict filter as the full-table join
                     // does (lance-format/lance#10606), so the route is a cost
                     // choice only, and `validate_exact_id_filter` still
-                    // refuses a staged write that lacks the filter.
-                    indexed_insert_route = true;
+                    // refuses a staged write that lacks the filter. The
+                    // planner's lookup price decides: per-key index reads
+                    // against the table's id column.
+                    let table_rows: u64 = ds
+                        .fragments()
+                        .iter()
+                        .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+                        .sum();
+                    indexed_insert_route = omnigraph_planner::cost::choose_keyed_merge_route(
+                        source_ids.len() as u64,
+                        table_rows,
+                    ) == omnigraph_planner::cost::KeyedMergeRoute::Indexed;
                 }
             }
         }
