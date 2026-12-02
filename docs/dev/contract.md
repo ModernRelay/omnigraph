@@ -255,7 +255,7 @@ concurrent writes can break it (`write:3`, `merge:7`).
 *Named:* consistency in the ACID sense [K17, ch. 7], which a database can
 hold only for the constraints it is told.
 
-**E4. Its answer is true and final.** Success names the commit `D15`, or says
+**E4. Its answer is true and final.** ✓ Success names the commit `D15`, or says
 that nothing was published, and comes only after the commit is stored for good
 and visible to every later read `G1`. A failure says what it left behind:
 nothing, part, or unknown `D12`, and whether sending it again can succeed:
@@ -270,7 +270,7 @@ sending the request again unseen.
 *Named:* durability [K17, ch. 7]: an acknowledged write survives the faults
 in [Boundary](#boundary).
 
-**E5. It is bounded.** It never presents a cut-off answer as complete; that
+**E5. It is bounded.** ✓ It never presents a cut-off answer as complete; that
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
@@ -305,7 +305,7 @@ failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.
 *Kept by:* invariant 10.
 
-**E7. It stays in its kind.** An operation changes only what its kind may
+**E7. It stays in its kind.** ✓ An operation changes only what its kind may
 change. Only `reclaim` removes published commits `D1`. Only `maintain`
 rewrites physical state, and it never changes an answer `G3`: a read says
 what it wants, never how to find it.
@@ -349,8 +349,8 @@ and where a wait is long today is in `D7` and `D8`.
 
 | Pair | One side is refused when |
 |---|---|
-| `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export or a `changes baseline` runs beside a schema apply, a branch create or delete, `optimize` or `cleanup`: each refuses the other. Two exports refuse each other `D7` |
-| `read+reclaim` | The read names a commit that `cleanup` removes `G5` |
+| `read+schema`, `read+branch`, `read+maintain` | An export or a `changes baseline` runs beside a schema apply, a branch create or delete or `optimize`: each refuses the other. Two exports refuse each other `D7` |
+| `read+reclaim` | An export or a `changes baseline` runs beside `cleanup`: each refuses the other. The read names a commit that `cleanup` removes `G5` |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The write lands after its branch was deleted |
 | `write+maintain` | A write lands on the branch before an `index build` finishes: the build is refused |
@@ -553,7 +553,7 @@ Full rules: [schema](../user/schema/index.md).
 
 ### maintain
 
-1. `maintain:1` Maintenance runs only when asked. Nothing runs it in the
+1. `maintain:1` ✓ Maintenance runs only when asked. Nothing runs it in the
    background.
 2. `maintain:2` On a served cluster, `optimize` runs only through the
    server, as a recorded operation the operator enables. `index build`,
@@ -563,7 +563,7 @@ Full rules: [schema](../user/schema/index.md).
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
 
-4. `maintain:4` Each declared index of a node or edge type is in one state,
+4. `maintain:4` ✓ Each declared index of a node or edge type is in one state,
    `current`, `missing`, `lagging`, `incompatible`, `unbuildable` or
    `unsupported`, with the entities it covers, and a read reports it from one
    commit (`index status`, a `read` gated by `E6` like any other), from the
@@ -805,7 +805,12 @@ gets its `✓` from such a test, never by hand:
 after the statement's address, or at the end of its cell in the table of
 rules per kind. Without the flag the script is the check that CI runs. It
 refuses a mark that no test earns, a named statement without its mark, and
-an address that this page does not define.
+an address that this page does not define. Only a statement carries a mark:
+a gap (`G`) or a decision (`D`) says that the code differs or that the target
+is open, so a test names the statement that the gap or decision is about. One
+mark covers one address, whichever tests name it: when several tests name a
+statement, together they hold it, and a reviewer reads the set of comments as
+one claim.
 
 ## Sources
 

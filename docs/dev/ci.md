@@ -316,7 +316,8 @@ indents the markers one space. The same context runs
 addresses [the contract](contract.md#citing) defines from the page itself,
 and the `// contract:` comments of test code and the `# notes: contract:`
 header lines of `.gqt` cases under `crates/`. It fails when a comment names
-an address the page does not define, when a statement carries `✓` and no
+an address the page does not define or names a gap or a decision (which carry no
+mark), when a statement carries `✓` and no
 test names it, when a test names a statement that carries no `✓`, and when a
 `✓` stands anywhere on the page but straight after an address or at the end
 of a cell of the table of rules per kind. `--update` rewrites the marks from

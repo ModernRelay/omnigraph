@@ -13,16 +13,20 @@ the kinds from the table whose first header cell is `Kind`, the columns from
 the table of rules per kind (the first word of each header cell), the pairs
 from the `Pair` table, the gaps and decisions from theirs, the rules from
 their bold `**E1. …**` openings and the details from list items that open
-with `kind:N`. No kind or column name is spelled here.
+with `kind:N`. No kind or column name is spelled here. Only a statement (a
+rule, a cell, a pair or a detail) carries a mark. A gap or a decision says
+that the code differs or that the target is open, so a test names the
+statement it is about, never `G3` or `D1`.
 
 A mark has one place for each address: straight after the address where the
 page defines it (`**E1. It sees one commit.** ✓`, `` `merge:2` ✓ ``,
-`` `read+reclaim` ✓ ``, `` `G1` ✓ ``), and at the end of the cell for a
-`kind.column` address, which the page never spells. A pair the page gives two
-rows has two places, and both carry the mark.
+`` `read+reclaim` ✓ ``), and at the end of the cell for a `kind.column`
+address, which the page never spells. An address is defined once, so a pair
+has one row.
 
 The check fails when
-  - a comment names an address the page does not define,
+  - a comment names an address the page does not define, or a gap or a
+    decision,
   - a statement carries `✓` and no test names it,
   - a test names a statement that carries no `✓`,
   - a `✓` stands anywhere else on the page (outside code), where no test
@@ -64,9 +68,6 @@ PAIR_TABLE = "Pair"
 NUMBERED_TABLES = {"Gap": "G", "Decision": "D"}
 RULE = re.compile(r"^\*\*(E\d+)\. [^*]+\*\*")
 DETAIL = re.compile(r"^\s*\d+\. `([^`\s:+.]+):(\d+)`")
-# One address may have several places only in this form: the page gives a
-# pair one row for each way its two kinds refuse each other.
-MULTI_SITE = {"pair"}
 
 FENCE = re.compile(r"^\s*(```+|~~~+)")
 CODE_SPAN = re.compile(r"`[^`]*`")
@@ -139,8 +140,9 @@ def split_row(line: str) -> list[tuple[int, int]]:
     return cells
 
 
-def parse_page(lines: list[str]) -> tuple[list[Site], list[str]]:
-    """Every mark site of the page, and what is wrong with the page itself."""
+def parse_page(lines: list[str]) -> tuple[list[Site], set[str], list[str]]:
+    """Every mark site of the page, the gaps and decisions it defines (which
+    carry no mark), and what is wrong with the page itself."""
     errors: list[str] = []
 
     def error(line: int, message: str) -> None:
@@ -198,6 +200,8 @@ def parse_page(lines: list[str]) -> tuple[list[Site], list[str]]:
             kinds.append(name.group(1))
 
     sites: list[Site] = []
+    unmarked: dict[str, int] = {}
+    seen_unmarked: dict[str, int] = {}
 
     # Rules and details.
     for number in prose:
@@ -239,7 +243,7 @@ def parse_page(lines: list[str]) -> tuple[list[Site], list[str]]:
             else:
                 sites.append(site(lines, "+".join(pair), "pair", number, start + span.end()))
 
-    # Gaps and decisions.
+    # Gaps and decisions: defined, never marked.
     for role, prefix in NUMBERED_TABLES.items():
         for number in data_rows(role):
             start, text = first_cell(number)
@@ -247,12 +251,15 @@ def parse_page(lines: list[str]) -> tuple[list[Site], list[str]]:
             if name is None:
                 error(number, f"a row of the `{role}` table must open with `{prefix}` and a number in backticks, got `{text}`")
             else:
-                sites.append(site(lines, name.group(1), role.lower(), number, start + name.end()))
+                unmarked.setdefault(name.group(1), number)
+                if name.group(1) in seen_unmarked:
+                    error(number, f"`{name.group(1)}` is defined twice (also line {seen_unmarked[name.group(1)] + 1}); an address is never reused")
+                seen_unmarked.setdefault(name.group(1), number)
 
     seen: dict[str, Site] = {}
     for found in sites:
         first = seen.setdefault(found.address, found)
-        if first is not found and found.form not in MULTI_SITE:
+        if first is not found:
             error(found.line, f"`{found.address}` is defined twice (also line {first.line + 1}); an address is never reused")
 
     # A mark anywhere but a site is one no test can account for.
@@ -262,7 +269,7 @@ def parse_page(lines: list[str]) -> tuple[list[Site], list[str]]:
         for stray in re.finditer(MARK, text):
             if (number, stray.start()) not in marks:
                 error(number, f"a `{MARK}` outside a mark site; a mark stands straight after its statement's address, or ends its cell, and `{UPDATE}` writes it")
-    return sites, errors
+    return sites, set(unmarked), errors
 
 
 def test_files(root: Path) -> list[Path]:
@@ -307,7 +314,7 @@ def check(root: Path, update: bool = False) -> tuple[list[str], str]:
     """Errors, and a summary line for a clean run."""
     page = root / CONTRACT
     lines = page.read_text(encoding="utf-8").split("\n")
-    sites, errors = parse_page(lines)
+    sites, unmarked, errors = parse_page(lines)
     defined = {found.address for found in sites}
     named: dict[str, str] = {}
     named_by = 0
@@ -316,6 +323,8 @@ def check(root: Path, update: bool = False) -> tuple[list[str], str]:
         for address in addresses:
             if address in defined:
                 named.setdefault(address, where)
+            elif address in unmarked:
+                errors.append(f"{where}: names `{address}`, a gap or a decision, which carries no mark; name the statement that `{address}` is about")
             else:
                 errors.append(f"{where}: names `{address}`, which {CONTRACT} does not define")
 
@@ -364,7 +373,7 @@ FIXTURE_PAGE = """# Fixture
 | Pair | One side is refused when |
 |---|---|
 | `look+alter`, `alter+alter` | Something |
-| `look+alter` | Something else `G1` |
+| `look+look` | Something else `G1` |
 
 ### alter
 
@@ -389,14 +398,13 @@ CASE = "crates/a/cases/c.gqt"
 NAMING = {
     TEST: "// HTTP contract: 0.1\n// Contract: prose about a caller, whose\n/// contract: any failure but an absent object\n"
     "    // contract: a scoped uncertainty leaves the process available.\n// contract: alter:1, look.sees\n#[test]\nfn t() {}\n",
-    CASE: "# issue: none\n# notes: The case keeps its\n# notes: contract: both sides, loosely held.\n# notes: contract: look+alter, D1\n",
+    CASE: "# issue: none\n# notes: The case keeps its\n# notes: contract: both sides, loosely held.\n# notes: contract: look+alter, look+look\n",
 }
 MARKED = (
     ("1. `alter:1`", "1. `alter:1` ✓"),
     ("| **look** | a head |", "| **look** | a head ✓ |"),
     ("| `look+alter`,", "| `look+alter` ✓,"),
-    ("| `look+alter` |", "| `look+alter` ✓ |"),
-    ("| `D1` †", "| `D1` ✓ †"),
+    ("| `look+look` |", "| `look+look` ✓ |"),
 )
 
 
@@ -425,9 +433,13 @@ def self_test() -> int:
         ("unknown address beside a known one", MARKED, {**NAMING, TEST: NAMING[TEST] + "// contract: alter:1, look.cost\n"}, "`look.cost`, which"),
         ("hand-set mark on a rule", rule, {}, "no test names it"),
         ("hand-set mark on a cell", (("| a broken rule |", "| a broken rule ✓ |"),), {}, "`alter.refuses` carries"),
-        ("hand-set mark on a gap", (("| `G1` | `E1`", "| `G1` ✓ | `E1`"),), {}, "no test names it"),
+        ("hand-set mark on a gap", (("| `G1` | `E1`", "| `G1` ✓ | `E1`"),), {}, "outside a mark site"),
+        ("hand-set mark on a decision", (("| `D1` †", "| `D1` ✓ †"),), {}, "outside a mark site"),
+        ("a comment naming a gap", (), {TEST: "// contract: G1\n"}, "a gap or a decision"),
+        ("a comment naming a decision", (), {TEST: "// contract: alter:1, D1\n"}, "name the statement that `D1` is about"),
+        ("a pair defined in two rows", (("| `look+look` |", "| `look+alter` |"),), {}, "`look+alter` is defined twice"),
         ("named statement without its mark", (), {TEST: "// contract: E2\n"}, "carries no `✓`"),
-        ("pair marked in one of its two rows", MARKED[:3] + MARKED[4:], NAMING, "names `look+alter`, which carries no"),
+        ("pair named and not marked", MARKED[:3], NAMING, "names `look+look`, which carries no"),
         ("mark at the end of a sentence", (("It changes one thing.", "It changes one thing ✓."),), {}, "outside a mark site"),
         ("mark in the legend table", (("| `G1` | The code differs |", "| `G1` ✓ | The code differs |"),), {}, "outside a mark site"),
         ("doc comment", rule, {TEST: "/// contract: E1\n"}, "on a line of its own"),

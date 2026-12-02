@@ -3371,6 +3371,7 @@ query docs_with_tag($tag: String) {
     );
 }
 
+// contract: merge:2
 #[tokio::test]
 async fn branch_merge_allows_identical_updates_on_both_sides() {
     let dir = tempfile::tempdir().unwrap();

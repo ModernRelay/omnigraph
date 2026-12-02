@@ -1182,6 +1182,7 @@ edge Knows: Person -> Person {
 /// The keyed twin of the `(AddEdge, AddEdge)` cell: with `@key(@src, @dst)`,
 /// both sides insert Alice→Carol, the ids derive equal, and the merge converges
 /// to one row instead of keeping both — the cell pins the unkeyed default.
+// contract: merge:2
 #[tokio::test]
 async fn add_edge_add_edge_keyed_twin_converges() {
     let dir = tempfile::tempdir().unwrap();

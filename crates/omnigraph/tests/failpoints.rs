@@ -14330,7 +14330,7 @@ async fn branch_claim_refuses_a_branch_recreated_under_its_name() {
 
 /// A failed schema reload reports only what this call published. The first
 /// claim raises the epoch. The same holder's next claim reads it.
-/// contract: E4
+// contract: E4
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn branch_claim_reports_a_landed_claim_when_its_schema_reload_fails() {
