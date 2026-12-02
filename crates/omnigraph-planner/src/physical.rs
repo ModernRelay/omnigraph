@@ -610,7 +610,7 @@ macro_rules! physical_nodes {
             $variant:ident {
                 $( $(#[$fmeta:meta])* $field:ident : $ty:ty ),* $(,)?
             } => $name:literal [ $( $child:ident : $cty:ty ),* ]
-                shape: $shape:expr, sides: $sides:expr, cut: $cut:expr, order: $order:expr ;
+                shape: $shape:expr, sides: $sides:expr, required: $required:expr, cut: $cut:expr, order: $order:expr ;
         )*
     ) => {
         /// The operator catalog. The change-feed and merge nodes (`Scan`,
@@ -730,6 +730,26 @@ macro_rules! physical_nodes {
                 }
             }
 
+            /// The inputs every row the node yields draws a row from, each
+            /// kind's `required:` token: a row leaves only with a row of
+            /// each. An input a row can leave without is not one: the inner
+            /// tree of an `optional` (a row leaves with nulls), of a negated
+            /// block or a block read as a value (`AntiJoin`), and of a
+            /// correlated read (`Correlate` with an input, whose read can
+            /// yield a row its inner tree never matched); and each arm of a
+            /// `union` or a fusion, since a row comes from either. A read
+            /// without an input yields its inner tree's rows, so that tree is
+            /// required. A pre-pass that narrows a ranked scan by a hop is
+            /// sound only when every row needs the hop, so it takes its hops
+            /// from these inputs alone. Every kind declares one, so a new
+            /// node kind cannot compile without a classification.
+            #[allow(unused_variables)]
+            pub fn required_inputs(&self) -> Vec<NodeId> {
+                match self {
+                    $( Self::$variant { $( $field, )* } => $required, )*
+                }
+            }
+
             /// The most rows this node keeps of its input whatever any
             /// predicate holds: its count cut, each kind's `cut:` token. Every
             /// kind declares one, so a new node kind cannot compile without a
@@ -777,7 +797,8 @@ physical_nodes! {
         spec: Box<ScanSpec>,
         return_exprs: Vec<IRProjection>,
     } => "MetadataCount" []
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![], cut: None, order: None;
     /// One Lance scan of a side: `ordered` sorts it by id under the bounded
     /// ordered-scan envelope, `keys_only` projects the id with `_rowid` and
     /// `_rowaddr` (else every column, Blobs as descriptors), `ranked` scores it.
@@ -790,6 +811,7 @@ physical_nodes! {
     } => "Scan" [source: ScanInput]
         shape: PipelineShape::Streaming,
         sides: vec![],
+        required: ChildSlots::ids(source),
         cut: ranked.as_ref().and_then(|ranked| ranked.fetch),
         order: scan_order(source, spec, *ordered, ranked.as_ref(), &order_of);
     /// An id merge of two inputs. Streaming when both are ordered; with
@@ -807,6 +829,7 @@ physical_nodes! {
     } => "SortMergeJoin" [left: NodeId, right: NodeId]
         shape: PipelineShape::Streaming,
         sides: build.then(|| *right).into_iter().collect(),
+        required: vec![*left, *right],
         cut: None,
         order: Some(vec![OrderKey::Column(on.clone())]);
     /// A traversal's destination (`build`, a table `Scan` of it) read once and
@@ -818,14 +841,16 @@ physical_nodes! {
         binding: String,
         fallback: Option<AccessPath>,
     } => "HashJoin" [probe: NodeId, build: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![*build], cut: None, order: order_of(*probe);
+        shape: PipelineShape::Streaming, sides: vec![*build],
+        required: vec![*probe, *build], cut: None, order: order_of(*probe);
     /// Fetch one side's complete rows by `_rowaddr`, one bounded chunk at a
     /// time, and re-attach them at their positions.
     HydrateByAddress {
         input: NodeId,
         side: SideId,
     } => "HydrateByAddress" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     /// Pass 6 on a query: the return columns only the output reads, fetched
     /// for the rows that reached it by each binding's row address (the
     /// `ROW_ADDRESS_PREFIX` column the projection below carries) from the
@@ -835,23 +860,27 @@ physical_nodes! {
         input: NodeId,
         bindings: Vec<HydratedBinding>,
     } => "HydrateColumns" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     RowCompare {
         input: NodeId,
     } => "RowCompare" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     ClassifyThreeWay {
         input: NodeId,
     } => "ClassifyThreeWay" [input: NodeId]
         shape: PipelineShape::Streaming,
         sides: vec![],
+        required: vec![*input],
         cut: None,
         order: Some(vec![OrderKey::Column(LOGICAL_ID.to_string())]);
     Limit {
         input: NodeId,
         rows: usize,
     } => "Page" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: Some(*rows), order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: Some(*rows), order: order_of(*input);
     /// The rows of the first `targets` distinct identities of `binding` in
     /// its input, which a `Sort` below orders by the window's score then that
     /// identity: a `nearest` window's selection, each selected target with
@@ -862,7 +891,8 @@ physical_nodes! {
         binding: String,
         targets: usize,
     } => "TargetCut" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     /// The core's exact `Score`; the other columns ride through in input
     /// order and no index is read, so index state never changes its rows.
     /// `Distance` (`distance(rel, $x.f, q)`): every input row with the exact
@@ -889,7 +919,8 @@ physical_nodes! {
         query: IRExpr,
         fallback: Option<crate::Bm25Pass>,
     } => "Score" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     /// `let $name = value` whose value can fail, the core's `Project`
     /// adding one column: `value` evaluated on every input row, a failure
     /// refusing the read there (A3), every row passing through unchanged in
@@ -900,14 +931,16 @@ physical_nodes! {
         name: String,
         value: IRExpr,
     } => "Let" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     Page {
         input: NodeId,
         rows: usize,
         bytes: u64,
         resume: Option<String>,
     } => "Page" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: Some(*rows), order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: Some(*rows), order: order_of(*input);
     /// Two `match` bindings with no edge between them: every pair, or only
     /// the pairs every one of `filters` holds true for, the in-memory
     /// conjuncts of the `Filter` that sat directly on the join.
@@ -916,7 +949,8 @@ physical_nodes! {
         right: NodeId,
         filters: Vec<IRExpr>,
     } => "CrossJoin" [left: NodeId, right: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![*left], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![*left],
+        required: vec![*left, *right], cut: None, order: None;
     /// Two `match` bindings joined on `haystack contains needle`, both text:
     /// `left` is collected, its `needle` values filter `right` (the table
     /// `Scan` of the `haystack` binding), and `residual` runs on the pairs.
@@ -928,14 +962,16 @@ physical_nodes! {
         conjunct: IRExpr,
         residual: Vec<IRExpr>,
     } => "ContainsJoin" [left: NodeId, right: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![*left], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![*left],
+        required: vec![*left, *right], cut: None, order: None;
     /// The in-memory arm of a GQ filter: the conjuncts the placement pass
     /// left where the query wrote them, each evaluated on its own.
     Filter {
         input: NodeId,
         filters: Vec<IRExpr>,
     } => "Filter" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     /// A traversal: its declared mode and fallback policy, input row estimate,
     /// and pinned member datasets. A budgeted plan uses the input estimate only
     /// for diagnostics; costed plans also use it to choose their mode.
@@ -960,6 +996,7 @@ physical_nodes! {
             PipelineShape::Breaker
         },
         sides: vec![],
+        required: vec![*input],
         cut: None,
         order: None;
     /// A correlated block over `input`. Under `Correlated` the `inner` tree's
@@ -974,7 +1011,8 @@ physical_nodes! {
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
     } => "AntiJoin" [input: NodeId, inner: NodeId]
-        shape: PipelineShape::Breaker, sides: vec![*inner], cut: None, order: None;
+        shape: PipelineShape::Breaker, sides: vec![*inner],
+        required: vec![*input], cut: None, order: None;
     /// `from union(a, b)`: every row of `left` then every row of `right`,
     /// collected, each under the columns of the reference columns
     /// `bindings`, which every arm binds; the arms' other columns stay
@@ -984,7 +1022,8 @@ physical_nodes! {
         right: NodeId,
         bindings: Vec<String>,
     } => "Union" [left: NodeId, right: NodeId]
-        shape: PipelineShape::Breaker, sides: vec![*right], cut: None, order: None;
+        shape: PipelineShape::Breaker, sides: vec![*right],
+        required: vec![], cut: None, order: None;
     /// `optional { … }` over `input`: every input row with each of its
     /// matches in the `inner` tree, whose leaf is an `OuterReference` to the
     /// input rows, and an input row with none once, every column the inner
@@ -994,7 +1033,8 @@ physical_nodes! {
         inner: NodeId,
         outer_var: String,
     } => "OptionalJoin" [input: NodeId, inner: NodeId]
-        shape: PipelineShape::Breaker, sides: vec![*inner], cut: None, order: None;
+        shape: PipelineShape::Breaker, sides: vec![*inner],
+        required: vec![*input], cut: None, order: None;
     /// `from` an inline read with its own aggregate, `distinct`, `order` or
     /// `limit` (the core's `Correlate` over its `Group`, `Order` and `Cut`):
     /// the read's pattern is the `inner` tree and `read` what it returns.
@@ -1013,6 +1053,7 @@ physical_nodes! {
     } => "Correlate" [input: Option<NodeId>, inner: NodeId]
         shape: PipelineShape::Breaker,
         sides: if input.is_some() { vec![*inner] } else { vec![] },
+        required: match input { Some(input) => vec![*input], None => vec![*inner] },
         cut: None,
         order: None;
     /// The enclosing rows, the leaf of a correlated `AntiJoin`,
@@ -1020,7 +1061,8 @@ physical_nodes! {
     OuterReference {
         outer_var: String,
     } => "OuterReference" []
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![], cut: None, order: None;
     /// `from rrf(arm, …)` (the GQ 3 RFC, section 4,
     /// Fusion): each arm's subtree yields rows binding `target` in its rank
     /// order, each target ranked at its first row from 1; one row leaves
@@ -1044,6 +1086,7 @@ physical_nodes! {
     } => "Fuse" [arms: Vec<FuseArm>]
         shape: PipelineShape::Breaker,
         sides: arms.iter().skip(1).map(|arm| arm.input).collect(),
+        required: vec![],
         cut: None,
         order: None;
     Projection {
@@ -1051,14 +1094,16 @@ physical_nodes! {
         return_exprs: Vec<IRProjection>,
         node_objects: Vec<crate::NodeObjectType>,
     } => "Projection" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: order_of(*input);
     Aggregate {
         input: NodeId,
         return_exprs: Vec<IRProjection>,
         aggregates: Vec<Option<AggregateSpec>>,
         node_objects: Vec<crate::NodeObjectType>,
     } => "Aggregate" [input: NodeId]
-        shape: PipelineShape::Breaker, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Breaker, sides: vec![],
+        required: vec![*input], cut: None, order: None;
     Sort {
         input: NodeId,
         order_by: Vec<IROrdering>,
@@ -1070,6 +1115,7 @@ physical_nodes! {
     } => "Sort" [input: NodeId]
         shape: PipelineShape::Breaker,
         sides: vec![],
+        required: vec![*input],
         cut: *fetch,
         order: Some(
             order_by
@@ -1086,7 +1132,8 @@ physical_nodes! {
         max_partitions: u32,
         max_workers: u32,
     } => "CsvSource" []
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![], cut: None, order: None;
     /// The one validation of the delta, each check's `access` saying how its
     /// committed image is read and `removal` whether removed ids are found;
     /// a pipeline breaker only while [`validate_streams`] is false.
@@ -1103,6 +1150,7 @@ physical_nodes! {
             PipelineShape::Breaker
         },
         sides: vec![],
+        required: vec![*input],
         cut: None,
         order: order_of(*input);
     /// The fragment sink: the validated delta, every input checked against
@@ -1114,13 +1162,15 @@ physical_nodes! {
         max_input_bytes: u64,
         max_workers: u32,
     } => "FragmentWrite" [input: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![*input], cut: None, order: None;
     /// A write's staged delta of one table, in memory on the executor: the
     /// leaf of a write plan, whose `Validate` the executor's judge runs.
     DeltaSource {
         spec: Box<DeltaSourceSpec>,
     } => "DeltaSource" []
-        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![], cut: None, order: None;
 }
 
 /// How a node's operator relates its output to its streamed input in time:
@@ -1206,56 +1256,6 @@ pub fn operator_rows() -> Vec<OperatorRow> {
 }
 
 impl PhysicalNode {
-    /// The inputs every row the node yields draws a row from: a row leaves
-    /// only with a row of each. An input a row can leave without is not one:
-    /// the inner tree of an `optional` (a row leaves with nulls), of a
-    /// negated block or a block read as a value (`AntiJoin`), and of a
-    /// correlated read (`Correlate` with an input, whose read can yield a
-    /// row its inner tree never matched); and each arm of a `union` or a
-    /// fusion, since a row comes from either. A read without an input yields
-    /// its inner tree's rows, so that tree is required. A pre-pass that
-    /// narrows a ranked scan by a hop is sound only when every row needs the
-    /// hop, so it takes its hops from these inputs alone. Every kind is named,
-    /// so a new one decides.
-    pub fn required_inputs(&self) -> Vec<NodeId> {
-        match self {
-            Self::AntiJoin { input, .. }
-            | Self::OptionalJoin { input, .. }
-            | Self::Correlate {
-                input: Some(input), ..
-            } => vec![*input],
-            Self::Correlate {
-                input: None, inner, ..
-            } => vec![*inner],
-            Self::Union { .. } | Self::Fuse { .. } => Vec::new(),
-            Self::MetadataCount { .. }
-            | Self::Scan { .. }
-            | Self::SortMergeJoin { .. }
-            | Self::HashJoin { .. }
-            | Self::HydrateByAddress { .. }
-            | Self::HydrateColumns { .. }
-            | Self::RowCompare { .. }
-            | Self::ClassifyThreeWay { .. }
-            | Self::Limit { .. }
-            | Self::TargetCut { .. }
-            | Self::Score { .. }
-            | Self::Let { .. }
-            | Self::Page { .. }
-            | Self::CrossJoin { .. }
-            | Self::ContainsJoin { .. }
-            | Self::Filter { .. }
-            | Self::Expand { .. }
-            | Self::OuterReference { .. }
-            | Self::Projection { .. }
-            | Self::Aggregate { .. }
-            | Self::Sort { .. }
-            | Self::CsvSource { .. }
-            | Self::Validate { .. }
-            | Self::FragmentWrite { .. }
-            | Self::DeltaSource { .. } => self.inputs(),
-        }
-    }
-
     /// Whether the node traverses edges: an `Expand`, or an `AntiJoin`,
     /// whose inner tree runs over the CSR.
     pub fn traverses(&self) -> bool {
