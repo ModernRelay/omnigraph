@@ -327,6 +327,7 @@ mod tests {
         omnigraph::db::GraphCommit {
             graph_commit_id: id.into(),
             graph_branch: Some("main".into()),
+            native_branch: None,
             graph_manifest_version: generation,
             generation,
             parent_commit_id: parent.map(str::to_owned),

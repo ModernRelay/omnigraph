@@ -2531,9 +2531,8 @@ macro_rules! error_codes {
             }
 
             /// The HTTP statuses a server answers this code with, the usual
-            /// one first; empty for a code no HTTP response carries. Only a
-            /// code's details choose among several, as
-            /// [`ErrorOutput::http_status`] says.
+            /// one first; empty for a code no HTTP response carries. See
+            /// [`ErrorOutput::http_status`] for a response body's status.
             pub const fn http_statuses(self) -> &'static [u16] {
                 match self { $(ErrorCode::$code => &[$($status),*],)+ }
             }
@@ -2590,6 +2589,9 @@ error_codes! {
     /// Retained history can no longer reconstruct a change continuation; see
     /// `change_feed_gap`. Resume from a new baseline.
     ChangeFeedGap = "change_feed_gap", [410];
+    /// A completed cleanup release excludes the requested graph snapshot.
+    /// Select a retained commit or branch head.
+    SnapshotReleased = "snapshot_released", [410];
     /// The graph, branch, commit, query, entity or route the request names
     /// does not exist, or the caller may not learn that it does.
     NotFound = "not_found", [404];
@@ -2604,8 +2606,8 @@ error_codes! {
     Conflict = "conflict", [409];
     /// `branch create` could not start the branch at the commit
     /// `from_commit` named, and nothing was created; see
-    /// `branch_start_refusal`, whose `not_retained` reason answers 410.
-    BranchStartRefusal = "branch_start_refusal", [409, 410];
+    /// `branch_start_refusal` for the reason.
+    BranchStartRefusal = "branch_start_refusal", [409];
     /// The commit is an unattached snapshot, a kind that never publishes.
     /// Distinct from `conflict`, the authority-moved refusal of a publishable
     /// proposal.
@@ -2725,6 +2727,7 @@ impl ErrorCode {
             | Self::MethodNotAllowed
             | Self::UnattachedCannotPublish
             | Self::BranchStartRefusal
+            | Self::SnapshotReleased
             | Self::PayloadTooLarge
             | Self::UnsupportedMediaType
             | Self::RangeNotSatisfiable
@@ -2921,8 +2924,6 @@ pub struct ChangeDiffRefusalOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchStartRefusalReason {
-    /// HTTP 410: cleanup reclaimed data the commit's snapshot names.
-    NotRetained,
     /// HTTP 409: the commit was written under an earlier schema.
     SchemaChanged,
     /// HTTP 409: the commit was written before the storage upgrade.
@@ -2939,25 +2940,12 @@ pub enum BranchStartRefusalReason {
     Unknown,
 }
 
-impl BranchStartRefusalReason {
-    /// The HTTP status a server answers a refusal for this reason with.
-    pub const fn http_status(self) -> u16 {
-        match self {
-            Self::NotRetained => 410,
-            _ => 409,
-        }
-    }
-}
-
 /// A branch create refused at the graph commit `from_commit` named; nothing
 /// was created.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BranchStartRefusalOutput {
     pub reason: BranchStartRefusalReason,
     pub graph_commit_id: String,
-    /// For `not_retained`, the graph type whose stored version cleanup reclaimed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub type_name: Option<String>,
     /// For `branch_deleted`, the branch that wrote the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -3194,7 +3182,7 @@ pub struct ErrorOutput {
     /// commit or an unprovable schema boundary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_diff_refusal: Option<ChangeDiffRefusalOutput>,
-    /// Set with HTTP 409, or 410 for `not_retained`, when `branch create`
+    /// Set with HTTP 409 when `branch create`
     /// cannot start a branch at the commit `from_commit` named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_start_refusal: Option<BranchStartRefusalOutput>,
@@ -3216,17 +3204,10 @@ pub struct ErrorOutput {
 }
 
 impl ErrorOutput {
-    /// The HTTP status a server answers this body with: its code's usual one,
-    /// or the one its details select for a code sent under several. `None`
+    /// The HTTP status of this body's error code. `None`
     /// for a body without a code, or one whose code no HTTP response carries.
     pub fn http_status(&self) -> Option<u16> {
-        let code = self.code?;
-        if code == ErrorCode::BranchStartRefusal
-            && let Some(refusal) = &self.branch_start_refusal
-        {
-            return Some(refusal.reason.http_status());
-        }
-        code.http_statuses().first().copied()
+        self.code?.http_statuses().first().copied()
     }
 
     /// An error body carrying `error` and nothing else; every typed detail is
@@ -4051,27 +4032,6 @@ mod tests {
             body.code = Some(*code);
             assert_eq!(body.http_status(), statuses.first().copied(), "{code:?}");
         }
-        // The one code sent under two statuses: its details choose.
-        let mut body = super::ErrorOutput::message("refused");
-        body.code = Some(ErrorCode::BranchStartRefusal);
-        for (reason, status) in [
-            (super::BranchStartRefusalReason::NotRetained, 410),
-            (super::BranchStartRefusalReason::SchemaChanged, 409),
-            (super::BranchStartRefusalReason::UnattachedSnapshot, 409),
-        ] {
-            body.branch_start_refusal = Some(super::BranchStartRefusalOutput {
-                reason,
-                graph_commit_id: "01JTEST".into(),
-                type_name: None,
-                branch: None,
-            });
-            assert_eq!(body.http_status(), Some(status), "{reason:?}");
-            assert!(
-                ErrorCode::BranchStartRefusal
-                    .http_statuses()
-                    .contains(&status)
-            );
-        }
         let RefOr::T(Schema::Object(schema)) = <ErrorCode as utoipa::PartialSchema>::schema()
         else {
             panic!("ErrorCode is a string enum");
@@ -4085,7 +4045,7 @@ mod tests {
                 "{description}"
             );
         }
-        assert!(description.contains("- `branch_start_refusal` (409, 410): "));
+        assert!(description.contains("- `branch_start_refusal` (409): "));
     }
 
     #[test]

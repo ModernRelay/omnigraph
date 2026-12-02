@@ -1,6 +1,6 @@
 # Upgrading Omnigraph
 
-Normal open accepts storage formats v14 to v19 and never migrates a graph: a v14 or v15 branch
+Normal open accepts storage formats v14 to v20 and never migrates a graph: a v14 or v15 branch
 is stamped v16 at its first publish, and only the [storage upgrade](#storage-upgrade) stamps an
 existing graph v17, v18 or v19. A standalone
 graph at v8 or v9 (release 0.11.x) or at v13 is converted in place by that offline upgrade. A graph at any other
@@ -39,8 +39,9 @@ A v16 graph, written by 0.14.x or 0.15.0, and a v17 graph, written by 0.16.0,
 open as they are and their branches stay at their format: no
 publication stamps a branch v17, v18 or v19. Only `omnigraph upgrade` does, with
 every process on the graph stopped. A binary that serves up to v18 then refuses
-the graph, so upgrade every binary first. A graph this binary creates is born
-at v19. Cluster serving requires a v19 main branch. A cluster graph created by an earlier binary stays at its format, since
+the graph, so upgrade every binary first. New graphs use v20 and can publish durable cleanup releases. The in-place
+upgrade stops at v19. To use the new release protocol with existing data,
+export it to a fresh graph. Cluster serving requires a main branch at v19 or later. A cluster graph created by an earlier binary stays at its format, since
 `upgrade` cannot stamp cluster graphs.
 
 The explicit `omnigraph upgrade` command is offline, and it cannot verify that itself:
@@ -69,7 +70,7 @@ anything under `__history/`.
 | `outcome` | Meaning | Exit |
 |---|---|---|
 | `check_passed` | v8, v9, v13 or v14 to v18 graph, every check passed, nothing written | 0 |
-| `already_current` | v19 graph with every live branch stamped v19 | 0 |
+| `already_current` | fresh v20 graph, or v19 graph with every live branch stamped v19 | 0 |
 | `completed` | converted, validated and served as v19, or every live branch stamped v19 | 0 |
 | `check_failed` | a finding below; nothing was written | 1 |
 | `recovery_required` | the graph is pending or holds leftover recovery files; follow `recovery.action` | 1 |
@@ -88,7 +89,7 @@ reports `retired_refs`, `orphan_writers`, `bookkeeping_versions`,
 
 | Finding | Names | What to do |
 |---|---|---|
-| `unsupported_target` | the target | `--to-format` accepts 19 only |
+| `unsupported_target` | the target | In-place conversion accepts 19. A fresh v20 graph accepts only its current format |
 | `newer_than_binary` | the format | upgrade the binary |
 | `unsupported_source` | the format, layout, over-budget branch, or the unreadable, over-bound or table-mismatched root schema objects of a v8 or v9 graph | [rebuild](#rebuild) with the build that wrote the graph. For a retired branch, instead of rebuilding run `cleanup --keep <N> --confirm` with that build, then `upgrade --check` again; rebuild only when the retired branch stays. For root schema objects, restore the whole root from one backup, objects and tables together, then check again; the objects alone, from an older backup, no longer match the tables and are refused. An unreadable contract refuses the 0.11.x open too, so export with 0.11.x is no way out of it |
 | `source_recovery_required` | leftover recovery files, or a `.staging` root schema object of a v8 or v9 graph, each with or without a live `__schema_apply_lock__` branch | stop every writer, then open the graph read-write with 0.11.x: `omnigraph snapshot <graph>` is such an open (`upgrade --check` is not). The open removes the recovery files and finishes or rolls back a schema apply that changed the table set; a property-only `.staging` it refuses and names the manual choice between the live and the staging schema. The lock stays live after the open; the upgrade handles it (next row). Then check again |
@@ -230,7 +231,7 @@ mapping is:
 | v7 | the exact unreleased development build that wrote it |
 | v8, v9 | latest 0.11.x (v8: legacy system column spellings). A standalone graph takes the [storage upgrade](#storage-upgrade) instead |
 | v10 to v13 | the main development build that wrote it; the refusal names its build dates. A standalone v13 graph takes the [storage upgrade](#storage-upgrade) instead |
-| v14 to v19 | current binary; entity export/import is not required within this storage generation |
+| v14 to v20 | Current binary. To use v20 cleanup releases for an older graph, export the data and load it into a fresh root. |
 
 If the graph's generation is newer than the binary, upgrade the binary instead.
 

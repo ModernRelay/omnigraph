@@ -215,12 +215,11 @@ omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
 For v14 through v18 it stamps each live branch below v19 in one metadata-only
 commit. When crossing v18, `main` records the branch catalog before the command
 keeps the native refs that address those branches. Stop every process using the graph and retain a
-verified whole-root backup first. `--check` writes nothing. The only supported
-`--to-format` value is 19.
+verified whole-root backup first. `--check` writes nothing. In-place conversion targets 19. A freshly created v20 graph also accepts an explicit target of 20.
 
-`check_passed`, `already_current` (a graph whose live branches are all at v19)
+`check_passed`, `already_current` (a fresh v20 graph, or a fully stamped v19 graph)
 and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
-(other formats below 14), `newer_than_binary` (above 19) or `unsupported_target`.
+(other formats below 14), `newer_than_binary` (above 20) or `unsupported_target`.
 `recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
 or leftover recovery files. The report includes the formats, route, `work`
 counts, findings and recovery action. Upgrade requires a standalone graph

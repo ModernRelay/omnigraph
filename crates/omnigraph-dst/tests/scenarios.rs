@@ -584,7 +584,19 @@ fn dst_sessions_agree_and_replay() {
 #[test]
 #[serial]
 fn dst_maintenance_commit_uses_execution_branch() {
-    for (seed, write, op) in [(228_301, 84, 13), (228_317, 95, 9)] {
+    for (seed, op) in [(228_301, 13), (228_317, 9)] {
+        // Both streams generate Optimize for b0, but maintenance acts on main.
+        // Cut its second physical write regardless of earlier control writes.
+        let prefix = run_universe(
+            &format!("shared-memory://dst-maintenance-prefix-{seed}"),
+            &Scenario {
+                seed,
+                ops: op,
+                die_at_write: Some(usize::MAX),
+                ..Default::default()
+            },
+        );
+        let write = prefix.writes_observed + 2;
         let report = run_universe(
             &format!("shared-memory://dst-maintenance-commit-{seed}"),
             &Scenario {
@@ -595,6 +607,10 @@ fn dst_maintenance_commit_uses_execution_branch() {
             },
         );
         assert!(report.crash_state_hit);
+        assert_eq!(
+            report.maintenance_reruns, 1,
+            "the cut must exercise maintenance"
+        );
         assert!(report.reconcile_verdicts.iter().any(|(tag, outcome, _)| {
             tag == &format!("crash-state:write#{write}@op{op}") && outcome == "Applied"
         }));
@@ -2286,6 +2302,117 @@ fn dst_milestone_never_remerges_merged_branch() {
     );
     let b = run_universe("shared-memory://dst-milestone-remerge-b", &sc);
     omnigraph_dst::harness::assert_strict_replay(&a, &b, "milestone-remerge pin: strict replay");
+}
+
+/// A fresh fork checks the durable release in the gap between its completion
+/// and the first physical delete. Recovery keeps an independently rooted fork
+/// point and still removes other versions in the same table.
+#[cfg(feature = "failpoints")]
+#[test]
+#[serial]
+fn dst_fork_in_the_release_to_delete_window_issue_1589() {
+    use omnigraph::db::CleanupPolicyOptions;
+    use omnigraph::error::OmniError;
+    use omnigraph::seams::catalog::CLEANUP_POST_RELEASE_COMPLETION;
+
+    let _scenario = omnigraph::seams::FailScenario::setup();
+    struct ForkAfterRelease;
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ForkAfterRelease {
+        type Output = u64;
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _: u64) -> u64 {
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let retained = db.resolve_snapshot("main").await.unwrap();
+            let retained_rows = person_rows(&db).await;
+            db.branch_create("retaining-fork").await.unwrap();
+
+            let insert = |name| mixed_params(&[("$name", name)], &[("$age", 32)]);
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("middle"))
+                .await
+                .unwrap();
+            let released = db.resolve_snapshot("main").await.unwrap();
+            let middle_rows = person_rows(&db).await;
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("head"))
+                .await
+                .unwrap();
+            let live_rows = person_rows(&db).await;
+            let policy = CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            };
+            {
+                let _interrupted = CLEANUP_POST_RELEASE_COMPLETION.fail_once_at(1);
+                let err = db.cleanup_as(policy.clone(), None).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(CLEANUP_POST_RELEASE_COMPLETION.name()),
+                    "{err}"
+                );
+            }
+            drop(db);
+            let successor =
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap();
+            // Read the released commit while every table pin still opens. A fork
+            // must be refused even in this window or cleanup can delete its pins.
+            assert_eq!(
+                person_rows_target(&successor, released.clone().into()).await,
+                middle_rows
+            );
+            let refusal = successor
+                .branch_create_from(released.clone(), "late-fork")
+                .await
+                .unwrap_err()
+                .into_completion_evidence()
+                .0;
+            assert!(
+                matches!(&refusal, OmniError::SnapshotReleased { graph_commit_id }
+                if graph_commit_id == released.as_str()),
+                "{refusal:?}"
+            );
+            successor
+                .branch_create_from(retained, "from-retained-base")
+                .await
+                .unwrap();
+
+            let rows = successor.cleanup_as(policy, None).await.unwrap();
+            assert!(rows.iter().all(|table| table.error.is_none()), "{rows:?}");
+            let removed = rows
+                .iter()
+                .find(|table| table.type_key == "node:Person")
+                .unwrap()
+                .manifests_removed;
+            assert!(removed > 0);
+            assert_eq!(
+                person_rows_on(&successor, "from-retained-base").await,
+                retained_rows
+            );
+            assert_eq!(person_rows(&successor).await, live_rows);
+            removed
+        }
+    }
+    let replay = |name| {
+        let environment = omnigraph_dst::memory::MemoryEnvironment::new(
+            format!("shared-memory://dst-fork-after-release-{name}"),
+            1589,
+            omnigraph_dst::UniverseProcess::Shared,
+        );
+        let run = omnigraph_dst::run_universe(&environment, &ForkAfterRelease);
+        run.cleanup.unwrap().unwrap();
+        run.result.unwrap().unwrap()
+    };
+    assert_eq!(replay("a"), replay("b"));
 }
 
 /// Branch creation reads stay independent of unrelated retired history.
@@ -4182,6 +4309,29 @@ fn writer_claim_cost_rows(replay: &str) -> String {
                     ),
                     "{error:?}"
                 );
+                for label in ["CleanupReleaseChanged", "CleanupReleaseUnchanged"] {
+                    omnigraph_dst::cost::set_label(label);
+                    let rows = db
+                        .cleanup_as(
+                            omnigraph::db::CleanupPolicyOptions {
+                                keep_versions: Some(1),
+                                older_than: None,
+                            },
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(
+                        rows.iter().all(|row| row.error.is_none()),
+                        "{label}: {rows:?}"
+                    );
+                }
+                omnigraph_dst::cost::set_label("_historical_fork_setup");
+                let retained = db.resolve_snapshot("main").await.unwrap();
+                omnigraph_dst::cost::set_label("ForkFromRetainedCommit");
+                db.branch_create_from(retained, "from-retained")
+                    .await
+                    .unwrap();
                 omnigraph_dst::cost::set_label("_writer_claim_verify");
             }
         }
@@ -4199,6 +4349,9 @@ fn writer_claim_cost_rows(replay: &str) -> String {
             ("ManagedWriterClaim", "l.get"),
             ("ManagedBranchHeld", "l.get"),
             ("FencedCleanup", "l.list"),
+            ("CleanupReleaseChanged", "l.put"),
+            ("CleanupReleaseUnchanged", "l.list"),
+            ("ForkFromRetainedCommit", "l.put"),
         ],
     ));
     rows

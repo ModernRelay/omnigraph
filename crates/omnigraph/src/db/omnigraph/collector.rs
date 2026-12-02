@@ -12,6 +12,7 @@ use lance::index::DatasetIndexExt;
 use lance_table::io::commit::ManifestNamingScheme;
 
 use crate::db::commit_graph::{CommitGraph, GraphCommit, Lineage, MergeBaseResolver};
+use crate::db::manifest::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
 use crate::db::manifest::retention::{ManifestTagInventory, incarnation_digest, merge_input_owner};
 use crate::db::manifest::{CatalogSnapshot, CollectorBranch, DatasetEntry, ManifestCoordinator};
 use crate::db::omnigraph::Omnigraph;
@@ -35,6 +36,16 @@ decide_seam! {
     /// before it lists the first table; a publication landing here is judged
     /// by the snapshot the run already holds.
     pub static CLEANUP_COLLECTOR_POST_SNAPSHOT = ("cleanup.collector_post_snapshot", Unreachable, [Fail]);
+}
+
+decide_seam! {
+    /// The preparation is durable. Its successor must still inventory the pins.
+    pub static CLEANUP_POST_RELEASE_PREPARATION = ("cleanup.post_release_preparation", Unreachable, [Fail]);
+}
+
+decide_seam! {
+    /// The release is durable, before any file, tag or tree has been deleted.
+    pub static CLEANUP_POST_RELEASE_COMPLETION = ("cleanup.post_release_completion", Unreachable, [Fail]);
 }
 
 decide_seam! {
@@ -584,6 +595,8 @@ pub struct CollectorReport {
     pub branches: Vec<RetainedManifestVersions>,
     pub tables: Vec<TableCollectionPlan>,
     pub cost: CollectorCost,
+    /// The release and proposed roots from the same capture as the sweep.
+    pub(super) release: Option<ReleaseInventory>,
     /// Nonce-owned tags whose target can no longer publish, released only by
     /// destructive cleanup after planning. Inspection never mutates storage.
     pub(crate) expired_merge_input_tags: Vec<String>,
@@ -604,6 +617,32 @@ pub struct CollectorReport {
     /// Native trees outside graph registrations may still have tags or an age floor.
     /// Their file dependencies do not themselves keep an unrooted tree alive.
     pub(crate) auxiliary_file_origins: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReleaseInventory {
+    version: u64,
+    previous: CleanupRelease,
+    roots: ReleaseRoots,
+    pins: BTreeMap<String, ReleaseSnapshot>,
+}
+
+impl ReleaseInventory {
+    async fn capture(main: &CollectorBranch) -> Result<Option<Self>> {
+        let dataset = main.dataset();
+        if crate::db::manifest::migrations::guard_stamp(dataset)?
+            < crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP
+        {
+            return Ok(None);
+        }
+        let branches = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
+        Ok(Some(Self {
+            version: main.head_version(),
+            previous: CleanupRelease::read(dataset).await?,
+            roots: ReleaseRoots::at_registry(&branches),
+            pins: BTreeMap::new(),
+        }))
+    }
 }
 
 impl CollectorReport {
@@ -1238,6 +1277,110 @@ async fn retained_versions(
     Ok((retained, would_prune))
 }
 
+/// Choose the first content publication to retain. A claim, release, or
+/// registration can advance the native version without spending a place in
+/// `--keep`. A clock reversal between commits cannot leave a hole above the
+/// floor. A fork also retains its inherited snapshot on its own tree.
+async fn released_versions(
+    opened: &CollectorBranch,
+    graph: &CommitGraph,
+    keep: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    release: &mut ReleaseInventory,
+    cost: &mut CollectorCost,
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    let versions = opened.version_numbers().await?;
+    fail(&CLEANUP_COLLECTOR_MID_BRANCH_READ)?;
+    let native = opened
+        .dataset()
+        .manifest()
+        .branch
+        .as_deref()
+        .unwrap_or("main");
+    let mut publications = BTreeMap::new();
+    let lineage = graph.lineage().await?;
+    let mut commit = lineage.head();
+    loop {
+        let snapshot = ReleaseSnapshot::from_commit(commit)?;
+        if snapshot.native != native {
+            if !release.previous.completed_retains(&snapshot) {
+                return Err(OmniError::manifest_conflict(format!(
+                    "the fork point of '{native}' was released before this branch was captured"
+                )));
+            }
+            release.roots.bases.insert(snapshot);
+            break;
+        }
+        publications.insert(snapshot.version, snapshot);
+        let Some(parent_id) = commit.parent_commit_id.as_deref() else {
+            break;
+        };
+        let parent = lineage.get_commit(parent_id).ok_or_else(|| {
+            OmniError::manifest_conflict(format!("missing parent '{parent_id}' in '{native}'"))
+        })?;
+        if parent.generation >= commit.generation {
+            return Err(OmniError::manifest_conflict(format!(
+                "invalid generation of parent '{parent_id}' in '{native}'"
+            )));
+        }
+        commit = parent;
+    }
+    let base_version = opened
+        .dataset()
+        .manifest()
+        .branch
+        .as_ref()
+        .and_then(|_| versions.iter().min().copied());
+    let mut retained = BTreeSet::from([opened.head_version()]);
+    retained.extend(base_version);
+    let keep = keep.unwrap_or(1).max(1) as usize;
+    if let Some(floor) = publications
+        .keys()
+        .nth(publications.len().saturating_sub(keep))
+    {
+        let mut floor = *floor;
+        let previous_floor = release
+            .previous
+            .completed
+            .as_ref()
+            .and_then(|completed| completed.roots.floor_version(native))
+            .unwrap_or(0);
+        floor = floor.max(previous_floor);
+        if let Some(cutoff) = cutoff {
+            let undecided: Vec<_> = publications
+                .range(previous_floor..floor)
+                .map(|(version, _)| *version)
+                .filter(|v| Some(*v) != base_version)
+                .collect();
+            cost.manifest_time_reads += undecided.len() as u64;
+            for (version, manifest) in undecided
+                .iter()
+                .zip(opened.read_versions(&undecided).await?)
+            {
+                if manifest.timestamp >= cutoff {
+                    floor = floor.min(*version);
+                }
+            }
+        }
+        let exact = publications.get(&floor).ok_or_else(|| {
+            OmniError::manifest_conflict(format!(
+                "the completed floor of '{native}' is absent from its publication chain"
+            ))
+        })?;
+        release.roots.set_floor(exact.clone());
+        retained.extend(publications.range(floor..).map(|(version, _)| *version));
+    }
+    let listed: BTreeSet<_> = versions.iter().copied().collect();
+    if let Some(missing) = retained.difference(&listed).next() {
+        return Err(OmniError::manifest_conflict(format!(
+            "the retained publication {missing} on '{native}' is missing"
+        )));
+    }
+    Ok(versions
+        .into_iter()
+        .partition(|version| retained.contains(version)))
+}
+
 /// The part of the retention rule that version numbers decide: HEAD, the
 /// newest `keep` and, with `keep_base`, the oldest are retained; the rest,
 /// ascending, are left to the cutoff, and pruned without one.
@@ -1367,7 +1510,7 @@ async fn retained_merge_bases(
     db: &Omnigraph,
     branches: &[(Option<String>, CommitGraph, Option<String>)],
     live_count: usize,
-) -> Result<(Vec<GraphCommit>, HashSet<String>)> {
+) -> Result<(BTreeMap<String, (GraphCommit, bool)>, HashSet<String>)> {
     let mut bases = BTreeMap::new();
     let mut imported_owners = HashSet::new();
     let mut retired = None;
@@ -1418,11 +1561,17 @@ async fn retained_merge_bases(
             ))?;
             imported_owners.extend(resolver.retained_import_owners());
             if base.graph_commit_id != source_head && base.graph_commit_id != target_head {
-                bases.insert(base.graph_commit_id.clone(), base);
+                // A tag's lineage can contribute physical roots, but only a
+                // pair of live branches makes its base independently eligible.
+                let independent = right < live_count;
+                let entry = bases
+                    .entry(base.graph_commit_id.clone())
+                    .or_insert((base, false));
+                entry.1 |= independent;
             }
         }
     }
-    Ok((bases.into_values().collect(), imported_owners))
+    Ok((bases, imported_owners))
 }
 
 /// Exact native table tags share one capture across all traced locations.
@@ -1489,35 +1638,24 @@ async fn open_inventory_branch(db: &Omnigraph, branch: Option<&str>) -> Result<C
     })
 }
 
-/// The snapshot a not-ready branch's tree starts from once its create writes
-/// it: the row's parent at `parent_version`, read from `main`'s rows. `None`
-/// when no live row names the branch or its parent has no tree to read.
+/// A not-ready branch has no tree to inspect yet. Its row identifies the
+/// exact parent snapshot even if that parent has since been retired.
 async fn fork_point_snapshot(
     db: &Omnigraph,
     main: &CollectorBranch,
     logical: &str,
-) -> Result<Option<CatalogSnapshot>> {
+) -> Result<crate::db::manifest::retention::PinnedGraphManifest> {
     let rows = crate::db::manifest::BranchRows::decode(main.dataset().manifest())?;
-    let Some(row) = rows.by_logical(logical) else {
-        return Ok(None);
-    };
-    let parent = if row.parent_is_main() {
-        main.clone()
-    } else {
-        let Some(parent) = rows.branch(&row.parent) else {
-            return Ok(None);
-        };
-        match open_inventory_branch(db, Some(parent.logical())).await {
-            Ok(opened)
-                if opened.dataset().manifest().branch.as_deref() == Some(row.parent.as_str()) =>
-            {
-                opened
-            }
-            Ok(_) | Err(OmniError::BranchNotReady { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    };
-    parent.snapshot_at(row.parent_version, &db.history).await
+    let row = rows.by_logical(logical).ok_or_else(|| {
+        OmniError::manifest_conflict(format!("collector lost the fork point of '{logical}'"))
+    })?;
+    let dataset = crate::db::manifest::retention::open_exact_manifest_version(
+        main.dataset(),
+        (!row.parent_is_main()).then_some(row.parent.as_str()),
+        row.parent_version,
+    )
+    .await?;
+    crate::db::manifest::retention::PinnedGraphManifest::from_dataset(db.root_uri(), dataset).await
 }
 
 /// Plan one run over `branches` (every live graph branch), deleting nothing
@@ -1539,6 +1677,7 @@ pub(crate) async fn plan_collection(
     let mut tables = TableLocations::new();
     let mut table_tags = HashMap::new();
     let main = open_inventory_branch(db, None).await?;
+    report.release = ReleaseInventory::capture(&main).await?;
     let tags = ManifestTagInventory::capture(main.dataset()).await?;
     let mut unattached_reader =
         crate::db::manifest::UnattachedInventoryReader::new(&tags, db.root_uri());
@@ -1565,10 +1704,25 @@ pub(crate) async fn plan_collection(
                 Ok(opened) => opened,
                 Err(OmniError::BranchNotReady { .. }) => {
                     let fork_point = fork_point_snapshot(db, &registry, logical).await?;
-                    if let Some(fork_point) = fork_point {
-                        report.cost.manifest_snapshots += 1;
-                        record_roots(db, &fork_point, &mut roots, &mut tables);
+                    if let Some(release) = &mut report.release {
+                        let graph = fork_point.commit_graph(db.root_uri(), &db.history).await?;
+                        let coordinate = ReleaseSnapshot::from_commit(graph.head())?;
+                        if !release.previous.completed_retains(&coordinate) {
+                            return Err(OmniError::manifest_conflict(format!(
+                                "the fork point of '{logical}' was released before this branch was captured"
+                            )));
+                        }
+                        let head = coordinate.commit.clone();
+                        release.roots.bases.insert(coordinate);
+                        // The row has admitted the fork. Finishing its tree
+                        // later cannot introduce a new reachable merge base.
+                        captured_lineages.push((Some(logical.clone()), graph, Some(head)));
                     }
+                    report.cost.manifest_snapshots += 1;
+                    report
+                        .protected_manifest_branches
+                        .extend(fork_point.dataset.manifest().branch.iter().cloned());
+                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1586,14 +1740,30 @@ pub(crate) async fn plan_collection(
                 .insert(incarnation.to_string());
         }
         let head_version = opened.head_version();
-        let (retained, would_prune) = retained_versions(
-            &opened,
-            keep_versions,
-            cutoff,
-            branch.is_some(),
-            &mut report.cost,
-        )
-        .await?;
+        let graph = opened.commit_graph(&db.history).await?;
+        let (retained, would_prune) = match &mut report.release {
+            Some(release) => {
+                released_versions(
+                    &opened,
+                    &graph,
+                    keep_versions,
+                    cutoff,
+                    release,
+                    &mut report.cost,
+                )
+                .await?
+            }
+            None => {
+                retained_versions(
+                    &opened,
+                    keep_versions,
+                    cutoff,
+                    branch.is_some(),
+                    &mut report.cost,
+                )
+                .await?
+            }
+        };
         let entries = opened.rows().await?;
         let cut = table_pin_keys(&entries);
         for entry in entries {
@@ -1609,7 +1779,6 @@ pub(crate) async fn plan_collection(
             rows.entry(location).or_default().push(entry);
         }
         let snapshot = opened.snapshot().await?;
-        let graph = opened.commit_graph(&db.history).await?;
         let effective_head = Some(graph.head().graph_commit_id.clone());
         captured_lineages.push((branch.clone(), graph.clone(), effective_head));
         for version in &retained {
@@ -1688,7 +1857,8 @@ pub(crate) async fn plan_collection(
             }
             continue;
         }
-        let dead = if let Some(owner) = merge_input_owner(name)? {
+        let merge_input = merge_input_owner(name)?;
+        let dead = if let Some(owner) = &merge_input {
             if let Some(view) = views
                 .iter_mut()
                 .find(|view| incarnation_digest(&view.identifier) == owner.incarnation_digest)
@@ -1706,17 +1876,39 @@ pub(crate) async fn plan_collection(
         } else {
             false
         };
-        if dead {
+        let released_pin = merge_input.is_some()
+            && report
+                .release
+                .as_ref()
+                .and_then(|inventory| inventory.previous.completed.as_ref())
+                .is_some_and(|completed| {
+                    !completed.may_retain_pin_at(
+                        tag.branch.as_deref().unwrap_or("main"),
+                        tag.version,
+                        name,
+                    )
+                });
+        if dead || released_pin {
             report.expired_merge_input_tags.push(name.clone());
             continue;
         }
         let pinned = tags.snapshot(tag, db.root_uri()).await?;
+        let graph = pinned.commit_graph(db.root_uri(), &db.history).await?;
+        if merge_input.is_some()
+            && let Some(release) = &mut report.release
+        {
+            let snapshot = ReleaseSnapshot::from_commit(graph.head())?;
+            if !release.previous.completed_permits_pin(&snapshot, name) {
+                report.expired_merge_input_tags.push(name.clone());
+                continue;
+            }
+            release.pins.insert(name.clone(), snapshot);
+        }
         report
             .protected_manifest_branches
             .extend(tag.branch.iter().cloned());
         report.cost.manifest_snapshots += 1;
         record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
-        let graph = pinned.commit_graph(db.root_uri(), &db.history).await?;
         let branch = tag
             .branch
             .as_deref()
@@ -1758,7 +1950,16 @@ pub(crate) async fn plan_collection(
     }
     let (bases, imported_owners) = retained_merge_bases(db, &captured_lineages, live_count).await?;
     report.protected_manifest_branches.extend(imported_owners);
-    for base in bases {
+    for (base, independent) in bases.into_values() {
+        if let Some(release) = &mut report.release {
+            let snapshot = ReleaseSnapshot::from_commit(&base)?;
+            if !release.previous.completed_retains(&snapshot) {
+                continue;
+            }
+            if independent {
+                release.roots.bases.insert(snapshot);
+            }
+        }
         let pinned = ManifestCoordinator::pinned_graph_commit_with_session(
             db.root_uri(),
             &base,
@@ -1832,6 +2033,70 @@ pub(crate) async fn plan_collection(
         report.cost.listings += 1;
     }
     Ok(report)
+}
+
+/// Bind the sweep to the completed release. Each pass captures main, branches
+/// and tags afresh. In particular, only a tag listing begun after a durable
+/// preparation can authorize completion. A successor starts at the same door.
+pub(super) async fn authorize_collection(
+    db: &Omnigraph,
+    keep: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    branches: &[Option<String>],
+) -> Result<CollectorReport> {
+    const MAX_CAPTURES: usize = 5;
+    let mut clock = OrphanClock::stores();
+    let mut published = false;
+    let result = async {
+        for _ in 0..MAX_CAPTURES {
+            let plan = plan_collection(db, keep, cutoff, branches, &mut clock).await?;
+            let coordinator = db.coordinator.load_full();
+            coordinator.check_main_writer().await?;
+            let Some(inventory) = &plan.release else {
+                return Ok(plan);
+            };
+            if plan.tables.iter().any(|table| !table.errors.is_empty()) {
+                // Report the failed locations. This capture cannot authorize
+                // a release or any destructive part of the sweep.
+                return Ok(plan);
+            }
+            let previous = &inventory.previous;
+            if previous.unchanged(&inventory.roots, &inventory.pins)? {
+                return Ok(plan);
+            }
+            let prepared = previous.prepare(inventory.roots.clone())?;
+            let finishing = previous == &prepared;
+            let next = if finishing {
+                prepared.complete(inventory.pins.clone())?
+            } else {
+                prepared
+            };
+            match coordinator
+                .publish_cleanup_release(previous, inventory.version, &next)
+                .await
+            {
+                Ok(()) => published = true,
+                Err(error) if error.is_read_set_changed() => continue,
+                Err(error) => return Err(error),
+            }
+            if finishing {
+                fail(&CLEANUP_POST_RELEASE_COMPLETION)?;
+                return Ok(plan);
+            }
+            fail(&CLEANUP_POST_RELEASE_PREPARATION)?;
+        }
+        Err(OmniError::manifest_conflict(
+            "cleanup release changed during repeated capture; retry cleanup",
+        ))
+    }
+    .await;
+    result.map_err(|error| {
+        if published {
+            error.after_earlier_publication()
+        } else {
+            error
+        }
+    })
 }
 
 /// The version a detached manifest's file name carries. Lance's parser reads

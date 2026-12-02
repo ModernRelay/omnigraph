@@ -252,11 +252,6 @@ fn format_key_conflict(type_key: &str) -> String {
 /// any effect; none is approximated by a nearby commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchStartRefusal {
-    /// Cleanup reclaimed a table version the commit's snapshot pins.
-    NotRetained {
-        table_key: String,
-        published_dataset_version: u64,
-    },
     /// The commit was written under another accepted schema than the graph's.
     SchemaChanged,
     /// The commit's `__manifest` version predates the storage upgrade; this
@@ -285,14 +280,6 @@ fn format_branch_exists(branch: &str, live: &str) -> String {
 
 fn format_branch_start_refusal(graph_commit_id: &str, reason: &BranchStartRefusal) -> String {
     let why = match reason {
-        BranchStartRefusal::NotRetained {
-            table_key,
-            published_dataset_version,
-        } => format!(
-            "it is no longer retained: cleanup reclaimed version {published_dataset_version} of \
-             {}; start the branch at a retained commit",
-            graph_type_subject(table_key)
-        ),
         BranchStartRefusal::SchemaChanged => "it was written under an earlier schema; start the \
              branch at a commit written under the current schema"
             .to_string(),
@@ -369,6 +356,9 @@ pub enum OmniError {
     /// the common opener so historical APIs never infer retention from error text.
     #[error("historical published dataset version {published_dataset_version} was reclaimed")]
     HistoricalVersionReclaimed { published_dataset_version: u64 },
+    /// A completed cleanup release explicitly excludes this graph snapshot.
+    #[error("cleanup released graph commit {graph_commit_id}; select a retained snapshot")]
+    SnapshotReleased { graph_commit_id: String },
     /// The snapshot selected an FTS artifact whose analyzer generation cannot
     /// be proven compatible. Ordinary reads remain available; do not return a
     /// partial indexed result or infer provenance from the dataset writer.
@@ -849,6 +839,7 @@ impl OmniError {
             | Self::ReadTargetNotFound { .. }
             | Self::AmbiguousReadTarget { .. }
             | Self::BranchStartRefused { .. }
+            | Self::SnapshotReleased { .. }
             | Self::ChangeFeedGap { .. }
             | Self::CommitHasNoParent { .. }
             | Self::ChangeSchemaBoundary { .. }

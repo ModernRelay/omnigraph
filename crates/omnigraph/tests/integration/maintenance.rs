@@ -25,7 +25,7 @@ use omnigraph::db::{
     RunCancellation, TableCeilings, TableOptimizeOutcome,
 };
 use omnigraph::db::{CleanupPolicyOptions, MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
-use omnigraph::error::{BranchStartRefusal, CompletionEvidence, OmniError};
+use omnigraph::error::{CompletionEvidence, OmniError};
 use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy};
@@ -3782,7 +3782,7 @@ async fn cleanup_preserves_main_version_pinned_by_live_lazy_branch() {
 /// A branch started at a past commit keeps that commit retained: its first
 /// `__manifest` version is its base, which cleanup always retains with every
 /// table version it pins. A commit whose table versions cleanup reclaimed
-/// starts no branch: the refusal names the reclaimed table, and nothing is
+/// starts no branch: the refusal names the released commit, and nothing is
 /// created.
 #[tokio::test]
 async fn cleanup_retains_the_commit_a_branch_starts_at() {
@@ -3834,10 +3834,7 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
     assert!(
         matches!(
             &refused,
-            OmniError::BranchStartRefused {
-                graph_commit_id,
-                reason: BranchStartRefusal::NotRetained { table_key, .. },
-            } if graph_commit_id == &eve && table_key == "node:Person"
+            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &eve
         ),
         "{refused:?}"
     );
@@ -3945,9 +3942,170 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
     );
     let company = row("node:Company");
     assert!(
-        company.error.is_none(),
-        "the other tables are collected: {company:?}"
+        company
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("another table")),
+        "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
+    assert_eq!(company.manifests_removed, 0);
+    assert_eq!(company.bytes_removed, 0);
+}
+
+/// Bound the tag inventory before opening a body or authorizing any deletion.
+#[tokio::test]
+async fn cleanup_refuses_an_oversized_native_tag_inventory_before_authorizing_issue_1589() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    add_person_fragments(&db).await;
+    let person = node_table_uri(&db, "Person").await;
+    let before = detached_versions(&person).await;
+    let manifest = dir.path().join("__manifest");
+    let uri = manifest.to_str().unwrap();
+    let version = Dataset::open(uri).await.unwrap().version().version;
+    let directory = manifest.join("_refs/tags");
+    std::fs::create_dir_all(&directory).unwrap();
+    let limit = omnigraph_catalog::cleanup_release::MAX_CLEANUP_RELEASE_BYTES;
+    // This body cannot be decoded. The size refusal proves it was never parsed.
+    std::fs::write(directory.join("large.json"), vec![0; limit]).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        matches!(error, OmniError::ResourceLimitExceeded { ref resource, limit: cap, actual }
+        if resource == "cleanup_tag_inventory_bytes" && cap == limit as u64 && actual > cap),
+        "{error}"
+    );
+    assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+    assert_eq!(detached_versions(&person).await, before);
+}
+
+/// A named branch inherits only the release descriptor. The number of retired
+/// lifetimes does not change ordinary manifest or completed-decision size.
+#[tokio::test]
+async fn cleanup_release_does_not_copy_retired_history_into_branch_versions_issue_1589() {
+    const HEAD: &str = "omnigraph.cleanup_release";
+    const BODY: &str = "omnigraph.cleanup_release.body";
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().join("__manifest");
+    let uri = uri.to_str().unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let first = Dataset::open(uri).await.unwrap();
+    let first_head = first.config()[HEAD].clone();
+    db.branch_create("feature").await.unwrap();
+    let main = Dataset::open(uri).await.unwrap();
+    let native = helpers::native_ref_for(&main, "feature").await.unwrap();
+    let branch = main.checkout_branch(&native).await.unwrap();
+    assert_eq!(branch.config()[HEAD], first_head);
+    assert!(
+        branch
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY))
+    );
+
+    let mut sizes = Vec::new();
+    for range in [0..3, 3..5] {
+        for index in range {
+            let name = format!("task-{index}");
+            db.branch_create(&name).await.unwrap();
+            db.branch_delete(&name).await.unwrap();
+        }
+        let reports = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(reports.iter().all(|row| row.error.is_none()), "{reports:?}");
+        let latest = Dataset::open(uri).await.unwrap();
+        let head: serde_json::Value = serde_json::from_str(&latest.config()[HEAD]).unwrap();
+        let version = head["completed"]["version"].as_u64().unwrap();
+        let tx = latest
+            .read_transaction_by_version(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = &tx.transaction_properties.as_ref().unwrap()[BODY];
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(body["roots"]["floors"]["main"].get("native").is_none());
+        assert!(
+            body["roots"]["bases"].as_array().unwrap().is_empty(),
+            "feature's inherited base is covered by the main floor"
+        );
+        assert!(!raw.contains("task-") && body["roots"].get("retired").is_none());
+        eprintln!(
+            "cleanup release: {} descriptor bytes, {} decision bytes",
+            latest.config()[HEAD].len(),
+            raw.len()
+        );
+        sizes.push(raw.len());
+    }
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the decision grew as more branches retired"
+    );
+}
+
+/// An unreadable completed decision cannot authorize the sweep, including
+/// when another ordinary graph publication inherited its descriptor.
+#[tokio::test]
+async fn cleanup_refuses_a_missing_or_corrupt_release_body_before_deletion_issue_1589() {
+    use lance::dataset::transaction::{Operation, Transaction};
+
+    for (body, refusal) in [(None, "body missing"), (Some("{}"), "body digest mismatch")] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        db.cleanup_as(keep_one(), None).await.unwrap();
+        add_person_fragments(&db).await;
+        let person = node_table_uri(&db, "Person").await;
+        let before = detached_versions(&person).await;
+        assert!(
+            before.len() > 1,
+            "the sweep has historical data it could remove"
+        );
+        let uri = dir.path().join("__manifest");
+        let uri = uri.to_str().unwrap();
+        let main = Dataset::open(uri).await.unwrap();
+        let version = main.version().version + 1;
+        // Preserve the graph rows. Forge an otherwise well-formed completed
+        // descriptor at the next version but drop or damage its transaction body.
+        let key = "omnigraph.cleanup_release";
+        let descriptor = &main.config()[key];
+        let encoded: serde_json::Value = serde_json::from_str(descriptor).unwrap();
+        let prior = encoded["completed"]["version"].as_u64().unwrap();
+        let descriptor = descriptor.replace(
+            &format!(r#""version":{prior}"#),
+            &format!(r#""version":{version}"#),
+        );
+        let mut transaction = Transaction::new(
+            version - 1,
+            Operation::Overwrite {
+                fragments: main.fragments().to_vec(),
+                schema: main.schema().clone(),
+                config_upsert_values: Some([(key.to_owned(), descriptor)].into()),
+                initial_bases: None,
+            },
+            None,
+        );
+        transaction.transaction_properties = body.map(|bytes| {
+            Arc::new(
+                [(
+                    "omnigraph.cleanup_release.body".to_owned(),
+                    bytes.to_owned(),
+                )]
+                .into(),
+            )
+        });
+        lance::dataset::CommitBuilder::new(Arc::new(main))
+            .with_max_retries(0)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+        assert_eq!(detached_versions(&person).await, before);
+    }
 }
 
 /// The collector reports linear versions above the last linear version on
@@ -4543,6 +4701,11 @@ async fn cleanup_keeps_live_trees_named_through_a_layout_directory() {
     let db = init_and_load(&dir).await;
     let manifest_uri = dir.path().join("__manifest");
     let manifest = Dataset::open(manifest_uri.to_str().unwrap()).await.unwrap();
+    // A bare prefix has no v20 lifetime. Recursive deletion there could
+    // select a valid descendant created by the successor after release.
+    let foreign = manifest_uri.join("tree/foreign/data/external");
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::write(&foreign, b"foreign native residue").unwrap();
     let mut trees = Vec::new();
     for branch in ["a/data/b", "a/_indices/c", "a/data/gone"] {
         db.branch_create(branch).await.unwrap();
@@ -4571,6 +4734,10 @@ async fn cleanup_keeps_live_trees_named_through_a_layout_directory() {
         "the deleted branch's tree and entry, and no live tree"
     );
     assert!(!trees[2].exists(), "the deleted branch's tree is reclaimed");
+    assert!(
+        foreign.is_file(),
+        "an unowned layout prefix cannot be swept recursively"
+    );
     for (branch, tree) in ["a/data/b", "a/_indices/c"].into_iter().zip(&trees) {
         assert!(
             tree.join("_versions").is_dir(),
@@ -5575,10 +5742,10 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
 }
 
 /// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
-/// `--keep N` counts `__manifest` versions, both removal fields carry the
+/// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
-async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
+async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let person_uri = node_table_uri(&db, "Person").await;
@@ -5623,6 +5790,28 @@ async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
     let remaining = detached_versions(&person_uri).await;
     assert!(!remaining.contains(&first), "{remaining:?}");
     assert!(remaining.contains(&second) && remaining.contains(&third));
+
+    let main_uri = dir.path().join("__manifest");
+    let main_uri = main_uri.to_str().unwrap();
+    let released_at = Dataset::open(main_uri).await.unwrap().version().version;
+    for keep in [2, 10] {
+        let policy = CleanupPolicyOptions {
+            keep_versions: Some(keep),
+            older_than: None,
+        };
+        let rows = db.cleanup_as(policy, None).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.error.is_none() && row.manifests_removed == 0),
+            "{rows:?}"
+        );
+        assert_eq!(detached_versions(&person_uri).await, remaining);
+        assert_eq!(
+            Dataset::open(main_uri).await.unwrap().version().version,
+            released_at,
+            "release control versions do not consume keep slots and widening cannot restore a released pin"
+        );
+    }
 
     let row = person(&db.cleanup_as(keep_one(), None).await.unwrap());
     assert_eq!(
@@ -5871,6 +6060,12 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
         insert_person(&db, "main", name).await;
     }
     db.branch_create("feature").await.unwrap();
+    let main = dir.path().join("__manifest");
+    let registration_version = Dataset::open(main.to_str().unwrap())
+        .await
+        .unwrap()
+        .version()
+        .version;
     for name in ["Ivan", "Judy", "Mallory"] {
         insert_person(&db, "feature", name).await;
     }
@@ -5919,7 +6114,13 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
                 "{branch:?}: the listing names every attached manifest"
             );
             assert!(!pruned.is_empty(), "{branch:?}: {row:?}");
-            pruned_total += pruned.len() as u64;
+            // The registration is a control write on main. It carries no
+            // publication timestamp the age cutoff could select.
+            let mut undecided = pruned.clone();
+            if branch.is_none() {
+                undecided.remove(&registration_version);
+            }
+            pruned_total += undecided.len() as u64;
             let mut kept = retained.clone();
             if branch.is_none() {
                 kept.insert(fork);
@@ -5932,7 +6133,7 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
             );
             let read = aged_read.get(branch).cloned().unwrap_or_default();
             assert!(
-                pruned.is_subset(&read),
+                undecided.is_subset(&read),
                 "{branch:?}: the cutoff reads each undecided version for its time: \
                  read {read:?}, pruned {pruned:?}"
             );
@@ -6049,11 +6250,21 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
     );
 
     std::fs::write(main_manifest(garbage), b"not a manifest").unwrap();
-    assert_eq!(outcome(&plan(keep).await.unwrap()), before);
+    assert_eq!(outcome(&plan(keep.clone()).await.unwrap()), before);
     let error = plan(aged).await.unwrap_err();
     assert!(
         error.storage_failure().is_some(),
         "the cutoff refuses a manifest it cannot decode: {error}"
+    );
+    let retained = before.0[0].0[0];
+    let wrong = retained + 1;
+    std::fs::copy(main_manifest(wrong), main_manifest(retained)).unwrap();
+    let error = plan(keep).await.unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "__manifest version {retained} holds a manifest of version {wrong}"
+        )),
+        "a release cannot claim to retain table pins from another manifest body: {error}"
     );
 }
 
