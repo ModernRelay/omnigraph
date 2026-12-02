@@ -13,8 +13,9 @@ Load this when a user runs Omnigraph on one host (workstation, single VM) and as
 - Each open graph handle has a Lance cache capacity of 6 GiB (index) plus 1 GiB (metadata), fixed in the engine with no setting. Bound memory by the number of graphs per process and a process or container memory limit.
 - Per read query memory is `query_memory_bytes`; write input is `write_max_bytes`, `load_source_max_bytes`; a served write also draws on `OMNIGRAPH_GLOBAL_BYTES_MAX`, `OMNIGRAPH_PER_ACTOR_BYTES_MAX`, `OMNIGRAPH_INGRESS_BYTES_MAX` (values: settings table and `docs/user/deployment.md`). None bounds total process memory.
 - Scratch: spill goes to the system temporary directory (`TMPDIR`); a branch merge stages under `OMNIGRAPH_MERGE_STAGING_DIR`, else the same directory.
-- Threads: `TOKIO_WORKER_THREADS`, `LANCE_CPU_THREADS` (default cores minus 2), `LANCE_IO_THREADS` (request width, not a pool), `RAYON_NUM_THREADS`. Each process sizes pools from the whole host and nothing coordinates processes.
-- The one-process CPU budget is not available: it is pending in PR #1613 (open, not merged). `/readyz` does not report cache, thread or scratch budgets. Do not tell a user otherwise.
+- Threads: set one budget, `cpu_threads` (`OMNIGRAPH_CPU_THREADS`, read at process start, default `0` = no budget). It sizes the Tokio runtime, Lance compute, Rayon, scan partitions and the `optimize` and `load` widths. Under it `TOKIO_WORKER_THREADS`, `LANCE_CPU_THREADS` and `RAYON_NUM_THREADS` may lower a pool, never raise it; invalid pool variables refuse startup. `LANCE_IO_THREADS` (request width, not a pool) is not derived. A budget bounds threads per process, not cores or several processes together (use the container CPU quota for that). Docs: `docs/user/operations/cpu-budget.md`.
+- `compute_inflight_max` (`OMNIGRAPH_COMPUTE_INFLIGHT_MAX`) caps concurrent read, mutate, load and merge operations per server; one more gets HTTP 429 at once with no effect and no queue. Docs: `docs/user/operations/compute-admission.md`. Both settings are in the settings table.
+- `GET /readyz` and `omnigraph version --json` report `cpu_budget`; `/readyz` also reports `compute_inflight_max`. Neither reports Lance cache capacity or scratch locations.
 
 ## Bulk load
 

@@ -14,7 +14,7 @@ guide links to it instead of copying its value.
 | Write input | `write_max_bytes`, `load_source_max_bytes` | [settings table](../queries/settings.md) |
 | Served write input | `OMNIGRAPH_GLOBAL_BYTES_MAX`, `OMNIGRAPH_PER_ACTOR_BYTES_MAX`, `OMNIGRAPH_INGRESS_BYTES_MAX` | [admission limits](../deployment.md#admission-limits) |
 | Lance caches | a fixed capacity per open graph, see below | this page |
-| CPU | thread pools, see below | this page |
+| CPU | `cpu_threads`, `compute_inflight_max`, see [Threads](#threads) | [CPU budget](cpu-budget.md), [compute admission](compute-admission.md) |
 
 None of the byte limits bounds total process memory: size the host for the
 graph, the workload and the concurrency as well. The measured effect of
@@ -50,7 +50,7 @@ merge ends.
 
 ## Threads
 
-| Variable | Pool it sizes | Default |
+| Variable | Pool it sizes | Default without a budget |
 |---|---|---|
 | `TOKIO_WORKER_THREADS` | Tokio worker threads of the server and the CLI | the host's CPU count |
 | `LANCE_CPU_THREADS` | Lance's compute runtime (blocking-thread cap, at least 1) | CPU count minus `LANCE_IO_CORE_RESERVATION`, which defaults to 2; 1 on a host of 2 or fewer |
@@ -59,16 +59,35 @@ merge ends.
 
 Defaults come from the libraries (Tokio 1.53, Rayon 1.13, Lance 13.0); read the
 library page if you pin another version. Each process sizes every pool from the
-whole host. Nothing coordinates two processes, so N processes on one host can
-together run N times as many threads as it has cores. An unindexed read workload
-is where this shows: see the measured figures below.
+whole host unless a budget says otherwise, and nothing coordinates two
+processes, so N processes on one host can together run N times as many threads
+as it has cores. An unindexed read workload is where this shows: see the
+measured figures below.
 
-**The CPU budget is pending.** One setting that sizes every pool from one
-allowance, and a server-side cap on concurrent compute operations, are proposed
-in [PR #1613](https://github.com/ModernRelay/omnigraph/pull/1613). It is open
-and not merged, so no such setting exists in a released version. Until it lands,
-set the four variables above by hand. Likewise, `/readyz` does not report
-effective cache, thread or scratch budgets.
+### Bound the threads with one setting
+
+[`cpu_threads`](../queries/settings.md) (`OMNIGRAPH_CPU_THREADS`) sizes the Tokio
+runtime, Lance's compute pool, Rayon, the scan partitions and the `optimize` and
+`load` widths from one number. It is read once at process start and is refused
+by `--set`, a `set` line and a request; the default `0` sets no budget. Under
+a budget, the pool variables in the table above may lower a pool and never
+raise it. At startup, with or without a budget, each pool variable must be a
+valid integer for its library, and an invalid one refuses startup. The budget
+does not derive `LANCE_IO_THREADS`; set that one yourself.
+[CPU budget](cpu-budget.md) has the rules and the report it gives.
+
+The budget bounds threads per process, not cores and not several processes
+together; for the latter, limit each with the container's or the service's CPU
+quota, which the allowance then follows. To bound how many operations a server
+runs at once, set
+[`compute_inflight_max`](compute-admission.md) (`OMNIGRAPH_COMPUTE_INFLIGHT_MAX`):
+an operation over the limit is refused at once with HTTP 429 and does not wait.
+Neither setting bounds memory.
+
+`GET /readyz` and `omnigraph version --json` report the `cpu_budget` (the
+setting, the allowance and each pool's size and source), and `/readyz` reports
+`compute_inflight_max`. They do not report the Lance cache capacity or scratch
+locations, so read those from this guide and your environment.
 
 ## One server for N graphs, or N servers
 
@@ -291,6 +310,5 @@ model that produced the stored vectors.
 
 ## Not covered here
 
-`/readyz` effective budgets (cache, threads, scratch) and the CPU budget
-([PR #1613](https://github.com/ModernRelay/omnigraph/pull/1613)) are not
-shipped, and this guide does not document them as present.
+`/readyz` reports the CPU budget and `compute_inflight_max`, but not effective
+cache or scratch budgets; no setting bounds the Lance cache (see above).
