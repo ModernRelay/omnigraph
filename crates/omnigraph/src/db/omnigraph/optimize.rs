@@ -1755,7 +1755,7 @@ async fn measure_plan(
         }
     }
     if let Some(ceiling) = ceilings.index_rows
-        && (index_work || TableStore::compaction_remaps_index(ds, source).await?)
+        && (index_work || TableStore::compaction_remaps_index(ds, source.iter()).await?)
     {
         let rows = ds.count_rows(None).await.map_err(|error| {
             OmniError::storage_context("optimize: count the rows an index would cover", error)
@@ -3484,7 +3484,10 @@ mod tests {
             .unwrap();
         for stat in &report.datasets {
             assert!(stat.committed(), "{stat:?}");
-            assert!(stat.fragments_removed > 1, "one compaction task: {stat:?}");
+            assert_eq!(
+                stat.fragments_removed, 2,
+                "rewrite the uncovered fragments: {stat:?}"
+            );
             assert!(stat.index_failure.is_none(), "{stat:?}");
             let table = snapshot.open_dataset(&stat.type_key).await.unwrap();
             assert_eq!(

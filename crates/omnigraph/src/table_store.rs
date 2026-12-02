@@ -3474,8 +3474,11 @@ impl TableStore {
     /// Whether Lance will remap any address-domain segment covered by the
     /// selected rewrite groups. The row ceiling charges the table before
     /// staging any fragment or replacement index files.
-    pub(crate) async fn compaction_remaps_index(ds: &Dataset, source: &[Fragment]) -> Result<bool> {
-        if source.is_empty() {
+    pub(crate) async fn compaction_remaps_index<'a>(
+        ds: &Dataset,
+        source: impl Clone + Iterator<Item = &'a Fragment>,
+    ) -> Result<bool> {
+        if source.clone().next().is_none() {
             return Ok(false);
         }
         Ok(ds
@@ -3489,7 +3492,7 @@ impl TableStore {
                     && index
                         .fragment_bitmap
                         .as_ref()
-                        .is_none_or(|bitmap| source.iter().any(|f| bitmap.contains(f.id as u32)))
+                        .is_none_or(|bitmap| source.clone().any(|f| bitmap.contains(f.id as u32)))
             }))
     }
 
@@ -5313,6 +5316,43 @@ impl TableStore {
         Self::stage_compaction_plan(ds, plan, &MaintenanceBudget::new(1)).await
     }
 
+    /// Decode one native rewrite task's old-to-new address inputs under the
+    /// run's shared maintenance permit.
+    fn compaction_remap_group(group: &RewriteGroup, addresses: &[u8]) -> Result<GroupInput> {
+        let address_width = |id: u64| {
+            u32::try_from(id).map_err(|_| {
+                OmniError::manifest_internal("compaction exceeds Lance row-address range")
+            })
+        };
+        let new_frags = group
+            .new_fragments
+            .iter()
+            .map(|f| {
+                let rows = f.physical_rows.ok_or_else(|| {
+                    OmniError::manifest_internal(
+                        "compacted fragment is missing its physical row count",
+                    )
+                })?;
+                Ok((address_width(f.id)?, address_width(rows as u64)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GroupInput {
+            rewritten_old_row_addrs: roaring::RoaringTreemap::deserialize_from(addresses).map_err(
+                |error| {
+                    OmniError::manifest_internal(format!(
+                        "invalid compaction row addresses: {error}"
+                    ))
+                },
+            )?,
+            old_frag_ids: group
+                .old_fragments
+                .iter()
+                .map(|f| address_width(f.id))
+                .collect::<Result<Vec<_>>>()?,
+            new_frags,
+        })
+    }
+
     /// Execute a compaction plan against `ds` and stage its result as one
     /// `Rewrite`; see [`Self::stage_compaction`].
     async fn stage_compaction_plan(
@@ -5378,7 +5418,7 @@ impl TableStore {
             .into_iter()
             .map(|(_, result)| result)
             .collect::<Vec<_>>();
-        let mut remap_inputs = Vec::new();
+        let mut row_addresses = Vec::with_capacity(results.len());
         let mut next_id = ds.manifest().max_fragment_id().map_or(0, |id| id + 1);
         let mut metrics = CompactionMetrics::default();
         let mut groups = Vec::with_capacity(results.len());
@@ -5391,40 +5431,7 @@ impl TableStore {
                 fragment.id = next_id;
                 next_id += 1;
             }
-            if let Some(addresses) = &result.row_addrs {
-                let address_width = |id: u64| {
-                    u32::try_from(id).map_err(|_| {
-                        OmniError::manifest_internal("compaction exceeds Lance row-address range")
-                    })
-                };
-                let new_frags = fresh
-                    .iter()
-                    .map(|f| {
-                        let rows = f.physical_rows.ok_or_else(|| {
-                            OmniError::manifest_internal(
-                                "compacted fragment is missing its physical row count",
-                            )
-                        })?;
-                        Ok((address_width(f.id)?, address_width(rows as u64)?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                remap_inputs.push(GroupInput {
-                    rewritten_old_row_addrs: roaring::RoaringTreemap::deserialize_from(
-                        addresses.as_slice(),
-                    )
-                    .map_err(|error| {
-                        OmniError::manifest_internal(format!(
-                            "invalid compaction row addresses: {error}"
-                        ))
-                    })?,
-                    old_frag_ids: result
-                        .original_fragments
-                        .iter()
-                        .map(|f| address_width(f.id))
-                        .collect::<Result<Vec<_>>>()?,
-                    new_frags,
-                });
-            }
+            row_addresses.push(result.row_addrs);
             removed_fragment_ids.extend(result.original_fragments.iter().map(|f| f.id));
             new_fragments.extend(fresh.iter().cloned());
             groups.push(RewriteGroup {
@@ -5436,9 +5443,12 @@ impl TableStore {
         // detached rewrite's assigned fragment IDs. Its remapper writes the
         // replacement index files without publishing. Stable-ID indices keep
         // their native fragment-coverage update in the same Rewrite.
-        let rewritten_indices = if remap_inputs.is_empty() {
-            Vec::new()
-        } else {
+        // Lance attaches row addresses to every task when any table index uses
+        // them. Only a segment covering a rewritten fragment needs this work.
+        let source = groups.iter().flat_map(|group| &group.old_fragments);
+        let rewritten_indices = if row_addresses.iter().any(Option::is_some)
+            && Self::compaction_remaps_index(ds, source).await?
+        {
             limit
                 .run(async {
                     let remapper = DatasetIndexRemapperOptions::default()
@@ -5450,7 +5460,13 @@ impl TableStore {
                                 "compaction returned row addresses without an index remapper",
                             )
                         })?;
-                    let remap = RowAddrRemap::compact(remap_inputs).map_err(OmniError::storage)?;
+                    let mut inputs = Vec::new();
+                    for (addresses, group) in row_addresses.into_iter().zip(&groups) {
+                        if let Some(addresses) = addresses {
+                            inputs.push(Self::compaction_remap_group(group, &addresses)?);
+                        }
+                    }
+                    let remap = RowAddrRemap::compact(inputs).map_err(OmniError::storage)?;
                     Ok(remapper
                         .remap_indices_with_context(remap, &removed_fragment_ids, &groups)
                         .await
@@ -5466,6 +5482,8 @@ impl TableStore {
                         .collect())
                 })
                 .await?
+        } else {
+            Vec::new()
         };
         let transaction = Transaction::new(
             ds.version().version,

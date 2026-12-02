@@ -582,8 +582,9 @@ vector build holds all of them and runs alone; and the batches join in table
 and specification order, so the publication is the one a serial pass makes.
 The pass owns the budget: one `ensure_indices` or full-text rebuild pass
 (width 4), or one optimize run across the tables it stages at once (width
-its rewrite concurrency, shared with every compaction task, which holds one
-permit), never one budget per table. In optimize, a full-text or vector build
+its rewrite concurrency). A compaction task holds one permit. If a rewritten
+fragment intersects an address-domain index, decoding the address map and
+remapping that table's indexes together hold one permit from the same budget. In optimize, a full-text or vector build
 therefore runs one at a time across the whole run, and no compaction task or
 other build runs beside it; a table waiting for its permit keeps its rewrite
 slot, so later tables wait too. No step waits for a permit while it holds
