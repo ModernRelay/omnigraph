@@ -272,6 +272,45 @@ pub(super) fn cast_array(array: &ArrayRef, source: &IRExpr, target: &ExprType) -
     cast_recorded_array(array, source.ty(), target)
 }
 
+/// A recorded cast of a literal builds the literal's written members at the
+/// target type. `cast_expr_allowed` proves the narrowing on those members as
+/// written, so a list that mixes integers and floats is never rounded through
+/// its unified `F64` type first: `[9007199254740993, 2.0]` narrowed to `I64`
+/// keeps 9007199254740993. A widening builds the same values the array cast
+/// would. The internal exact-integer carrier has no literal form, so a cast to
+/// it casts the literal's array, which is exact only for an integer literal.
+pub(super) fn cast_literal(
+    literal: &Literal,
+    source: &IRExpr,
+    target: &ExprType,
+    rows: usize,
+) -> Result<ArrayRef> {
+    if matches!(target, ExprType::ExactInteger { .. }) {
+        if !matches!(
+            source.ty(),
+            ExprType::Value {
+                scalar: ScalarType::I32 | ScalarType::I64 | ScalarType::U32 | ScalarType::U64,
+                ..
+            }
+        ) {
+            return Err(OmniError::manifest_internal(format!(
+                "a {} literal has no exact-integer cast",
+                source.ty().spelling()
+            )));
+        }
+        let values = typed_literal_to_array(literal, source.ty(), rows)?;
+        return cast_array(&values, source, target);
+    }
+    if !omnigraph_compiler::ir::coerce::cast_expr_allowed(source, target) {
+        return Err(OmniError::manifest_internal(format!(
+            "invalid recorded cast from {} to {}",
+            source.ty().spelling(),
+            target.spelling()
+        )));
+    }
+    typed_literal_to_array(literal, target, rows)
+}
+
 /// A block aggregate/count is not a literal; its recorded casts only widen.
 pub(super) fn cast_block_array(
     array: &ArrayRef,

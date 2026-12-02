@@ -1,0 +1,124 @@
+# issue: 1650
+# red_on: 8d132e7d; `in [9007199254740993, 2.0]` returns row b (9007199254740992) instead of row a, and the delete removes row b and keeps row a.
+# notes: A list literal that mixes integers and floats is typed `[F64]`, but whether it may use the property's type
+# notes: is decided on the members as written: `9007199254740993` and `2.0` are both exact `I64` values, so the list
+# notes: narrows to `[I64]` and is built from those members, never from their `F64` roundings. The same holds for a
+# notes: `U64` member above the `I64` range. A list with a member the property's type cannot hold (`0.5`) still
+# notes: compares in the common `F64` type, as `typed_comparison_domains.gqt` (`literal_list_one_common_domain`) pins.
+# notes: contract: read:10 (a filter keeps only the rows its comparison makes true) and write:1 (a delete removes what it matches).
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node P {
+    slug: String @key
+    n: I64?
+    u: U64?
+}
+
+--- seed
+{"type":"P","data":{"slug":"a","n":9007199254740993,"u":18446744073709551615}}
+{"type":"P","data":{"slug":"b","n":9007199254740992,"u":18446744073709551614}}
+
+--- query
+query or_of_equalities() {
+    match {
+        $p: P
+        $p.n = 9007199254740993 or $p.n = 2.0
+    }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug": "a"}
+
+--- expect shape
+p.slug: String
+
+--- query
+set engine = v2;
+query mixed_list_membership() {
+    match {
+        $p: P
+        $p.n in [9007199254740993, 2.0]
+    }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug": "a"}
+
+--- expect shape
+p.slug: String
+
+--- expect plan
+cast [9007199254740993, 2.0]: [F64] -> [I64]
+no cast $p.n
+
+--- query
+query mixed_list_membership_in_a_projection() {
+    match { $p: P }
+    return { $p.slug, $p.n in [2.0, 9007199254740993] as member }
+}
+
+--- expect unordered
+{"p.slug": "a", "member": true}
+{"p.slug": "b", "member": false}
+
+--- expect shape
+p.slug: String
+member: Bool?
+
+--- query
+query mixed_unsigned_list_membership() {
+    match {
+        $p: P
+        $p.u in [18446744073709551615, 2.0]
+    }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug": "a"}
+
+--- expect shape
+p.slug: String
+
+--- query
+query fractional_member_keeps_the_common_domain() {
+    match {
+        $p: P
+        $p.n in [9007199254740993, 0.5]
+    }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug": "a"}
+{"p.slug": "b"}
+
+--- expect shape
+p.slug: String
+
+--- mutate
+query delete_the_named_row() {
+    delete P where n in [9007199254740993, 2.0]
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+query remaining_rows() {
+    match { $p: P }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug": "b"}
+
+--- expect shape
+p.slug: String

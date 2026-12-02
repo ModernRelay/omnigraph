@@ -318,6 +318,45 @@ mod tests {
     }
 
     #[test]
+    fn mixed_list_literal_narrowing_builds_its_written_members_issue_1650() {
+        // `[9007199254740993, 2.0]` is typed `[F64]`; narrowed to `[I64]` it
+        // keeps 2^53 + 1, which its F64 type would round to 2^53.
+        let list = IRExpr::Cast {
+            expr: Box::new(IRExpr::Literal(
+                Literal::List(vec![
+                    Literal::Integer(9_007_199_254_740_993),
+                    Literal::Float(2.0),
+                ]),
+                ExprType::from_prop(&PropType::list_of(ScalarType::F64, false)),
+            )),
+            ty: ExprType::from_prop(&PropType::list_of(ScalarType::I64, false)),
+        };
+        let values = evaluate_constant_array(&list, &ParamMap::new()).unwrap();
+        let values = values
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .value(0);
+        let values = values
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(values.values(), &[9_007_199_254_740_993, 2]);
+
+        let exact = IRExpr::Cast {
+            expr: Box::new(IRExpr::Literal(
+                Literal::List(vec![Literal::Float(2.0)]),
+                ExprType::from_prop(&PropType::list_of(ScalarType::F64, false)),
+            )),
+            ty: ExprType::ExactInteger {
+                list: true,
+                nullable: false,
+            },
+        };
+        assert!(evaluate_constant_array(&exact, &ParamMap::new()).is_err());
+    }
+
+    #[test]
     fn forged_nonconstant_float_narrowing_refuses_before_infinity_or_null() {
         let cast = IRExpr::Cast {
             expr: Box::new(IRExpr::PropAccess {

@@ -384,10 +384,15 @@ pub(super) fn evaluate_expr(
         IRExpr::Binary { .. } | IRExpr::Not(_, _) | IRExpr::IsNull { .. } => {
             Arc::new(evaluate_boolean(batch, expr, params)?)
         }
-        IRExpr::Cast { expr: child, ty } => {
-            let values = evaluate_expr(batch, child, params)?;
-            super::typed_value::cast_array(&values, child, ty)?
-        }
+        IRExpr::Cast { expr: child, ty } => match child.as_ref() {
+            IRExpr::Literal(literal, _) => {
+                super::typed_value::cast_literal(literal, child, ty, batch.num_rows())?
+            }
+            _ => {
+                let values = evaluate_expr(batch, child, params)?;
+                super::typed_value::cast_array(&values, child, ty)?
+            }
+        },
         IRExpr::PropAccess {
             variable, property, ..
         } => {

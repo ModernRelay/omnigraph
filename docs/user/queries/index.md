@@ -64,15 +64,14 @@ null, and `not null` is null. A filter or mutation `where` keeps only rows
 whose expression is true, so `not ($p.age > 30)` skips rows whose `age` is
 null.
 
-Numeric comparisons choose their types before execution. A literal may use a
-property's type when its value is exactly representable in that type; otherwise
-both operands use a common numeric type. Parameters use their declared type,
-regardless of the supplied value. An `F32` property storing `0.1` therefore
-differs from the `F64` literal `0.1`, while `0.5` compares exactly. These rules
-also apply to list membership and mutation predicates, whether a filter runs
-in a scan or in memory. Mixed signed and `U64` values compare without losing
-integer precision. A number literal may carry a leading minus (`-1`, `-0.5`); an integer
-literal takes any value from `-9223372036854775808` to `18446744073709551615` (`T3` beyond).
+Numeric comparisons choose their types before execution. A literal, or each list
+member as written, may use a property's type when exactly representable in it, so
+`[9007199254740993, 2.0]` matches an `I64` exactly; otherwise both operands use a common
+numeric type. Parameters use their declared type, whatever the value. An `F32` property
+storing `0.1` therefore differs from the `F64` literal `0.1`, while `0.5` compares exactly.
+These rules also apply to list membership and mutation predicates, in a scan or in memory.
+Mixed signed and `U64` values compare without losing integer precision. A number literal may
+carry a leading minus (`-1`, `-0.5`); an integer literal takes any value from `-9223372036854775808` to `18446744073709551615` (`T3` beyond).
 
 | `x` | `y` | `x and y` | `x or y` |
 |---|---|---|---|
