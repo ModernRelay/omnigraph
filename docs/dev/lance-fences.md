@@ -860,9 +860,11 @@ of its transaction section through that location asks again. A registration
 records the manifest's path, size and ETag when its version is written, and a
 manifest object is written once with a put-if-absent and never rewritten.
 
-An open that keeps no read cache
+An open whose snapshot has no read caches
 (`instrumentation::open_pinned_dataset_at_recorded_manifest`, behind
-`open_dataset_entry_at_recorded_manifest`: a read pinned to a commit) owns a
+`open_dataset_entry_at_recorded_manifest`: a read pinned to a commit, the
+historical snapshots a merge opens, and a write's own snapshot, since only a
+live branch read gets read caches) owns a
 session that caches nothing and installs `lance_clone::pinned_commit_handler`,
 whose `resolve_version_location` returns that recorded location
 (`TableVersionMetadata::recorded_manifest`) for the one version whose V2

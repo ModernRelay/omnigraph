@@ -2127,8 +2127,9 @@ pub async fn open_pinned_dataset(
 
 /// [`open_pinned_dataset`] at the manifest object the pin's writer recorded
 /// (`TableVersionMetadata::recorded_manifest`), on a statement session of its
-/// own that caches nothing, for an open that keeps no read cache (a read
-/// pinned to a commit). The open reads the manifest without first asking the
+/// own that caches nothing, for an open whose snapshot has no read caches (a
+/// read pinned to a commit, the historical snapshots a merge opens, and a
+/// write's own snapshot). The open reads the manifest without first asking the
 /// store for its size. The dataset reports the recorded identity (size and
 /// ETag), not the store's, so it is never a witness
 /// (`TableVersionMetadata::witnesses`); an open that checks a pin's identity
