@@ -668,7 +668,7 @@ async fn healthz_succeeds_after_startup() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["status"], "ok");
     // The declaration derives from the one table, and `/healthz` serves it whole.
-    let declared = omnigraph_server::api::compat::Declaration::current();
+    let declared = omnigraph_server::api::compat::Declaration::server();
     assert_eq!(body["http_contract"], HTTP_API_CONTRACT);
     assert_eq!(
         body["http_accepts"],

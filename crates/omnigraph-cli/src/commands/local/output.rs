@@ -45,7 +45,7 @@ impl VersionOutput {
             version: PACKAGE_VERSION.clone(),
             channel: omnigraph_api_types::build::RELEASE_CHANNEL,
             commit: omnigraph_api_types::build::SOURCE_COMMIT,
-            declaration: omnigraph_api_types::compat::Declaration::current(),
+            declaration: omnigraph_api_types::compat::Declaration::cli(),
             protocols: ProtocolVersionsOutput {
                 studio: crate::targets::STUDIO_PROTOCOL,
                 target: crate::targets::TARGET_PROTOCOL,

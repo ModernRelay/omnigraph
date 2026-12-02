@@ -1716,12 +1716,116 @@ jobs:
         if: failure()
         run: docker logs azurite
 
+  # Compatibility declaration (docs/dev/ci.md, "Compatibility declaration").
+  # Both jobs block main through CI Gate and run on every event; the base is
+  # the pull request's, the merge queue's or the push's previous commit.
+  compat_fragments:
+    name: Compatibility Fragments
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Self-test the checks
+        run: |
+          python3 scripts/check-compat-fragments.py --self-test
+          python3 scripts/test_classify_openapi.py
+
+      - name: Check the registry, the fragments and the contract literal
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="${PR_BASE:-${QUEUE_BASE:-${PUSH_BASE:-}}}"
+          case "$base" in ""|0000000000000000000000000000000000000000) base="$(git rev-parse HEAD^)" ;; esac
+          python3 scripts/check-compat-fragments.py --base "$base"
+
+  openapi_classify:
+    name: OpenAPI Classification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      # Pinned by exact version and archive checksum; bump both together.
+      OASDIFF_VERSION: 1.41.0
+      OASDIFF_SHA256: 96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install oasdiff
+        run: |
+          set -euo pipefail
+          archive="oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}/${archive}"
+          echo "${OASDIFF_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --strict -c -
+          mkdir -p "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/oasdiff" oasdiff
+
+      - name: Replay the classifier fixtures against the pinned oasdiff
+        env:
+          OASDIFF: ${{ runner.temp }}/oasdiff/oasdiff
+          OASDIFF_REQUIRED: "1"
+        run: python3 scripts/test_classify_openapi.py
+
+      - name: Classify the openapi.json change
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="${PR_BASE:-${QUEUE_BASE:-${PUSH_BASE:-}}}"
+          case "$base" in ""|0000000000000000000000000000000000000000) base="$(git rev-parse HEAD^)" ;; esac
+          base="$(git merge-base "$base" HEAD)"
+          git show "$base:openapi.json" > "$RUNNER_TEMP/base-openapi.json"
+          "$RUNNER_TEMP/oasdiff/oasdiff" changelog "$RUNNER_TEMP/base-openapi.json" openapi.json \
+            --flatten-allof --severity-levels .github/oasdiff-severity.txt --format json > "$RUNNER_TEMP/changelog.json"
+          status=0
+          python3 scripts/classify-openapi.py --changelog "$RUNNER_TEMP/changelog.json" \
+            --base "$base" --out "$RUNNER_TEMP/classification.md" || status=$?
+          cat "$RUNNER_TEMP/classification.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_ENV"
+
+      # One sticky comment, found by its marker. A read-only token (a fork)
+      # cannot write it: the summary above already carries the text.
+      - name: Update the pull-request comment
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- openapi-classify -->")) | .id' 2>/dev/null | head -n1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/classification.md" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/classification.md" >/dev/null
+          fi || echo "::notice::could not write the pull-request comment (read-only token); see the job summary"
+          exit 0
+
+      - name: Fail on an unacceptable classification
+        run: exit "$status"
+
   # The one verdict branch protection requires from this workflow: every job
   # that blocks main is in `needs:`, and scripts/ci_gate.py accepts a skip
   # only where the job's own `if:` was false (docs/dev/branch-protection.md).
   ci_gate:
     name: CI Gate
-    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, graph_vocabulary_guard, fmt, lint, test, storage_upgrade_compatibility, test_aws_feature]
+    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, compat_fragments, openapi_classify, graph_vocabulary_guard, fmt, lint, test, storage_upgrade_compatibility, test_aws_feature]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -30,6 +30,8 @@ the context. The jobs it needs, and so the jobs that block `main`:
 - `check_agents_md` (`Check AGENTS.md Links`)
 - `workflow_action_pins` (`Check Workflow Action Pins`)
 - `cargo_deny` (`Dependency Guard (cargo deny)`)
+- `compat_fragments` (`Compatibility Fragments`)
+- `openapi_classify` (`OpenAPI Classification`)
 - `graph_vocabulary_guard` (`Graph Vocabulary Guard`)
 - `fmt` (`Format (rustfmt)`)
 - `lint` (`Lint (clippy)`)
@@ -43,7 +45,7 @@ in `ci.yml` was false on this event, as the script's table restates it
 (`fmt` on a pull request or queue entry with `run_full_ci` true, `lint` there
 or on a push to `main` with `run_full_ci` true, `test` with `run_full_ci`
 true, `graph_vocabulary_guard` off pull requests and queue entries; the other
-six never skip); a result set that is not exactly the table's jobs, an
+eight never skip); a result set that is not exactly the table's jobs, an
 unsupported event, or a classifier output other than `true`/`false` fails.
 GitHub counts a skipped job as a passed required check, so a rule that listed
 the ten jobs by name admitted a job that never ran; the gate does not.
@@ -256,7 +258,7 @@ after every apply.
 
 `.github/CODEOWNERS` names the reviewers GitHub requests for workspace
 members: one anchored line per member directory (under `crates/`, `tools/`
-and `skills/`), plus one for `/deny.toml`, the dependency allowlist. A member
+and `skills/`), plus one for `/deny.toml`, the dependency allowlist, and the compatibility declaration files (`compat.rs`, its checks, the oasdiff policy files and `openapi.json`). A member
 without a line, like every other path, requests nobody. GitHub reads the copy on `main`,
 requests the listed people when a pull request is opened ready for review,
 marked ready, or gains a matching path in a later push, and never requests the

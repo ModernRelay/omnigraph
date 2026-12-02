@@ -3547,7 +3547,13 @@ mod tests {
             headers: vec![(HEADER.into(), contract.into())],
             body: Vec::new(),
         };
-        let get = |body: Value| IntentReply::json(200, body);
+        // The declaration is stamped with the contract its server speaks.
+        let get_at = |contract: &str, body: Value| IntentReply {
+            status: 200,
+            headers: vec![(HEADER.into(), contract.into())],
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+        let get = |body: Value| get_at("0.99", body);
         let send = |http: GraphHttpClient, origin: String| async move {
             remote_json_bounded::<Value>(
                 &http,
@@ -3561,6 +3567,9 @@ mod tests {
             .await
         };
 
+        // Client-side membership only: no server serves two contracts yet
+        // (`compat::HTTP_ACCEPTS` is a compile-time singleton), so this reply is
+        // handcrafted. Widening needs a real-server matrix, per the RFC.
         // A server that speaks a newer contract and still accepts ours is used.
         let server = IntentApiFixture::new(vec![
             head("0.99"),
@@ -3586,10 +3595,45 @@ mod tests {
         })
         .await;
 
+        // A declaration that contradicts the probe's identity, or exceeds the
+        // read limit, is not used: the refusal carries no accepted set.
+        for body in [
+            json!({"version": "0.99.0", "http_contract": "0.98", "http_accepts": [CONTRACT]}),
+            json!({"version": "0.99.0", "http_contract": "0.99", "http_accepts": ["+0.18", "0.99"]}),
+            json!({"version": "x".repeat(70 * 1024), "http_accepts": [CONTRACT, "0.99"]}),
+        ] {
+            let server = IntentApiFixture::new(vec![head("0.99"), get(body)]);
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let http = GraphHttpClient::new(&server.origin).unwrap();
+                let error = send(http, server.origin.clone()).await.unwrap_err();
+                let contract = error.downcast_ref::<ApiContractError>().unwrap();
+                assert!(!contract.request_dispatched);
+                let mismatch = contract.mismatch.as_ref().unwrap();
+                assert_eq!(mismatch.server_accepts, None, "{}", contract.error);
+                assert_eq!(server.requests().len(), 2);
+            })
+            .await;
+        }
+
+        // A header that is not an identifier (an alias of 0.18 by number) is
+        // not discovery: it is the generic discovery failure, with no read.
+        let server = IntentApiFixture::new(vec![head("+0.18")]);
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let http = GraphHttpClient::new(&server.origin).unwrap();
+            let error = send(http, server.origin.clone()).await.unwrap_err();
+            let contract = error.downcast_ref::<ApiContractError>().unwrap();
+            assert!(contract.mismatch.is_none());
+            assert_eq!(server.requests().len(), 1);
+        })
+        .await;
+
         // An older server is refused with both sides named, before any dispatch.
         let server = IntentApiFixture::new(vec![
             head("0.14"),
-            get(json!({"version": "0.17.1", "internal_schema_version": 19})),
+            get_at(
+                "0.14",
+                json!({"version": "0.17.1", "internal_schema_version": 19}),
+            ),
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
             let http = GraphHttpClient::new(&server.origin).unwrap();
@@ -3613,6 +3657,7 @@ mod tests {
                 assert!(contract.error.contains(expected), "{}", contract.error);
             }
             let serialized = serde_json::to_value(contract).unwrap();
+            assert_eq!(serialized["kind"], "discovery_failed");
             assert_eq!(serialized["direction"], "client_newer");
             assert_eq!(serialized["code"], "api_contract_mismatch");
         })

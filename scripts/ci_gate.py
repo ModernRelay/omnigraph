@@ -36,6 +36,8 @@ JOBS = {
     "check_agents_md": ALWAYS,
     "workflow_action_pins": ALWAYS,
     "cargo_deny": ALWAYS,
+    "compat_fragments": ALWAYS,
+    "openapi_classify": ALWAYS,
     "graph_vocabulary_guard": AUDIT_EVENTS,
     "fmt": PR_QUEUE_FULL_CI,
     "lint": PR_QUEUE_MAIN_PUSH_FULL_CI,

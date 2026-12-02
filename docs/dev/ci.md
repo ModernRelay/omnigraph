@@ -95,8 +95,8 @@ runs never publish releases or save the main branch's caches. Details:
 Branch protection requires five contexts: `CI Gate`, `Check Workflow Action
 Pins`, `GQ Logic Tests`, `Fix Regression Gate` and `PR Title`. `CI Gate` is the `ci_gate`
 job of `ci.yml`: it needs `classify_changes`, `check_agents_md`,
-`workflow_action_pins`, `cargo_deny`, `graph_vocabulary_guard`, `fmt`,
-`lint`, `test`, `storage_upgrade_compatibility` and `test_aws_feature`, runs
+`workflow_action_pins`, `cargo_deny`, `compat_fragments`, `openapi_classify`,
+`graph_vocabulary_guard`, `fmt`, `lint`, `test`, `storage_upgrade_compatibility` and `test_aws_feature`, runs
 under `if: always()`, and `scripts/ci_gate.py` turns their results into the
 verdict: `failure` and `cancelled` are red, and `skipped` is accepted only
 where the job's own `if:` was false on that event, as the script's table
@@ -398,46 +398,114 @@ Container entrypoint and Azure deployment-validation jobs test argument composit
 
 ## Compatibility declaration
 
-The server declares what it speaks in one table,
-`crates/omnigraph-api-types/src/compat.rs`: the HTTP contract, the contract
-set it accepts, the GQ language, the storage range and a sorted list of
-capabilities. Two reporting checks in `compat.yml` (not required contexts)
-keep the table, the `openapi.json` and the release notes telling one story.
+The server declares what it speaks in one registry,
+`crates/omnigraph-api-types/src/compat.rs`, and one contract literal,
+`HTTP_API_CONTRACT` in `crates/omnigraph-api-types/src/lib.rs`: the HTTP
+contract, the contract set it accepts, the GQ language, the storage range and
+the capabilities. Two jobs in `ci.yml` keep the registry, `openapi.json` and the
+changelog fragments telling one story. Both are in the `CI Gate` `needs:` list
+and run on every event, so they block `main`; the base is the pull request's,
+the merge queue's or the push's previous commit.
 
-**`Compatibility Fragments`** (`scripts/check-compat-fragments.py`, replayed by
-`--self-test`). Every `changelog.d/*.breaking.md` fragment a pull request adds
-or changes ends with one trailer, an HTML comment that rendering hides:
+**What these checks prove, and what they do not.** They prove bookkeeping
+consistency and that evidence exists: a decision was recorded, the record
+agrees with the registry and with the contract literal, and each advertised
+promise names a conformance test that exists. They cannot tell that a change
+altered behaviour; a reviewer does. The compat owner in `.github/CODEOWNERS`
+(advisory, like every entry there) is asked to review the registry, the
+policy files, `openapi.json` and every `capabilities=none` claim, and the check
+prints a `notice:` line for each such claim.
 
-```markdown
-<!-- compat: surface=cli contract=unchanged capabilities=+cli.direct_write.requires_actor -->
-```
+### `Compatibility Fragments`
 
-- `surface` is one of `http`, `cli`, `gq`, `pg`, `cluster_yaml`, `policy`,
-  `storage_format`.
-- `contract` is `unchanged`, `bump` or `reset`.
-- `capabilities` is `none:<reason>` for a change with no client-visible rule,
-  or a comma-separated delta of `+name` and `-name`.
+`scripts/check-compat-fragments.py` (replayed by `--self-test`) reads the diff
+against the base. The pull-request title and the `skip-changelog` label play no
+part, so neither can waive it. Rules:
 
-The union of the fragments' deltas must equal the table's base-to-head
-difference exactly: a claimed `+x` the table did not gain, or a table change no
-fragment declares, fails. `HTTP_CONTRACT` moves exactly when a fragment says
-`bump` or `reset`; `reset` is the one-time baseline declaration and is accepted
-only while the base has no table.
+1. **Trailer.** Every `changelog.d/*.breaking.md` and `*.changed.md` note the
+   pull request adds or changes ends with one trailer, an HTML comment that
+   rendering hides (`scripts/release_notes.py` strips it from the note):
 
-**`OpenAPI Classification`** (`openapi_classify`). `oasdiff changelog` compares
-the base and head `openapi.json`, pinned by version and archive checksum in
-`compat.yml`, with the severities in `.github/oasdiff-severity.txt` (that file
-format has no comments). Following the tolerant-reader rules, a new value in a
-response enum is INFO, while a removed or retyped property, a removed
-parameter, a newly required request element and a removed operation are ERR;
-oasdiff cannot express "removed after one released minor of deprecation", so
-such a removal reads as ERR and needs `contract=bump`.
+   ```markdown
+   <!-- compat: surface=cli contract=unchanged capabilities=+cli.direct_write.requires_actor -->
+   ```
+
+   `surface` is a comma-separated list of distinct names from `http`, `cli`,
+   `gq`, `pg`, `cluster_yaml`, `policy`, `storage_format`. `contract` is
+   `unchanged`, `bump` or `reset`. `capabilities` is `none:<reason>` or a
+   comma-separated delta of `+name` and `-name`. Notes of other categories may
+   carry a trailer, which is then validated.
+2. **A decision is required.** A pull request that changes `openapi.json`, the
+   registry or the contract literal adds or changes some fragment, of any
+   category, whose trailer records the decision.
+3. **Delta, surface and contract action.** The union of the deltas equals the
+   registry's base-to-head change of active names. Each delta item's registry
+   surface must be among the fragment's surfaces. `none:` is allowed only with
+   `contract=unchanged`. `bump` and `reset` name `http` among their surfaces.
+4. **Durable identity.** Each registry row is `name`, `surface`, `status`
+   (`Active` or `Retired`), `summary` (the promise) and `test`. Per name, the
+   surface and the promise never change. A row is never deleted: retiring
+   a capability sets `Status::Retired`, so the name is never freed; a retired
+   name returns only with the identical promise, which is how a revert restores
+   it. Names follow one grammar, `[a-z][a-z0-9_]*(.[a-z][a-z0-9_]*)+`, in the
+   check and in the Rust unit test. Rows are sorted. The check parses whole
+   `Capability { .. }` literals, not every `name:` in the file.
+5. **Evidence.** An active row's `test` is `path/to/file.rs::fn_name`; the file
+   must exist and contain `fn fn_name`. CI runs that test with the rest of the
+   suite; this check proves only that it exists.
+6. **The contract literal.** It moves exactly when a fragment says `bump` or
+   `reset`. `reset` is the one fixed transition `0.14` to `0.18` (judged on the
+   base's literal, so it cannot repeat). A `bump` must rise and must exceed the
+   newest released minor, read from the stable `vMAJOR.MINOR.PATCH` tags
+   (`--released 0.17,0.18` overrides them in tests). A second break inside a
+   minor that has not been released needs no new value.
+
+### `OpenAPI Classification`
+
+`oasdiff changelog` compares the base and head `openapi.json` with
+`--flatten-allof` (so a schema rewritten into `allOf` is compared by what it
+describes) and the policy `.github/oasdiff-severity.txt`. The tool is pinned by
+version and archive checksum in `ci.yml`; the file format has no comments, so
+the policy is explained here:
+
+| Change | Level |
+|---|---|
+| Removed optional response property; narrowed response enum; removed response non-success status or media type; removed request property or parameter; retyped property; removed operation | ERR |
+| A new response enum value | WARN; see the allowlist below |
+| Removal after deprecation | WARN: the notice requirement is met, the classification and the floor are still owed |
+| A new optional response property, a new operation or request parameter | INFO |
+
 `scripts/classify-openapi.py` turns the result into one sticky pull-request
-comment (found by the `<!-- openapi-classify -->` marker; a read-only fork
-token degrades to the job summary). It fails when an ERR-level change leaves
-`HTTP_CONTRACT` unchanged, and when the contract moved without an ERR-level
-change or the baseline reset. An added operation or parameter with an empty
-capability diff is a note only: add a capability if clients must detect it.
+comment (the `<!-- openapi-classify -->` marker; a read-only fork token degrades
+to the job summary) and fails when:
+
+- the `Omnigraph-Http-Api` header enum changes are counted. They are the
+  admission identifier, derived from the accepted set; they are reported
+  separately and never count as the shape break that justifies a contract
+  move. A (non-reset) bump therefore needs a wire ERR change;
+- a wire ERR change leaves the contract at or below the newest released minor.
+  A second break in an unreleased minor needs no new value;
+- the contract moved without a wire ERR change, other than the fixed reset;
+- any WARN, or any response enum addition off `.github/oasdiff-extensible-enums.txt`
+  (the properties whose supported consumers decode unknown values and prove it
+  in a test; empty today, because the Rust `ErrorCode` and `AccessAction` are
+  closed), is not acknowledged by a compat trailer in the pull request. WARNs are
+  listed in the comment, never ignored;
+- an operation is removed after deprecation and fewer than one released minor
+  and 14 days separate the removal from the first stable release that marked it
+  deprecated (read from the release tags). Parameters and properties are not
+  traced: they are listed and need the trailer.
+
+An added operation or parameter with an empty capability diff is a note: add a
+capability if clients must detect it before sending.
+
+`scripts/test_classify_openapi.py` replays small specs through the real pinned
+binary and the checked-in policy for each class above: an optional response
+field removed (the reverted discovery change), response enum narrowing and
+widening, request narrowing, a retyped field, a removed status, a changed media
+type, removal after deprecation, the self-justifying bump and the reset. The
+`OpenAPI Classification` job installs the binary and runs it with
+`OASDIFF_REQUIRED=1`; without a binary the replay cases skip locally.
 
 ## Full correctness graphs
 

@@ -1178,22 +1178,14 @@ fn access_output_uses_actor_id() {
 #[test]
 fn health_output_schema_has_expected_fields() {
     let doc = openapi_json();
-    // The declaration is flattened in, so the schema is an `allOf` of the
-    // declaration and the health fields.
-    let schemas = &doc["components"]["schemas"];
-    let mut props = serde_json::Map::new();
-    for part in schemas["HealthOutput"]["allOf"].as_array().unwrap() {
-        let part = match part["$ref"].as_str() {
-            Some(reference) => &schemas[reference.rsplit('/').next().unwrap()],
-            None => part,
-        };
-        props.extend(part["properties"].as_object().unwrap().clone());
-    }
+    let schema = &doc["components"]["schemas"]["HealthOutput"];
+    let props = schema["properties"].as_object().unwrap();
     assert!(props.contains_key("status"));
     assert!(props.contains_key("version"));
     assert!(props.contains_key("internal_schema_version"));
     assert!(props.contains_key("source_version"));
-    // The declaration is flattened into the body.
+    // The declaration's fields are spelled out: one flat object, no `allOf`.
+    assert!(schema.get("allOf").is_none());
     for declared in [
         "http_contract",
         "http_accepts",
@@ -1652,6 +1644,7 @@ fn change_error_output_schema_matches_every_change_route_detail() {
         "error",
         "code",
         "disposition",
+        "api_contract",
         "resource_limit",
         "recovery_required",
         "change_feed_gap",
@@ -1664,7 +1657,7 @@ fn change_error_output_schema_matches_every_change_route_detail() {
     }
     assert_eq!(
         props.len(),
-        7,
+        8,
         "change errors must not grow generic storage-conflict details: {props:?}"
     );
 }

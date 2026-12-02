@@ -1,4 +1,4 @@
-# Advisory reviewer requests, one line per workspace member plus the dependency allowlist; nothing here blocks a merge.
+# Advisory reviewer requests, one line per workspace member plus the dependency allowlist and the compatibility declaration; nothing here blocks a merge.
 # See docs/dev/branch-protection.md, section Code owners.
 
 /deny.toml                              @azimafroozeh
@@ -22,3 +22,13 @@
 /crates/omnigraph-storage/              @azimafroozeh @aaltshuler
 /skills/                                @aaltshuler
 /tools/omnigraph-vocabulary-guard/      @azimafroozeh @aaltshuler
+
+# The compatibility declaration (docs/dev/ci.md, "Compatibility declaration"): the capability registry,
+# its checks and policy files. The owner reviews every `capabilities=none:<reason>` claim and every
+# registry, severity-policy or extensible-enum change.
+/crates/omnigraph-api-types/src/compat.rs   @aaltshuler
+/scripts/check-compat-fragments.py          @aaltshuler
+/scripts/classify-openapi.py                @aaltshuler
+/.github/oasdiff-severity.txt               @aaltshuler
+/.github/oasdiff-extensible-enums.txt       @aaltshuler
+/openapi.json                               @aaltshuler

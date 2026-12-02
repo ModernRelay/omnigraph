@@ -1,0 +1,5 @@
+# Response properties whose enum values a supported consumer decodes tolerantly
+# (an unknown value is kept, never an error) and proves it in a test. One
+# property name per line; a new value on any other response enum is
+# review-required (scripts/classify-openapi.py). Empty today: the Rust
+# `ErrorCode` and `AccessAction` are closed until the open-enum change lands.

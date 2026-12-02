@@ -229,15 +229,38 @@ pub(crate) struct ApiContractError {
     pub(crate) code: ErrorCode,
     pub(crate) http_status: Option<u16>,
     pub(crate) request_dispatched: bool,
+    /// Which stage failed; see [`ContractFailure`].
+    pub(crate) kind: ContractFailure,
+    /// The capabilities the operation requires that the server's declaration
+    /// lacks; set with [`ContractFailure::MissingCapabilities`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) missing_capabilities: Vec<String>,
     /// Both sides of a contract mismatch, when the server's side was readable.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub(crate) mismatch: Option<ContractMismatch>,
 }
 
+/// The stage at which the contract failed, so a caller never reads a refusal
+/// as an unknown outcome or the reverse. A verified pre-effect refusal by the
+/// server is its own 400 `api_contract_mismatch` body (`api_contract`), not one
+/// of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContractFailure {
+    /// Discovery could not establish the contract; the data request was not sent.
+    DiscoveryFailed,
+    /// The server's declaration lacks a capability the operation requires; the
+    /// data request was not sent.
+    MissingCapabilities,
+    /// A response after dispatch did not carry a trustworthy contract: the
+    /// request's effects are unknown.
+    UnknownOutcome,
+}
+
 /// What this CLI speaks and what the server declared, with the side to
 /// upgrade. The same content, in every first-party client, of a refused
 /// contract.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct ContractMismatch {
     pub(crate) client_speaks: Vec<&'static str>,
     /// The contract on the server's response header, when it carried exactly one.
@@ -258,6 +281,33 @@ struct ServerDeclaration {
     version: Option<String>,
     http_contract: Option<String>,
     http_accepts: Option<Vec<String>>,
+    capabilities: Option<Vec<String>>,
+}
+
+/// The most of `GET /healthz` the CLI reads. The declaration is a few
+/// kilobytes; a larger body is not one.
+const DECLARATION_BYTE_LIMIT: usize = 64 * 1024;
+
+impl ServerDeclaration {
+    /// Whether the body agrees with itself and with the identity the probe
+    /// that preceded it saw. A contradictory declaration is not used.
+    fn consistent_with(&self, served: &str) -> bool {
+        let identifiers = self
+            .http_accepts
+            .iter()
+            .flatten()
+            .chain(self.http_contract.iter())
+            .all(|value| compat::is_contract_identifier(value));
+        let same_identity = self
+            .http_contract
+            .as_deref()
+            .is_none_or(|value| value == served);
+        let served_is_accepted = self
+            .http_accepts
+            .as_ref()
+            .is_none_or(|accepts| accepts.iter().any(|value| value == served));
+        identifiers && same_identity && served_is_accepted
+    }
 }
 
 impl ContractMismatch {
@@ -330,6 +380,8 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: status.map(|status| status.as_u16()),
             request_dispatched: false,
+            kind: ContractFailure::DiscoveryFailed,
+            missing_capabilities: Vec::new(),
             mismatch: None,
         }
     }
@@ -357,6 +409,8 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: error.status().map(|status| status.as_u16()),
             request_dispatched: false,
+            kind: ContractFailure::DiscoveryFailed,
+            missing_capabilities: Vec::new(),
             mismatch: None,
         }
     }
@@ -372,6 +426,37 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: Some(status.as_u16()),
             request_dispatched,
+            kind: if request_dispatched {
+                ContractFailure::UnknownOutcome
+            } else {
+                ContractFailure::DiscoveryFailed
+            },
+            missing_capabilities: Vec::new(),
+            mismatch: Some(mismatch),
+        }
+    }
+
+    /// The server speaks an accepted contract but its declaration lacks a
+    /// capability the operation requires. Nothing was sent.
+    fn missing(missing: Vec<String>, mismatch: ContractMismatch) -> Self {
+        Self {
+            error: format!(
+                "This server{} does not declare the capabilit{} this command requires: {}. \
+                 Upgrade the server to a release that declares {}, or drop the option that needs {}. No request was sent.",
+                mismatch
+                    .server_release
+                    .as_ref()
+                    .map_or(String::new(), |release| format!(" (release {release})")),
+                if missing.len() == 1 { "y" } else { "ies" },
+                missing.join(", "),
+                if missing.len() == 1 { "it" } else { "them" },
+                if missing.len() == 1 { "it" } else { "them" },
+            ),
+            code: ErrorCode::ApiContractMismatch,
+            http_status: None,
+            request_dispatched: false,
+            kind: ContractFailure::MissingCapabilities,
+            missing_capabilities: missing,
             mismatch: Some(mismatch),
         }
     }
@@ -384,6 +469,8 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: Some(status.as_u16()),
             request_dispatched: true,
+            kind: ContractFailure::UnknownOutcome,
+            missing_capabilities: Vec::new(),
             mismatch: None,
         }
     }
@@ -619,8 +706,10 @@ impl GraphHttpClient {
         match served_contract(&response) {
             Served::Contract(value) if value != HTTP_API_CONTRACT => {
                 // The request is already sent and its effects are unknown:
-                // no second request, no fallback. Discovery owns the
-                // declaration, so the error names what the header says.
+                // no second request, no fallback, and the response body is
+                // not read as a refusal (it carries no trustworthy contract).
+                // Discovery owns the declaration, so the error names what the
+                // header says.
                 return Err(ApiContractError::mismatched(
                     response.status(),
                     ContractMismatch::new(Some(value), None),
@@ -703,33 +792,66 @@ impl GraphHttpClient {
         if !discovery.status().is_success() {
             return Err(ApiContractError::discovery(Some(discovery.status())).into());
         }
-        match served_contract(&discovery) {
-            Served::Contract(value) if value == HTTP_API_CONTRACT => {}
-            Served::Contract(value) => {
-                // Membership, not equality: a server that speaks a newer
-                // contract may still accept this CLI's. Only its declaration
-                // says so.
-                let declared = self.declared().await;
-                if !declared_accepts(declared.as_ref(), CLIENT_SPEAKS) {
-                    return Err(ApiContractError::mismatched(
-                        discovery.status(),
-                        ContractMismatch::new(Some(value), declared),
-                        false,
-                    )
-                    .into());
-                }
-            }
+        let served = match served_contract(&discovery) {
+            Served::Contract(value) => value,
             Served::Absent => {
                 return Err(ApiContractError::discovery(Some(discovery.status())).into());
             }
+        };
+        // The wire contract alone decides an operation that requires no
+        // capability and whose contract matches: the HEAD probe is enough.
+        // Anything else reads the declaration, once, from one bounded GET.
+        let required = self.required_capabilities();
+        if served == HTTP_API_CONTRACT && required.is_empty() {
+            return Ok(request);
+        }
+        let declared = self.declared(&served).await;
+        // Membership, not equality: a server that speaks another contract may
+        // still accept this CLI's. Only its declaration says so.
+        if served != HTTP_API_CONTRACT && !declared_accepts(declared.as_ref(), CLIENT_SPEAKS) {
+            return Err(ApiContractError::mismatched(
+                discovery.status(),
+                ContractMismatch::new(Some(served), declared),
+                false,
+            )
+            .into());
+        }
+        // A server whose declaration is missing or unreadable promises nothing,
+        // so a required capability is missing; it is never assumed from the
+        // release or from the matching header.
+        let have = declared
+            .as_ref()
+            .and_then(|declared| declared.capabilities.as_deref())
+            .unwrap_or_default();
+        let missing = compat::missing_capabilities(&required, have);
+        if !missing.is_empty() {
+            return Err(ApiContractError::missing(
+                missing.into_iter().map(str::to_string).collect(),
+                ContractMismatch::new(Some(served), declared),
+            )
+            .into());
         }
         Ok(request)
     }
 
-    /// The server's declaration from `GET /healthz`, which is public and
-    /// credential-free; `None` when it cannot be read in the discovery bound.
-    async fn declared(&self) -> Option<ServerDeclaration> {
-        let response = self
+    /// The capabilities this client's request needs the server to hold. A
+    /// request that asserts an actor (`--as`) needs the server to enforce the
+    /// assertion; a server that ignores `Omnigraph-If-Actor` would run the
+    /// write as the credential's actor.
+    fn required_capabilities(&self) -> Vec<&'static str> {
+        let mut required = Vec::new();
+        if self.expected_actor.is_some() {
+            required.push("http.if_actor_header");
+        }
+        required
+    }
+
+    /// The server's declaration from `GET /healthz`, public and
+    /// credential-free: one bounded read, validated against the identity the
+    /// preceding probe saw (`served`) and against itself. `None` when it cannot
+    /// be read within the discovery bound or contradicts itself.
+    async fn declared(&self, served: &str) -> Option<ServerDeclaration> {
+        let mut response = self
             .client
             .get(self.health_url.clone())
             .timeout(DISCOVERY_TIMEOUT)
@@ -739,8 +861,21 @@ impl GraphHttpClient {
         if !response.status().is_success() {
             return None;
         }
-        let body = response.bytes().await.ok()?;
-        serde_json::from_slice(&body).ok()
+        // The body carries the contract the server states; the header of this
+        // response must agree with the probe's.
+        match served_contract(&response) {
+            Served::Contract(value) if value == served => {}
+            _ => return None,
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > DECLARATION_BYTE_LIMIT {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let declared: ServerDeclaration = serde_json::from_slice(&body).ok()?;
+        declared.consistent_with(served).then_some(declared)
     }
 }
 

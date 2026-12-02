@@ -384,7 +384,9 @@ impl IntentApiFixture {
                     raw_body: body,
                 };
                 received.lock().unwrap().push(request.clone());
-                let discovery = graph && request_line[0] == "HEAD" && request_line[1] == "/healthz";
+                let discovery = graph
+                    && matches!(request_line[0].as_str(), "HEAD" | "GET")
+                    && request_line[1] == "/healthz";
                 if discovery && let Some(before_discovery) = before_discovery.take() {
                     before_discovery();
                 }
@@ -569,7 +571,13 @@ impl IntentApiFixture {
                     }
                     reply
                 } else if discovery {
-                    IntentReply::json(200, serde_json::json!({"status":"ok"}))
+                    // Public discovery: the server's declaration, as `/healthz` serves it.
+                    let mut body =
+                        serde_json::to_value(omnigraph_api_types::compat::Declaration::server())
+                            .unwrap();
+                    body["status"] = "ok".into();
+                    body["version"] = "0.18.0".into();
+                    IntentReply::json(200, body)
                 } else if request_line[0] == "GET"
                     && request_line[1] == "/v1/auth/session"
                     && let Some(session) = &session_response
@@ -656,7 +664,9 @@ impl IntentApiFixture {
                 !(self.session.is_some()
                     && request.method == "GET"
                     && request.path == "/v1/auth/session"
-                    || self.graph && request.method == "HEAD" && request.path == "/healthz")
+                    || self.graph
+                        && matches!(request.method.as_str(), "HEAD" | "GET")
+                        && request.path == "/healthz")
             })
             .collect()
     }

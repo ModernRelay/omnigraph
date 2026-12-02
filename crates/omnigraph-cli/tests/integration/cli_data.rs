@@ -4431,6 +4431,7 @@ fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
             );
             assert_eq!(error["http_status"], status);
             assert_eq!(error["request_dispatched"], true);
+            assert_eq!(error["kind"], "unknown_outcome");
             assert!(
                 error["error"]
                     .as_str()
@@ -4982,13 +4983,58 @@ fn as_on_a_served_write_asserts_the_actor() {
         &["commit", "publish", "some-commit"],
         &["commit", "drop", "some-commit", "--yes"],
     ];
+    // What a server that enforces the header declares, and one that does not.
+    let declaration = |capabilities: &[&str]| IntentReply {
+        status: 200,
+        headers: vec![(HEADER.into(), CONTRACT.into())],
+        body: serde_json::to_vec(&json!({
+            "status": "ok",
+            "version": "0.18.0",
+            "http_contract": CONTRACT,
+            "http_accepts": [CONTRACT],
+            "capabilities": capabilities,
+        }))
+        .unwrap(),
+    };
     for write in writes {
+        // A same-contract server that does not declare the capability: the
+        // matching header is not enough, and nothing is sent.
+        let undeclared = IntentApiFixture::new(vec![
+            IntentReply {
+                status: 200,
+                headers: vec![(HEADER.into(), CONTRACT.into())],
+                body: vec![],
+            },
+            declaration(&[]),
+        ]);
+        let output = cli()
+            .args(write)
+            .args(["--target"])
+            .fixture_target(&undeclared.origin)
+            .args(["--graph", "knowledge", "--as", "act-nope", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{write:?}: {output:?}");
+        let error = parse_stdout_json(&output);
+        assert_eq!(error["code"], "api_contract_mismatch", "{write:?}: {error}");
+        assert_eq!(error["kind"], "missing_capabilities", "{write:?}: {error}");
+        assert_eq!(
+            error["missing_capabilities"],
+            json!(["http.if_actor_header"])
+        );
+        assert_eq!(error["request_dispatched"], false, "{write:?}: {error}");
+        let requests = undeclared.requests();
+        assert_eq!(requests.len(), 2, "{write:?}: {requests:?}");
+        assert!(requests.iter().all(|request| request.path == "/healthz"));
+        undeclared.assert_complete();
+
         let server = IntentApiFixture::new(vec![
             IntentReply {
                 status: 200,
                 headers: vec![(HEADER.into(), CONTRACT.into())],
                 body: vec![],
             },
+            declaration(&["http.if_actor_header"]),
             IntentReply {
                 status: 412,
                 headers: vec![(HEADER.into(), CONTRACT.into())],

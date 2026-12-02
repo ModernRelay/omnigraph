@@ -463,12 +463,17 @@ it. MCP and OAuth metadata retain their separate standard protocols.
 A client decides by set membership: its contract is in the server's
 `http_accepts`, and every capability it requires is in `capabilities`. The CLI
 probes `HEAD /healthz` before each data request, without credentials and with a
-five-second discovery bound. A header equal to its own contract proceeds; a
-different one makes it read the `GET /healthz` declaration, and it proceeds only
-when `http_accepts` contains its contract. Otherwise it fails with one typed
-`api_contract_mismatch` that names both contracts, the server release and the
-side to upgrade. Discovery failure means that request was not sent; a response
-mismatch after dispatch leaves effects unknown. Graph HTTP requests follow no
+five-second discovery bound. For an operation that requires no capability, a
+header equal to its own contract proceeds. Otherwise it reads the `GET
+/healthz` declaration (one read, bounded in size and time, checked against the
+probe's identity and against itself) and proceeds only when `http_accepts`
+contains its contract and every required capability is declared. The failure
+is one typed `api_contract_mismatch` in one of three CLI cases
+(`discovery_failed`, `missing_capabilities`, `unknown_outcome`) or the server's
+own refusal body; see [the failures a client
+reports](../user/operations/http-contract.md#failures-a-client-reports). Discovery
+failure means that request was not sent; a response mismatch after dispatch
+leaves effects unknown and is not read as a refusal. Graph HTTP requests follow no
 redirects and retry nothing automatically. See the
 [HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
 [operator guidance](../user/operations/server.md).
@@ -478,8 +483,9 @@ and once for the 0.18 baseline reset. A behaviour change that a client must see
 adds or removes a capability instead, and every breaking changelog fragment
 names its surface and capability delta, which CI checks against the table. No
 old-client fallback is supported, and the server serves exactly one wire shape;
-widening `http_accepts` to two contracts is deferred until a managed-fleet skew
-that exact admission cannot serve is measured. The shared identifier is
+`http_accepts` is a singleton, enforced at compile time. Widening it needs, per
+added contract, one implemented request/response codec, explicit response
+stamping on success and refusal, and a real-server matrix test. The shared identifier is
 independent of package and graph-storage versions and grants no permission to
 replay a write. New wire changes update shared DTOs, the declaration, OpenAPI
 and transport qualification together.

@@ -66,10 +66,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "commit": commit,
             "http_contract": HTTP_API_CONTRACT,
             "http_accepts": [HTTP_API_CONTRACT],
-            "capabilities": omnigraph_api_types::compat::CAPABILITIES
-                .iter()
-                .map(|capability| capability.name)
-                .collect::<Vec<_>>(),
+            "capabilities": omnigraph_api_types::compat::Declaration::cli().capabilities,
             "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),

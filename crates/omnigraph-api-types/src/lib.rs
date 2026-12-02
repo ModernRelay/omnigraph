@@ -1484,6 +1484,10 @@ pub struct ChangeErrorOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = DispositionOutput, required = true)]
     pub disposition: Option<DispositionOutput>,
+    /// Set with HTTP 400 and `api_contract_mismatch`, as on [`ErrorOutput`]:
+    /// contract admission refuses before a change route runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_contract: Option<ApiContractOutput>,
     /// Set when a requested limit exceeds a public ceiling, or a single change
     /// exceeds the poll's own byte ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2409,11 +2413,54 @@ pub struct HealthOutput {
     pub internal_schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_version: Option<String>,
-    /// What this build declares: its HTTP contract and accepted set, GQ
-    /// language, served storage range and capabilities. It describes the
-    /// build, never its configuration.
-    #[serde(flatten)]
-    pub declaration: compat::Declaration,
+    // The declaration's fields, spelled out so the schema stays one flat object
+    // (a flattened struct renders as `allOf`, which generators and `oasdiff`
+    // read as a different shape). [`HealthOutput::new`] fills them from
+    // [`compat::Declaration`], the one source; a test pins the two together.
+    /// The HTTP contract this build speaks and stamps on every response.
+    pub http_contract: String,
+    /// The contracts a protected request may name.
+    pub http_accepts: Vec<String>,
+    /// The GQ language this build compiles; absent means GQ 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gq_language: Option<String>,
+    /// The storage-format stamps this build writes and serves.
+    pub internal_schema: compat::InternalSchemaDeclaration,
+    /// Sorted names of the client-visible rules this build holds. It describes
+    /// the build, never its configuration.
+    pub capabilities: Vec<String>,
+}
+
+impl HealthOutput {
+    /// The health body of a build with `declaration`.
+    pub fn new(
+        version: String,
+        source_version: Option<String>,
+        declaration: compat::Declaration,
+    ) -> Self {
+        Self {
+            status: "ok".to_string(),
+            version,
+            internal_schema_version: declaration.internal_schema.writes,
+            source_version,
+            http_contract: declaration.http_contract,
+            http_accepts: declaration.http_accepts,
+            gq_language: declaration.gq_language,
+            internal_schema: declaration.internal_schema,
+            capabilities: declaration.capabilities,
+        }
+    }
+
+    /// The declaration this body states.
+    pub fn declaration(&self) -> compat::Declaration {
+        compat::Declaration {
+            http_contract: self.http_contract.clone(),
+            http_accepts: self.http_accepts.clone(),
+            gq_language: self.gq_language.clone(),
+            internal_schema: self.internal_schema,
+            capabilities: self.capabilities.clone(),
+        }
+    }
 }
 
 /// The process CPU budget a process reports: the `cpu_threads` setting, the

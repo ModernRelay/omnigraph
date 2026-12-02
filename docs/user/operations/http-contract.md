@@ -6,14 +6,20 @@ rules are in [the server guide](server.md#http-contract)
 
 ## Contract 0.18
 
-Contract 0.18 is a one-time **baseline reset**, shipped with the first server
-declaration (below). The net `openapi.json` shape between `0.14` and 0.17.1
-only grew: no operation, property or parameter was removed, retyped or newly
+Contract 0.18 is a one-time **baseline reset**, the fixed transition `0.14` to
+`0.18`, shipped with the first server declaration (below). It is not a shape
+break. For the elements that existed at `0.14`, the net `openapi.json` shape
+between `0.14` and 0.17.1 only grew: nothing was removed, retyped or newly
 required. The 0.15 to 0.17.1 releases still shipped breaking *behaviour*
 changes under the value `0.14`, so a `0.14` peer cannot be told from any of
 those builds. 0.18 makes every client built before the declaration refuse
 rather than run unverified. It does not wait for the GQ 3 language, which is
-declared as `gq_language`, and it is not a shape break.
+declared as `gq_language`.
+
+The reset is a coordinated cutover with no overlap: a server that speaks 0.18
+refuses a `0.14` client, and the reverse. Upgrade the clients first or
+together, as the notes below say, and do not run old and new servers behind one
+route; see [Deployment](#deployment).
 
 Breaking changes since 0.14 that this value declares:
 
@@ -66,3 +72,30 @@ change removes the name and adds another, so removal is the signal a client
 that required it refuses on. The contract identifier moves only for a shape
 break CI classifies, or for the 0.18 reset; see
 [Compatibility declaration](../../dev/ci.md#compatibility-declaration).
+
+## Failures a client reports
+
+A client names one of four distinct cases, never one generic error:
+
+| Case | Effects | Source |
+|---|---|---|
+| Discovery failed (`kind: discovery_failed`) | The data request was not sent. | The CLI, from the probe. |
+| Refused (400 `api_contract_mismatch` with `api_contract`) | None: the server refused before graph work. | The server's own body. |
+| Unknown outcome (`kind: unknown_outcome`) | Unknown: the response after dispatch carried no trustworthy contract. A write is settled from history, never resent. | The CLI. |
+| Missing capability (`kind: missing_capabilities`) | None: the request was not sent. | The CLI, from the declaration. |
+
+`direction` (`client_older`, `client_newer`) exists only when the client's
+contracts and the server's accepted set are wholly ordered; otherwise it is
+`unknown` and the advice comes from the accepted contracts.
+
+## Deployment
+
+A client reads the declaration from one request and sends the next to a server.
+Those two must reach the same compatibility profile. Route a client by build:
+during a rollout or a rollback, do not serve one client route from replicas
+that declare different capabilities or accept different contracts. An
+operation that depends on a capability (today `--as` on a served write, which
+needs `http.if_actor_header`) reads the declaration before every request; the
+server does not check capabilities on requests. A rollback after new-format
+writes is a separate storage operation; see
+[upgrade](upgrade.md).

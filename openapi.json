@@ -14825,6 +14825,17 @@
           "disposition"
         ],
         "properties": {
+          "api_contract": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApiContractOutput",
+                "description": "Set with HTTP 400 and `api_contract_mismatch`, as on [`ErrorOutput`]:\ncontract admission refuses before a change route runs."
+              }
+            ]
+          },
           "change_diff_refusal": {
             "oneOf": [
               {
@@ -15303,47 +15314,6 @@
             "format": "int64",
             "description": "Absent when the library chooses the size per use.",
             "minimum": 0
-          }
-        }
-      },
-      "Declaration": {
-        "type": "object",
-        "description": "What a build declares. One struct, serialized by `/healthz` (flattened into\nits body) and by `omnigraph version --json`.",
-        "required": [
-          "http_contract",
-          "http_accepts",
-          "internal_schema",
-          "capabilities"
-        ],
-        "properties": {
-          "capabilities": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Sorted names of the client-visible rules this build holds."
-          },
-          "gq_language": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The GQ language this build compiles; absent means GQ 2."
-          },
-          "http_accepts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "The contracts a protected request may name; a client checks that its\nown contract is a member."
-          },
-          "http_contract": {
-            "type": "string",
-            "description": "The HTTP contract this build speaks and stamps on every response."
-          },
-          "internal_schema": {
-            "$ref": "#/components/schemas/InternalSchemaDeclaration",
-            "description": "The storage-format stamps this build writes and serves."
           }
         }
       },
@@ -16117,40 +16087,65 @@
         ]
       },
       "HealthOutput": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/Declaration",
-            "description": "What this build declares: its HTTP contract and accepted set, GQ\nlanguage, served storage range and capabilities. It describes the\nbuild, never its configuration."
+        "type": "object",
+        "required": [
+          "status",
+          "version",
+          "internal_schema_version",
+          "http_contract",
+          "http_accepts",
+          "internal_schema",
+          "capabilities"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sorted names of the client-visible rules this build holds. It describes\nthe build, never its configuration."
           },
-          {
-            "type": "object",
-            "required": [
-              "status",
-              "version",
-              "internal_schema_version"
+          "gq_language": {
+            "type": [
+              "string",
+              "null"
             ],
-            "properties": {
-              "internal_schema_version": {
-                "type": "integer",
-                "format": "int32",
-                "description": "The internal-schema (storage-format) version this binary writes, the\nhighest it serves. Normal open serves every version from the binary's\nlowest supported one up to this one; a graph below that range is\nrefused until it is upgraded offline or rebuilt, and a graph above it\nneeds a newer binary.",
-                "minimum": 0
-              },
-              "source_version": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "status": {
-                "type": "string"
-              },
-              "version": {
-                "type": "string"
-              }
-            }
+            "description": "The GQ language this build compiles; absent means GQ 2."
+          },
+          "http_accepts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The contracts a protected request may name."
+          },
+          "http_contract": {
+            "type": "string",
+            "description": "The HTTP contract this build speaks and stamps on every response."
+          },
+          "internal_schema": {
+            "$ref": "#/components/schemas/InternalSchemaDeclaration",
+            "description": "The storage-format stamps this build writes and serves."
+          },
+          "internal_schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The internal-schema (storage-format) version this binary writes, the\nhighest it serves. Normal open serves every version from the binary's\nlowest supported one up to this one; a graph below that range is\nrefused until it is upgraded offline or rebuilt, and a graph above it\nneeds a newer binary.",
+            "minimum": 0
+          },
+          "source_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
           }
-        ]
+        }
       },
       "IngestOutput": {
         "type": "object",
