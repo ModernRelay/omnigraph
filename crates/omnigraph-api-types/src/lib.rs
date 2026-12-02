@@ -7,7 +7,10 @@ use omnigraph::db::{
     GraphCommit, GraphCommitKind, MergeOutcome, ReadTarget, SchemaApplyResult, Snapshot,
 };
 use omnigraph::error::{MergeConflict, MergeConflictKind as EngineMergeConflictKind};
-use omnigraph::loader::{LoadExecuted, LoadMode, LoadOperatorExecuted, LoadReceipt, LoadResult};
+use omnigraph::loader::{
+    LoadCheckReceipt, LoadDiagnostics, LoadExecuted, LoadMode, LoadOperatorExecuted, LoadReceipt,
+    LoadResult,
+};
 use omnigraph_compiler::SchemaMigrationStep;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::error::CompilerError;
@@ -934,6 +937,8 @@ pub struct IngestOutput {
     /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    #[serde(flatten)]
+    pub report: LoadReportDetails,
 }
 
 /// The state of one declared index. `lagging` costs time (entities written
@@ -1040,6 +1045,65 @@ pub fn indexes_not_current_output(
     indexes
         .as_ref()
         .map(|indexes| indexes.iter().map(index_status_output).collect())
+}
+
+/// One record a `skip` load rejected: where it sat in the source and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RejectedRecordOutput {
+    /// The 1-based line of the source.
+    pub line: usize,
+    pub reason: String,
+}
+
+/// How long each stage of a load took, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LoadTimingsOutput {
+    /// Reading and parsing the source into records.
+    pub parse_ms: u64,
+    /// Typing the records and judging the whole set against the schema.
+    pub validate_ms: u64,
+    /// Staging the files and publishing the commit; `0` for a check.
+    pub commit_ms: u64,
+    pub total_ms: u64,
+}
+
+/// What every load door reports beside its counts, commit and index states: a
+/// check's marker, the records a `skip` load rejected and the stage timings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LoadReportDetails {
+    /// True when the load only checked: every validation ran, nothing was
+    /// written, `commit` is `null`, and the counts are what it would load.
+    #[serde(default)]
+    pub check: bool,
+    /// Records the load rejected (`on_error=skip`); always exact.
+    #[serde(default)]
+    pub rejected_count: usize,
+    /// The rejected records, at most the first 1000, by source line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedRecordOutput>,
+    #[serde(default)]
+    pub timings: LoadTimingsOutput,
+}
+
+pub fn load_report_details(diagnostics: &LoadDiagnostics, check: bool) -> LoadReportDetails {
+    LoadReportDetails {
+        check,
+        rejected_count: diagnostics.rejected_total,
+        rejected: diagnostics
+            .rejected
+            .iter()
+            .map(|record| RejectedRecordOutput {
+                line: record.line,
+                reason: record.reason.clone(),
+            })
+            .collect(),
+        timings: LoadTimingsOutput {
+            parse_ms: diagnostics.timings.parse_ms,
+            validate_ms: diagnostics.timings.validate_ms,
+            commit_ms: diagnostics.timings.commit_ms,
+            total_ms: diagnostics.timings.total_ms,
+        },
+    }
 }
 
 /// What a `load csv` statement's plan measured as it ran, beside the
@@ -1153,6 +1217,8 @@ pub struct GraphBatchLoadOutput {
     /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    #[serde(flatten)]
+    pub report: LoadReportDetails,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -2211,6 +2277,11 @@ pub struct IngestRequest {
         example = "{\"type\": \"Person\", \"data\": {\"name\": \"Alice\", \"age\": 30}}\n{\"type\": \"Person\", \"data\": {\"name\": \"Bob\", \"age\": 25}}"
     )]
     pub data: String,
+    /// Run every validation and resolution the load would, write nothing, and
+    /// report what it would load (`check: true` in the report, no commit).
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub check: Option<bool>,
 }
 
 /// Query parameters for `POST /load/ndjson`.
@@ -2224,7 +2295,36 @@ pub struct GraphBatchLoadQuery {
     /// How existing entities are handled. Defaults to `merge`.
     #[param(value_type = Option<LoadModeSchema>)]
     pub mode: Option<LoadMode>,
+    /// Run every validation and resolution the load would, write nothing, and
+    /// report what it would load. Defaults to `false`.
+    #[serde(default)]
+    pub check: Option<bool>,
+    /// What a faulty record does: `fail` (the default) refuses the whole load,
+    /// `skip` rejects record-level faults (an unparseable line, an unknown
+    /// type, a value of the wrong type), loads the rest as one atomic commit,
+    /// and lists the rejected records. A fault of the set as a whole (a
+    /// duplicate key, an edge with no endpoint) is never skipped. `skip` is
+    /// refused with `mode=overwrite`.
+    #[serde(default)]
+    pub on_error: Option<LoadOnError>,
+    /// With `on_error=skip`, the most records a load may reject before it
+    /// refuses entirely and loads nothing. Defaults to 100.
+    #[serde(default)]
+    pub max_rejected: Option<usize>,
 }
+
+/// What a faulty record does in a load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadOnError {
+    /// Refuse the whole load (the default).
+    Fail,
+    /// Reject the record and load the rest, up to `max_rejected`.
+    Skip,
+}
+
+/// The most records a `skip` load rejects when the request names no bound.
+pub const DEFAULT_MAX_REJECTED: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -3891,6 +3991,7 @@ pub fn ingest_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
+        report: LoadReportDetails::default(),
     }
 }
 
@@ -3904,6 +4005,32 @@ pub fn ingest_receipt_output(
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
     output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
+    output.report = load_report_details(&receipt.diagnostics, false);
+    output
+}
+
+/// The report of a `check` load through the ordinary JSON door: no commit.
+pub fn ingest_check_output(
+    uri: &str,
+    receipt: &LoadCheckReceipt,
+    catalog: &Catalog,
+    mode: LoadMode,
+    actor_id: Option<String>,
+) -> IngestOutput {
+    let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
+    output.report = load_report_details(&receipt.diagnostics, true);
+    output
+}
+
+/// The report of a `check` load through the strict NDJSON door: no commit.
+pub fn graph_batch_load_check_output(
+    receipt: &LoadCheckReceipt,
+    catalog: &Catalog,
+    mode: LoadMode,
+    actor_id: Option<String>,
+) -> GraphBatchLoadOutput {
+    let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
+    output.report = load_report_details(&receipt.diagnostics, true);
     output
 }
 
@@ -3926,6 +4053,7 @@ pub fn graph_batch_load_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
+        report: LoadReportDetails::default(),
     }
 }
 
@@ -3973,6 +4101,7 @@ pub fn graph_batch_load_receipt_output(
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
     output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
+    output.report = load_report_details(&receipt.diagnostics, false);
     output
 }
 
