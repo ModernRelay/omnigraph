@@ -4345,7 +4345,7 @@ query patch($v: Vector(4)) {
                 // The append left the key BTREEs lagging too: the id and the
                 // `@key` slug's.
                 expected.insert(0, refreshed("slug", BuiltIndexKind::Btree));
-                expected.insert(0, refreshed("__id", BuiltIndexKind::Btree));
+                expected.insert(0, refreshed("@id", BuiltIndexKind::Btree));
             }
             assert_eq!(built.indexes, expected, "{label}");
             assert!(

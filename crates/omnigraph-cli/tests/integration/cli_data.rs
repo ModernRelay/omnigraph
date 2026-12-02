@@ -331,6 +331,90 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
     }
 }
 
+/// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
+/// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
+/// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+// contract: E7, maintain:4
+#[test]
+fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let data = fixture("test.jsonl");
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--json", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    let listed = loaded["indexes_not_current"].as_array().unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the load receipt lists the missing indexes: {loaded}"
+    );
+    assert!(
+        listed.iter().all(|index| index["state"] == "missing"),
+        "{loaded}"
+    );
+
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(report["graph_branch"], "main");
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a status read publishes nothing"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("missing"), "{human}");
+    assert!(
+        human.contains("node Person"),
+        "the logical type name: {human}"
+    );
+    assert!(!human.contains("node:Person"), "{human}");
+
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("0 of"), "{human}");
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 /// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
 /// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
 /// an I/O error instead. The refusal names the setting and nothing is published.
@@ -1470,10 +1554,10 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     assert_eq!(
         built["indexes"],
         serde_json::json!([
-            {"type_key": "node:Person", "property": "__id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
             {"type_key": "node:Person", "property": "name", "kind": "btree", "action": "refreshed"},
             {"type_key": "node:Person", "property": "name", "kind": "ngram", "action": "refreshed"},
-            {"type_key": "node:Tag", "property": "__id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "body", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "body", "kind": "ngram", "action": "built"},
             {"type_key": "node:Tag", "property": "body", "kind": "full_text", "action": "built"},
@@ -8530,4 +8614,92 @@ fn remote_catalogue_reads_preserve_optional_targets() {
             }
         }
     }
+}
+
+/// A full-text index whose certificate no longer qualifies (its recorded native fingerprint is not
+/// the one this binary measures, as after an analyzer dependency change) refuses nothing: no query
+/// reads a full-text index, so `index status` reports it by coverage alone (`current`), the search
+/// answers from the exact scan, and nothing recommends `index rebuild --kind full-text`.
+// contract: E7, maintain:4, read:4
+#[test]
+fn a_full_text_index_that_no_longer_qualifies_refuses_nothing_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index(fulltext) }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let query = temp.path().join("search.gq");
+    fs::write(
+        &query,
+        "query q() { match { $d: Doc } where match_terms($d.body, terms(\"hello\", mode: any)) return { $d.slug } }\n",
+    )
+    .unwrap();
+    let search = || {
+        let mut command = cli();
+        command
+            .args(["query", "--json", "--query"])
+            .arg(&query)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let status = || {
+        let mut command = cli();
+        command
+            .args(["index", "status", "--json", "--target"])
+            .arg(&graph);
+        command
+    };
+    let full_text_states = || {
+        let report = parse_stdout_json(&output_success(&mut status()));
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|index| index["kind"] == "full_text")
+            .map(|index| index["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(full_text_states(), ["current"]);
+
+    let mut stamped = 0;
+    for path in walk_files(&graph) {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "omnigraph_fts_compat.json")
+        {
+            let text = fs::read_to_string(&path).unwrap();
+            let at = text.find("native_fingerprint").unwrap();
+            let digest = at + text[at..].find("sha256:").unwrap() + "sha256:".len();
+            let mut changed = text.clone();
+            changed.replace_range(digest..digest + 64, &"0".repeat(64));
+            assert_ne!(changed, text);
+            fs::write(&path, changed).unwrap();
+            stamped += 1;
+        }
+    }
+    assert!(stamped >= 1);
+
+    assert_eq!(full_text_states(), ["current"]);
+    let report = stdout_string(&output_success(&mut status()));
+    assert!(!report.contains("incompatible"), "{report}");
+    let rows = parse_stdout_json(&output_success(&mut search()));
+    assert!(rows.to_string().contains("\"a\""), "{rows}");
 }

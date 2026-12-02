@@ -434,6 +434,18 @@ pub async fn has_unindexed_fragments(ds: &Dataset) -> Result<bool> {
     }))
 }
 
+/// The user segments keyed on exactly `field_id`: the one enumeration the
+/// planner (`has_*_on`) and `index status` both read an index's segments by.
+pub fn user_segments_for_field(
+    indices: &[IndexMetadata],
+    field_id: i32,
+) -> impl Iterator<Item = &IndexMetadata> {
+    indices
+        .iter()
+        .filter(|index| !is_system_index(index))
+        .filter(move |index| index.fields.len() == 1 && index.fields[0] == field_id)
+}
+
 pub async fn user_indices_for_column(ds: &Dataset, column: &str) -> Result<Vec<IndexMetadata>> {
     let field_id = ds
         .schema()
@@ -446,10 +458,7 @@ pub async fn user_indices_for_column(ds: &Dataset, column: &str) -> Result<Vec<I
             ))
         })?;
     let indices = ds.load_indices().await.map_err(OmniError::storage)?;
-    Ok(indices
-        .iter()
-        .filter(|index| !is_system_index(index))
-        .filter(|index| index.fields.len() == 1 && index.fields[0] == field_id)
+    Ok(user_segments_for_field(&indices, field_id)
         .cloned()
         .collect())
 }
@@ -518,15 +527,26 @@ pub async fn has_scalar_index_on(
         .any(|index| ScalarIndexFamily::of(index) == Some(family)))
 }
 
+/// Whether `index` is a BTREE by its details' type URL: the rule the planner
+/// builds by ([`has_btree_index_on`]) and `index status` reports by.
+pub fn is_btree_details(index: &IndexMetadata) -> bool {
+    index
+        .index_details
+        .as_ref()
+        .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
+}
+
+/// Whether `index` is a vector index.
+pub fn is_vector_index(index: &IndexMetadata) -> bool {
+    index
+        .index_details
+        .as_ref()
+        .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+}
+
 pub async fn has_btree_index_on(ds: &Dataset, column: &str) -> Result<bool> {
     let indices = user_indices_for_column(ds, column).await?;
-    Ok(indices.iter().any(|index| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.ends_with("BTreeIndexDetails"))
-            .unwrap_or(false)
-    }))
+    Ok(indices.iter().any(is_btree_details))
 }
 
 pub async fn has_fts_index_on(ds: &Dataset, column: &str) -> Result<bool> {
@@ -569,11 +589,5 @@ pub async fn has_fts_postings_on(ds: &Dataset, column: &str) -> Result<bool> {
 
 pub async fn has_vector_index_on(ds: &Dataset, column: &str) -> Result<bool> {
     let indices = user_indices_for_column(ds, column).await?;
-    Ok(indices.iter().any(|index| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| IndexDetails(details.clone()).is_vector())
-            .unwrap_or(false)
-    }))
+    Ok(indices.iter().any(is_vector_index))
 }

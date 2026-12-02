@@ -134,7 +134,8 @@ index that leaves rows uncovered, and each vector index built for another
 [distance](../search/distances.md) than its property's. Every table publishes in
 one graph commit on that branch; other branches and snapshots keep their
 indexes, and a branch with nothing to do publishes nothing. The default branch
-is `main`. As with optimize, a write that lands on a table while its batch is
+is `main`. [Index status](index-status.md) says which indexes are missing or
+lagging. As with optimize, a write that lands on a table while its batch is
 staged fails the run with a read-set conflict; run it again. Vector properties
 with no vectors yet stay pending. Full-text coverage, which no query reads, is
 not pending, and the build never recommends `index rebuild --kind full-text`. A vector
@@ -143,7 +144,7 @@ storage failure, fails the command. Up to four BTREEs build at once across
 tables; a BITMAP, LABEL_LIST, NGRAM, full-text or vector build runs alone.
 
 JSON reports `branch`, `graph_commit_id` (null for a no-op), `indexes` with each
-`type_key`, `property` (the indexed column, `__id` for the identity index),
+`type_key`, `property` (the indexed property; `@id`, `@src` or `@dst` for the identity and endpoint indexes),
 `kind` (`btree`, `bitmap`, `label_list`, `ngram`, `full_text` or `vector`) and
 `action` (`built` or `refreshed`),
 and `pending_indexes` with each `type_key`, `property` and `reason`.

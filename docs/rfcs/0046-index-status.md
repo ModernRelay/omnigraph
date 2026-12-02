@@ -3,11 +3,11 @@ rfc: "0046"
 title: "Read-only index status"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: partial
 authors:
   - Azim Afroozeh
 created: 2026-08-25
-updated: 2026-09-01
+updated: 2026-12-02
 discussion: https://github.com/ModernRelay/omnigraph/issues/550
 supersedes: []
 superseded_by: []
@@ -39,6 +39,74 @@ exception rides along: `optimize` gains a repair for `btree` and
 it); full-text conditions route to
 [RFC 0043](0043-full-text-index-compatibility.md)'s explicit
 rebuild command instead.
+
+## Amendment 2026-12-02: first implementation
+
+The core of this RFC shipped in [#1628](https://github.com/ModernRelay/omnigraph/pull/1628):
+`Omnigraph::index_status`, `omnigraph index status [--branch] [--json]`,
+`GET /graphs/{graph_id}/index-status` (gated by the read action on the
+branch), and derived views: a load receipt lists the indexes of the types it
+touched that are not current, `GET /readyz` counts declared indexes by state
+(counts only, RFC 0049), and `upgrade --check` reports the states this binary
+reads. It follows the Design cascade, with these amendments (rule 3 allows
+a state-set change only by amendment):
+
+- **The state set is `current`, `missing`, `lagging`, `incompatible`,
+  `unbuildable`, `unsupported`.** `ready` is `current`. `degraded` is split by
+  remedy: `lagging` (rows written since the build, a split vector index, or
+  unknown coverage: reason `uncovered_entities`, `multiple_segments`,
+  `coverage_unknown`; costs time; `optimize` or `index build` clears a BTREE or
+  vector index lagging by `uncovered_entities` or `multiple_segments`, `index
+  rebuild --kind full-text` a full-text index) and `incompatible` (reason
+  `full_text_index_rebuild_required`; the index refuses searches until `index
+  rebuild --kind full-text`). `coverage_unknown` is the one `lagging` reason
+  `index build` does not clear (it skips unknown coverage as "not evidence of
+  work"): `index rebuild --kind full-text` records coverage for a full-text
+  index, and no command repairs a BTREE or vector index yet (below).
+  `unbuildable` is what the data blocks and clears when the data allows (reason
+  `no_trainable_vectors`). `unsupported` (reason `composite_unsupported`,
+  `type_unindexable`) is a declaration no index is built for; only a schema
+  change clears it, so it is a state of its own and not an alarm: it is counted
+  apart in `/readyz` and left off a load receipt.
+- **`incompatible` is decided by the search gate's verifier**
+  (`validate_full_text_demand`), over the gate's own segment selection, before
+  any emptiness or coverage rule, so a stale full-text index on an empty type, or
+  a stale untrained declaration segment, is `incompatible` exactly when a search
+  would be refused.
+- **One enumeration.** `index status` and `index build` both read
+  `declared_indexes`; a test ties what a build builds to what the status calls
+  `missing`.
+- **Counts are entities**, not rows or fragments: `entities_indexed` and
+  `entities_unindexed`, the `index_statistics` arithmetic with deletions
+  excluded, so the public specification keeps physical vocabulary out.
+- **Not yet built:** `index await`, `declared: false` rows for undeclared
+  physical indexes, `kind_unknown` and `edge_index_unsupported` reasons, the
+  `--snapshot` addressing, `name` and `updated_at`, and the `optimize` repair of
+  `None`-bitmap indexes (a `lagging/coverage_unknown` row stays until the
+  full-text rebuild, or for a BTREE or vector index until that repair exists). The reasons that need no new probe (`composite_unsupported`,
+  `type_unindexable`, `no_trainable_vectors`) are reported, plus `edge_index_unsupported` for an `@index` on an edge property. Identity and endpoint indexes are named `@id`, `@src`, `@dst`; every row carries a `remedy` token. The composite entry a multi-property `@key` implies is not a declared index.
+
+## Amendment 2026-12-02: GQ 3's index kinds
+
+On GQ 3, which reads no full-text index and builds several index kinds per
+property, the first implementation changes in three ways (rule 3):
+
+- **No `incompatible` state.** It was decided by the search gate's verifier,
+  and GQ 3 has no such gate: the exact lexical scan answers every
+  `match_terms` and `bm25`, so a full-text index whose certificate no longer
+  qualifies refuses nothing and is reported by coverage like any other. The
+  state set is `current`, `missing`, `lagging`, `unbuildable`, `unsupported`,
+  and `upgrade --check` reports no index section, since an engine upgrade
+  makes no index refuse.
+- **One row per kind.** A declaration has one row for each kind GQ 3 builds
+  for it (`NodeType::property_index_kinds`): `btree`, `bitmap`, `label_list`,
+  `ngram`, `full_text` or `vector`. A vector index counts as built only for
+  its property's declared distance; one built for another is `missing` with
+  reason `other_distance`, which `index build` replaces.
+- **No `type_unindexable`.** Every type a single-property `@index` may name
+  builds a kind (a list a LABEL_LIST), and the schema refuses `@index` on a
+  `Blob`, so `unsupported` is a multi-property `@index` or an `@index` on an
+  edge property.
 
 ## Motivation
 

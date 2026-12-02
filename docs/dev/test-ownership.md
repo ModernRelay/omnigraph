@@ -391,6 +391,10 @@ counted embedding-provider replacement, external-Blob admission changes, catalog
 integrity reporting, schema-drift refusal and missing-root refusal. S3/Azure wrappers
 share the transport-independent phases; local success does not qualify their
 storage-fault paths. CI requires the local journey to execute successfully.
+The ignored `cli_cluster_e2e::native_aws_s3_takeover` owns candidate
+qualification against regional AWS S3 with real server processes and IAM
+roles. The RustFS CI job runs its offline fixture tests. See the
+[native S3 release procedure](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
 
 CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 

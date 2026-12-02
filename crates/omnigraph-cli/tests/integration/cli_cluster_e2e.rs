@@ -2234,3 +2234,77 @@ fn bindings_external_redirect(server: &TestServer, uri: &str) {
     assert_eq!(response.status(), 302);
     assert_eq!(response.headers()[reqwest::header::LOCATION], uri);
 }
+
+/// Manual release evidence for takeover on AWS, including requests that outlive
+/// the real server that signed them. Each delivery order uses a fresh cluster.
+#[cfg(unix)]
+#[test]
+#[ignore = "AWS: native regional S3 bucket, disposable prefix, AWS CLI v2 and qualification roles"]
+fn native_aws_s3_takeover() {
+    use omnigraph_api_types::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, build};
+    use std::{collections::BTreeMap, path::Path, process::Command};
+
+    let bucket = std::env::var("OMNIGRAPH_S3_TEST_BUCKET").expect("native AWS test bucket");
+    let prefix = std::env::var("OMNIGRAPH_S3_TEST_PREFIX").expect("disposable AWS test prefix");
+    let server = std::env::var_os("CARGO_BIN_EXE_omnigraph-server").expect("AWS server binary");
+    let commit = build::SOURCE_COMMIT.expect("build the candidate with OMNIGRAPH_SOURCE_VERSION");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_aws_s3");
+    let revision = Command::new("git")
+        .current_dir(&dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(revision.status.success());
+    assert_eq!(String::from_utf8(revision.stdout).unwrap().trim(), commit);
+
+    // Capture the changed schema with the same code as a remote CLI apply;
+    // the original immutable input must still be recoverable after SIGKILL.
+    let temp = tempdir().unwrap();
+    for name in ["cluster.yaml", "management.yaml", "graph.yaml"] {
+        fs::copy(dir.join("fixture").join(name), temp.path().join(name)).unwrap();
+    }
+    fs::write(
+        temp.path().join("people.pg"),
+        "node Person { name: String @key\n note: String? }\n",
+    )
+    .unwrap();
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut deployments = BTreeMap::new();
+    for order in ["before", "after"] {
+        let root = format!(
+            "s3://{bucket}/{}/native-takeover-{run_id}/deployment-acceptance-{order}",
+            prefix.trim_matches('/')
+        );
+        let bundle = omnigraph_cluster::capture_deployment_for_server(temp.path(), &root).unwrap();
+        deployments.insert(root, bundle);
+    }
+    let inputs = temp.path().join("deployments.json");
+    fs::write(&inputs, serde_json::to_vec(&deployments).unwrap()).unwrap();
+    let status = Command::new("python3")
+        .args(["-E", "-B", "-u"])
+        .arg(dir.join("run.py"))
+        .args(["--cli", env!("CARGO_BIN_EXE_omnigraph"), "--server"])
+        .arg(server)
+        .args([
+            "--commit",
+            commit,
+            "--version",
+            &build::reported_version(env!("CARGO_PKG_VERSION")),
+            "--run-id",
+            &run_id,
+            "--deployments",
+        ])
+        .arg(inputs)
+        .args([
+            "--contract-header",
+            HTTP_API_CONTRACT_HEADER,
+            "--contract",
+            HTTP_API_CONTRACT,
+        ])
+        .status()
+        .expect("run native AWS qualification with Python 3");
+    assert!(
+        status.success(),
+        "native AWS qualification failed: {status}"
+    );
+}

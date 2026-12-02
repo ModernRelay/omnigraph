@@ -327,6 +327,9 @@ Every release runs these steps in order.
 2. Smoke-test the candidate: install the edge build of the commit to be
    released ([release channels](../user/install.md#release-channels)) and run
    the [quickstart](../user/quickstart.md) against a fresh local graph.
+   Before first publishing AWS takeover support, or when the lock, stamp or
+   claim protocol changes, record the candidate’s
+   [native S3 qualification](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
 3. Open the release-prep pull request. Run
    `python3 scripts/release_notes.py preview --working-tree`, read the page
    against the docs at that commit, fix each stale note in its own file, and

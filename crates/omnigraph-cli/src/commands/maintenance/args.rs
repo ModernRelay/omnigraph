@@ -10,6 +10,13 @@ pub(crate) enum IndexCommand {
     /// Vector properties without vectors stay pending; full-text coverage,
     /// which no query reads, is not pending.
     Build(IndexBuildArgs),
+    /// Report each declared index's state (current, missing, lagging,
+    /// unbuildable or unsupported) and the entities it covers
+    ///
+    /// A read: it builds nothing. A load builds no index, so loaded types
+    /// report `missing` until `index build` (a served cluster: its `optimize`
+    /// operation) runs. Works against a server.
+    Status(IndexStatusArgs),
     /// Rebuild one kind of index from a branch's current rows
     ///
     /// `--kind full-text` uses each property's analyzer profile (`english_v1`
@@ -20,6 +27,15 @@ pub(crate) enum IndexCommand {
 #[derive(Debug, Args)]
 pub(crate) struct IndexBuildArgs {
     /// Branch whose indexes to build; other branches and historical snapshots are unchanged
+    #[arg(long, default_value = "main")]
+    pub(crate) branch: String,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct IndexStatusArgs {
+    /// Branch whose indexes to report
     #[arg(long, default_value = "main")]
     pub(crate) branch: String,
     #[arg(long)]

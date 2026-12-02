@@ -555,7 +555,9 @@ async fn run_resolved(
             || matches!(
                 cli.command,
                 Command::Optimize(_)
-                    | Command::Index { .. }
+                    | Command::Index {
+                        command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+                    }
                     | Command::RebuildFullTextIndexes(_)
                     | Command::Schema {
                         command: SchemaCommand::UpgradeSystemColumns { check: false, .. },

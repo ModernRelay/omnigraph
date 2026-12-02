@@ -203,6 +203,7 @@ const EXPECTED_PATHS: &[&str] = &[
     "/cluster/deployments",
     "/cluster/deployments/{deployment_id}",
     "/graphs/{graph_id}/snapshot",
+    "/graphs/{graph_id}/index-status",
     "/graphs/{graph_id}/blob",
     "/graphs/{graph_id}/query",
     "/graphs/{graph_id}/export",

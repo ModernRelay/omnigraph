@@ -52,6 +52,7 @@ deployment.
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
 - [Maintenance](operations/maintenance.md)
+- [Index status](operations/index-status.md)
 - [CPU budget](operations/cpu-budget.md)
 - [Compute admission](operations/compute-admission.md)
 - [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads

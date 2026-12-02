@@ -46,7 +46,6 @@ use lance::dataset::{
 };
 use lance::datatypes::Schema as LanceSchema;
 use lance::index::DatasetIndexExt;
-use lance::index::scalar::IndexDetails;
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
 use lance_core::{
     datatypes::BlobHandling,
@@ -1209,7 +1208,7 @@ pub(crate) fn exact_vector_index_distance(index: &IndexMetadata) -> Option<Vecto
         VectorIndexDetails, VectorMetricType, vector_index_details::Compression,
     };
     let details = index.index_details.as_ref()?;
-    if details.value.is_empty() || !IndexDetails(details.clone()).is_vector() {
+    if details.value.is_empty() || !crate::dataset_index::is_vector_index(index) {
         return None;
     }
     let decoded = details.to_msg::<VectorIndexDetails>().ok()?;
@@ -1246,10 +1245,7 @@ pub(crate) async fn vector_indexes_rank_exactly(
         .filter(|index| !is_system_index(index))
         .filter(|index| index.fields.first() == Some(&field.id))
         .filter(|index| {
-            index
-                .index_details
-                .as_ref()
-                .is_none_or(|details| IndexDetails(details.clone()).is_vector())
+            index.index_details.is_none() || crate::dataset_index::is_vector_index(index)
         })
         .all(|index| exact_vector_index_distance(index) == Some(distance)))
 }
@@ -3543,10 +3539,7 @@ impl TableStore {
 
     /// Whether a foldable index is a vector index.
     pub(crate) fn index_is_vector(index: &IndexMetadata) -> bool {
-        index
-            .index_details
-            .as_ref()
-            .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+        crate::dataset_index::is_vector_index(index)
     }
 
     /// Coverage candidates for ordinary optimize: foldable index names whose

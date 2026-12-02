@@ -1087,7 +1087,7 @@ jobs:
       # comparison).
       - name: Build the GQ 2 GQT runner and CLI
         env:
-          GQ_2_SOURCE_COMMIT: c87de9c29b5fd99b714d0911c0aab8865ed6e4d2
+          GQ_2_SOURCE_COMMIT: 0cc957b64dbf6338f19fdc609e1d925233b5c280
         run: |
           set -euo pipefail
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
@@ -1412,6 +1412,10 @@ jobs:
           aws --endpoint-url "${AWS_ENDPOINT_URL_S3}" \
             s3api create-bucket \
             --bucket "${OMNIGRAPH_S3_TEST_BUCKET}"
+
+      - name: Test the native S3 qualification fixture offline
+        if: matrix.shard == 'default'
+        run: python3 -B -m unittest discover -s crates/omnigraph-cli/tests/native_aws_s3 -p 'test_*.py' -v
 
       # Keep all three Cargo calls on the same package selection. The first
       # also builds the CLI and server binaries for the benchmark rebuild test.

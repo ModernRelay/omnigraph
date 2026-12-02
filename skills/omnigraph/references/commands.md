@@ -9,7 +9,7 @@
 - Schema · offline storage upgrade · lint · embed · init
 - Load (bulk JSONL)
 - Query / mutate
-- Maintenance (optimize, index build and rebuild, cleanup)
+- Maintenance (optimize, index status, build and rebuild, cleanup)
 - Stored queries
 - Operator config & credentials
 - MCP for agents (mcp)
@@ -45,7 +45,7 @@ prints the exact flags of the installed binary.
 | `init` | — | Create a graph from a `.pg` schema |
 | `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
-| `index` | `build` `rebuild` | Build a branch's missing or lagging indexes; replace its full-text indexes |
+| `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
 | `cleanup` | — | Delete table versions no retained graph commit pins (destructive) |
 | `lint` | — | Validate `.gq` source against a schema or a graph |
 | `queries` | `validate` `list` | Check a cluster's stored queries; list a cluster's or a served graph's |
@@ -366,6 +366,30 @@ never recommends `index rebuild --kind full-text`, after which a binary before
 GQ 3 refuses full-text reads until its own rebuild. Only those are pending: a rebuild that fails for another reason, a storage
 failure for one, fails the command.
 No query waits on it: matching and `bm25` read the rows, not the index.
+
+### `index status` - the state of every declared index
+
+```bash
+omnigraph index status --target "$REPO" --branch main --json   # direct or served
+curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report, a read
+```
+
+A read: it builds nothing. Each index a branch's declarations build has one row per kind (a
+plain `@index` on a `String` is a `btree` and an `ngram`; `@index(fulltext)` adds `full_text`; an
+enum or `Bool` is a `bitmap`, a list a `label_list`, a vector a `vector`) and is `current`,
+`missing` (declared, never built, or a vector index built for another distance), `lagging`
+(built, but entities written since are not covered, a vector index is split, or coverage is
+unknown; a full-text index's lag costs nothing, since no query reads one), `unbuildable` (a
+vector property with no vectors yet) or `unsupported` (a multi-property `@index` or an `@index`
+on an edge property: a standing declaration fact no command clears), with a `reason` token, a
+`remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`, `schema_change`, `none`), a
+`message`, and `entities_indexed` / `entities_unindexed`. No state refuses a query. A load
+builds no index, so a loaded type reports `missing` until `index build` (a served cluster: its
+`optimize` operation, which builds missing declared indexes). The same state is reported by a
+load receipt (`load --json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change
+output) as `indexes_not_current` (or `index_check_error` when the check itself failed), and by
+`GET /readyz` as counts by state in `index_counts` (no names; a background probe at most about
+a minute old; alert on every count but `unsupported`).
 
 ### `index rebuild` — explicit analyzer upgrade
 

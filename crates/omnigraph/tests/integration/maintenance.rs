@@ -3105,7 +3105,7 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
         vec![
             built(
                 "node:Person",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Refreshed
             ),
@@ -3123,7 +3123,7 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
             ),
             built(
                 "node:Tag",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Built
             ),
