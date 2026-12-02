@@ -206,7 +206,11 @@ pub(crate) async fn verify_staged_objects(
         for file in fragment.referenced_lance_files() {
             base_files.insert((file.base_id, file.path.clone()));
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             base_deletions.insert(
                 deletion_file_location(base, fragment.id, deletion)
                     .await?
@@ -234,7 +238,11 @@ pub(crate) async fn verify_staged_objects(
             }
             objects.push(StagedObject::File(store, path));
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let (store, path) = deletion_file_location(committed, fragment.id, deletion).await?;
             if !base_deletions.contains(&path.to_string()) {
                 objects.push(StagedObject::File(store, path));
@@ -2676,7 +2684,9 @@ mod path_probe_tests {
                 .update_config([("lance.deletions.inline_max_bytes", limit)])
                 .await
                 .unwrap();
+            let base = dataset.clone();
             dataset.delete("value = 2").await.unwrap();
+            verify_staged_objects(&base, &dataset, &[]).await.unwrap();
         }
         let index = dataset
             // forbidden-api-allow: test-only native BTree fixture with multiple persisted sibling files
