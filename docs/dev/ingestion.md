@@ -35,7 +35,7 @@ The engine `ingest*` methods are deprecated parser/default shims over the same l
 
 ## Transaction contract
 
-A third input, the `load csv` statement, reads an external object under the Blob policy ([blob.md](blob.md)), bounded by `load_source_max_bytes`, and never forks a branch. The JSONL inputs are bounded by the same setting through `omnigraph::loader::check_load_source_len`, called with a length before any read or parse (`Session::read_load_source_file` from file metadata, the server from `Content-Length` and the collected total, `load_input_as` for an in-memory source); `OmniError::load_source_over_budget` is the one refusal, and `resource_limit_origin` in `omnigraph-core` is the one table that says where a limit comes from. All surfaces converge on the same writer:
+A third input, the `load csv` statement, reads an external object under the Blob policy ([blob.md](blob.md)), bounded by `load_source_max_bytes`, and never forks a branch. The JSONL inputs are bounded by the same setting through `omnigraph::loader::check_load_source_len`, called with a length before any read or parse (`read_load_source_file` from file metadata for the CLI, the server from `Content-Length` and the collected total or the `data` string's length, `load_graph_batch_as_with_receipt` for a strict batch); the lenient embedded `load_as` keeps its bulk-replacement contract and applies no bound; `OmniError::load_source_over_budget` is the one refusal, and `resource_limit_origin` in `omnigraph-core` is the one table that says where a limit comes from. All surfaces converge on the same writer:
 
 1. Resolve the target branch and optionally fork it from an explicit base.
 2. Capture one accepted catalog and branch snapshot.

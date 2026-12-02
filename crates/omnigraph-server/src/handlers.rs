@@ -2687,12 +2687,19 @@ async fn run_json_load(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
+    // The one source rule, before admission: the `data` string is already
+    // in memory, so only its length is left to refuse.
+    let session = state.session(&handle, None)?;
+    omnigraph::loader::check_load_source_len(
+        request.data.len() as u64,
+        session.settings().load_source_max_bytes(),
+    )
+    .map_err(ApiError::from_omni)?;
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
         .try_admit(&actor_arc, est_bytes)
         .map_err(ApiError::from_workload_reject)?;
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
         let receipt = session

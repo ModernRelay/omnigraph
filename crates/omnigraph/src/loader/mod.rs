@@ -425,9 +425,9 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
-        // The one source rule: refused from its length, before the parser or
-        // any attempt state exists.
-        check_load_source_len(data.len() as u64, self.settings().load_source_max_bytes())?;
+        // The lenient loader keeps its bulk-replacement contract: an `overwrite`
+        // may exceed the keyed envelope, so the embedded API applies no source
+        // bound. The doors that carry a source (CLI, HTTP, MCP) bound it.
         self.load_input_as(
             branch,
             base,
@@ -651,7 +651,7 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadResult> {
-        let data = self.read_load_source_file(path)?;
+        let data = std::fs::read_to_string(path).map_err(OmniError::Io)?;
         self.load_as(branch, base, &data, mode, actor_id).await
     }
 
@@ -663,7 +663,7 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
-        let data = self.read_load_source_file(path)?;
+        let data = std::fs::read_to_string(path).map_err(OmniError::Io)?;
         self.load_as_with_receipt(branch, base, &data, mode, actor_id)
             .await
     }

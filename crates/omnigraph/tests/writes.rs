@@ -269,8 +269,8 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
 }
 
 /// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
-/// parser sees a byte: every door that carries the source (lenient and strict in-memory loads, and
-/// the file reads) answers the same `load_source_bytes` refusal, which names the setting and the
+/// parser sees a byte, at the engine's strict batch door and the file read the CLI uses (the server
+/// and CLI tests own their doors), with the same `load_source_bytes` refusal, which names the setting and the
 /// CSV bulk path, and publishes nothing. The payloads are not valid JSON (and the file not valid
 /// UTF-8), so a refusal that came after parsing or reading would be a different error.
 /// Rust: the property is "refused before work", which only a payload that cannot parse can show.
@@ -303,28 +303,27 @@ async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_is
         }
     };
 
-    check(
-        limited
-            .load("main", &oversized, LoadMode::Overwrite)
-            .await
-            .unwrap_err(),
-    );
+    // The strict batch door (the CLI's) refuses from the length.
     check(
         limited
             .load_graph_batch_as("main", None, &oversized, LoadMode::Merge, None)
             .await
             .unwrap_err(),
     );
+    // The lenient embedded loader keeps its bulk-replacement contract (an overwrite may exceed
+    // the keyed envelope): the engine API applies no source bound, the doors do.
+    let lenient = limited
+        .load("main", &oversized, LoadMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(lenient, OmniError::ResourceLimitExceeded { .. }),
+        "the lenient embedded loader is not source-bounded: {lenient}"
+    );
 
-    // The file door: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
+    // The file read the CLI door uses: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
     let file = dir.path().join("big.jsonl");
     std::fs::write(&file, [0xffu8; 128]).unwrap();
-    check(
-        limited
-            .load_file("main", file.to_str().unwrap(), LoadMode::Merge)
-            .await
-            .unwrap_err(),
-    );
     check(
         limited
             .read_load_source_file(file.to_str().unwrap())
@@ -334,7 +333,7 @@ async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_is
     // A source at the limit is admitted to the parser (and refused there as invalid JSON).
     let at_limit = "x".repeat(64);
     let error = limited
-        .load("main", &at_limit, LoadMode::Merge)
+        .load_graph_batch_as("main", None, &at_limit, LoadMode::Merge, None)
         .await
         .unwrap_err();
     assert!(
