@@ -901,7 +901,10 @@ async fn named_write_capture_reuses_the_exact_local_publication() {
 
 /// A deterministic cross-run I/O assertion; GQT --measure reports counts,
 /// but baseline differences do not fail a case. A validation opens each
-/// committed table once under either pool, so the reuse shows in the reads.
+/// committed table once under either pool, so the reuse shows in the
+/// endpoint (scan) reads. The opens differ by pool: only the small pool's
+/// open, which keeps no read cache, takes the recorded manifest and skips
+/// the size request (issue 1250), so the total may tie but never rise.
 #[tokio::test]
 async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
     use omnigraph::db::Omnigraph;
@@ -956,8 +959,10 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
             let [uncached, cached] = counts.as_slice() else { unreachable!() };
             assert!(cached.data_open_count <= uncached.data_open_count,
                 "{mode:?}: reuse must not open more tables; uncached={uncached:?}, cached={cached:?}");
-            assert!(cached.data_reads < uncached.data_reads,
-                "{mode:?}: reuse must reduce total data-table reads; uncached={uncached:?}, cached={cached:?}");
+            assert!(cached.data_scan_reads < uncached.data_scan_reads,
+                "{mode:?}: reuse must reduce the endpoint reads; uncached={uncached:?}, cached={cached:?}");
+            assert!(cached.data_reads <= uncached.data_reads,
+                "{mode:?}: reuse must not add data-table reads; uncached={uncached:?}, cached={cached:?}");
         }
     }).await;
 }
