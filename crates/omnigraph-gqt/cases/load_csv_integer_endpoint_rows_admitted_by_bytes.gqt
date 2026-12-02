@@ -1,6 +1,6 @@
 # issue: none
 # notes: An edge file loaded onto integer-keyed node types is admitted against
-# notes: `query_memory_bytes` for the bytes it holds: the retained source, the decoded
+# notes: `load_memory_bytes` for the bytes it holds: the retained source, the decoded
 # notes: batches, the two integer key sets and the staged rows. The text-keyed check's
 # notes: per-row reservation (owned endpoint strings and their predicate literals) is not
 # notes: charged, so 16 edge rows land under an allowance of 86,016 bytes and a count
@@ -48,7 +48,7 @@ from,to
 15,105
 
 --- mutate
-set query_memory_bytes = 86016;
+set load_memory_bytes = 86016;
 load csv "knows.csv" into edge:Knows mode overwrite header
 --- expect ok
 --- expect plan

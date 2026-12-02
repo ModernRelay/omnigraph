@@ -1,6 +1,6 @@
 # issue: none
 # notes: A `load csv` statement's retained source, decoded batches, validation state and
-# notes: staging working set are admitted against the session's `query_memory_bytes`: an
+# notes: staging working set are admitted against the session's `load_memory_bytes`: an
 # notes: allowance that cannot hold the source refuses with that resource before any
 # notes: fragment write and the type keeps its rows; the default allowance lands the load.
 
@@ -1236,10 +1236,10 @@ p-1198,name-1198
 p-1199,name-1199
 
 --- mutate
-set query_memory_bytes = 4096;
+set load_memory_bytes = 4096;
 load csv "wide.csv" into node:Person mode overwrite header
 
---- expect error: query_memory_bytes
+--- expect error: load_memory_bytes
 
 --- query
 query unchanged() {
@@ -1276,10 +1276,10 @@ key
 1
 
 --- mutate
-set query_memory_bytes = 65536;
+set load_memory_bytes = 65536;
 load csv "omitted.csv" into node:Wide mode overwrite header
 
---- expect error: query_memory_bytes
+--- expect error: load_memory_bytes
 
 --- query
 query omitted_unchanged() {
