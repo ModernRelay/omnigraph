@@ -304,7 +304,7 @@ Widening is then `HTTP_ACCEPTS = [N-1, N]` plus a bounded response-shaping modul
 | **A client-sent dialect for GQ** | A server speaks one dialect (GQ 3 has no compatibility mode), so the request field would have one acceptable value. Additive and optional if a server ever accepts two; reversible, so not decided. |
 | **A new `/capabilities` or `/version` route** | One more concept. `/healthz` already is the discovery route (`no-store`, admission decision) and already carries `version` and `internal_schema_version`. |
 | **Versioned identities for PG, `cluster.yaml` and policy now** | No peer chooses between versions of them today; the surface names in fragments carry classification without a declared identity. |
-| **Greasing the discovery document** (PostgreSQL's reserved version) | Guards against middleboxes interpreting a handshake; ours is plain JSON and a header. Revisit if the managed gateway rewrites it. |
+| **Greasing the discovery document** (a reserved version number) | Guards against middleboxes interpreting a handshake; ours is plain JSON and a header. Revisit if the managed gateway rewrites it. |
 | **Do nothing** | Studio's hand table and prose copies already caused a closed PR (#179) and a missed break (#184); the next break repeats it. |
 
 ## Evidence and tests
