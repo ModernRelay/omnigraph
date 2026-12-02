@@ -268,6 +268,518 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
     assert_eq!(count_rows(&db, "node:Person").await, 1);
 }
 
+/// `check` runs every validation and resolution a load would and writes nothing: it reports what it
+/// would load, leaves the manifest and every table where they were, never forks a missing branch,
+/// and refuses exactly what the real load refuses (a fault of the set as a whole, here an edge with
+/// no endpoint).
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_check_reports_what_would_load_and_writes_nothing() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people_before = count_rows(&db, "node:Person").await;
+    let check = LoadOptions {
+        check: true,
+        ..LoadOptions::default()
+    };
+
+    let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}
+{"type":"Person","data":{"name":"Yan","age":31}}"#;
+    for strict in [true, false] {
+        let outcome = if strict {
+            db.load_graph_batch_with_options_as("main", None, valid, LoadMode::Merge, None, check)
+                .await
+        } else {
+            db.load_with_options_as("main", None, valid, LoadMode::Merge, None, check)
+                .await
+        }
+        .unwrap();
+        let LoadOutcome::Checked(report) = outcome else {
+            panic!("a check does not publish")
+        };
+        assert_eq!(report.result.nodes_loaded["Person"], 2, "strict={strict}");
+        assert!(
+            !report.validated.is_empty(),
+            "the judge ran: strict={strict}"
+        );
+        assert_eq!(report.diagnostics.rejected_total, 0);
+        assert_eq!(
+            report.diagnostics.timings.commit_ms, 0,
+            "nothing was staged or published"
+        );
+    }
+    assert_eq!(head_commit_id(uri).await, head, "a check publishes nothing");
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+
+    // The same refusal as the load: an edge whose endpoint exists nowhere.
+    let orphan = r#"{"edge":"Knows","from":"Nobody","to":"Alice","data":{}}"#;
+    let refused_check = db
+        .load_graph_batch_with_options_as("main", None, orphan, LoadMode::Merge, None, check)
+        .await
+        .unwrap_err();
+    let refused_load = db
+        .load_graph_batch_as("main", None, orphan, LoadMode::Merge, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused_check.to_string(), refused_load.to_string());
+    assert_eq!(head_commit_id(uri).await, head);
+
+    // A check never forks the branch a load would create: it reads the base.
+    let outcome = db
+        .load_graph_batch_with_options_as("main", Some("main"), valid, LoadMode::Merge, None, check)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LoadOutcome::Checked(_)));
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "scratch",
+            Some("main"),
+            valid,
+            LoadMode::Merge,
+            None,
+            check,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LoadOutcome::Checked(_)));
+    assert!(
+        !db.branch_list()
+            .await
+            .unwrap()
+            .contains(&"scratch".to_string()),
+        "a check created no branch"
+    );
+}
+
+/// `skip` rejects record-level faults (an unparseable line, an unknown type, a value of the wrong
+/// type), loads the rest as one atomic commit, and reports each rejected record by its line, up to
+/// a bound past which the whole load refuses and publishes nothing. A fault of the set as a whole
+/// is never skipped, and `skip` is refused with `overwrite`.
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_skip_rejects_record_faults_and_commits_the_rest_atomically() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people_before = count_rows(&db, "node:Person").await;
+    let skip = |max_rejected| LoadOptions {
+        check: false,
+        on_error: OnError::Skip { max_rejected },
+    };
+    let source = [
+        r#"{"type":"Person","data":{"name":"Ann2","age":1}}"#,
+        "this is not json",
+        r#"{"type":"Nope","data":{"name":"x"}}"#,
+        r#"{"type":"Person","data":{"name":"Bob2","age":"old"}}"#,
+        r#"{"type":"Person","data":{"name":"Cy2","age":3}}"#,
+    ]
+    .join("\n");
+
+    let outcome = db
+        .load_graph_batch_with_options_as("main", None, &source, LoadMode::Merge, None, skip(10))
+        .await
+        .unwrap();
+    let LoadOutcome::Published(receipt) = outcome else {
+        panic!("a skip load publishes")
+    };
+    assert_eq!(
+        receipt.result.nodes_loaded["Person"], 2,
+        "only the accepted records loaded"
+    );
+    assert_eq!(receipt.diagnostics.rejected_total, 3);
+    let lines: Vec<usize> = receipt
+        .diagnostics
+        .rejected
+        .iter()
+        .map(|record| record.line)
+        .collect();
+    assert_eq!(
+        lines,
+        [2, 3, 4],
+        "each rejected record is named by its source line"
+    );
+    assert!(
+        receipt.diagnostics.rejected[0]
+            .reason
+            .contains("invalid strict JSON")
+    );
+    assert!(
+        receipt.diagnostics.rejected[1]
+            .reason
+            .contains("unknown node type")
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before + 2);
+    assert_ne!(
+        head_commit_id(uri).await,
+        head,
+        "one commit published the accepted records"
+    );
+
+    // Past the bound the whole load refuses and publishes nothing.
+    let head = head_commit_id(uri).await;
+    let people = count_rows(&db, "node:Person").await;
+    let error = db
+        .load_graph_batch_with_options_as("main", None, &source, LoadMode::Merge, None, skip(2))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("more than 2 records were rejected"),
+        "{error}"
+    );
+    assert_eq!(head_commit_id(uri).await, head);
+    assert_eq!(count_rows(&db, "node:Person").await, people);
+
+    // A fault of the set as a whole (an edge with no endpoint) is not a record fault: it is
+    // never skipped, and nothing is published.
+    let orphan = r#"{"edge":"Knows","from":"Nobody","to":"Alice","data":{}}"#;
+    let error = db
+        .load_graph_batch_with_options_as("main", None, orphan, LoadMode::Merge, None, skip(10))
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("rejected"), "{error}");
+    assert_eq!(head_commit_id(uri).await, head);
+
+    // Overwrite would delete the entity a rejected record meant to replace.
+    let error = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Overwrite,
+            None,
+            skip(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("refused with mode overwrite"),
+        "{error}"
+    );
+    // The ordinary JSON loader cannot resynchronize after a fault in its stream.
+    let error = db
+        .load_with_options_as("main", None, &source, LoadMode::Merge, None, skip(10))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("strict NDJSON door"), "{error}");
+    assert_eq!(head_commit_id(uri).await, head);
+}
+
+/// A `skip` load classifies a fault by whose it is, not by the stage that notices it: every
+/// per-record constraint (`@range`, an enum, `@check`, a missing required property, an unknown
+/// property, a missing key, a value of the wrong type) is rejected by line with its reason, and an
+/// edge whose endpoint was rejected is rejected with it (`endpoint rejected at line N`) and counted
+/// against the bound, where it used to refuse the whole load for an unrelated reason. One commit
+/// publishes the rest; a bound one short of the rejects refuses and publishes nothing.
+// contract: write:8, E2, E3
+#[tokio::test]
+async fn load_skip_rejects_each_per_record_fault_and_cascades_to_edges_of_rejected_nodes() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    const SCHEMA: &str = r#"
+node Doc {
+    slug: String @key
+    title: String
+    score: I32?
+    kind: enum(a, b)?
+    code: String?
+    @range(score, 0..100)
+    @check(code, "^[A-Z]+$")
+}
+node Tag { name: String @key }
+edge Has: Doc -> Tag
+"#;
+    // Cases as data: a record that carries one fault of its own, and what the reason says.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "range",
+            r#"{"type":"Doc","data":{"slug":"d-range","title":"t","score":999}}"#,
+            "@range violation",
+        ),
+        (
+            "enum",
+            r#"{"type":"Doc","data":{"slug":"d-enum","title":"t","kind":"z"}}"#,
+            "invalid enum value",
+        ),
+        (
+            "check",
+            r#"{"type":"Doc","data":{"slug":"d-check","title":"t","code":"abc"}}"#,
+            "@check violation",
+        ),
+        (
+            "missing required property",
+            r#"{"type":"Doc","data":{"slug":"d-title"}}"#,
+            "title",
+        ),
+        (
+            "unknown property",
+            r#"{"type":"Doc","data":{"slug":"d-unknown","title":"t","nickname":"x"}}"#,
+            "unknown input field 'nickname'",
+        ),
+        (
+            "missing key",
+            r#"{"type":"Doc","data":{"title":"t"}}"#,
+            "slug",
+        ),
+        (
+            "value of the wrong type",
+            r#"{"type":"Doc","data":{"slug":"d-type","title":"t","score":"high"}}"#,
+            "score",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let skip = |max_rejected| LoadOptions {
+        check: false,
+        on_error: OnError::Skip { max_rejected },
+    };
+
+    let mut lines = vec![
+        r#"{"type":"Tag","data":{"name":"t1"}}"#.to_string(),
+        r#"{"type":"Doc","data":{"slug":"ok","title":"fine","score":5}}"#.to_string(),
+    ];
+    let mut expected: Vec<(usize, String)> = Vec::new();
+    for (label, record, reason) in cases {
+        lines.push((*record).to_string());
+        expected.push((lines.len(), format!("{label}: {reason}")));
+    }
+    let range_line = 3; // the first case, after the tag and the good doc
+    // An edge to the node rejected for `@range`, and an edge between accepted records.
+    lines.push(r#"{"edge":"Has","from":"d-range","to":"t1","data":{}}"#.to_string());
+    let cascaded_line = lines.len();
+    lines.push(r#"{"edge":"Has","from":"ok","to":"t1","data":{}}"#.to_string());
+    let source = lines.join("\n");
+
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Merge,
+            None,
+            skip(cases.len() + 1),
+        )
+        .await
+        .unwrap();
+    let LoadOutcome::Published(receipt) = outcome else {
+        panic!("the accepted records publish")
+    };
+    assert_eq!(receipt.result.nodes_loaded["Doc"], 1);
+    assert_eq!(receipt.result.nodes_loaded["Tag"], 1);
+    assert_eq!(receipt.result.edges_loaded["Has"], 1);
+    assert_eq!(receipt.diagnostics.rejected_total, cases.len() + 1);
+    let rejected = &receipt.diagnostics.rejected;
+    assert!(
+        rejected.windows(2).all(|pair| pair[0].line < pair[1].line),
+        "listed by line, whichever stage found them: {rejected:?}"
+    );
+    for ((line, label_reason), record) in expected.iter().zip(rejected) {
+        let (label, reason) = label_reason.split_once(": ").unwrap();
+        assert_eq!(record.line, *line, "{label}");
+        assert!(
+            record.reason.contains(reason),
+            "{label}: the reason names the fault: {}",
+            record.reason
+        );
+        assert!(
+            !record.reason.starts_with("line "),
+            "{label}: the line is its own field: {}",
+            record.reason
+        );
+    }
+    let cascade = rejected.last().unwrap();
+    assert_eq!(cascade.line, cascaded_line);
+    assert_eq!(
+        cascade.reason,
+        format!("endpoint rejected at line {range_line}")
+    );
+    assert_ne!(
+        head_commit_id(uri).await,
+        head,
+        "one commit published the rest"
+    );
+    assert_eq!(count_rows(&db, "node:Doc").await, 1);
+
+    // The cascaded edge counts against the bound: one short refuses, and publishes nothing.
+    let head = head_commit_id(uri).await;
+    let error = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Merge,
+            None,
+            skip(cases.len()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("more than {} records were rejected", cases.len())),
+        "{error}"
+    );
+    assert_eq!(head_commit_id(uri).await, head);
+}
+
+/// A `skip` load that rejects every record publishes no commit and says so: the outcome is
+/// `NothingAccepted`, the head does not move, and the rejects are reported. A load of no records at
+/// all still publishes its empty commit (`G6`).
+// contract: write:8, E2
+#[tokio::test]
+async fn load_skip_with_every_record_rejected_publishes_no_commit() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people = count_rows(&db, "node:Person").await;
+    let source = [
+        "this is not json",
+        r#"{"type":"Person","data":{"name":"Bob2","age":"old"}}"#,
+    ]
+    .join("\n");
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Merge,
+            None,
+            LoadOptions {
+                check: false,
+                on_error: OnError::Skip { max_rejected: 5 },
+            },
+        )
+        .await
+        .unwrap();
+    let LoadOutcome::NothingAccepted(unpublished) = outcome else {
+        panic!("every record rejected is not a published load")
+    };
+    assert_eq!(unpublished.diagnostics.rejected_total, 2);
+    assert!(unpublished.result.nodes_loaded.is_empty());
+    assert_eq!(head_commit_id(uri).await, head, "no commit was made");
+    assert_eq!(count_rows(&db, "node:Person").await, people);
+}
+
+/// A memory refusal of a `load csv` names the setting that holds the limit, its environment variable,
+/// its `--set` spelling and a value that would pass, read from the settings table: 100,000 nodes of
+/// 27 MB track about 222 MB, more than the 150 MiB `query_memory_bytes` default admits. The value the
+/// message names admits the load, within a refusal or two (a refusal after a raise names the next
+/// value). The out-of-the-box limits are unchanged here.
+// contract: E5
+#[tokio::test]
+async fn a_load_refusal_names_its_setting_env_var_and_a_value_that_passes() {
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+    use omnigraph_compiler::query::ast::FileBody;
+    use omnigraph_compiler::query::parser::parse_query;
+    const SCHEMA: &str =
+        "node Person { id: I64 @key name: String email: String? bio: String? age: I32? }";
+    let dir = tempfile::tempdir().unwrap();
+    let mut csv = String::from("id,name,email,bio,age\n");
+    let bio = "lorem ipsum dolor sit amet ".repeat(8);
+    for id in 0..100_000 {
+        csv.push_str(&format!(
+            "{id},Person {id},person{id}@example.com,\"{bio}\",{}\n",
+            18 + id % 70
+        ));
+    }
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, &csv).unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let graph_path = graph_dir.path().join("graph");
+    let mut db = helpers::session(
+        Omnigraph::init(graph_path.to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap()
+            .with_external_blob_policy(policy)
+            .unwrap(),
+    );
+    let statement = |mode: &str| -> omnigraph::loader::CsvLoadRequest {
+        let text = format!("load csv \"{source}\" into node:Person mode {mode} header");
+        match parse_query(&text).unwrap().body {
+            FileBody::Load(stmt) => omnigraph::loader::CsvLoadRequest::from_statement(&stmt),
+            other => panic!("expected a load statement, got {other:?}"),
+        }
+    };
+
+    // The refusal a first load used to hit, with the setting explicit (an operator's choice stands):
+    // it says which setting and what value would pass.
+    db.set(
+        SettingId::QueryMemoryBytes,
+        &SettingValue::Integer(150 * 1024 * 1024),
+        Source::Env,
+    )
+    .unwrap();
+    let error = db
+        .load_csv_as_with_receipt("main", &statement("overwrite"), None)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(
+        matches!(&error, OmniError::ResourceLimitExceeded { resource, limit, actual }
+            if resource == "query_memory_bytes" && *limit == 150 * 1024 * 1024 && *actual > *limit),
+        "{text}"
+    );
+    for named in [
+        "`query_memory_bytes`",
+        "OMNIGRAPH_QUERY_MEMORY_BYTES",
+        "--set query_memory_bytes=",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    // The value it names passes, within a refusal or two: a run that held the whole share in
+    // one partition reported the floor, and a refusal after a raise names the next value.
+    let mut named = text.clone();
+    let mut receipt = None;
+    for _ in 0..3 {
+        let value: i64 = named
+            .split("--set query_memory_bytes=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .expect("the message states the value");
+        db.set(
+            SettingId::QueryMemoryBytes,
+            &SettingValue::Integer(value),
+            Source::Env,
+        )
+        .unwrap();
+        match db
+            .load_csv_as_with_receipt("main", &statement("overwrite"), None)
+            .await
+        {
+            Ok(loaded) => {
+                receipt = Some(loaded);
+                break;
+            }
+            Err(error) => named = error.to_string(),
+        }
+    }
+    let receipt = receipt.expect("the value the refusal names admits the load");
+    assert_eq!(receipt.result.nodes_loaded["Person"], 100_000);
+}
+
 /// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
 /// parser sees a byte, at the file read the CLI uses and `check_load_source_len` (the server and CLI tests own
 /// their doors; the embedded loaders are deliberately unbounded here), with the same `load_source_bytes` refusal, which names the setting and the

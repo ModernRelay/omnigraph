@@ -15,10 +15,11 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use futures::StreamExt;
 
 use super::ScanExec;
-use super::runtime_filter::{RuntimeFilter, count_unsieved, lance_batch_rows, scan_counters};
+use super::runtime_filter::{RuntimeFilter, count_unsieved, lance_batch, scan_counters};
 use crate::engine::operators::memory::WorkMemory;
 use crate::engine::operators::shape::{BatchSender, Source, work};
 use crate::engine::operators::{conform, external};
+use crate::engine::planned_scans::PlannedScans;
 use crate::engine::scan::{NodeRead, add_null_blob_columns, prefix_batch};
 use crate::engine::search::SearchMode;
 
@@ -55,6 +56,7 @@ impl ScanExec {
         memory.metric("input_rows", 0);
         let marked = self.runtime_filter.is_some();
         let gather_rows = self.gather_rows;
+        let planned = self.planned.clone();
         if marked {
             scan_counters(&memory, filter.is_some());
         }
@@ -81,6 +83,7 @@ impl ScanExec {
                     &declared,
                     &memory,
                     &sender,
+                    &planned,
                 )
                 .await
             }),
@@ -106,6 +109,7 @@ async fn stream_batches(
     declared: &SchemaRef,
     memory: &WorkMemory,
     sender: &BatchSender,
+    planned: &PlannedScans,
 ) -> DfResult<()> {
     if read.proven_empty {
         return Ok(());
@@ -121,12 +125,7 @@ async fn stream_batches(
         .filter(|_| filter.is_none() && !marked && read.reads_every_row())
         .map(|rows| i64::try_from(rows).unwrap_or(i64::MAX));
     let plan = read
-        .plan(Some((lance_batch_rows(bytes), bytes)), |scanner| {
-            if let Some(rows) = lance_limit {
-                scanner.limit(rows)?;
-            }
-            Ok(())
-        })
+        .unranked_plan(lance_batch(bytes), lance_limit, planned)
         .await
         .map_err(external)?;
     let (_plan, mut stream) = memory.stream(plan)?;

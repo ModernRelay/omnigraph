@@ -1956,6 +1956,59 @@ async fn pinned_table_facts_follow_the_pin_across_writes_branches_and_index_buil
     assert_ne!(built, written, "the coverage moved with the index build");
 }
 
+/// How many Lance scan plans one call builds.
+async fn scan_plans_built<F: std::future::Future>(call: F) -> (F::Output, u64) {
+    let probes = QueryIoProbes::default();
+    let out = with_query_io_probes(probes.clone(), call).await;
+    (out, probes.scan_plans_built.load(Ordering::Relaxed))
+}
+
+/// Planning builds a table's Lance scan plan to see which index it reads, and
+/// the run takes that plan: a keyed point read builds one plan, not one at
+/// planning and another at execution. A plan belongs to its query and its pin:
+/// the next read plans afresh, and a write's new pin is read, not a plan built
+/// for the old one.
+#[tokio::test]
+async fn a_point_read_builds_its_lance_scan_plan_once_per_query_and_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let _loader = init_and_load(&dir).await;
+    let db = session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    let person = |name: &'static str| {
+        let db = &db;
+        async move {
+            db.query(
+                ReadTarget::branch("main"),
+                TEST_QUERIES,
+                "get_person",
+                &params(&[("$name", name)]),
+            )
+            .await
+            .unwrap()
+            .num_rows()
+        }
+    };
+    // Warm the pin's facts so the counts below are the steady state.
+    assert_eq!(person("Alice").await, 1);
+    let (rows, built) = scan_plans_built(person("Alice")).await;
+    assert_eq!(rows, 1);
+    assert_eq!(built, 1, "planning's plan is the one the run executes");
+    let (rows, built) = scan_plans_built(person("Bob")).await;
+    assert_eq!(rows, 1);
+    assert_eq!(built, 1, "another query plans its own scan once");
+
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Zed")], &[("$age", 41)]),
+    )
+    .await
+    .unwrap();
+    let (rows, built) = scan_plans_built(person("Zed")).await;
+    assert_eq!(rows, 1, "the read sees the write's pin");
+    assert_eq!(built, 1, "and plans against it once");
+}
+
 // ─── Topology-index build cost (A1 cross-branch reuse + A2 scoped build) ─────
 //
 // These force the CSR build path (the indexed path builds no topology) through

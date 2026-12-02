@@ -187,6 +187,8 @@ pub struct LoadArguments {
     pub from: Option<String>,
     pub mode: String,
     pub data: String,
+    #[serde(default)]
+    pub check: Option<bool>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -162,6 +162,13 @@ fn charged_size(buffer: &Buffer) -> usize {
         .saturating_add(std::mem::size_of::<BufferCharge>() + 32)
 }
 
+/// Target bytes per producer batch under a pool of `limit` bytes: what
+/// [`WorkMemory::batch_bytes`] returns, and what planning sizes a scan's Lance
+/// batches by before any pool exists.
+pub(in crate::engine) fn batch_bytes_for_limit(limit: u64) -> usize {
+    (limit / 32).clamp(1, 1024 * 1024) as usize
+}
+
 /// The Arrow bytes `hold` registers for `batch`: every buffer, null bitmap
 /// and child buffer at its charged size, shared buffers counted once each
 /// time they appear; what a copy of the batch costs its holder.
@@ -652,7 +659,7 @@ impl WorkMemory {
 
     /// Target bytes per producer batch, leaving room for queued batches and consumers.
     pub(in crate::engine) fn batch_bytes(&self) -> usize {
-        (self.resources.limit / 32).clamp(1, 1024 * 1024) as usize
+        batch_bytes_for_limit(self.resources.limit)
     }
 
     /// Rows per produced batch: the session's `batch_size`, never zero.

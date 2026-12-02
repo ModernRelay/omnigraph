@@ -814,6 +814,7 @@ async fn a_hash_join_without_a_declared_fallback_lowers_to_the_same_one_operator
         catalog: &catalog,
         graph_index: Arc::new(crate::engine::GraphIndexHandle::none()),
         load: None,
+        planned: Default::default(),
     };
     let lowering = crate::engine::lower::Lowering::new(&bound, &context);
     let lowered = lowering

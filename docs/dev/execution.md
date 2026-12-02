@@ -25,6 +25,13 @@ A query runs against one resolved `ReadTarget`:
    `invalidate_all` of a refresh that reloads rows. The cache's byte budget
    weighs manifests only, so a derived type must stay small.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
+   To see which index a node scan reads, planning builds that scan's Lance
+   plan, as the run will configure it. The query keeps the plan
+   (`PlannedScans`, one per query) and the scan takes it once instead of
+   building it again. It takes it only under an identical key: the table
+   version the query pinned, the filter, the projection, the index choice,
+   the batch size and any limit Lance applies. A scan with another key, a
+   full-text read, a ranked read and a replayed plan build their own.
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
 

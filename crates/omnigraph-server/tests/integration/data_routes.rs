@@ -21,7 +21,7 @@ use omnigraph::{
 };
 use omnigraph_server::api::{
     BranchCreateRequest, BranchMergeRequest, ChangeRequest, ErrorCode, ErrorOutput, ExportRequest,
-    GraphBatchLoadOutput, IngestRequest, QueryRequest,
+    IngestRequest, LoadReportOutput, QueryRequest,
 };
 use omnigraph_server::{AppState, ProcessDefaults, build_app};
 use serde_json::{Value, json};
@@ -1896,6 +1896,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let (temp, app) = app_for_loaded_graph_with_auth_tokens(&[("act-andrew", "token-one")]).await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Merge),
@@ -1951,6 +1952,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // The fork publishes before the rows, so a typed refusal of the rows
     // follows effects: the body says so, and the branch is there.
     let refused = IngestRequest {
+        check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Append),
@@ -1986,6 +1988,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // Onto a branch that exists, `from` forks nothing: the refused rows were
     // the load's one publication, and it did not happen.
     let unforked = IngestRequest {
+        check: None,
         branch: Some("feature-ingest".to_string()),
         ..refused
     };
@@ -2190,6 +2193,7 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     .unwrap();
     let app = build_app(state);
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
         mode: Some(LoadMode::Merge),
@@ -2219,6 +2223,7 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
         mode: Some(LoadMode::Merge),
@@ -2261,6 +2266,7 @@ async fn ingest_without_from_loads_into_existing_branch() {
             .unwrap();
     }
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: None,
         mode: Some(LoadMode::Merge),
@@ -2292,6 +2298,7 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     )
     .await;
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Merge),
@@ -2326,6 +2333,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     )
     .await;
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Merge),
@@ -2356,6 +2364,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
 async fn ingest_rejects_payloads_over_32_mib() {
     let (_temp, app) = app_for_loaded_graph().await;
     let oversize = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Merge),
@@ -5212,6 +5221,139 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
     }
 }
 
+/// Every JSONL door answers one load report: counts per type, the status and the commit (null for
+/// a check or a load that rejected everything), index states, rejected records and stage timings.
+/// `check` runs the load's validations and writes nothing (the head does not move) at both doors;
+/// `on_error=skip` at the strict door rejects record faults by line and commits the rest, or
+/// publishes no commit when it rejected them all; the ordinary JSON door refuses `skip`'s premise
+/// by not offering it. The two doors' reports have the same keys (one type), so a field dropped
+/// at one is seen. Rust: the property is the wire shape and the unmoved head.
+// contract: write:8, E2
+#[tokio::test(flavor = "multi_thread")]
+async fn load_doors_answer_one_report_with_check_and_skip() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let ndjson = |query: &str, body: &str| {
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(&format!("/load/ndjson?{query}")))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
+
+    // Strict door, check: no commit, the would-be counts, the report fields.
+    let (status, report) = json_response(&app, ndjson("mode=merge&check=true", valid)).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 1);
+    assert_eq!(report["rejected_count"], 0);
+    assert!(report["timings"]["total_ms"].is_u64(), "{report}");
+    assert_eq!(report["timings"]["commit_ms"], 0);
+    assert_eq!(
+        main_head_commit_id(&app).await,
+        head,
+        "a check publishes nothing"
+    );
+
+    // JSON door, check: the same shape.
+    let (status, report) = json_response(
+        &app,
+        json_post(
+            "/load",
+            &json!({"mode": "merge", "data": valid, "check": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+    // One report type: the same keys at both doors (the JSON door also echoes the graph's `uri`).
+    let keys = |report: &Value| {
+        let mut keys: Vec<String> = report.as_object().unwrap().keys().cloned().collect();
+        keys.retain(|key| key != "uri");
+        keys.sort();
+        keys
+    };
+    let (_, strict_report) = json_response(&app, ndjson("mode=merge&check=true", valid)).await;
+    assert_eq!(keys(&report), keys(&strict_report));
+    assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
+    for field in [
+        "status",
+        "rejected_count",
+        "timings",
+        "total_entities",
+        "nodes",
+    ] {
+        assert!(report.get(field).is_some(), "the JSON door reports {field}");
+    }
+
+    // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
+    let source = format!(
+        "{valid}\nnot json\n{}\n{}",
+        r#"{"type":"Nope","data":{"name":"x"}}"#,
+        r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+    );
+    let (status, report) = json_response(
+        &app,
+        ndjson("mode=merge&on_error=skip&max_rejected=5", &source),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "published", "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    let lines: Vec<u64> = report["rejected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3]);
+    assert!(report["commit"].is_object(), "{report}");
+    assert_ne!(main_head_commit_id(&app).await, head);
+
+    // Every record rejected: no commit, and the report says so.
+    let head = main_head_commit_id(&app).await;
+    let (status, report) = json_response(
+        &app,
+        ndjson(
+            "mode=merge&on_error=skip&max_rejected=5",
+            "not json\n{\"type\":\"Nope\",\"data\":{}}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "nothing_published", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head, "no commit was made");
+
+    // Past the bound: nothing is published.
+    let (status, refused) = json_response(
+        &app,
+        ndjson("mode=merge&on_error=skip&max_rejected=1", &source),
+    )
+    .await;
+    assert!(!status.is_success(), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("more than 1 records were rejected"),
+        "{refused}"
+    );
+    assert_eq!(main_head_commit_id(&app).await, head);
+    // skip is refused with overwrite.
+    let (status, refused) =
+        json_response(&app, ndjson("mode=overwrite&on_error=skip", &source)).await;
+    assert!(!status.is_success(), "{refused}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+}
+
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
 /// mode they name selects a classifier is the mode oracle's claim, pinned by
 /// `crates/omnigraph/tests/integration/merge_cost.rs::merge_lineage_setting_selects_the_completed_classifier`.
@@ -5769,6 +5911,7 @@ async fn load_endpoint_loads_into_existing_branch() {
     // /load, no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
+        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: Some(LoadMode::Merge),
@@ -6051,7 +6194,7 @@ async fn raw_graph_batch_load_publishes_mixed_declarations_in_one_commit() {
         !text.contains("table_key"),
         "graph-batch responses must not expose physical table identity: {text}"
     );
-    let output: GraphBatchLoadOutput = serde_json::from_slice(&body).unwrap();
+    let output: LoadReportOutput = serde_json::from_slice(&body).unwrap();
     assert_eq!(output.branch, "main");
     assert_eq!(output.total_entities, 3);
     let receipt = output
@@ -7776,6 +7919,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             barrier.wait().await;
 
             let body = serde_json::to_vec(&IngestRequest {
+                check: None,
                 data: format!(
                     "{{\"type\":\"Person\",\"data\":{{\"name\":\"flooder-{i}\",\"age\":{i}}}}}\n"
                 ),
@@ -8600,6 +8744,7 @@ async fn merge_dry_run_conflict_matches_the_merge_409() {
 
 async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
+        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: Some(LoadMode::Merge),
