@@ -11,11 +11,13 @@ mod handlers;
 mod http_contract;
 mod http_operations;
 mod ingress;
+pub mod process_runtime;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
 mod mcp;
 pub mod operations;
 mod redacted_cause;
+pub mod seams;
 mod settings;
 pub mod telemetry;
 use extract::{ApiJson, ApiPath, ApiQuery};
@@ -1466,6 +1468,7 @@ impl ApiError {
             | workload::RejectReason::GlobalInFlightCountExceeded { .. }
             | workload::RejectReason::GlobalByteBudgetExceeded { .. }
             | workload::RejectReason::ActiveActorLimitExceeded { .. }
+            | workload::RejectReason::ComputeInFlightExceeded { .. }
             | workload::RejectReason::IngressInFlightCountExceeded { .. }
             | workload::RejectReason::IngressByteBudgetExceeded { .. }
             | workload::RejectReason::ReadIngressInFlightCountExceeded { .. }
@@ -1784,6 +1787,9 @@ impl ApiError {
                             current_admission: Some(current_admission),
                         },
                     ),
+                    Some(ManifestConflictDetails::StagedObjectExpired(_)) => {
+                        Self::new(ErrorCode::StagedObjectExpired, err.message)
+                    }
                     _ => Self::conflict(err.message),
                 },
                 ManifestErrorKind::Internal => Self::internal(err.message),
@@ -2399,6 +2405,25 @@ mod api_error_tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_expired_staged_object_is_409_staged_object_expired_and_retryable() {
+        let body = conflict_body(
+            ApiError::from_omni(OmniError::staged_object_expired(
+                "data/x.lance",
+                None,
+                "2026-12-01T00:00:00+00:00",
+            ))
+            .after_owned_write(),
+        )
+        .await;
+        assert_eq!(body["code"], "staged_object_expired", "{body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "retry"}),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -4282,6 +4307,13 @@ async fn serve_config(
     let tokens = token_source.load().await?;
     let process_defaults = ProcessDefaults::from_env()
         .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
+    if let Some(budget) = omnigraph::cpu_budget::installed() {
+        info!(
+            cpu_threads = budget.cpu_threads.unwrap_or(0),
+            pools = %serde_json::to_string(&budget.pools).unwrap_or_default(),
+            "process CPU budget"
+        );
+    }
 
     // For runtime-state classification, "any policy configured" means
     // either the top-level/single-mode policy file OR a server-level

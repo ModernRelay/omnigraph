@@ -96,8 +96,8 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
-  retry. The CLI marks this case with exit `75` and a `disposition` whose
+- `429 Too Many Requests`: the operation did not start, a read or a write.
+  Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A
@@ -115,6 +115,10 @@ route.
 - `key_conflict`: an append or strict insert found an existing id. Decide
   whether that entity is the intended one; do not silently turn the operation
   into an upsert.
+- `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
+  write that stalled between staging and publishing for about seven days, or
+  whose staged file the store no longer holds, was refused before it published.
+  Send the same request again; it stages fresh files.
 - `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
   admission?, current_admission?}`): the branch's writer epoch refused the
   writing process, because another process claimed the branch or the serving

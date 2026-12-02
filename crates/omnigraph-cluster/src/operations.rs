@@ -43,6 +43,17 @@ pub const MAX_TERMINAL_OPERATIONS_BYTES: usize = MAX_RESULTS_BYTES;
 pub const MAX_UNRESOLVED_OPERATIONS: usize = 4;
 /// Per-table outcomes a record lists; the rest are counted per outcome code.
 pub const MAX_TABLE_OUTCOMES: usize = 1024;
+/// The longest actor a cancellation request keeps. A longer one is refused
+/// before any write ([`CancellationOutcome::ActorTooLong`]), so the request's
+/// encoded size has one bound, decided in this module.
+pub const MAX_CANCELLATION_ACTOR_BYTES: usize = 256;
+/// What an operation's fields outside its per-table outcomes may take: the
+/// ids, digest, reason, timings and the cancellation request at its bound. The
+/// per-table outcomes are held to the rest of [`MAX_OPERATION_BYTES`], so no
+/// ending, the cancellation request included, makes the record too large to
+/// write.
+const OPERATION_FIXED_RESERVE_BYTES: usize = 64 * 1024;
+const OUTCOME_BYTES_BUDGET: usize = MAX_OPERATION_BYTES - OPERATION_FIXED_RESERVE_BYTES;
 /// The longest detail a per-table or tail outcome keeps.
 pub const MAX_OUTCOME_DETAIL_BYTES: usize = 512;
 /// How far ahead of the server's clock an operation id's ULID time may be.
@@ -237,6 +248,22 @@ impl OptimizeOutcome {
                 table.detail = Some(truncate_detail(detail));
             }
         }
+        // Past the byte budget the remaining tables are counted, not listed.
+        let mut bytes = 0;
+        let keep = tables
+            .iter()
+            .take_while(|table| {
+                bytes += serde_json::to_vec(table).map_or(usize::MAX, |encoded| encoded.len());
+                bytes <= OUTCOME_BYTES_BUDGET
+            })
+            .count();
+        for table in tables.drain(keep..) {
+            let key = match table.reason {
+                Some(reason) => format!("{}:{reason}", table.outcome),
+                None => table.outcome,
+            };
+            *self.more_datasets.entry(key).or_default() += 1;
+        }
         self.datasets = tables;
     }
 }
@@ -271,6 +298,18 @@ pub struct OperationTimings {
     /// The start of execution to the end of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ms: Option<u64>,
+}
+
+/// A cancellation the server accepted for an operation that had not ended:
+/// who asked and when. It lives on the operation's record, written in the
+/// same transition that answers the caller, and stays through every ending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancellationRequest {
+    /// The actor that asked.
+    pub by: String,
+    /// When the server accepted the request (RFC 3339, UTC).
+    pub at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +353,28 @@ pub struct Operation {
     /// publication's resolution stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The first caller cancellation the server accepted before the operation
+    /// ended, kept through every ending. The state keeps its usual meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_request: Option<CancellationRequest>,
+}
+
+/// What [`OperationRecord::request_cancellation`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancellationOutcome {
+    /// The record holds no such operation.
+    Unknown,
+    /// The actor is longer than [`MAX_CANCELLATION_ACTOR_BYTES`]: nothing
+    /// changed.
+    ActorTooLong,
+    /// The operation had already ended: nothing changed.
+    Ended(Box<Operation>),
+    /// The operation has not ended and now holds the request. `first` is
+    /// whether this call wrote it: an earlier request is kept.
+    Requested {
+        operation: Box<Operation>,
+        first: bool,
+    },
 }
 
 /// Each kind's state per graph.
@@ -481,6 +542,7 @@ impl Operation {
             resolution: None,
             outcome,
             timings: OperationTimings::default(),
+            cancellation_request: None,
             reason: None,
         }
     }
@@ -621,6 +683,46 @@ impl OperationRecord {
         !orphaned.is_empty()
     }
 
+    /// Keep a cancellation request on the operation `operation_id` of `graph`
+    /// if it has not ended. The answer and the record are one transition: the
+    /// caller holds the record gate from here to its write, and every ending
+    /// ([`Self::finish`], [`Self::defer_publication`], [`Self::settle`],
+    /// [`Self::interrupt_orphans`], [`Self::settle_graph_deleted`]) carries
+    /// the request along, so an accepted request cannot be lost to a run that
+    /// decided its outcome earlier.
+    pub fn request_cancellation(
+        &mut self,
+        graph: &str,
+        operation_id: &str,
+        by: &str,
+    ) -> CancellationOutcome {
+        if by.len() > MAX_CANCELLATION_ACTOR_BYTES {
+            return CancellationOutcome::ActorTooLong;
+        }
+        let live = self
+            .active
+            .values_mut()
+            .chain(self.unresolved.iter_mut())
+            .find(|op| op.operation_id == operation_id && op.graph == graph);
+        let Some(op) = live else {
+            return match self.find(graph, operation_id) {
+                Some(op) => CancellationOutcome::Ended(Box::new(op.clone())),
+                None => CancellationOutcome::Unknown,
+            };
+        };
+        let first = op.cancellation_request.is_none();
+        if first {
+            op.cancellation_request = Some(CancellationRequest {
+                by: by.to_string(),
+                at: crate::now_rfc3339(),
+            });
+        }
+        CancellationOutcome::Requested {
+            operation: Box::new(op.clone()),
+            first,
+        }
+    }
+
     /// The active operation, if `operation_id` holds a slot.
     pub fn active_mut(&mut self, operation_id: &str) -> Option<&mut Operation> {
         self.active
@@ -631,7 +733,7 @@ impl OperationRecord {
     /// End an active operation with its terminal record, and keep the state
     /// its kind records per graph. A `publishing` operation whose publication
     /// is in doubt goes to [`Self::defer_publication`] instead.
-    pub fn finish(&mut self, operation: Operation) -> Result<(), Diagnostic> {
+    pub fn finish(&mut self, mut operation: Operation) -> Result<(), Diagnostic> {
         if !operation.state.is_terminal() {
             return Err(invalid("a finished operation must be terminal"));
         }
@@ -641,7 +743,9 @@ impl OperationRecord {
         {
             return Err(invalid("only an active operation can finish"));
         }
-        self.active.remove(&scope);
+        // The request lives on the record, not on the run's copy.
+        let active = self.active.remove(&scope).expect("checked above");
+        operation.cancellation_request = active.cancellation_request;
         self.keep_kind_state(&operation);
         self.push_terminal(operation);
         Ok(())
@@ -1460,7 +1564,7 @@ mod tests {
     async fn a_conditional_write_lands_once_and_refuses_a_stale_version() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(crate::CLUSTER_STATE_DIR)).unwrap();
-        let store = crate::store::ClusterStore::for_config_dir(dir.path());
+        let store = crate::store::ClusterStore::for_config_dir(dir.path()).unwrap();
         assert!(store.read_operations().await.unwrap().is_none());
 
         let mut record = OperationRecord::new(LEDGER);
@@ -1529,5 +1633,197 @@ mod tests {
         assert_eq!(operation.timings.gate_hold_ms, Some(40));
         let rewritten = encode(&decoded).unwrap();
         assert!(!rewritten.contains("writer_yield_ms"), "{rewritten}");
+    }
+
+    /// Every ending keeps the cancellation request the record holds, one row
+    /// per way an operation ends. The ending's own copy of the operation
+    /// (built before the request, as a run's is) never decides it.
+    /// Issue #1554.
+    #[test]
+    fn a_cancellation_request_survives_every_way_an_operation_ends_issue_1554() {
+        type Ending = fn(&mut OperationRecord);
+        fn defer(r: &mut OperationRecord) {
+            r.defer_publication(&id(1), "in doubt".to_string()).unwrap();
+        }
+        let rows: Vec<(&str, Ending, OperationState)> = vec![
+            (
+                "succeeded",
+                |r| {
+                    r.finish(finished(operation(1, "g"), OperationState::Succeeded))
+                        .unwrap()
+                },
+                OperationState::Succeeded,
+            ),
+            (
+                "failed",
+                |r| {
+                    r.finish(finished(operation(1, "g"), OperationState::Failed))
+                        .unwrap()
+                },
+                OperationState::Failed,
+            ),
+            (
+                "cancelled",
+                |r| {
+                    r.finish(finished(operation(1, "g"), OperationState::Cancelled))
+                        .unwrap()
+                },
+                OperationState::Cancelled,
+            ),
+            (
+                "orphaned",
+                |r| {
+                    r.interrupt_orphans(&[]);
+                },
+                OperationState::Interrupted,
+            ),
+            (
+                "orphaned lifetime",
+                |r| {
+                    r.orphan_lifetime("g", DOMAIN);
+                },
+                OperationState::Interrupted,
+            ),
+            (
+                "settled committed",
+                |r| {
+                    defer(r);
+                    r.settle(
+                        &id(1),
+                        Resolution::Committed {
+                            published_commit: "c".into(),
+                        },
+                    );
+                },
+                OperationState::Succeeded,
+            ),
+            (
+                "settled not committed",
+                |r| {
+                    defer(r);
+                    r.settle(&id(1), Resolution::NotCommitted);
+                },
+                OperationState::Failed,
+            ),
+            (
+                "graph deleted while in doubt",
+                |r| {
+                    defer(r);
+                    r.settle_graph_deleted("g", DOMAIN);
+                },
+                OperationState::Unsettled,
+            ),
+        ];
+        for (name, ending, state) in rows {
+            let mut record = OperationRecord::new(LEDGER);
+            record.admit_now(operation(1, "g")).unwrap();
+            record.active_mut(&id(1)).unwrap().state = OperationState::Running;
+            let CancellationOutcome::Requested { first, .. } =
+                record.request_cancellation("g", &id(1), "alice")
+            else {
+                panic!("{name}: an active operation takes the request");
+            };
+            assert!(first, "{name}");
+            ending(&mut record);
+            let ended = record.find("g", &id(1)).unwrap();
+            assert_eq!(ended.state, state, "{name}");
+            assert_eq!(
+                ended.cancellation_request.as_ref().map(|r| r.by.as_str()),
+                Some("alice"),
+                "{name}: the ending kept the request"
+            );
+        }
+    }
+
+    /// The first accepted request stays; a request for an operation that has
+    /// ended, or that the record does not hold, writes nothing. Issue #1554.
+    #[test]
+    fn a_cancellation_request_is_kept_once_and_only_while_the_operation_has_not_ended_issue_1554() {
+        let mut record = OperationRecord::new(LEDGER);
+        record.admit_now(operation(1, "g")).unwrap();
+        let CancellationOutcome::Requested { first, .. } =
+            record.request_cancellation("g", &id(1), "alice")
+        else {
+            panic!("active");
+        };
+        assert!(first);
+        let CancellationOutcome::Requested {
+            operation: kept,
+            first,
+        } = record.request_cancellation("g", &id(1), "bob")
+        else {
+            panic!("still active");
+        };
+        assert!(!first);
+        assert_eq!(kept.cancellation_request.unwrap().by, "alice");
+        assert_eq!(
+            record.request_cancellation("other", &id(1), "alice"),
+            CancellationOutcome::Unknown
+        );
+        record
+            .finish(finished(operation(1, "g"), OperationState::Succeeded))
+            .unwrap();
+        assert!(matches!(
+            record.request_cancellation("g", &id(1), "carol"),
+            CancellationOutcome::Ended(op)
+                if op.cancellation_request.as_ref().map(|r| r.by.as_str()) == Some("alice")
+        ));
+    }
+
+    /// A request at the actor bound, on an operation whose outcomes fill
+    /// their whole budget, still ends in a record that validates and encodes
+    /// under the operation cap; a longer actor is refused with nothing
+    /// written. Issue #1554.
+    #[test]
+    fn a_cancellation_request_at_its_bound_leaves_room_for_the_terminal_record_issue_1554() {
+        let mut record = OperationRecord::new(LEDGER);
+        record.admit_now(operation(1, "g")).unwrap();
+        assert_eq!(
+            record.request_cancellation("g", &id(1), &"a".repeat(MAX_CANCELLATION_ACTOR_BYTES + 1)),
+            CancellationOutcome::ActorTooLong
+        );
+        assert!(
+            record
+                .find("g", &id(1))
+                .unwrap()
+                .cancellation_request
+                .is_none()
+        );
+        assert!(matches!(
+            record.request_cancellation("g", &id(1), &"a".repeat(MAX_CANCELLATION_ACTOR_BYTES)),
+            CancellationOutcome::Requested { first: true, .. }
+        ));
+
+        // Tables with long keys and details past any count bound.
+        let tables = (0..MAX_TABLE_OUTCOMES)
+            .map(|n| TableOutcome {
+                type_key: format!("node:{n}{}", "k".repeat(3_000)),
+                outcome: "optimized".to_string(),
+                reason: None,
+                detail: Some("d".repeat(MAX_OUTCOME_DETAIL_BYTES)),
+                fragments_removed: 0,
+                fragments_added: 0,
+                duration_ms: 0,
+                source_bytes: None,
+            })
+            .collect();
+        let mut ended = finished(operation(1, "g"), OperationState::Cancelled);
+        ended.reason = Some("r".repeat(MAX_OUTCOME_DETAIL_BYTES));
+        ended.optimize_outcome_mut().unwrap().set_datasets(tables);
+        record.finish(ended).unwrap();
+        let ended = record.find("g", &id(1)).unwrap();
+        assert!(ended.cancellation_request.is_some());
+        assert!(
+            ended
+                .optimize_outcome()
+                .unwrap()
+                .more_datasets
+                .values()
+                .sum::<u64>()
+                > 0,
+            "tables past the byte budget are counted, not listed"
+        );
+        record.validate().unwrap();
+        assert!(encode(&record).is_ok());
     }
 }

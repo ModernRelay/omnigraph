@@ -657,7 +657,7 @@ fn resolved_data_file_key<'a>(
     dataset: &'a Dataset,
     base_id: Option<u32>,
     path: &'a str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
         Some(base_id) => dataset
@@ -666,15 +666,16 @@ fn resolved_data_file_key<'a>(
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
-    Some((scheme_free_root(root), path))
+    Some((local_location(root), path))
 }
 
 /// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
 /// by a stored base path compares equal; a non-file scheme stays as it is.
-fn scheme_free_root(root: &str) -> &str {
-    root.strip_prefix("file://")
-        .unwrap_or(root)
-        .trim_end_matches('/')
+fn local_location(root: &str) -> String {
+    match crate::storage::LocalRoot::parse_as_written(root) {
+        Ok(local) if omnigraph_storage::names_local_path(root) => local.as_storage_str().to_owned(),
+        _ => root.trim_end_matches('/').to_owned(),
+    }
 }
 
 /// Whether two fragment incarnations hold byte-identical row data: same
@@ -1389,6 +1390,29 @@ async fn commit_detached(
         .execute(transaction)
         .await
         .map_err(|error| OmniError::storage(error).unpublished())
+}
+
+/// After a detached commit lands, and before anything publishes it: prove
+/// that every object the committed version added on `base` is still on the
+/// store and protected from `cleanup`'s orphan rule
+/// (`collector::verify_staged_objects`). Every table effect of an online
+/// writer passes here, through [`TableStore::commit_staged_detached`] or
+/// [`TableStore::commit_full_text_declarations`]; a refusal leaves the
+/// detached version as unpublished staging and the graph unchanged. The
+/// offline `omnigraph upgrade` conversion of `__manifest` stages and commits
+/// attached, without this check: its graph refuses every other opener, so no
+/// `cleanup` can run between its two steps.
+async fn verify_committed_objects(
+    base: &Dataset,
+    committed: &Dataset,
+    transactions: &[Transaction],
+) -> Result<()> {
+    let transactions: Vec<&Transaction> = transactions.iter().collect();
+    // Whatever stops the check, nothing is published: an opaque failure of
+    // it carries that evidence from here.
+    crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions)
+        .await
+        .map_err(OmniError::unpublished)
 }
 
 /// The columns of `columns` that hold no full-text segment once `effect`
@@ -3921,8 +3945,10 @@ impl TableStore {
     // the caller (typically `MutationStaging` or the loader's accumulator)
     // and committed at end-of-query via `commit_staged`. On failure the
     // fragments remain unreferenced; `cleanup`'s collector deletes them under
-    // its orphan rule once they are older than Lance's unverified-object age
-    // (`collector::UNVERIFIED_THRESHOLD_DAYS`).
+    // its orphan rule once the store dates them older than Lance's
+    // unverified-object age (`collector::UNVERIFIED_THRESHOLD_DAYS`). A write
+    // whose detached commit lands proves its objects younger than that before
+    // it publishes (`verify_committed_objects`).
     //
     // The extracted `Vec<Fragment>` is for read-your-writes within the same
     // query: subsequent ops construct a `Scanner` and call
@@ -4970,15 +4996,20 @@ impl TableStore {
             declared_full_text,
         )
         .await?;
+        let base = ds.clone();
+        let effect = staged.transaction.clone();
         let mut dataset =
             commit_detached(ds, staged.transaction, staged.commit_metadata.affected_rows).await?;
+        let mut committed = vec![effect];
         if let Some(mut declaration) = self
             .stage_full_text_declarations(&dataset, &undeclared)
             .await?
         {
             witness.stamp(&mut declaration);
+            committed.push(declaration.clone());
             dataset = commit_detached(Arc::new(dataset), declaration, None).await?;
         }
+        verify_committed_objects(&base, &dataset, &committed).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok((dataset, identity))
     }
@@ -5000,7 +5031,10 @@ impl TableStore {
             return Ok(None);
         };
         witness.stamp(&mut declaration);
+        let base = ds.clone();
+        let committed = declaration.clone();
         let dataset = commit_detached(ds, declaration, None).await?;
+        verify_committed_objects(&base, &dataset, &[committed]).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok(Some((dataset, identity)))
     }

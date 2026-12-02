@@ -171,13 +171,28 @@ there, so successive bounded runs reach every table that fits the server's
 per-table ceilings; a table over one never moves that position
 ([table ceilings](#table-ceilings-and-the-byte-budget)).
 
-Cancellation stops the run at its next safe boundary. A run that already
-started its publication finishes it and reports that the cancellation arrived
-late; a run that had finished its tables with nothing to publish reports that
-instead. A shutdown and a deployment that affects the graph cancel the running
-operation the same way, and the record names the reason.
+Cancellation asks the run to stop at its next safe boundary. A cancel that
+the server answers 202 is on the operation's record as `cancellation_request`
+(`by`, the actor, and `at`, the time) before the answer. The field records the
+first caller request the server accepted; a second cancel does not replace it.
+The record keeps it through every ending, and the state keeps its usual
+meaning: `cancelled` means the run stopped; `succeeded` and `failed` mean the
+run ended for its own result; `interrupted` and `unsettled` mean the server or
+the graph went away, and say nothing about whether the run would have stopped.
+The answer and the ending are decided under one hold of the record gate, so a
+cancel is either answered with the final record (200, unchanged) or kept on it.
+An actor id longer than 256 bytes cannot be recorded, so its cancel is refused
+(`cancellation_actor_too_long`) and nothing changes.
 
-The record keeps the 32 newest terminal operations and the time of the newest
+While the record shows `publishing`, a cancel is recorded but no signal
+reaches the live run: it finishes its publication. A shutdown and a deployment
+that affect the graph signal the running operation too. They are not caller
+requests, so they leave no `cancellation_request`; the server logs each one
+with the operation id. A signalled run that stops ends `cancelled` with that
+reason; one that was past its last safe boundary ends as it would have.
+
+The record keeps up to the 32 newest terminal operations, fewer when their
+encoded size reaches the record's byte cap, and the time of the newest
 id it evicted: an older id answers `unknown`, and a submission under an id
 minted at or before that time is refused as expired, so an evicted operation
 never runs again. A retained id always answers its record first, whatever the

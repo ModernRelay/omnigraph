@@ -322,7 +322,9 @@ pub async fn read_serving_snapshot_with_display_root(
     config_dir: impl AsRef<Path>,
     display_root: &str,
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
-    let backend = ClusterStore::for_config_dir(config_dir.as_ref()).with_display_root(display_root);
+    let backend = ClusterStore::for_config_dir(config_dir.as_ref())
+        .map_err(|diagnostic| vec![diagnostic])?
+        .with_display_root(display_root);
     let mut snapshot = read_snapshot_with_store(&backend).await?;
     let projected = |root: &Path| {
         Path::new(display_root)
@@ -479,13 +481,8 @@ async fn cluster_graph_impl(
                 }
                 return Err(mismatch());
             };
-            let expected = format!(
-                "{}/graphs/{leaf}",
-                store
-                    .canonical_root()?
-                    .trim_start_matches("file://")
-                    .trim_end_matches('/')
-            );
+            let expected =
+                omnigraph_storage::join_uri(&store.canonical_root()?, &format!("graphs/{leaf}"));
             if canonical != expected {
                 return Err(mismatch());
             }
@@ -587,7 +584,7 @@ fn open_cluster_backend(cluster: &str) -> Result<ClusterStore, Diagnostic> {
     if cluster.contains("://") {
         ClusterStore::for_storage_root(cluster)
     } else {
-        Ok(ClusterStore::for_config_dir(Path::new(cluster)))
+        ClusterStore::for_config_dir(Path::new(cluster))
     }
 }
 
@@ -1173,6 +1170,8 @@ mod tests {
         assert_eq!(error.code, "storage_root_invalid");
     }
 
+    // ENOTDIR is a Unix answer; Windows answers NotFound for a file in place of a directory.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cluster_root_probe_keeps_local_enotdir_loud() {
         let temp = tempfile::tempdir().unwrap();

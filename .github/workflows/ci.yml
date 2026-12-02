@@ -824,6 +824,48 @@ jobs:
 
 
 
+  windows_local_roots:
+    name: Windows Local Roots (storage and cluster lib tests)
+    needs: classify_changes
+    # A reporting context, like the S3 and Azure owners: the `cfg(windows)`
+    # code of `LocalRoot` (the verbatim `\\?\` prefix, drive letters, shares,
+    # reserved names) and the cluster's local-root handling run nowhere else.
+    # Not on the merge queue's branch, same reason as the format fence.
+    if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
+    runs-on: windows-latest
+    # A cold debug build of the engine on a Windows runner took most of an
+    # hour with debug info; without it the compile fits with room to spare.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: 16777216
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Windows dependencies
+        run: choco install protoc -y
+
+      # See the toolchain note in `fmt`.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: |
+            . -> target
+          key: windows-local-roots
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Storage and cluster lib tests
+        run: cargo test --locked --no-fail-fast -p omnigraph-storage -p omnigraph-cluster --lib
+
   storage_upgrade_compatibility:
     name: Storage Upgrade Compatibility
     runs-on: ubuntu-latest
