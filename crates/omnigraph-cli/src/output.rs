@@ -724,6 +724,22 @@ pub(crate) fn write_load_human(
     if let Some(diagnostic) = payload.embedding_generation {
         writeln!(writer, "{}", diagnostic.message())?;
     }
+    if let Some(unindexed) = payload.unindexed_indexes.as_deref()
+        && !unindexed.is_empty()
+    {
+        writeln!(
+            writer,
+            "{} declared indexes have no index built, so lookups on them scan until `omnigraph index build` runs (a served cluster: the `optimize` operation):",
+            unindexed.len()
+        )?;
+        for index in unindexed {
+            writeln!(
+                writer,
+                "  {}.{} ({}, {} rows not covered)",
+                index.type_key, index.property, index.kind, index.rows
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -2540,6 +2556,7 @@ mod tests {
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
             commit: None,
+            unindexed_indexes: None,
         };
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
@@ -2551,6 +2568,18 @@ mod tests {
         output.embedding_generation = None;
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.unindexed_indexes = Some(vec![omnigraph_api_types::UnindexedIndexOutput {
+            type_key: "node:Doc".to_string(),
+            property: "id".to_string(),
+            kind: "btree".to_string(),
+            rows: 2,
+        }]);
+        assert_human_format(
+            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             1 declared indexes have no index built, so lookups on them scan until `omnigraph index build` runs (a served cluster: the `optimize` operation):\n\
+             \x20 node:Doc.id (btree, 2 rows not covered)\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
     }

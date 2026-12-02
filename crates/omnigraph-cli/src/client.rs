@@ -20,7 +20,7 @@ use omnigraph_api_types::{
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output,
     graph_batch_load_receipt_output, load_executed_output, merge_base_output, read_output,
-    schema_apply_output, show_read_output, snapshot_payload,
+    schema_apply_output, show_read_output, snapshot_payload, unindexed_indexes_output,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -1485,6 +1485,7 @@ impl GraphClient {
                     commit: receipt.commit.as_ref().map(commit_output),
                     outcome: None,
                     executed: None,
+                    unindexed_indexes: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1647,6 +1648,7 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    unindexed_indexes: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1754,6 +1756,7 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    unindexed_indexes: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1833,6 +1836,7 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
+                    unindexed_indexes: unindexed_indexes_output(&receipt.unindexed),
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),

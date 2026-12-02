@@ -151,6 +151,33 @@ JSON reports `branch`, `graph_commit_id` (null for a no-op), `indexes` with each
 `kind` (`btree`, `full_text` or `vector`) and `action` (`built` or `refreshed`),
 and `pending_indexes` with each `type_key`, `property` and `reason`.
 
+### See which indexes are missing
+
+A load builds no index, and nothing builds one in the background, so a table
+loaded into an empty graph has no index on its `@key` or `@index` properties
+until `index build` runs; every lookup on it scans. Two reports say so:
+
+- A load's receipt lists `unindexed_indexes`: for each table the load touched,
+  every declared index with no index built, with its `type_key`, `property`,
+  `kind` and the `rows` it leaves uncovered (all of the table's rows, since a
+  table with no index on a column has none covered). The human output prints
+  the same list after the load line. The field is absent when the check could
+  not run; the load had published regardless. It lists missing indexes only: an
+  index built before later rows landed lags, and the next `index build` or
+  `optimize` folds those rows in.
+- `GET /readyz` carries `unindexed_index_count` and `unindexed_graph_count`:
+  the declared indexes of each ready graph's `main` that have none built, and
+  the graphs holding any. The server probes in the background and answers with
+  the last figure, so a figure is at most about a minute old and absent until
+  the first probe finishes (or when a graph could not be probed). `/readyz` is
+  unauthenticated and carries counts only, never a graph, type or property
+  name; a load's receipt names them.
+
+Reads stay correct while indexes are missing; only their cost changes. On a
+direct target run `index build`. A served cluster cannot run `index build`, but
+its `optimize` operation ([recorded operations](recorded-operations.md)) builds
+every missing declared index that is ready to build along with its compaction.
+
 ## Rebuild full-text indexes
 
 ```bash

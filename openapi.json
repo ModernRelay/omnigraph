@@ -15013,6 +15013,16 @@
           "query_name": {
             "type": "string",
             "description": "The declared mutation's name, or a branch statement's two keywords\n(`branch create`, `branch delete`, `branch merge`)."
+          },
+          "unindexed_indexes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/UnindexedIndexOutput"
+            },
+            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           }
         }
       },
@@ -15861,6 +15871,16 @@
           "total_entities": {
             "type": "integer",
             "minimum": 0
+          },
+          "unindexed_indexes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/UnindexedIndexOutput"
+            },
+            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           }
         }
       },
@@ -16068,6 +16088,16 @@
           "total_entities": {
             "type": "integer",
             "minimum": 0
+          },
+          "unindexed_indexes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/UnindexedIndexOutput"
+            },
+            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           },
           "uri": {
             "type": "string"
@@ -16925,6 +16955,23 @@
           "status": {
             "type": "string",
             "description": "`loading`, `serving`, `degraded`, `blocked` or `draining`."
+          },
+          "unindexed_graph_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Ready graphs with at least one such index; absent when the count is.",
+            "minimum": 0
+          },
+          "unindexed_index_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Declared indexes of the ready graphs' `main` that have no index built\n(a load builds none), so their lookups scan: the figure the last\nbackground probe found, at most about a minute old. Absent until the\nfirst probe finishes, and when a graph could not be probed. Counts\nonly: the properties are named by a load's receipt and by `index build`.",
+            "minimum": 0
           }
         }
       },
@@ -17224,6 +17271,36 @@
           "start": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "UnindexedIndexOutput": {
+        "type": "object",
+        "description": "One declared index a table has no index built for.",
+        "required": [
+          "type_key",
+          "property",
+          "kind",
+          "rows"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`btree`, `full_text` or `vector`."
+          },
+          "property": {
+            "type": "string",
+            "description": "The indexed column: a declared property, or the identity (`id`) or\nendpoint column a table indexes by default."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows the missing index does not cover: every live row of the table.",
+            "minimum": 0
+          },
+          "type_key": {
+            "type": "string",
+            "description": "The table: `node:<Type>` or `edge:<Type>`."
           }
         }
       },

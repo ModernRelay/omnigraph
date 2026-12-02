@@ -264,6 +264,7 @@ mod tests {
             commit: None,
             outcome: None,
             executed: None,
+            unindexed_indexes: None,
         };
         assert_writer_failure(|writer| write_change_human(&change, writer));
     }

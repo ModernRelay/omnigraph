@@ -559,6 +559,12 @@ Full rules: [schema](../user/schema/index.md).
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
 
+4. `maintain:4` A load's answer lists the declared indexes of the tables it
+   touched that have no index built, with the rows each leaves uncovered. A
+   server's readiness answer counts them across its ready graphs' `main`,
+   within a bounded age, and names nothing. Neither report changes an answer
+   (`E7`), and neither is a precondition of any operation.
+
 ### reclaim
 
 1. `reclaim:1` `cleanup` removes commits outside the keep rule (`--keep`,

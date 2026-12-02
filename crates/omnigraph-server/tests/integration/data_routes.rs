@@ -4848,6 +4848,41 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
     );
 }
 
+/// `/readyz` reports how many declared indexes of the served graphs have no index built (a load
+/// builds none), as counts only: the first request starts a background probe and answers without
+/// waiting, a later one carries the figure, and no graph, type or property name appears in the
+/// unauthenticated body. Rust: the figure is a background derived view of a served process.
+// contract: E7, maintain:1
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_reports_unindexed_index_counts_without_names_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("unindexed_index_count").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no coverage figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        ready["unindexed_index_count"].as_u64().unwrap() > 0,
+        "{ready}"
+    );
+    assert_eq!(ready["unindexed_graph_count"], 1, "{ready}");
+    let text = ready.to_string();
+    for name in ["Person", "Company", "node:", "edge:"] {
+        assert!(
+            !text.contains(name),
+            "/readyz names no schema element ({name}): {text}"
+        );
+    }
+}
+
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
 /// mode they name selects a classifier is the mode oracle's claim, pinned by
 /// `crates/omnigraph/tests/integration/merge_cost.rs::merge_lineage_setting_selects_the_completed_classifier`.

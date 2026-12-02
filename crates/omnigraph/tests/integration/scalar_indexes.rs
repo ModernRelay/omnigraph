@@ -275,3 +275,73 @@ async fn optimize_shares_one_index_build_budget_across_tables_issue_1385() {
         }
     }
 }
+
+// A load builds no index, so it reports which declared indexes of the tables it touched have none
+// (with the rows each leaves uncovered); `index build` leaves nothing to report, and the report
+// is a read: it filters by table key and publishes nothing. Lagging coverage (an index built
+// before later rows landed) is not "no index built" and is not listed.
+// contract: E7, maintain:1
+#[tokio::test]
+async fn load_reports_unindexed_indexes_until_index_build_issue_1607() {
+    use std::collections::BTreeSet;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+
+    let receipt = db
+        .load_with_receipt("main", DATA, LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let reported = receipt.unindexed.expect("the coverage check ran");
+    let properties: BTreeSet<&str> = reported
+        .iter()
+        .map(|index| index.property.as_str())
+        .collect();
+    for expected in ["status", "published", "rank", "title"] {
+        assert!(
+            properties.contains(expected),
+            "{expected} is unindexed: {reported:?}"
+        );
+    }
+    assert!(
+        reported
+            .iter()
+            .all(|index| index.type_key == "node:Item" && index.rows == 3),
+        "every missing index leaves the table's three rows uncovered: {reported:?}"
+    );
+    let title = reported
+        .iter()
+        .find(|index| index.property == "title")
+        .unwrap();
+    assert_eq!(title.kind.as_str(), "full_text");
+
+    // The same answer from the read, and a filter that names another table finds nothing.
+    let direct = db.unindexed_indexes_on("main", None).await.unwrap();
+    assert_eq!(direct, reported);
+    let other = BTreeSet::from(["node:Nothing".to_string()]);
+    assert!(
+        db.unindexed_indexes_on("main", Some(&other))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    db.ensure_indices_as(None).await.unwrap();
+    assert!(
+        db.unindexed_indexes_on("main", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A later load adds rows the built indexes do not cover yet: lag, not absence.
+    let receipt = db
+        .load_with_receipt(
+            "main",
+            r#"{"type":"Item","data":{"slug":"d","status":"active","published":"2025-03-03T00:00:00Z","rank":4,"title":"delta","note":"n4"}}"#,
+            LoadMode::Merge,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.unindexed, Some(Vec::new()));
+}

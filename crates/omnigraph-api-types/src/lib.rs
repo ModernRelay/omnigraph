@@ -864,6 +864,12 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
+    /// Declared indexes of the touched tables that have no index built, read
+    /// after the load published. A load builds no index, so each property
+    /// listed scans until `index build` (or a served `optimize`) builds one;
+    /// answers are unchanged. Absent when the check could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
 }
 
 /// Load capability for a batch touching a node type with declared `@embed`.
@@ -920,6 +926,42 @@ pub struct IngestOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
+    /// Declared indexes of the touched tables that have no index built, read
+    /// after the load published. A load builds no index, so each property
+    /// listed scans until `index build` (or a served `optimize`) builds one;
+    /// answers are unchanged. Absent when the check could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
+}
+
+/// One declared index a table has no index built for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnindexedIndexOutput {
+    /// The table: `node:<Type>` or `edge:<Type>`.
+    pub type_key: String,
+    /// The indexed column: a declared property, or the identity (`id`) or
+    /// endpoint column a table indexes by default.
+    pub property: String,
+    /// `btree`, `full_text` or `vector`.
+    pub kind: String,
+    /// Rows the missing index does not cover: every live row of the table.
+    pub rows: u64,
+}
+
+pub fn unindexed_indexes_output(
+    unindexed: &Option<Vec<omnigraph::db::UnindexedIndex>>,
+) -> Option<Vec<UnindexedIndexOutput>> {
+    unindexed.as_ref().map(|indexes| {
+        indexes
+            .iter()
+            .map(|index| UnindexedIndexOutput {
+                type_key: index.type_key.clone(),
+                property: index.property.clone(),
+                kind: index.kind.as_str().to_string(),
+                rows: index.rows,
+            })
+            .collect()
+    })
 }
 
 /// What a `load csv` statement's plan measured as it ran, beside the
@@ -1026,6 +1068,12 @@ pub struct GraphBatchLoadOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
+    /// Declared indexes of the touched tables that have no index built, read
+    /// after the load published. A load builds no index, so each property
+    /// listed scans until `index build` (or a served `optimize`) builds one;
+    /// answers are unchanged. Absent when the check could not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -2439,6 +2487,16 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
+    /// Declared indexes of the ready graphs' `main` that have no index built
+    /// (a load builds none), so their lookups scan: the figure the last
+    /// background probe found, at most about a minute old. Absent until the
+    /// first probe finishes, and when a graph could not be probed. Counts
+    /// only: the properties are named by a load's receipt and by `index build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_index_count: Option<u64>,
+    /// Ready graphs with at least one such index; absent when the count is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unindexed_graph_count: Option<usize>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
@@ -3685,6 +3743,7 @@ pub fn ingest_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
+        unindexed_indexes: None,
     }
 }
 
@@ -3697,6 +3756,7 @@ pub fn ingest_receipt_output(
 ) -> IngestOutput {
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
+    output.unindexed_indexes = unindexed_indexes_output(&receipt.unindexed);
     output
 }
 
@@ -3718,6 +3778,7 @@ pub fn graph_batch_load_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
+        unindexed_indexes: None,
     }
 }
 
@@ -3764,6 +3825,7 @@ pub fn graph_batch_load_receipt_output(
 ) -> GraphBatchLoadOutput {
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
+    output.unindexed_indexes = unindexed_indexes_output(&receipt.unindexed);
     output
 }
 

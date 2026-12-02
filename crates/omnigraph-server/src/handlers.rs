@@ -113,6 +113,19 @@ pub(crate) async fn server_ready(
     let blocked_graph_count = served_graph_count - ready_graph_count - loading_graph_count;
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
+    // Answer the last index-coverage figure without waiting; a stale or
+    // missing one is refreshed in the background for the next request.
+    let (coverage, refresh) = state.index_coverage.observe();
+    if refresh {
+        let engines = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                GraphEntry::Ready(view) => Some(Arc::clone(&view.handle().engine)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        tokio::spawn(Arc::clone(&state.index_coverage).refresh(engines));
+    }
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -135,6 +148,8 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        unindexed_index_count: coverage.map(|coverage| coverage.unindexed_indexes),
+        unindexed_graph_count: coverage.map(|coverage| coverage.unindexed_graphs),
     };
     let status = if ready {
         StatusCode::OK
@@ -1940,6 +1955,7 @@ pub(crate) async fn run_mutate(
             commit: receipt.commit.as_ref().map(api::commit_output),
             outcome: None,
             executed: None,
+            unindexed_indexes: None,
         })
     })
     .await

@@ -72,6 +72,80 @@ pub(super) async fn ensure_indices_on_as(
     })
 }
 
+/// One declared index a table has no index built for: reads of the property
+/// scan its `rows` rows until `index build` (or `optimize`) builds one.
+/// Derived state ([invariant 7](../../../../docs/dev/invariants.md)): the
+/// absence changes cost, never an answer. `property` is a declared property or
+/// the identity or endpoint column a table indexes by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnindexedIndex {
+    pub type_key: String,
+    pub property: String,
+    pub kind: BuiltIndexKind,
+    /// The rows the missing index does not cover: every live row of the table,
+    /// since a table with no index on the column has none covered.
+    pub rows: u64,
+}
+
+impl UnindexedIndex {
+    fn from_spec(type_key: &str, spec: &crate::storage_layer::IndexBuildSpec, rows: u64) -> Self {
+        use crate::storage_layer::IndexBuildSpec;
+        let (property, kind) = match spec {
+            IndexBuildSpec::BTree { column, .. } => (column, BuiltIndexKind::Btree),
+            IndexBuildSpec::FullText { column } => (column, BuiltIndexKind::FullText),
+            IndexBuildSpec::Vector { column } => (column, BuiltIndexKind::Vector),
+        };
+        Self {
+            type_key: type_key.to_string(),
+            property: property.clone(),
+            kind,
+            rows,
+        }
+    }
+}
+
+/// The declared indexes the tables of `branch` have no index built for, in
+/// table-key then column order. `only` restricts the answer to those table
+/// keys. A read: it opens each table at its pinned version through the held
+/// handle cache and publishes nothing. An empty table has no work, and a
+/// vector column with nothing to train on is `pending` for `index build`, not
+/// unindexed.
+pub(super) async fn unindexed_indexes_on_branch(
+    db: &Omnigraph,
+    branch: Option<&str>,
+    only: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<UnindexedIndex>> {
+    let snapshot = db.snapshot_for_branch(branch).await?;
+    let catalog = db.catalog();
+    let mut table_keys: Vec<String> = catalog
+        .node_types
+        .keys()
+        .map(|name| format!("node:{name}"))
+        .chain(catalog.edge_types.keys().map(|name| format!("edge:{name}")))
+        .filter(|key| only.is_none_or(|only| only.contains(key)))
+        .collect();
+    table_keys.sort();
+    let mut unindexed = Vec::new();
+    for table_key in table_keys {
+        let Some(entry) = snapshot.dataset(&table_key) else {
+            continue;
+        };
+        let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
+        let ds = db.open_pinned_for_write(&full_path, entry).await?;
+        let work = plan_index_work_on_dataset_for_catalog(db, &catalog, &table_key, &ds).await?;
+        if work.specs.is_empty() {
+            continue;
+        }
+        let rows = db.storage().count_rows(&ds, None).await? as u64;
+        unindexed.extend(
+            work.specs
+                .iter()
+                .map(|spec| UnindexedIndex::from_spec(&table_key, spec, rows)),
+        );
+    }
+    Ok(unindexed)
+}
+
 /// What one successful index build did on its branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexBuildResult {

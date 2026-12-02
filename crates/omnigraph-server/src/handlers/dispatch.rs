@@ -195,6 +195,7 @@ pub(super) async fn run_load_statement(
             commit: Some(api::commit_output(&receipt.commit)),
             outcome: None,
             executed,
+            unindexed_indexes: api::unindexed_indexes_output(&receipt.unindexed),
         })
     })
     .await
@@ -404,6 +405,7 @@ pub(super) async fn run_branch_statement(
         commit,
         outcome: Some(outcome),
         executed: None,
+        unindexed_indexes: None,
     })
 }
 
@@ -434,6 +436,7 @@ pub(super) async fn run_commit_statement(
         commit,
         outcome: Some(outcome),
         executed: None,
+        unindexed_indexes: None,
     })
 }
 

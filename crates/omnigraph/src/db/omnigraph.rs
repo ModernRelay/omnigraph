@@ -75,7 +75,7 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    PendingIndex, RebuiltFullTextIndex,
+    PendingIndex, RebuiltFullTextIndex, UnindexedIndex,
 };
 
 use super::commit_graph::GraphCommit;
@@ -4032,6 +4032,22 @@ impl Omnigraph {
         actor: Option<&str>,
     ) -> Result<IndexBuildResult> {
         table_ops::ensure_indices_on_as(self, branch, actor).await
+    }
+
+    /// The declared indexes the tables of `branch` have no index built for,
+    /// each with the rows it leaves uncovered (a table with no index on a
+    /// column has none covered): what `index build` would build, read without
+    /// publishing. A load builds no index, so a loaded table appears here until
+    /// `index build` (or a served `optimize`) runs. `only` restricts the answer
+    /// to those table keys (`node:Person`). Reads stay correct meanwhile; the
+    /// cost of an unindexed property is a scan.
+    pub async fn unindexed_indexes_on(
+        &self,
+        branch: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<UnindexedIndex>> {
+        let branch = normalize_branch_name(branch)?;
+        table_ops::unindexed_indexes_on_branch(self, branch.as_deref(), only).await
     }
 
     /// Fully rebuild all declared or existing supported full-text indexes from

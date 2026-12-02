@@ -69,6 +69,11 @@ pub struct LoadReceipt {
     /// A JSONL load's planner document per table it validated, in table
     /// order; a `load csv` statement's one document is `plan`.
     pub validated: Vec<omnigraph_planner::explain::Explain>,
+    /// The declared indexes of the tables this load touched that have no
+    /// index built, read from the branch after the load published: a load
+    /// builds no index, so every such property scans until `index build`.
+    /// `None` when the check could not run; the load itself succeeded.
+    pub unindexed: Option<Vec<crate::db::UnindexedIndex>>,
 }
 
 impl LoadReceipt {
@@ -625,7 +630,44 @@ impl Omnigraph {
         receipt.result.branch = requested.unwrap_or_else(|| "main".to_string());
         receipt.result.base_branch = base_branch;
         receipt.result.branch_created = branch_created;
+        receipt.unindexed = self.load_unindexed_indexes(&receipt.result).await;
         Ok(receipt)
+    }
+}
+
+impl Omnigraph {
+    /// The declared indexes of the tables `loaded` touched that have no index
+    /// built, on the branch it landed on. The load is already published, so a
+    /// failed check is logged and reported as `None`, never as a failed load.
+    async fn load_unindexed_indexes(
+        &self,
+        loaded: &LoadResult,
+    ) -> Option<Vec<crate::db::UnindexedIndex>> {
+        let touched: std::collections::BTreeSet<String> = loaded
+            .nodes_loaded
+            .keys()
+            .map(|name| format!("node:{name}"))
+            .chain(
+                loaded
+                    .edges_loaded
+                    .keys()
+                    .map(|name| format!("edge:{name}")),
+            )
+            .collect();
+        match self
+            .unindexed_indexes_on(&loaded.branch, Some(&touched))
+            .await
+        {
+            Ok(unindexed) => Some(unindexed),
+            Err(error) => {
+                tracing::warn!(
+                    branch = %loaded.branch,
+                    error = %error,
+                    "load: the index coverage check after the load failed"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -1379,6 +1421,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         plan: load_plan,
         executed,
         validated,
+        unindexed: None,
     })
 }
 
@@ -1509,6 +1552,7 @@ async fn load_csv_overwrite_plan(
         plan: Some(explain),
         executed,
         validated: Vec::new(),
+        unindexed: None,
     })
 }
 
