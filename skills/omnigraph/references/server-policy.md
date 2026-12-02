@@ -85,7 +85,8 @@ physical `system_columns`; GQ uses `@id`/`@src`/`@dst` on either storage vintage
 applied revision this process booted from, reports `ready: false`/HTTP 503 while
 a graph is loading, when a nonempty inventory has no ready graph, and while
 draining, and includes `served_graph_count`, `ready_graph_count`,
-`loading_graph_count` and `blocked_graph_count`. Authorized `GET /graphs`
+`loading_graph_count` and `blocked_graph_count`, plus, once its background probe has run,
+`index_counts` (declared indexes of `main` counted by state: current, missing, lagging, incompatible, unbuildable; counts only). `GET /graphs/{id}/index-status` names them, gated like a read. Authorized `GET /graphs`
 returns one `graphs` list with each graph's `state`, availability, `action`
 and, when blocked, `failure`; a request to a blocked graph answers
 `503 graph_unavailable`, not `404`, to an identity credential and to a caller

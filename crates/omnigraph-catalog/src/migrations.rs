@@ -15,7 +15,7 @@
 //!
 //! ## Served stamps
 //!
-//! Normal open accepts `MIN_SUPPORTED..=CURRENT`, v14 to v19: every served
+//! Normal open accepts `MIN_SUPPORTED..=CURRENT`, v14 to v20: every served
 //! graph may carry table pins that name a detached Lance version and no
 //! linear one (RFC "Detached-only tables"), which an older binary would
 //! misread as reclaimed history. Both RFC 0040 system column vintages
@@ -24,7 +24,8 @@
 //! adds row kinds a v14 reader refuses, v16 adds a reserved tag kind a v15
 //! reader would protect forever, v17 adds control-fact rows a v16 reader
 //! refuses, v18 adds the branch rows of main's config map a v17 reader never
-//! reads, and v19 permits managed writer claims carrying an admission. None
+//! reads, v19 permits managed writer claims carrying an admission, and fresh v20 graphs
+//! order destructive cleanup against a release on main. None
 //! requires an older row set to be converted, so a branch below
 //! v18 is read as it is. A publish under this binary stamps a v14 or v15
 //! branch 16 in its CAS and writes back the stamp of any other branch
@@ -179,15 +180,18 @@ use crate::state::{SchemaContractHead, SchemaContractRow};
 /// - v19 — a managed branch claim records the owning cluster ledger's
 ///   generation in the writer epoch row. A v18 reader rejects that unknown
 ///   payload field. Older graph stamps retain their existing row shape.
-///   New graphs start at 19.
+///
+/// - v20 — cleanup's irreversible retention decisions are config facts on main.
+///   A graph is created at this stamp; older roots cannot establish a release by
+///   raising their stamp.
 ///
 /// v1–v13 graphs are not served by this binary (see `MIN_SUPPORTED`); the
 /// history is kept for provenance and to document what each stamp value meant.
 /// A v8, v9 or v13 standalone root reaches v19 through the offline
 /// `omnigraph upgrade`, which also stamps a served standalone graph's live refs v19.
-pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = 19;
+pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = 20;
 
-/// Normal open serves formats 14 to 19: a v15 row set is a v14 row set plus
+/// Normal open serves formats 14 to 20: a v15 row set is a v14 row set plus
 /// registry rows, a v16 row set is a v15 row set, a v17 row set is a v16 row
 /// set plus control-fact rows and a v18 row set is a v17 row set plus the
 /// config-map rows, so a branch below 18 is read as it is, and a v14 or v15
@@ -284,6 +288,14 @@ pub const BRANCH_ROWS_STAMP: u32 = 18;
 
 /// First graph format permitting a cluster admission generation on a branch claim.
 pub const ADMISSION_CLAIM_STAMP: u32 = 19;
+
+/// Fresh roots enforce a completed cleanup release on every admission of a
+/// historical fork or merge pin.
+pub const CLEANUP_RELEASE_STAMP: u32 = 20;
+
+/// Existing standalone upgrade routes predate cleanup releases. Only new
+/// roots can establish the absence of earlier destructive work.
+pub const IN_PLACE_UPGRADE_TARGET: u32 = ADMISSION_CLAIM_STAMP;
 
 pub(crate) fn require_admission_claim(stamp: u32) -> Result<()> {
     if stamp < ADMISSION_CLAIM_STAMP {
@@ -725,7 +737,7 @@ impl UpgradeIntent {
         }
         let route = self.protocol == UPGRADE_PROTOCOL
             && is_upgrade_source(self.source_format)
-            && self.target_format == INTERNAL_MANIFEST_SCHEMA_VERSION;
+            && self.target_format == IN_PLACE_UPGRADE_TARGET;
         let contract_valid = self.schema_contract.as_ref().is_some_and(|contract| {
             contract.identity.schema_identity_domain == self.graph_identity
                 && contract.identity.schema_identity_version != 0
@@ -983,15 +995,15 @@ mod tests {
     /// the floor or above the ceiling.
     #[test]
     fn unsupported_guard_accepts_exactly_the_supported_range() {
-        assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_LEGACY).unwrap(), 19);
-        assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_V3).unwrap(), 19);
+        assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_LEGACY).unwrap(), 20);
+        assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_V3).unwrap(), 20);
         assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_META).is_err());
         assert_eq!(
             (
                 MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
                 INTERNAL_MANIFEST_SCHEMA_VERSION
             ),
-            (14, 19)
+            (14, 20)
         );
         assert_eq!(
             (
@@ -1000,9 +1012,10 @@ mod tests {
                 UNATTACHED_BRANCHES_STAMP,
                 CONTROL_FACTS_STAMP,
                 BRANCH_ROWS_STAMP,
-                ADMISSION_CLAIM_STAMP
+                ADMISSION_CLAIM_STAMP,
+                CLEANUP_RELEASE_STAMP
             ),
-            (15, 15, 16, 17, 18, INTERNAL_MANIFEST_SCHEMA_VERSION)
+            (15, 15, 16, 17, 18, 19, INTERNAL_MANIFEST_SCHEMA_VERSION)
         );
         assert!(require_unpublished_commits(15).is_ok());
         let fenced = require_unattached_branches(15).unwrap_err().to_string();
@@ -1021,7 +1034,7 @@ mod tests {
         let below = refuse_if_stamp_unsupported(MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION - 1)
             .expect_err("a sub-floor stamp must be refused")
             .to_string();
-        assert!(below.contains("reads only v14 to v19"), "got: {below}");
+        assert!(below.contains("reads only v14 to v20"), "got: {below}");
         assert!(
             below.contains(release_for_internal_schema_version(
                 MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION - 1
@@ -1104,7 +1117,7 @@ mod tests {
             future.contains(&format!("internal schema v{future_stamp}")),
             "got: {future}"
         );
-        assert!(future.contains("reads only v14 to v19"), "got: {future}");
+        assert!(future.contains("reads only v14 to v20"), "got: {future}");
         assert!(future.contains("upgrade omnigraph"), "got: {future}");
     }
 
@@ -1113,14 +1126,15 @@ mod tests {
     #[test]
     fn v17_a_publish_writes_back_the_loaded_stamp_with_a_floor_of_16() {
         assert_eq!(
-            [14, 15, 16, 17, 18, 19].map(stamp_after_publish),
+            [14, 15, 16, 17, 18, 19, 20].map(stamp_after_publish),
             [
                 16,
                 16,
                 16,
                 CONTROL_FACTS_STAMP,
                 BRANCH_ROWS_STAMP,
-                ADMISSION_CLAIM_STAMP
+                ADMISSION_CLAIM_STAMP,
+                CLEANUP_RELEASE_STAMP
             ]
         );
     }

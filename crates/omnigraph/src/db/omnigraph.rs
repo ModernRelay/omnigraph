@@ -75,7 +75,8 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    PendingIndex, RebuiltFullTextIndex,
+    IndexRemedy, IndexState, IndexStateCounts, IndexStatus, IndexStatusReport, PendingIndex,
+    RebuiltFullTextIndex,
 };
 
 use super::commit_graph::GraphCommit;
@@ -157,16 +158,12 @@ enum CreateStart {
 /// once, to prove the commit is retained.
 const BRANCH_START_RETENTION_PROBES: usize = 8;
 
-/// A start at `commit_id` refused because cleanup reclaimed the version of
-/// `entry` the commit pins.
-fn branch_start_not_retained(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
-    OmniError::branch_start_refused(
-        commit_id,
-        BranchStartRefusal::NotRetained {
-            table_key: entry.type_key.clone(),
-            published_dataset_version: entry.published_dataset_version,
-        },
-    )
+/// A retained snapshot is missing the table data it promised its readers.
+fn missing_branch_start_pin(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
+    OmniError::manifest_internal(format!(
+        "retained commit '{commit_id}' is missing data for {} at version {}",
+        entry.type_key, entry.published_dataset_version
+    ))
 }
 
 /// A merge's disposition and the graph commit published by that invocation.
@@ -4034,6 +4031,75 @@ impl Omnigraph {
         table_ops::ensure_indices_on_as(self, branch, actor).await
     }
 
+    /// The status of every declared index of `branch`'s types, from one pinned
+    /// snapshot: for each, a state (`current`, `missing`, `lagging`,
+    /// `incompatible`, `unbuildable` or `unsupported`), a reason, and the
+    /// entities it covers and does not. A read built on the enumeration and
+    /// segment rules `index build` plans with, and on the search gate's own
+    /// verifier for `incompatible`, so the report and the build agree; it
+    /// publishes nothing and starts nothing. A
+    /// load builds no index, so a loaded type reports `missing` until `index
+    /// build` (or a served `optimize`) runs. `only` restricts the report to
+    /// those table keys (`node:Person`). Answers are correct in every state; the
+    /// states differ in cost, and `incompatible` in whether a full-text search
+    /// is served at all.
+    pub async fn index_status(
+        &self,
+        branch: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        table_ops::index_status_on_branch(
+            self,
+            branch.as_deref(),
+            only,
+            table_ops::TrainabilityProbe::Probe,
+        )
+        .await
+    }
+
+    /// [`Self::index_status_unprobed`] read at the graph commit `commit_id`
+    /// (a load's own commit) rather than at the branch head.
+    pub async fn index_status_unprobed_at_commit(
+        &self,
+        branch: &str,
+        commit_id: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        let snapshot = self
+            .snapshot_of(ReadTarget::snapshot(SnapshotId::new(commit_id)))
+            .await?;
+        table_ops::index_status_on_snapshot(
+            self,
+            branch.as_deref(),
+            snapshot,
+            only,
+            table_ops::TrainabilityProbe::Skip,
+        )
+        .await
+    }
+
+    /// [`Self::index_status`] without the trainability probe: a vector
+    /// property whose index is absent reports `missing`, never `unbuildable`,
+    /// because deciding it scans the column. For the paths that run after every
+    /// load and on every readiness refresh, where the report must stay a
+    /// metadata read.
+    pub async fn index_status_unprobed(
+        &self,
+        branch: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        table_ops::index_status_on_branch(
+            self,
+            branch.as_deref(),
+            only,
+            table_ops::TrainabilityProbe::Skip,
+        )
+        .await
+    }
+
     /// Fully rebuild all declared or existing supported full-text indexes from
     /// the selected branch's current rows, publishing all tables together.
     /// Inherited tables are first-touch forked; other branches and historical
@@ -4438,9 +4504,23 @@ impl Omnigraph {
                 from,
             },
             (CreateStart::Commit(commit), Some(record)) => {
-                self.prove_commit_start(&source_coord, &record)
-                    .await
-                    .map_err(OmniError::before_effect)?;
+                let point =
+                    super::manifest::cleanup_release::ReleaseSnapshot::from_lineage(&record.commit)
+                        .map_err(OmniError::before_effect)?;
+                if let Err(error) = self.prove_commit_start(&source_coord, &record).await {
+                    // A failed physical probe needs the latest completed decision
+                    // to distinguish reclaimed data from a damaged retained pin.
+                    // A successful probe goes straight to the registration CAS,
+                    // which checks the release against every attempted main head.
+                    source_coord
+                        .captured_manifest_probe()
+                        .current_cleanup_release()
+                        .await
+                        .map_err(OmniError::before_effect)?
+                        .check_completed_snapshot(&point, None)
+                        .map_err(OmniError::before_effect)?;
+                    return Err(error.before_effect());
+                }
                 source_coord
                     .branch_create_at(&target_branch, &record)
                     .await?;
@@ -4559,7 +4639,7 @@ impl Omnigraph {
                 let dataset = match self.table_store.open_at_entry(&entry).await {
                     Ok(dataset) => dataset,
                     Err(OmniError::HistoricalVersionReclaimed { .. }) => {
-                        return Err(branch_start_not_retained(commit_id, &entry));
+                        return Err(missing_branch_start_pin(commit_id, &entry));
                     }
                     Err(error) => return Err(error),
                 };
@@ -4577,7 +4657,7 @@ impl Omnigraph {
             .await?
         {
             None => Ok(()),
-            Some(type_key) => Err(branch_start_not_retained(
+            Some(type_key) => Err(missing_branch_start_pin(
                 commit_id,
                 entries.get(&type_key).ok_or_else(|| {
                     OmniError::manifest_internal(format!(

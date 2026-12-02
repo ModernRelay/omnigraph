@@ -53,6 +53,11 @@ flight against storage, not a core count. A local disk and an object store want
 different values, so Lance chooses by store and the budget does not derive it.
 Set `LANCE_IO_THREADS` yourself to change it.
 
+Lance reserves a quarter of the CPUs visible to the process for I/O, rounded
+down and capped at two. Set `LANCE_IO_CORE_RESERVATION` to override the
+reservation. With a CPU budget, the compute pool gets the remaining threads,
+with a minimum of one. Scan partitions follow the compute pool.
+
 ## Pool variables are validated, and may lower a pool
 
 At startup, with or without a budget, each pool variable (`RAYON_NUM_THREADS`,
@@ -70,7 +75,8 @@ budget below the host's count and is refused.
 
 ## What it does not bound
 
-- **Operations in flight.** That is `compute_inflight_max`.
+- **Operations in flight.** That is `compute_inflight_max`, and the part of it
+  that `optimize` and `export` may hold is `bulk_compute_max`.
 - **Each process on its own.** Three servers with a budget of 4 may use 12
   threads. To bound several processes together, limit them with the container's
   or the service's CPU quota; the allowance then follows it.

@@ -167,7 +167,7 @@ pub(crate) enum Command {
     /// Initialize a new graph from a schema
     Init(InitArgs),
     /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// the current format this binary serves (v19); other formats are rebuilt by export and load
+    /// v19; create a fresh graph and load exported data to use v20
     Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),

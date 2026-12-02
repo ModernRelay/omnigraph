@@ -987,23 +987,10 @@ fn a_block_plans_against_a_server_only_under_rebuild_and_within_its_session_boun
     );
 }
 
-/// A declared S3 backend, as a run over a bucket names it with `--backend`.
-fn declared_s3_backend() -> crate::case::Backend {
-    crate::case::Backend::S3 {
-        implementation: crate::case::S3Implementation::Rustfs,
-        implementation_version: "1.0.0-beta.12".into(),
-        region: "us-east-1".into(),
-        storage_class: "STANDARD".into(),
-        versioning: crate::case::S3Versioning::Disabled,
-        image_digest: Some(format!("sha256:{}", "e".repeat(64))),
-    }
-}
-
 #[test]
 fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
     let directory = tempfile::tempdir().unwrap();
-    let environment =
-        crate::catalog::served_environment(declared_s3_backend(), NetworkPosition::SameHost);
+    let environment = crate::catalog::served_environment(s3_backend(), NetworkPosition::SameHost);
     let plan = catalog_of(directory.path(), SERVED_WORKLOAD)
         .plan_with("writers", &environment, Some(ResetMode::Rebuild))
         .unwrap_or_else(|diagnostics| {
@@ -1016,10 +1003,10 @@ fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
         crate::gqt_case::Target::Server
     );
     assert_eq!(plan.definition.protocol.reset, ResetMode::Rebuild);
-    assert_eq!(plan.definition.environment.backend, declared_s3_backend());
+    assert_eq!(plan.definition.environment.backend, s3_backend());
     let accepted = RunOptions {
         store: Some("s3://bucket/prefix".into()),
-        backend: Some(declared_s3_backend()),
+        backend: Some(s3_backend()),
         server_product: Some(ServerProduct::Beside),
         ..RunOptions::default()
     };
@@ -1867,7 +1854,7 @@ mod process {
         let root = store.empty_server_root("01JRUN", 1).await.unwrap();
         let directory = tempfile::tempdir().unwrap();
         let environment =
-            crate::catalog::served_environment(declared_s3_backend(), NetworkPosition::SameHost);
+            crate::catalog::served_environment(s3_backend(), NetworkPosition::SameHost);
         let plan = catalog_of(directory.path(), SERVED_WORKLOAD)
             .plan_with("writers", &environment, Some(ResetMode::Rebuild))
             .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));

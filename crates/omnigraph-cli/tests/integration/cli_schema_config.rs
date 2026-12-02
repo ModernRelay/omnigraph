@@ -101,6 +101,7 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
     let output = output_success(
         pool_free_cli()
             .env("OMNIGRAPH_CPU_THREADS", "3")
+            .env("LANCE_IO_CORE_RESERVATION", "2")
             .args(["version", "--json"]),
     );
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();

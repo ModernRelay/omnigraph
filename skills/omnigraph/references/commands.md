@@ -9,7 +9,7 @@
 - Schema · offline storage upgrade · lint · embed · init
 - Load (bulk JSONL)
 - Query / mutate
-- Maintenance (optimize, index build and rebuild, cleanup)
+- Maintenance (optimize, index status, build and rebuild, cleanup)
 - Stored queries
 - Operator config & credentials
 - MCP for agents (mcp)
@@ -45,7 +45,7 @@ prints the exact flags of the installed binary.
 | `init` | — | Create a graph from a `.pg` schema |
 | `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
-| `index` | `build` `rebuild` | Build a branch's missing or lagging indexes; replace its full-text indexes |
+| `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
 | `cleanup` | — | Delete table versions no retained graph commit pins (destructive) |
 | `lint` | — | Validate `.gq` source against a schema or a graph |
 | `queries` | `validate` `list` | Check a cluster's stored queries; list a cluster's or a served graph's |
@@ -359,6 +359,27 @@ Only those are pending: a rebuild that fails for another reason, a storage
 failure for one, fails the command.
 The remedy for `FullTextIndexRequired` on any branch.
 
+### `index status` - the state of every declared index
+
+```bash
+omnigraph index status --target "$REPO" --branch main --json   # direct or served
+curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report, a read
+```
+
+A read: it builds nothing. Each declared index of a branch is `current`, `missing`
+(declared, never built), `lagging` (built, but entities written since are not covered, a vector
+index is split, or coverage is unknown), `incompatible` (a full-text index this binary must refuse
+until `index rebuild --kind full-text`, decided by the verifier a search uses), `unbuildable` (a
+vector property with no vectors yet) or `unsupported` (a multi-property `@index` or a list
+property: a standing declaration fact no command clears), with a `reason` token, a `remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`, `schema_change`, `none`), a `message`, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
+loaded type reports `missing` until `index build` (a served cluster: its `optimize` operation,
+which builds missing declared indexes). The same state is reported by a load receipt (`load
+--json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as
+`indexes_not_current` (or `index_check_error` when the check itself failed), by `GET /readyz` as
+counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
+on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
+per branch.
+
 ### `index rebuild` — explicit analyzer upgrade
 
 ```bash
@@ -369,9 +390,9 @@ omnigraph index rebuild --kind full-text --target "$REPO" --branch main --json
 
 Direct storage only; `--target <root> --graph <id>` also works. Stop overlapping
 writers, preserve a verified whole-store backup, and rebuild every live branch
-that needs search when moving from uncertified pre-Lance-11 indexes. Certified
-Lance 11 indexes remain compatible under Lance 13 and need no rebuild solely
-for that dependency change. Do not mix fleets across an incompatible analyzer
+that needs search when the selected index is uncertified or uses an older
+analyzer generation. Full-text indexes built on Lance 11 or 13 require a rebuild
+on Lance 15, whose English analyzer keeps negation. Do not mix fleets across an incompatible analyzer
 transition. Rebuilds use default English analysis, replacing custom tokenizer
 settings; JSON `warnings` reports this for actual work. Check the selected
 `branch`, `graph_commit_id`, and `rebuilt_indexes`; an empty list/null commit is
@@ -408,7 +429,10 @@ still owns the claim before inventory and before the sweep, even when nothing ca
 For direct cleanup on a stopped cluster, pass `--confirm --claim` together and
 use an actor with both `branch_claim` and `reclaim`. If the claim succeeded and
 cleanup was denied, retry with both permissions and `--claim`. Keep writers
-stopped until cleanup finishes.
+stopped until cleanup finishes. On a fresh v20 graph, rerunning the same
+cleanup after taking the writer claim finishes the pending release or resumes
+its sweep. A fork or merge that returns `snapshot_released` needs a retained
+snapshot.
 
 ## Stored Queries
 

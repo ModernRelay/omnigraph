@@ -141,14 +141,8 @@ impl GroupsAccumulator for ExactGroupsAccumulator {
         self.inner.state(emit_to)
     }
 
-    fn merge_batch(
-        &mut self,
-        values: &[ArrayRef],
-        groups: &[usize],
-        filter: Option<&BooleanArray>,
-        total: usize,
-    ) -> Result<()> {
-        self.inner.merge_batch(values, groups, filter, total)
+    fn merge_batch(&mut self, values: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
+        self.inner.merge_batch(values, groups, total)
     }
 
     fn convert_to_state(
@@ -157,10 +151,6 @@ impl GroupsAccumulator for ExactGroupsAccumulator {
         filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
         self.inner.convert_to_state(values, filter)
-    }
-
-    fn supports_convert_to_state(&self) -> bool {
-        self.inner.supports_convert_to_state()
     }
 
     fn size(&self) -> usize {
@@ -245,7 +235,7 @@ mod tests {
         let state = partial.state(EmitTo::All).unwrap();
         assert_eq!(state[0].data_type(), &EXACT_CARRIER);
         let mut merged = udaf.create_groups_accumulator(args()).unwrap();
-        merged.merge_batch(&state, &[0, 1], None, 2).unwrap();
+        merged.merge_batch(&state, &[0, 1], 2).unwrap();
         merged
             .update_batch(&[values(vec![Some(-9007199254740992)])], &[0], None, 2)
             .unwrap();

@@ -584,7 +584,19 @@ fn dst_sessions_agree_and_replay() {
 #[test]
 #[serial]
 fn dst_maintenance_commit_uses_execution_branch() {
-    for (seed, write, op) in [(228_301, 84, 13), (228_317, 95, 9)] {
+    for (seed, op) in [(228_301, 13), (228_317, 9)] {
+        // Both streams generate Optimize for b0, but maintenance acts on main.
+        // Cut its second physical write regardless of earlier control writes.
+        let prefix = run_universe(
+            &format!("shared-memory://dst-maintenance-prefix-{seed}"),
+            &Scenario {
+                seed,
+                ops: op,
+                die_at_write: Some(usize::MAX),
+                ..Default::default()
+            },
+        );
+        let write = prefix.writes_observed + 2;
         let report = run_universe(
             &format!("shared-memory://dst-maintenance-commit-{seed}"),
             &Scenario {
@@ -595,6 +607,10 @@ fn dst_maintenance_commit_uses_execution_branch() {
             },
         );
         assert!(report.crash_state_hit);
+        assert_eq!(
+            report.maintenance_reruns, 1,
+            "the cut must exercise maintenance"
+        );
         assert!(report.reconcile_verdicts.iter().any(|(tag, outcome, _)| {
             tag == &format!("crash-state:write#{write}@op{op}") && outcome == "Applied"
         }));
@@ -2288,6 +2304,117 @@ fn dst_milestone_never_remerges_merged_branch() {
     omnigraph_dst::harness::assert_strict_replay(&a, &b, "milestone-remerge pin: strict replay");
 }
 
+/// A fresh fork checks the durable release in the gap between its completion
+/// and the first physical delete. Recovery keeps an independently rooted fork
+/// point and still removes other versions in the same table.
+#[cfg(feature = "failpoints")]
+#[test]
+#[serial]
+fn dst_fork_in_the_release_to_delete_window_issue_1589() {
+    use omnigraph::db::CleanupPolicyOptions;
+    use omnigraph::error::OmniError;
+    use omnigraph::seams::catalog::CLEANUP_POST_RELEASE_COMPLETION;
+
+    let _scenario = omnigraph::seams::FailScenario::setup();
+    struct ForkAfterRelease;
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ForkAfterRelease {
+        type Output = u64;
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _: u64) -> u64 {
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let retained = db.resolve_snapshot("main").await.unwrap();
+            let retained_rows = person_rows(&db).await;
+            db.branch_create("retaining-fork").await.unwrap();
+
+            let insert = |name| mixed_params(&[("$name", name)], &[("$age", 32)]);
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("middle"))
+                .await
+                .unwrap();
+            let released = db.resolve_snapshot("main").await.unwrap();
+            let middle_rows = person_rows(&db).await;
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("head"))
+                .await
+                .unwrap();
+            let live_rows = person_rows(&db).await;
+            let policy = CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            };
+            {
+                let _interrupted = CLEANUP_POST_RELEASE_COMPLETION.fail_once_at(1);
+                let err = db.cleanup_as(policy.clone(), None).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(CLEANUP_POST_RELEASE_COMPLETION.name()),
+                    "{err}"
+                );
+            }
+            drop(db);
+            let successor =
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap();
+            // Read the released commit while every table pin still opens. A fork
+            // must be refused even in this window or cleanup can delete its pins.
+            assert_eq!(
+                person_rows_target(&successor, released.clone().into()).await,
+                middle_rows
+            );
+            let refusal = successor
+                .branch_create_from(released.clone(), "late-fork")
+                .await
+                .unwrap_err()
+                .into_completion_evidence()
+                .0;
+            assert!(
+                matches!(&refusal, OmniError::SnapshotReleased { graph_commit_id }
+                if graph_commit_id == released.as_str()),
+                "{refusal:?}"
+            );
+            successor
+                .branch_create_from(retained, "from-retained-base")
+                .await
+                .unwrap();
+
+            let rows = successor.cleanup_as(policy, None).await.unwrap();
+            assert!(rows.iter().all(|table| table.error.is_none()), "{rows:?}");
+            let removed = rows
+                .iter()
+                .find(|table| table.type_key == "node:Person")
+                .unwrap()
+                .manifests_removed;
+            assert!(removed > 0);
+            assert_eq!(
+                person_rows_on(&successor, "from-retained-base").await,
+                retained_rows
+            );
+            assert_eq!(person_rows(&successor).await, live_rows);
+            removed
+        }
+    }
+    let replay = |name| {
+        let environment = omnigraph_dst::memory::MemoryEnvironment::new(
+            format!("shared-memory://dst-fork-after-release-{name}"),
+            1589,
+            omnigraph_dst::UniverseProcess::Shared,
+        );
+        let run = omnigraph_dst::run_universe(&environment, &ForkAfterRelease);
+        run.cleanup.unwrap().unwrap();
+        run.result.unwrap().unwrap()
+    };
+    assert_eq!(replay("a"), replay("b"));
+}
+
 /// Branch creation reads stay independent of unrelated retired history.
 /// The provider meter observes native ref IO that dataset wrappers can miss.
 #[test]
@@ -3322,6 +3449,80 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
     )
 }
 
+/// A cold read combining two posting-backed text predicates, an indexed ID
+/// list and a scalar refinement. Measure the row evaluation of the scalar
+/// filter while both text indexes contain postings.
+fn boolean_text_filter_cost_rows(replay: &str) -> String {
+    const LABEL: &str = "BooleanTextFilter";
+    const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
+    const QUERY: &str = r#"
+query matching() {
+    match {
+        $d: Doc { open: true }
+        $d.@id in ["hit", "closed", "body", "summary"]
+        search($d.body, "needle")
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+"#;
+
+    struct BooleanTextFilter;
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for BooleanTextFilter {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_boolean_text_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let data = [
+                r#"{"type":"Doc","data":{"slug":"hit","body":"needle","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"closed","body":"needle","summary":"beacon","open":false}}"#,
+                r#"{"type":"Doc","data":{"slug":"body","body":"needle","summary":"other","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"summary","body":"other","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"outside","body":"needle","summary":"beacon","open":true}}"#,
+            ]
+            .join("\n");
+            writer.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(LABEL);
+            let matches = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERY,
+                    "matching",
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            assert_eq!(matches, serde_json::json!([{"d.slug": "hit"}]));
+        }
+    }
+
+    labeled_cost_rows(
+        format!("shared-memory://dst-boolean-text-cost-{replay}"),
+        &BooleanTextFilter,
+        LABEL,
+    )
+}
+
 /// A `nearest` read over the vector index the engine builds, on a freshly
 /// opened handle and again on the warm one. Before it uses the index, the scan
 /// reads the column's vector index details (issue #1297, through
@@ -3585,7 +3786,7 @@ query patch($v: Vector(4)) {
             };
             let mut expected = vec![refreshed("v", BuiltIndexKind::Vector)];
             if !self.emptied {
-                expected.insert(0, refreshed("__id", BuiltIndexKind::Btree));
+                expected.insert(0, refreshed("@id", BuiltIndexKind::Btree));
             }
             assert_eq!(built.indexes, expected, "{label}");
             assert!(
@@ -3791,6 +3992,33 @@ fn carried_write_cost_rows(replay: &str) -> String {
             .unwrap();
         }
 
+        async fn person_key_index(db: &Omnigraph) -> String {
+            let table = snapshot_main(db)
+                .await
+                .unwrap()
+                .open_dataset("node:Person")
+                .await
+                .unwrap();
+            let column = db.catalog().system_columns.id;
+            assert_eq!(
+                table.index_coverage(column).await.unwrap(),
+                omnigraph::IndexCoverage::Indexed
+            );
+            let key = table.schema().field(column).unwrap().id;
+            let indices = table.load_indices().await.unwrap();
+            let index = indices
+                .iter()
+                .find(|index| index.fields == [key] && index.supports_eager_remap())
+                .expect("Person must have an address-domain key index");
+            assert!(
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty())
+            );
+            index.uuid.to_string()
+        }
+
         /// Compact on the writer's handle, on another thread and runtime,
         /// while the overtaken writer's thread waits: a server's optimize
         /// runs on the handle its writes use.
@@ -3905,13 +4133,36 @@ fn carried_write_cost_rows(replay: &str) -> String {
             Self::insert(&db, "plain").await;
             omnigraph_dst::cost::set_label("_carried_verify");
             assert_eq!(count_rows(&db, "node:Person").await, 12);
+
+            // Settle key coverage over the existing compacted fragments and
+            // the last append. This rewrite must move actual address-index
+            // entries and publish its replacement segment at the graph pin.
+            db.ensure_indices_as(None).await.unwrap();
+            let before = Self::person_key_index(&db).await;
+            omnigraph_dst::cost::set_label("OptimizeWithIndexRemap");
+            let report = db
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap();
+            omnigraph_dst::cost::set_label("_carried_verify");
+            assert!(
+                report
+                    .datasets
+                    .iter()
+                    .any(|stat| stat.type_key == "node:Person" && stat.fragments_removed > 0)
+            );
+            assert_ne!(Self::person_key_index(&db).await, before);
         }
     }
 
     labeled_cost_rows_of(
         format!("shared-memory://dst-carried-write-cost-{replay}"),
         &CarriedWriteCost,
-        &["CarriedInsert", "InsertAfterOptimize"],
+        &[
+            "CarriedInsert",
+            "InsertAfterOptimize",
+            "OptimizeWithIndexRemap",
+        ],
     )
 }
 
@@ -4058,6 +4309,29 @@ fn writer_claim_cost_rows(replay: &str) -> String {
                     ),
                     "{error:?}"
                 );
+                for label in ["CleanupReleaseChanged", "CleanupReleaseUnchanged"] {
+                    omnigraph_dst::cost::set_label(label);
+                    let rows = db
+                        .cleanup_as(
+                            omnigraph::db::CleanupPolicyOptions {
+                                keep_versions: Some(1),
+                                older_than: None,
+                            },
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(
+                        rows.iter().all(|row| row.error.is_none()),
+                        "{label}: {rows:?}"
+                    );
+                }
+                omnigraph_dst::cost::set_label("_historical_fork_setup");
+                let retained = db.resolve_snapshot("main").await.unwrap();
+                omnigraph_dst::cost::set_label("ForkFromRetainedCommit");
+                db.branch_create_from(retained, "from-retained")
+                    .await
+                    .unwrap();
                 omnigraph_dst::cost::set_label("_writer_claim_verify");
             }
         }
@@ -4075,6 +4349,9 @@ fn writer_claim_cost_rows(replay: &str) -> String {
             ("ManagedWriterClaim", "l.get"),
             ("ManagedBranchHeld", "l.get"),
             ("FencedCleanup", "l.list"),
+            ("CleanupReleaseChanged", "l.put"),
+            ("CleanupReleaseUnchanged", "l.list"),
+            ("ForkFromRetainedCommit", "l.put"),
         ],
     ));
     rows
@@ -4966,6 +5243,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
+    table.push_str(&boolean_text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
     table.push_str(&vector_index_recovery_cost_rows("a"));
     table.push_str(&carried_write_cost_rows("a"));
@@ -4987,6 +5265,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
+    table2.push_str(&boolean_text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
     table2.push_str(&vector_index_recovery_cost_rows("b"));
     table2.push_str(&carried_write_cost_rows("b"));

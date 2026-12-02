@@ -6280,7 +6280,7 @@
             }
           },
           "410": {
-            "description": "The commit `from_commit` names is no longer retained; see branch_start_refusal",
+            "description": "Cleanup released the commit named by `from_commit` (snapshot_released)",
             "headers": {
               "Omnigraph-Api": {
                 "schema": {
@@ -7370,6 +7370,39 @@
           },
           "409": {
             "description": "Merge conflict, or a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
             "headers": {
               "Omnigraph-Api": {
                 "schema": {
@@ -12900,6 +12933,418 @@
         ]
       }
     },
+    "/graphs/{graph_id}/index-status": {
+      "get": {
+        "tags": [
+          "indexes"
+        ],
+        "summary": "Report the state of every declared index of a branch.",
+        "description": "Each index is `current`, `missing`, `lagging`, `incompatible` or\n`unbuildable`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
+        "operationId": "indexStatus",
+        "parameters": [
+          {
+            "name": "graph_id",
+            "in": "path",
+            "description": "Graph id to route the request to. The `og_` prefix is reserved for system graphs. `og_catalog` is the built-in, storage-free catalogue: it serves only POST /query and GET /schema with their ordinary response bodies. Its query refuses `branch` and `snapshot`; every other route under /graphs/og_catalog returns 405 `method_not_allowed` before effects.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branch whose indexes to report. Defaults to `main`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Omnigraph-Api",
+            "in": "header",
+            "description": "exactly one Omnigraph-Api header with value 1 is required",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                1
+              ]
+            }
+          },
+          {
+            "name": "Omnigraph-If-Actor",
+            "in": "header",
+            "description": "The actor the caller expects its credential to resolve to. A mismatch is refused with 412 actor_mismatch before graph lookup or effects; a match changes nothing.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "State of every declared index of the branch",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexStatusReportOutput"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized; unauthorized when no bearer credential is presented or the server refuses it",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Bearer challenge (RFC 6750 §3). It carries error=\"invalid_token\" when a presented bearer credential was refused, and resource_metadata naming the OAuth protected-resource metadata when the server has an OIDC resource identity."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "method_not_allowed when the path is served, but not with this method",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The methods the path serves."
+              },
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Minimum delay before a caller-bounded retry of this refused request; not a scheduled server retry."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure (code `internal`) before a successful response",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "graph_unavailable for a known graph that is not served, or service_unavailable when server operation admission is closed; honor Retry-After, and reconcile any earlier write before retrying",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Minimum delay before a caller-bounded retry of this refused request; not a scheduled server retry."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/graphs/{graph_id}/load": {
       "post": {
         "tags": [
@@ -14378,6 +14823,39 @@
               }
             }
           },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
           "412": {
             "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
@@ -15576,7 +16054,7 @@
             }
           },
           "429": {
-            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help); too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Api": {
                 "schema": {
@@ -18474,6 +18952,39 @@
               }
             }
           },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
+            "headers": {
+              "Omnigraph-Api": {
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                },
+                "description": "The envelope version the response was answered in: the one the request named, or the server's highest."
+              },
+              "Omnigraph-Build": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The build that served the response."
+              },
+              "Omnigraph-Capabilities": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
           "412": {
             "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
@@ -20334,13 +20845,6 @@
           },
           "reason": {
             "$ref": "#/components/schemas/BranchStartRefusalReason"
-          },
-          "type_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "For `not_retained`, the graph type whose stored version cleanup reclaimed."
           }
         }
       },
@@ -20348,7 +20852,6 @@
         "type": "string",
         "description": "Why a branch could not start at the graph commit `from_commit` named.",
         "enum": [
-          "not_retained",
           "schema_changed",
           "earlier_storage_format",
           "branch_deleted",
@@ -20741,6 +21244,23 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+          },
           "outcome": {
             "oneOf": [
               {
@@ -20949,6 +21469,48 @@
               "null"
             ],
             "description": "The root of an unattached snapshot's chain, the snapshot's own id on\na root; `null` for the other kinds."
+          }
+        }
+      },
+      "ComputeClass": {
+        "type": "string",
+        "description": "Which class of compute work a refusal is about: *serving* work (a read\nquery, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,\n`changes baseline`).",
+        "enum": [
+          "serving",
+          "bulk"
+        ]
+      },
+      "ComputeRefusalOutput": {
+        "type": "object",
+        "description": "A request refused with HTTP 429 because the compute weight in flight is at\nits limit. The operation did not start. A serving refusal is immediate and\nworth retrying soon; a bulk refusal came after `waited_ms` in the bulk\nqueue. `retry_after_ms` is an estimate from how long operations of that\nclass recently held their weight, and `Retry-After` carries it in seconds.",
+        "required": [
+          "class",
+          "cap",
+          "waited_ms"
+        ],
+        "properties": {
+          "cap": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The class capacity in cores claimed; `0` is a class that admits nothing\nuntil `bulk_compute_max` is set.",
+            "minimum": 0
+          },
+          "class": {
+            "$ref": "#/components/schemas/ComputeClass"
+          },
+          "retry_after_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When to come back. Absent when no retry can succeed until the operator\nchanges the configuration (`class: bulk` with `cap: 0`); the response\nthen has no `Retry-After` either.",
+            "minimum": 0
+          },
+          "waited_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -21262,7 +21824,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: the branch head moved past `Omnigraph-If-Graph-Commit` (see `precondition_failure`), or a Blob's `If-Match` names a value the cell no longer holds (a write's `blob_precondition_failure` names the current one). Nothing was written.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409, 410): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal`, whose `not_retained` reason answers 410.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
+        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: the branch head moved past `Omnigraph-If-Graph-Commit` (see `precondition_failure`), or a Blob's `If-Match` names a value the cell no longer holds (a write's `blob_precondition_failure` names the current one). Nothing was written.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `snapshot_released` (410): A completed cleanup release excludes the requested graph snapshot. Select a retained commit or branch head.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal` for the reason.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
         "enum": [
           "unauthorized",
           "forbidden",
@@ -21275,6 +21837,7 @@
           "recovery_required",
           "external_blob_source",
           "change_feed_gap",
+          "snapshot_released",
           "not_found",
           "method_not_allowed",
           "request_timeout",
@@ -21346,7 +21909,7 @@
               },
               {
                 "$ref": "#/components/schemas/BranchStartRefusalOutput",
-                "description": "Set with HTTP 409, or 410 for `not_retained`, when `branch create`\ncannot start a branch at the commit `from_commit` named."
+                "description": "Set with HTTP 409 when `branch create`\ncannot start a branch at the commit `from_commit` named."
               }
             ]
           },
@@ -21375,6 +21938,17 @@
           "code": {
             "$ref": "#/components/schemas/ErrorCode",
             "description": "The failure's registry code. Servers set it on every error response; it\nis absent only from a body built outside a server."
+          },
+          "compute_refusal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComputeRefusalOutput",
+                "description": "Set with HTTP 429 when the compute weight in flight is at its limit:\nwhich class refused, its capacity, the wait, and when to come back."
+              }
+            ]
           },
           "diagnostic": {
             "oneOf": [
@@ -21677,6 +22251,23 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+          },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
           },
@@ -21855,6 +22446,154 @@
           }
         }
       },
+      "IndexState": {
+        "type": "string",
+        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt; `unsupported` is a declaration no\nindex is built for.",
+        "enum": [
+          "current",
+          "missing",
+          "lagging",
+          "incompatible",
+          "unbuildable",
+          "unsupported"
+        ]
+      },
+      "IndexStateCountsOutput": {
+        "type": "object",
+        "description": "How many declared indexes are in each state, over the ready graphs' `main`\n(`GET /readyz`): counts only, with no graph, type or property name.",
+        "required": [
+          "current",
+          "missing",
+          "lagging",
+          "incompatible",
+          "unbuildable",
+          "unsupported"
+        ],
+        "properties": {
+          "current": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "incompatible": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lagging": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unbuildable": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unsupported": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
+            "minimum": 0
+          }
+        }
+      },
+      "IndexStatusOutput": {
+        "type": "object",
+        "description": "One declared index of one type and what a read finds of it.",
+        "required": [
+          "type_key",
+          "property",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "entities_indexed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Entities the index covers; absent when coverage is unknown.",
+            "minimum": 0
+          },
+          "entities_unindexed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Entities the index does not cover; absent when coverage is unknown.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`btree`, `full_text` or `vector`."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reason in words, with its remedy where there is one. For people,\nnot for scripts."
+          },
+          "property": {
+            "type": "string",
+            "description": "The indexed property: a declared property (several, comma-joined, for a\ncomposite), or `@id`, `@src` or `@dst` for the identity and endpoint\nindexes every type has. Always these logical names, however the graph\nwas created."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,\n`edge_index_unsupported`)."
+          },
+          "remedy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
+          },
+          "state": {
+            "$ref": "#/components/schemas/IndexState"
+          },
+          "type_key": {
+            "type": "string",
+            "description": "The type: `node:<Type>` or `edge:<Type>`."
+          }
+        }
+      },
+      "IndexStatusReportOutput": {
+        "type": "object",
+        "description": "The status of every declared index of a branch, from one pinned snapshot\n(`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).",
+        "required": [
+          "graph_branch",
+          "graph_manifest_version",
+          "indexes"
+        ],
+        "properties": {
+          "graph_branch": {
+            "type": "string"
+          },
+          "graph_manifest_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            }
+          }
+        }
+      },
       "IngestOutput": {
         "type": "object",
         "required": [
@@ -21914,6 +22653,23 @@
                 "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
               }
             ]
+          },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
@@ -22754,7 +23510,10 @@
           "ready_graph_count",
           "loading_graph_count",
           "blocked_graph_count",
-          "shutdown_grace_seconds"
+          "shutdown_grace_seconds",
+          "compute_held",
+          "bulk_compute_held",
+          "bulk_compute_waiting"
         ],
         "properties": {
           "blocked_graph_count": {
@@ -22768,6 +23527,33 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
+          },
+          "bulk_compute_held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `compute_held` held by bulk operations.",
+            "minimum": 0
+          },
+          "bulk_compute_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most compute weight bulk operations (`optimize`, `export`, a change\nbaseline) hold at once, from the `bulk_compute_max` setting or its\nderived share; absent when unlimited.",
+            "minimum": 0
+          },
+          "bulk_compute_waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bulk operations waiting for weight.",
+            "minimum": 0
+          },
+          "compute_held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The compute weight held now, in cores claimed.",
+            "minimum": 0
           },
           "compute_inflight_max": {
             "type": [
@@ -22786,6 +23572,17 @@
               {
                 "$ref": "#/components/schemas/CpuBudgetOutput",
                 "description": "The process CPU budget and the pool sizes derived from it. Absent when\nthe host embedding the server did not install one."
+              }
+            ]
+          },
+          "index_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IndexStateCountsOutput",
+                "description": "How many declared indexes of the ready graphs' `main` are in each\nstate (a load builds none, so freshly loaded types count as `missing`):\nthe figure the last background probe found, at most about a minute old.\nAbsent until the first probe finishes, and when a graph could not be\nprobed. Counts only: a load's receipt and `GET .../index-status` name\nthe indexes."
               }
             ]
           },
@@ -22939,7 +23736,7 @@
           },
           "load_source_max_bytes": {
             "type": "integer",
-            "description": "the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission",
+            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
             "minimum": 1
           },
           "merge_lineage": {
@@ -23216,6 +24013,10 @@
     {
       "name": "health",
       "description": "Process health and readiness probes"
+    },
+    {
+      "name": "indexes",
+      "description": "Read-only state of each declared index"
     },
     {
       "name": "operations",

@@ -10,6 +10,7 @@ mod export_transport;
 mod extract;
 mod handlers;
 mod http_operations;
+mod index_coverage;
 mod ingress;
 pub mod process_runtime;
 mod recorded_operations;
@@ -59,10 +60,11 @@ use api::{
     BranchCreateRequest, BranchDeleteOutput, BranchListOutput, BranchMergeOutput,
     BranchMergeRequest, ChangeOutput, ChangeRequest, CommitListOutput, CommitListQuery, ErrorCode,
     ErrorOutput, ExportRequest, GraphBatchLoadOutput, GraphBatchLoadQuery, GraphDiscoveryEntry,
-    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IngestOutput,
-    IngestRequest, InvokeStoredQueryOutput, InvokeStoredQueryRequest, QueriesCatalogOutput,
-    QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery,
-    graph_batch_load_receipt_output, ingest_receipt_output, snapshot_payload,
+    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER,
+    IndexStatusQuery, IngestOutput, IngestRequest, InvokeStoredQueryOutput,
+    InvokeStoredQueryRequest, QueriesCatalogOutput, QueryRequest, ReadOutput, ReadinessOutput,
+    SchemaOutput, SnapshotQuery, graph_batch_load_receipt_output, ingest_receipt_output,
+    snapshot_payload,
 };
 pub use auth::{AWS_SECRET_ENV, EnvOrFileTokenSource, TokenSource, resolve_token_source};
 use axum::body::{Body, Bytes};
@@ -127,6 +129,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         (name = "cluster", description = "Cluster deployment planning and execution"),
         (name = "commits", description = "Graph commit history and publication"),
         (name = "health", description = "Process health and readiness probes"),
+        (name = "indexes", description = "Read-only state of each declared index"),
         (name = "operations", description = "Recorded operations: optimize through the serving owner, looked up and cancelled by id"),
         (name = "management", description = "Server graph inventory and OAuth resource metadata"),
         (name = "mutations", description = "Graph mutations and data loading"),
@@ -146,6 +149,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_graphs_list,
         handlers::server_graphs_discovery,
         handlers::server_snapshot,
+        handlers::server_index_status,
         handlers::server_access,
         handlers::server_blob_get,
         handlers::server_blob_head,
@@ -455,6 +459,8 @@ pub struct AppState {
     export_transport: export_transport::ExportTransport,
     /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
     witness: Arc<BootWitness>,
+    /// The index-coverage figure `/readyz` reports (a derived view).
+    index_coverage: Arc<index_coverage::IndexCoverageView>,
     /// Set at the shutdown signal; `/readyz` answers 503 from then on.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Reported by `/readyz` so an orchestrator can check its own grace
@@ -544,6 +550,7 @@ enum ApiErrorDetails {
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
     ApiContract(api::compat::ApiRange),
+    ComputeRefusal(api::ComputeRefusalOutput),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
     RecoveryRequired(api::RecoveryRequiredOutput),
@@ -583,6 +590,7 @@ impl ApiErrorDetails {
             | Self::WriterFenced(_)
             | Self::KeyConflict(_)
             | Self::ResourceLimit(_)
+            | Self::ComputeRefusal(_)
             | Self::ExternalBlobSource(_)
             | Self::PreconditionFailure(_)
             | Self::BlobPreconditionFailure(_)
@@ -896,6 +904,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -952,6 +961,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -1407,17 +1417,11 @@ impl ApiError {
     /// request's.
     pub(crate) fn status(&self) -> StatusCode {
         let code = self.answered_code(self.disposition());
-        let status = match self.details.as_deref() {
-            Some(ApiErrorDetails::BranchStartRefusal(refusal))
-                if code == ErrorCode::BranchStartRefusal =>
-            {
-                Some(refusal.reason.http_status())
-            }
-            _ => code.http_statuses().first().copied(),
-        };
         // A code no HTTP response carries belongs to MCP results, which never
         // become a response; reaching one here is a server failure.
-        status
+        code.http_statuses()
+            .first()
+            .copied()
             .and_then(|status| StatusCode::from_u16(status).ok())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -1467,13 +1471,26 @@ impl ApiError {
             | workload::RejectReason::GlobalInFlightCountExceeded { .. }
             | workload::RejectReason::GlobalByteBudgetExceeded { .. }
             | workload::RejectReason::ActiveActorLimitExceeded { .. }
-            | workload::RejectReason::ComputeInFlightExceeded { .. }
             | workload::RejectReason::IngressInFlightCountExceeded { .. }
             | workload::RejectReason::IngressByteBudgetExceeded { .. }
             | workload::RejectReason::ReadIngressInFlightCountExceeded { .. }
             | workload::RejectReason::ReadIngressByteBudgetExceeded { .. } => {
                 Self::too_many_requests(reject.to_string())
             }
+            workload::RejectReason::ComputeExceeded(refusal) => Self::too_many_requests(
+                refusal.to_string(),
+            )
+            .with_details(ApiErrorDetails::ComputeRefusal(api::ComputeRefusalOutput {
+                class: match refusal.class {
+                    workload::ComputeClass::Serving => api::ComputeClass::Serving,
+                    workload::ComputeClass::Bulk => api::ComputeClass::Bulk,
+                },
+                cap: u64::from(refusal.cap),
+                waited_ms: u64::try_from(refusal.waited.as_millis()).unwrap_or(u64::MAX),
+                retry_after_ms: refusal
+                    .retry_after
+                    .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX)),
+            })),
             workload::RejectReason::IngressReservationExceeded { .. } => {
                 Self::internal(reject.to_string())
             }
@@ -1549,8 +1566,7 @@ impl ApiError {
         Self::conflict(message).with_details(ApiErrorDetails::ChangeDiffRefusal(details))
     }
 
-    /// HTTP 409, or 410 Gone when the commit is no longer retained: `branch
-    /// create` cannot start a branch at the commit `from` named, and nothing
+    /// HTTP 409. `branch create` cannot start at the commit `from` named, and nothing
     /// was created. The `branch_start_refusal` detail carries the reason.
     fn branch_start_refusal(message: String, details: api::BranchStartRefusalOutput) -> Self {
         Self::new(ErrorCode::BranchStartRefusal, message)
@@ -1824,13 +1840,16 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                OmniError::resource_limit(resource.clone(), limit, actual).to_string(),
                 api::ResourceLimitOutput {
                     resource,
                     limit,
                     actual,
                 },
             ),
+            error @ OmniError::SnapshotReleased { .. } => {
+                Self::new(ErrorCode::SnapshotReleased, error.to_string())
+            }
             // Change paths rewrite this into a typed feed gap before it can
             // escape; anywhere else a reclaimed pinned version is an internal
             // retention surprise, not a caller error.
@@ -1888,47 +1907,28 @@ impl ApiError {
                 else {
                     unreachable!()
                 };
-                let (reason, type_name, branch) = match reason {
-                    BranchStartRefusal::NotRetained { table_key, .. } => {
-                        let Ok((_, type_name)) = api::entity_type_parts(&table_key) else {
-                            return Self::internal(
-                                "branch start refusal named invalid graph type metadata",
-                            );
-                        };
-                        (
-                            api::BranchStartRefusalReason::NotRetained,
-                            Some(type_name.to_string()),
-                            None,
-                        )
-                    }
+                let (reason, branch) = match reason {
                     BranchStartRefusal::SchemaChanged => {
-                        (api::BranchStartRefusalReason::SchemaChanged, None, None)
+                        (api::BranchStartRefusalReason::SchemaChanged, None)
                     }
-                    BranchStartRefusal::EarlierStorageFormat => (
-                        api::BranchStartRefusalReason::EarlierStorageFormat,
-                        None,
-                        None,
-                    ),
-                    BranchStartRefusal::BranchDeleted { branch } => (
-                        api::BranchStartRefusalReason::BranchDeleted,
-                        None,
-                        Some(branch),
-                    ),
+                    BranchStartRefusal::EarlierStorageFormat => {
+                        (api::BranchStartRefusalReason::EarlierStorageFormat, None)
+                    }
+                    BranchStartRefusal::BranchDeleted { branch } => {
+                        (api::BranchStartRefusalReason::BranchDeleted, Some(branch))
+                    }
                     BranchStartRefusal::UnpublishedCommit => {
-                        (api::BranchStartRefusalReason::UnpublishedCommit, None, None)
+                        (api::BranchStartRefusalReason::UnpublishedCommit, None)
                     }
-                    BranchStartRefusal::UnattachedSnapshot => (
-                        api::BranchStartRefusalReason::UnattachedSnapshot,
-                        None,
-                        None,
-                    ),
+                    BranchStartRefusal::UnattachedSnapshot => {
+                        (api::BranchStartRefusalReason::UnattachedSnapshot, None)
+                    }
                 };
                 Self::branch_start_refusal(
                     message,
                     api::BranchStartRefusalOutput {
                         reason,
                         graph_commit_id,
-                        type_name,
                         branch,
                     },
                 )
@@ -2107,8 +2107,8 @@ fn format_key_conflict(
     )
 }
 
-/// Constant `Retry-After` value (seconds) emitted on every 429 and every 503
-/// whose action is `retry`.
+/// `Retry-After` value (seconds) emitted on every 429 and every 503 whose action
+/// is `retry`, except a compute refusal, which carries its class's estimate.
 const RETRY_AFTER_SECONDS: &str = "60";
 
 impl IntoResponse for ApiError {
@@ -2118,6 +2118,13 @@ impl IntoResponse for ApiError {
         // settle answers 500 whatever failed underneath.
         let status = error.status();
         let mut headers = axum::http::HeaderMap::new();
+        // A compute refusal knows when to come back: its class's own estimate.
+        let compute_retry_after = match error.details.as_deref() {
+            Some(ApiErrorDetails::ComputeRefusal(refusal)) => Some(refusal.retry_after_ms),
+            _ => None,
+        };
+        // `Some(None)`: a refusal no retry can cure has no `Retry-After`.
+        let no_retry_helps = compute_retry_after == Some(None);
         if let Some(ApiErrorDetails::BlobPreconditionFailure(failure)) = error.details.as_deref()
             && let Some(etag) = failure
                 .current_etag
@@ -2136,6 +2143,7 @@ impl IntoResponse for ApiError {
         if output
             .disposition
             .is_some_and(|disposition| disposition.action == api::DispositionAction::Retry)
+            && !no_retry_helps
             && matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -2143,7 +2151,10 @@ impl IntoResponse for ApiError {
         {
             headers.insert(
                 axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
+                compute_retry_after.flatten().map_or_else(
+                    || axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
+                    |millis| axum::http::HeaderValue::from(millis.div_ceil(1000).max(1)),
+                ),
             );
         }
         let mut response = (status, headers, Json(output)).into_response();
@@ -2193,6 +2204,7 @@ impl ApiError {
                 ApiErrorDetails::KeyConflict(value) => output.key_conflict = Some(value),
                 ApiErrorDetails::ResourceLimit(value) => output.resource_limit = Some(value),
                 ApiErrorDetails::ApiContract(value) => output.api_contract = Some(value),
+                ApiErrorDetails::ComputeRefusal(value) => output.compute_refusal = Some(value),
                 ApiErrorDetails::BlobRange(value) => output.blob_range = Some(value),
                 ApiErrorDetails::ExternalBlobSource(value) => {
                     output.external_blob_source = Some(value)
@@ -2590,6 +2602,14 @@ mod api_error_tests {
         .await;
         assert_eq!(error.code, Some(ErrorCode::BranchStartRefusal));
         assert_eq!(error.disposition, none(DispositionAction::Fix));
+        let released = ApiError::from_omni(OmniError::SnapshotReleased {
+            graph_commit_id: "01JTESTROOT".into(),
+        });
+        assert_eq!(released.status(), StatusCode::GONE);
+        let error = output_of(released.after_owned_write()).await;
+        assert_eq!(error.code, Some(ErrorCode::SnapshotReleased));
+        assert_eq!(error.disposition, none(DispositionAction::Fix));
+
         let compound = |mut error: ApiError| {
             error.compound = true;
             error
@@ -3160,48 +3180,29 @@ mod api_error_tests {
     }
 
     #[tokio::test]
-    async fn branch_start_refusal_is_typed_409_or_410() {
-        for (reason, status, wire, type_name) in [
-            (
-                BranchStartRefusal::NotRetained {
-                    table_key: "node:Person".to_string(),
-                    published_dataset_version: 7,
-                },
-                StatusCode::GONE,
-                api::BranchStartRefusalReason::NotRetained,
-                Some("Person".to_string()),
-            ),
+    async fn branch_start_refusal_is_typed_409() {
+        for (reason, wire) in [
             (
                 BranchStartRefusal::SchemaChanged,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::SchemaChanged,
-                None,
             ),
             (
                 BranchStartRefusal::EarlierStorageFormat,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::EarlierStorageFormat,
-                None,
             ),
             (
                 BranchStartRefusal::BranchDeleted {
                     branch: "gone".to_string(),
                 },
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::BranchDeleted,
-                None,
             ),
             (
                 BranchStartRefusal::UnpublishedCommit,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnpublishedCommit,
-                None,
             ),
             (
                 BranchStartRefusal::UnattachedSnapshot,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnattachedSnapshot,
-                None,
             ),
         ] {
             let error = OmniError::branch_start_refused("01JTESTROOT", reason).before_effect();
@@ -3211,7 +3212,7 @@ mod api_error_tests {
             let response = ApiError::from_omni(error)
                 .after_owned_write()
                 .into_response();
-            assert_eq!(response.status(), status);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -3228,7 +3229,6 @@ mod api_error_tests {
             let refusal = error.branch_start_refusal.expect("structured refusal");
             assert_eq!(refusal.reason, wire);
             assert_eq!(refusal.graph_commit_id, "01JTESTROOT");
-            assert_eq!(refusal.type_name, type_name);
             assert_eq!(
                 refusal.branch.as_deref(),
                 (wire == api::BranchStartRefusalReason::BranchDeleted).then_some("gone")

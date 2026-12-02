@@ -1,0 +1,1 @@
+- `omnigraph index status`, `GET /graphs/{id}/index-status`, load receipts, `/readyz` and `upgrade --check` report each declared index as current, missing, lagging, incompatible, unbuildable or unsupported.

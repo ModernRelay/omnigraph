@@ -331,6 +331,248 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
     }
 }
 
+/// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
+/// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
+/// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+// contract: E7, maintain:4
+#[test]
+fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let data = fixture("test.jsonl");
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--json", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    let listed = loaded["indexes_not_current"].as_array().unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the load receipt lists the missing indexes: {loaded}"
+    );
+    assert!(
+        listed.iter().all(|index| index["state"] == "missing"),
+        "{loaded}"
+    );
+
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(report["graph_branch"], "main");
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a status read publishes nothing"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("missing"), "{human}");
+    assert!(
+        human.contains("node Person"),
+        "the logical type name: {human}"
+    );
+    assert!(!human.contains("node:Person"), "{human}");
+
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("0 of"), "{human}");
+}
+
+/// `upgrade --check --json` also reads the graph's indexes through this binary and reports their
+/// states, and names any index this binary will refuse to serve; the human report stays as it was
+/// unless an index is incompatible (what an engine upgrade breaks). Neither writes anything. The
+/// graph here has a full-text index whose analyzer certificate is removed, the same stand-in a
+/// changed analyzer generation produces.
+// contract: E7
+#[test]
+fn upgrade_check_reports_index_states_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let head = resolved_snapshot_id(&graph, "main");
+    let check = |json: bool| {
+        let mut command = cli();
+        command.args(["upgrade", "--check", "--target"]).arg(&graph);
+        if json {
+            command.arg("--json");
+        }
+        command
+    };
+
+    // Missing indexes are not an upgrade concern: the JSON names them, the human report is silent.
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    assert_eq!(report["indexes"]["checked"], true, "{report}");
+    let main = &report["indexes"]["branches"][0];
+    assert_eq!(main["branch"], "main", "{report}");
+    assert!(main["states"]["missing"].as_u64().unwrap() > 0, "{report}");
+    // The same zero-filled shape `/readyz` carries.
+    assert_eq!(main["states"]["incompatible"], 0, "{report}");
+    assert_eq!(main["states"]["unsupported"], 0, "{report}");
+    assert_eq!(main["incompatible"], serde_json::json!([]), "{report}");
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(!human.contains("indexes"), "{human}");
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // Build, then remove the full-text certificates: the check names the live indexes. Both
+    // string properties (`@key` and `@index`) carry a full-text index, and staging leaves
+    // unreferenced certificate files beside the live ones, so every certificate is removed.
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    // Another branch: the check reads every branch, not only `main`.
+    output_success(
+        cli()
+            .args(["branch", "create", "side", "--target"])
+            .arg(&graph),
+    );
+    let built = resolved_snapshot_id(&graph, "main");
+    let certificates: Vec<_> = walk_files(&graph)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+        })
+        .collect();
+    assert!(certificates.len() >= 2, "{certificates:?}");
+    for certificate in &certificates {
+        fs::remove_file(certificate).unwrap();
+    }
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    let branches = report["indexes"]["branches"].as_array().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch["branch"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["main", "side"],
+        "{report}"
+    );
+    for branch in branches {
+        let mut properties: Vec<_> = branch["incompatible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| index["property"].as_str().unwrap())
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(properties, ["body", "slug"], "{report}");
+        assert_eq!(branch["states"]["incompatible"], 2, "{report}");
+    }
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(
+        human.contains("2 index(es) this binary will refuse to serve on main")
+            && human.contains("2 index(es) this binary will refuse to serve on side"),
+        "{human}"
+    );
+    assert!(
+        human.contains("property body") && human.contains("property slug"),
+        "{human}"
+    );
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        built,
+        "a check writes nothing"
+    );
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
+/// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
+/// an I/O error instead. The refusal names the setting and nothing is published.
+#[test]
+fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("big.jsonl");
+    fs::write(&data, vec![0xff_u8; 128]).unwrap();
+
+    let output = output_failure(
+        cli()
+            .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
+            .arg("load")
+            .args(["--mode", "merge", "--json"])
+            .arg("--data")
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for named in [
+        "load_source_bytes",
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "nothing published"
+    );
+}
+
 #[test]
 fn blob_get_honors_branch_and_immutable_snapshot_targets() {
     let temp = tempdir().unwrap();
@@ -1415,8 +1657,8 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     assert_eq!(
         built["indexes"],
         serde_json::json!([
-            {"type_key": "node:Person", "property": "__id", "kind": "btree", "action": "refreshed"},
-            {"type_key": "node:Tag", "property": "__id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "rank", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "slug", "kind": "full_text", "action": "built"},
         ])
@@ -8151,4 +8393,142 @@ fn remote_catalogue_reads_preserve_optional_targets() {
             }
         }
     }
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this binary: `index status` and `upgrade --check` report the indexes `incompatible` (reason and
+/// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
+/// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
+/// certificate's recorded size still matches).
+// contract: E7, maintain:4
+#[test]
+fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let query = temp.path().join("search.gq");
+    fs::write(
+        &query,
+        "query q() { match { $d: Doc search($d.body, \"hello\") } return { $d.slug } }\n",
+    )
+    .unwrap();
+    let search = || {
+        let mut command = cli();
+        command
+            .args(["query", "--query"])
+            .arg(&query)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    output_success(&mut search());
+
+    let current = fs::read_to_string(
+        walk_files(&graph)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|n| n == "omnigraph_fts_compat.json")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        current.contains(omnigraph::FTS_ANALYZER_GENERATION),
+        "{current}"
+    );
+    let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+    assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+    let mut stamped = 0;
+    for path in walk_files(&graph) {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "omnigraph_fts_compat.json")
+        {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+            )
+            .unwrap();
+            stamped += 1;
+        }
+    }
+    assert!(stamped >= 2);
+
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let mut incompatible: Vec<_> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    incompatible.sort_by_key(|index| index["property"].as_str().unwrap().to_string());
+    assert_eq!(incompatible.len(), 2, "{report}");
+    for index in &incompatible {
+        assert_eq!(
+            index["reason"], "full_text_index_rebuild_required",
+            "{report}"
+        );
+        assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
+    }
+    let check = parse_stdout_json(&output_success(
+        cli()
+            .args(["upgrade", "--check", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let main = &check["indexes"]["branches"][0];
+    assert_eq!(main["states"]["incompatible"], 2, "{check}");
+    assert_eq!(main["incompatible"].as_array().unwrap().len(), 2, "{check}");
+    let refused = output_failure(&mut search());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("full-text"), "{text}");
+
+    output_success(
+        cli()
+            .args(["index", "rebuild", "--kind", "full-text", "--target"])
+            .arg(&graph),
+    );
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    output_success(&mut search());
 }

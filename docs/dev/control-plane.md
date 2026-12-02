@@ -171,7 +171,7 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v19; server HTTP requires the current HTTP contract (`omnigraph version`).
+repair refuse. Normal engine open requires v14 to v20; server HTTP requires the current HTTP contract (`omnigraph version`).
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured coherently during conversion and
