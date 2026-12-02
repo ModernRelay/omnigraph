@@ -45,7 +45,19 @@ Every section ends with the file that holds the rest; print one with
 3. Run reads with `omnigraph query <name> --query q.gq --params '<json>' --target ./graph.omni`,
    writes with `omnigraph mutate <name> --query m.gq --params '<json>' --target …`, and
    bulk JSONL with `omnigraph load --mode …`.
-4. Check the result with a read. Add `--format json` to a read for machine output.
+4. Check the result with a read that does the counting and filtering itself,
+   not with `grep`, `sort` or `wc` on its output or on an export. How many
+   `WorksOn` edges each project has, and their hours:
+
+   ```bash
+   omnigraph query -e 'query check() {
+       match { $j: Project  $p $w:worksOn $j }
+       return { $j.slug, count($w.@id) as edges, sum($w.hours) as hours }
+       order { $j.slug }
+   }' --target ./graph.omni
+   ```
+
+   Add `--format json` to a read for machine output.
 
 `--target ./graph.omni` addresses a local graph directly; a bare name resolves
 from the operator config (`references/targets.md`). Pass values with `--params`; never
