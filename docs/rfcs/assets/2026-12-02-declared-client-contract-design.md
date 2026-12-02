@@ -21,9 +21,37 @@ what is measured is stated as measured, the rest is read from code.
 
 ---
 
+## Revision 3: the request carries its requirements
+
+This revision (2026-12-05) removes the read-then-send gap. In the revision below, a client read a declaration, decided, and
+then sent; between the check and the act a replica could differ, so the design added a response stamp, a capability digest,
+a routing invariant and a stamp-driven unknown outcome, and kept a mandatory preflight. Revision 3 moves the safety to where
+the effect is: the request carries every integer and name it relies on, and the server that executes it refuses anything it
+does not understand before any effect. Discovery (`GET /healthz`) lists the same table for interfaces that grey out
+features; it is a convenience.
+
+| Revision 2 (envelope version) | Revision 3 |
+|---|---|
+| The server declares, the client reads, decides and then sends | The request carries its integers and names; the server refuses before effects |
+| One integer, the envelope, with capabilities for behaviour | One integer per surface (API envelope, GQ language, storage format, CLI protocols), each admitted as a range; names in `Omnigraph-Require` for behaviour that changes nothing in the request's shape |
+| A reset: `0.14` to envelope 1 | The legacy `Omnigraph-Http-Api: 0.14` is envelope 0, served for the deprecation window; the first transition is a deprecation |
+| Stamp (`omnigraph-api`, `omnigraph-build`, `omnigraph-capabilities`), digest and stamp verification | Removed; a response is answered in the version the request named, and nothing is verified after the fact |
+| Routing invariant for mixed fleets | Removed; the replica that executes the request is the one that checks it |
+| Mandatory `HEAD /healthz` before every call | Removed (optional credential probe only); flagged for the maintainer, because it reopens a choice in the HTTP admission RFC |
+| Capability registry with status, holder, immutable promise | The table is only the names this build understands, each with a one-line summary; a name is never reused, and removing one is an envelope bump |
+| Failure kinds `discovery_failed`, `refused`, `unknown_outcome`, `missing_capabilities` | The server's own 400 refusal (`api_contract`, `unknown_requirements`); `unknown_outcome` stays only as the transport and idempotency case, outside versioning |
+| Behaviour change: add a capability | Behaviour change: opt-in by name, or an integer moves; no third kind |
+| Proof: lint plus a release manifest and live suites | Proof is real binaries against each other: the manifest and the cross-version matrix (folding in the draft matrix RFC, #1511), with `oasdiff` guarding only the evolve-by-addition rule |
+
+The measurement in section 1.2, the client survey in 1.3, the prior-art survey in 3 and the per-repo reading in 7 remain
+evidence. The RFC states the current decision and the walk-through of past breaks (#1544/#1562, `?detailed=true`, the card
+minimum, GQ 3, `--as`); this document does not repeat it.
+
+---
+
 ## Revision: envelope version (current; supersedes what follows where it differs)
 
-This revision (2026-12-04) replaces the release-tied dotted contract identifier with a small integer **envelope version** and
+Revision 3 above supersedes this section where they differ. This revision (2026-12-04) replaced the release-tied dotted contract identifier with a small integer **envelope version** and
 a real range. Everything below this section was written for the dotted identifier; where it differs, this section governs.
 The measurement in section 1.2, the client survey in 1.3, the prior-art survey in 3 and the per-repo reading in 7 stay as
 evidence.
