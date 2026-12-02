@@ -252,6 +252,7 @@ pub(crate) const PIPELINED_IO_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 /// ordered plan after `scan_stream_with` chose the ordinary Lance executor.
 pub(crate) struct ScanTuning<'a> {
     scanner: &'a mut Scanner,
+    boolean_full_text: bool,
     full_text_columns: Option<HashSet<String>>,
     /// FTS-index demand of the typed filters set through this surface, unioned
     /// over every `filter_expr` call although Lance keeps only the last filter:
@@ -300,10 +301,18 @@ impl PreparedScan {
         }
         let mut tuning = ScanTuning {
             scanner: &mut scanner,
+            boolean_full_text: false,
             full_text_columns: None,
             filter_demand: FtsFilterDemand::default(),
         };
         configure(&mut tuning)?;
+        // Lance 15's Boolean FTS leaves can consume the same scalar-index
+        // prefilter more than once. With a residual predicate, one leaf can
+        // receive no IDs and discard every match. Evaluate the scalar filter
+        // from rows while retaining the text indexes and eligibility placement.
+        if tuning.boolean_full_text {
+            tuning.scanner.use_scalar_index(false);
+        }
         let full_text_columns = tuning.full_text_columns;
         let filter_demand = tuning.filter_demand;
         Ok(Self {
@@ -399,6 +408,10 @@ impl ScanTuning<'_> {
         } else {
             query.columns()
         };
+        self.boolean_full_text = matches!(
+            query.query,
+            lance_index::scalar::inverted::query::FtsQuery::Boolean(_)
+        );
         self.scanner.full_text_search(query)?;
         self.full_text_columns = Some(columns);
         Ok(self)
