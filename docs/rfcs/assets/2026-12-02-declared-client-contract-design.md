@@ -50,13 +50,18 @@ verb (*match*) the contract uses today.
 | Deprecation | Remove or retype a wire element no sooner than the later of one released minor and 14 days after it shipped marked deprecated. |
 | In-flight bump (#1630) | Keep the move to `0.18`, but re-found it: it is the **baseline reset** that makes every client built before the declaration refuse rather than run unverified, it lands **with** the declaration, and it is not a shape break (section 2.2 measures this). GQ 3 is `gq_language`, not a contract bump. |
 
-**The finding that shapes the design.** I classified the `openapi.json` diff between `v0.14.0` and `main` mechanically
-(script and output in [`evidence/`](.)): **no operation, property, parameter or type was removed, retyped or newly
-required; the only changes are 3 added operations, 11 added schemas and 7 added enum values.** Yet 19 `!` commits shipped
-under the unchanged value `0.14`. So the drift was not a failure to bump a number that a shape diff would have demanded.
-The breaks are *behavioural* (policy, status codes, discovery rules, CLI), and no version number on the wire shape can carry
-them. Capabilities can. That is why a mechanism of "bump the contract more carefully" would not have caught either incident
-in the brief, and why a range (N/N-1) of the same wire shape would not have either.
+**The finding that shapes the design.** A partial field-level inventory of the `openapi.json` change between `v0.14.0` and
+`main` (inputs recorded by commit id; script and output in [`evidence/`](.)) finds **no operation, property, parameter or
+type that existed at `v0.14.0` removed, retyped or newly required; the changes are 3 added operations, 11 added schemas,
+7 added enum values and optional additions.** Between adjacent releases two shape-class changes exist that this net view
+hides: `BranchDetailOutput.head` and `updated_at` became nullable in `v0.17.0` (#1504), and the #1562 revert removed three
+optional response properties and one schema in `v0.17.1`. In `v0.14.0..v0.17.1` there are 19 commit subjects carrying `!`
+under the unchanged value `0.14`; three changed `openapi.json` ([classified](2026-12-02-declared-client-contract-breaking-commits.md)).
+So the drift was mostly not a failure to bump a number that a shape diff would have demanded: most of those commits are CLI,
+policy, MCP, schema, storage and operator behaviour, which no number on the wire shape can carry. Capabilities can. The
+count does not show 19 behavioural HTTP breaks and is not used as if it did. That is why "bump the contract more
+carefully" would have caught the two release-pair shape changes only if run per release, and none of the behaviour changes,
+and why a range (N/N-1) of the same wire shape would not have either.
 
 **What it costs and trades away.** A server never serves an old shape: a client one contract behind is refused with a good
 message, not served. Clients that want to span a break carry both shapes themselves (Studio can; the SDKs are lockstep).
@@ -89,25 +94,38 @@ takes 0.18. PR sequence with dependencies: [section 9](#9-pr-sequence-and-depend
 
 ### 1.2 The drift, measured
 
-The header said `0.14` for v0.14.0, v0.15.0, v0.16.0, v0.17.0 and v0.17.1 and says it on `main`. Between those, 19 `!`
-commits shipped (report §2.3), among them #1423 (direct cluster writes need `--as`, a CLI and policy behaviour) and
+The header said `0.14` for v0.14.0, v0.15.0, v0.16.0, v0.17.0 and v0.17.1 and says it on `main`. Between those, 19 commit subjects carrying `!`
+ shipped (report §2.3; [classified one by one](2026-12-02-declared-client-contract-breaking-commits.md)), among them #1423 (direct cluster writes need `--as`, a CLI and policy behaviour) and
 #1544/#1562 (graph discovery changed, then reverted, with three behaviours across four releases under one value).
 
-I classified the net `openapi.json` change mechanically (field-level: operations, parameters, schema properties, required
-sets, enum values). It is a small script, not `oasdiff`; the CI design in 5.8 uses `oasdiff`.
+The net `openapi.json` change was inventoried mechanically (field-level: operations, parameters, request and response
+schema properties, required sets, enum values, status codes and media types). It is a **partial inventory**, not
+`oasdiff` and not a classifier; the CI design in 5.8 uses `oasdiff`. It reads each `openapi.json` by immutable commit id,
+and the output file records the ids (`v0.14.0` `60bfd19d`, `v0.15.0` `373834b4`, `v0.16.0` `00b8cca8`, `v0.17.0` `0b4fb96c`,
+`v0.17.1` `5b40a68f`, `main` `9742fbdb`).
 
 | Pair | Operations removed | Properties removed or retyped | Newly required | Enum values removed | Added |
 |---|---|---|---|---|---|
-| `v0.14.0` → `main` | 0 | 0 / 0 | 0 | 0 | 3 operations, 11 schemas, 7 enum values (`AccessAction:maintain`; `ErrorCode:` `branch_deleted`, `branch_exists`, `branch_not_ready`, `not_admitted`, `staged_object_expired`, `writer_fenced`) |
-| `v0.14.0` → `v0.17.1` | 0 | 0 / 0 | 0 | 0 | 3 operations, 8 schemas, 6 enum values |
-| `v0.17.0` → `v0.17.1` (the #1562 revert) | 0 | **3 removed** (`GraphDiscoveryOutput.actor_id`, `.client_id`, `.visibility`) + schema `GraphVisibility` | 0 | 0 | 0 |
+| `v0.14.0` → `main` | 0 | 0 / 0 | 0 | 0 | 3 operations, 11 schemas, 7 enum values (`AccessAction:maintain`; `ErrorCode:` `branch_deleted`, `branch_exists`, `branch_not_ready`, `not_admitted`, `staged_object_expired`, `writer_fenced`), 1 optional query parameter, optional properties |
+| `v0.14.0` → `v0.17.1` | 0 | 0 / 0 | 0 | 0 | as above, less what #1562 and later work changed |
+| `v0.16.0` → `v0.17.0` | 0 | 0 / **2 retyped** (`BranchDetailOutput.head`, `.updated_at`: now nullable, #1504) | 0 | 0 | see output |
+| `v0.17.0` → `v0.17.1` (the #1562 revert) | 0 | **6 removed** across operation and schema views (`GraphDiscoveryOutput.actor_id`, `.client_id`, `.visibility`) + schema `GraphVisibility` | 0 | 0 | 0 |
 
-Source: [`evidence/openapi-net-diff.out.txt`](2026-12-02-declared-client-contract-openapi-net-diff.out.txt), produced by
-[`evidence/openapi-net-diff.py`](2026-12-02-declared-client-contract-openapi-net-diff.py) over the `openapi.json` files at each tag.
+The `v0.14.0`-relative net view hides the two release-pair shape changes because the elements did not exist at `v0.14.0`
+(`BranchDetailOutput` and the three discovery fields were added after it; `git show d3a354e79^:openapi.json` has no
+`visibility`, and #1544 adds it and #1562 removes it). Verified with git: the contract constant is `"0.14"` at `v0.14.0`,
+`v0.15.0`, `v0.16.0`, `v0.17.0` and `v0.17.1`; there are 19 subjects with a breaking `!` marker in `v0.14.0..v0.17.1`
+and three of them changed `openapi.json` (#1504, #1544, #1562).
 
-Reading: relative to what a 0.14 client could already decode, **the HTTP shape has only grown.** Anything a shape-bound
-mechanism (bump the number when `oasdiff` says ERR) would catch was not in the 19 breaks. The breaks that hurt were
-semantic. This is the premise of the whole design.
+Source: [`openapi-net-diff.out.txt`](2026-12-02-declared-client-contract-openapi-net-diff.out.txt), produced by
+[`openapi-net-diff.py`](2026-12-02-declared-client-contract-openapi-net-diff.py); the commits are classified in
+[`breaking-commits.md`](2026-12-02-declared-client-contract-breaking-commits.md).
+
+Reading, with its limits: relative to what a `0.14` client could already decode, the HTTP shape only grew; between releases
+there were two shape-class changes that the net view cannot show; and most of the 19 subjects are not HTTP changes at all.
+The premise of the design is the weaker, supported one: **the number stayed fixed across changes of every kind, and a
+number on the wire shape cannot carry behaviour.** It does not rest on a claim that the 19 subjects were 19 behavioural
+HTTP breaks.
 
 ### 1.3 What the clients do (all four hold a compile-time constant)
 
@@ -138,7 +156,7 @@ Common facts that matter for the design:
 1. A client can learn, before sending a request, what a server speaks and what rules it applies. (Gap G1 in the Studio
    report: no machine-readable behaviour statement.)
 2. A change that alters what a client observes cannot reach `main` without a recorded surface and a recorded capability
-   decision. (Drift: 19 `!` commits under one value.)
+   decision. (Drift: 19 `!` commit subjects under one value.)
 3. A mismatch tells the user which side is old, what stops working, and what to do. (All four clients today name only
    their own value.)
 4. A client survives a server change that is additive, and fails closed, with a typed error, on one that is not.
@@ -207,7 +225,7 @@ Bump the constant to `0.18` (this is PR #1630), regenerate, update the duplicate
 - **For.** It ships this week and needs no new concept; it is accepted policy ([`versioning.md:461-466`](https://github.com/ModernRelay/omnigraph/blob/288c52e0eb8be72dc4c4703d154677f2b493a614/docs/dev/versioning.md#L461-L466)).
   #1630 already single-sources the constant and adds a test that docs spell the same value.
 - **Against.** It repeats the failure by construction. After the bump the value is again a hand-maintained constant; the
-  next 19 `!` commits ride under `0.18`. The measurement in section 1.2 says why: nothing in the number tracks behaviour,
+  next breaking commits ride under `0.18`. The measurement in section 1.2 says why: nothing in the number tracks behaviour,
   and there is no rule that ties a `!` PR to the number. It also gives a client that sees a mismatch nothing to say beyond
   its own value, and it makes Studio, which today spans 0.14 to 0.17.1 under one contract, unable to open any pre-0.18
   cluster the day a 0.18 cluster exists.
@@ -256,7 +274,7 @@ I take the components separately, because they are orthogonal and the lens judge
 - *Cases today:* 42 `!` commits and 62 fragments with no surface field; an OpenAPI golden test that detects change but not
   breakage; `openapi.json` diffs nobody classifies.
 - *For:* it is the only thing that keeps G1 honest, and it is the cheapest piece (an off-the-shelf tool plus a lint).
-- *Against:* it detects shape, not behaviour. By itself it would have flagged none of the 19 breaks.
+- *Against:* it detects shape, not behaviour. By itself it would have flagged none of the behaviour changes among the 19 `!` subjects (and, run only on a net diff from `v0.14.0`, neither release-pair shape change).
 - *Verdict:* **adopt, as two checks**: `oasdiff` for shape (blocks a missing contract bump, warns on additive changes that
   clients may want to detect), and a **fragment lint** that forces every `!` to name its surface and its capability delta,
   verified against the capability table's diff. The second is the check that targets the actual failure.
@@ -616,6 +634,58 @@ generated from the same value. This is issue og-control-plane#282's scope, tight
 
 ---
 
+### 5.12 Revisions after review (supersede 5.4, 5.6 and 5.8 where they differ)
+
+An independent review of the RFC and the implementation raised the points below. Each is decided here; the RFC states the
+result. Where this section differs from 5.4, 5.6 or 5.8, this section governs.
+
+**R-1 The lint proves bookkeeping.** An empty delta with `none:<reason>` and a `skip-changelog` label could have passed.
+The rule now runs on the diff and on fragment kinds (`*.breaking.md` and `*.changed.md`; any PR touching `openapi.json`,
+the capability registry or the contract constant), not on the title or a waiver. `surface` is a list, each delta item's row
+surface must be in it, `contract=bump|reset` needs `http`, and `none` needs `contract=unchanged` plus code-owner review. Each
+active capability names a conformance test that the lint checks for existence; the suite runs it. The design states
+what is left: a behaviour change nobody records is found by review, not by the script.
+
+**R-2 Mixed fleets.** Discovery and later requests must reach one compatibility profile (a deployment invariant: route a
+client to one build, drain before admitting a new profile; rollback is a separate storage qualification). The CLI reads a
+fresh declaration before any request that depends on a capability and checks the capability, so a same-contract server that
+removed a capability is refused. A server-side requirement header is deferred with a reopen trigger (RFC, Alternatives).
+GQ dialect follows the same invariant. A mixed-replica write test and a rollback exercise are required qualification; they
+need a gateway and cannot run in this repository.
+
+**R-3 The identifier is a release baseline.** Admission identifiers (the header enum) are compared separately from payload
+shape, so a bump cannot justify itself by removing its own old value. A second break inside an unreleased minor needs no new
+value; a break after a minor is released goes to the next minor. The reset is the fixed transition `0.14` to `0.18`, checked
+against the base value, so it cannot repeat and does not depend on a manifest being empty.
+
+**R-4 Severity policy.** Pinned `oasdiff` plus an ID-level policy and fixtures: optional response-field removal and response
+enum narrowing are ERR (the #1562 class), breaking-class WARNs are promoted, response enum additions are INFO only for listed
+extensible enums (none today), the remaining WARNs need acknowledgement, and the deprecation floor is checked against
+release tags and dates. 3.x's use of "WARN" for response-enum additions means this INFO-or-review rule.
+
+**R-5 Capability identity.** One registry with `Active` and `Retired` rows, an immutable promise and surface, a test per
+active row, and rows that are never deleted; restoration only with the identical promise. Names carry their condition
+(`cli.direct_write.requires_actor_under_policy`), and a row's surface decides which binary declares it. One name grammar in
+Rust and in the lint. Call sites reference requirements by constants generated from the registry.
+
+**R-6 The mismatch error has four kinds** (`discovery_failed`, `refused`, `unknown_outcome`, `missing_capabilities`), because
+what is known about effects differs. A 400 refusal was dispatched but did not run; a bad response after dispatch is an
+unknown outcome. Direction is derived only for wholly ordered sets (client `{0.18, 0.20}` against server `{0.19}` is
+`unknown`). `served` and `accepts` are server-authored, never an echo, on `ErrorOutput` and `ChangeErrorOutput`. HEAD has no
+body: its failure reports the header alone. An unsupported dialect and a missing capability are separate diagnostics.
+
+**R-7 Reset readiness.** The reset ships only with qualification of candidate artifacts, published SDKs that speak it,
+Studio's recorded overlap decision, gateway conformance and the pin gate, and a per-cluster rollout and rollback rehearsal
+against live and pending build identities, plus a documented cutover where a deployment has no overlap. The lint and the shape
+job are on the merge path from the reset onward, and the release workflow refuses a stable tag whose contract the manifest
+has not qualified.
+
+**R-8 The window.** While `HTTP_ACCEPTS` has one element, `accepts == [served]` (a compile-time assertion) and the fast path
+is allowed only for a client with no further requirements. Widening needs, per element, a request and response codec, explicit
+response stamping on success and refusal, and a real-server matrix test including a write.
+
+---
+
 ## 6. What the in-flight contract-bump PR becomes
 
 PR #1630, `feat(server)!: declare HTTP contract 0.18` (head `819b60a`): `HTTP_API_CONTRACT` `0.14` to `0.18`, duplicates
@@ -627,7 +697,7 @@ Under the chosen design it **keeps** the value, the single-sourcing and the doc-
 
 1. **Re-founded as the baseline reset** (section 2.2), not as a shape break. The body's reason ("the value has tracked the
    release minor"; "A server cannot tell 0.14 builds from 0.15 to 0.17.1 builds") is replaced by the measured one: the
-   net shape diff is additive (section 1.2), 19 behaviours changed unverifiably, and every client predating the declaration
+   net shape diff is additive (section 1.2), 19 `!` commit subjects of mixed surfaces shipped unverifiably, and every client predating the declaration
    must refuse rather than run unverified. The fragment carries `contract: reset (first declaration)`.
 2. **Rebased onto the declaration (O1) and lands with it.** The bump alone refuses old clients and tells new ones nothing;
    with the declaration, a 0.18 client reads `http_accepts` and capabilities from day one. It must not merge first.
