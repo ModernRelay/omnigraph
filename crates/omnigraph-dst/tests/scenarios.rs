@@ -3684,20 +3684,20 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
     )
 }
 
-/// A cold read combining two posting-backed text predicates, an indexed ID
-/// list and a scalar refinement. Measure the row evaluation of the scalar
-/// filter while both text indexes contain postings.
+/// A cold read combining two text predicates, an indexed ID list and a
+/// scalar refinement, with full-text indexes built on both text properties.
+/// No query reads a full-text index, so the exact lexical scan answers both
+/// predicates; the row records what that read costs beside built indexes.
 fn boolean_text_filter_cost_rows(replay: &str) -> String {
     const LABEL: &str = "BooleanTextFilter";
-    const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
+    const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index(fulltext)\n summary: String @index(fulltext)\n open: Bool\n}";
     const QUERY: &str = r#"
 query matching() {
-    match {
-        $d: Doc { open: true }
-        $d.@id in ["hit", "closed", "body", "summary"]
-        search($d.body, "needle")
-        match_text($d.summary, "beacon")
-    }
+    match { $d: Doc }
+    where $d.open = true
+        and $d.@id in ["hit", "closed", "body", "summary"]
+        and match_terms($d.body, terms("needle", mode: any))
+        and match_terms($d.summary, terms("beacon", mode: any))
     return { $d.slug }
 }
 "#;
