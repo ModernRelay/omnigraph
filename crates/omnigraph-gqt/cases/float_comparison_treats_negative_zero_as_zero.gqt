@@ -3,7 +3,9 @@
 # notes: the filter runs in the scan or in memory behind a `let` that can fail, so a
 # notes: `let` never changes which rows a `where` keeps. The zero-divisor test
 # notes: follows comparison (`E2`). The fixed value order keeps the two apart: a
-# notes: sort puts `-0.0` before `0.0` and `distinct` keeps both.
+# notes: sort puts `-0.0` before `0.0`, and `distinct`, a group key (`F64` and `F32`,
+# notes: alone and beside another key) and a correlated read's grouping keep both, where
+# notes: DataFusion 55's grouping folds `-0.0` into `0.0`.
 
 --- runner
 timeout_ms: 10000
@@ -139,6 +141,54 @@ query distinct_keeps_both_zeros() {
 
 --- expect shape
 p.score: F64?
+
+--- query
+query distinct_keeps_both_f32_zeros() {
+    match { $p: Person }
+    where $p.rating <= 0.0
+    return distinct { $p.rating }
+}
+
+--- expect unordered
+{"p.rating":0.0}
+{"p.rating":-0.0}
+
+--- expect shape
+p.rating: F32?
+
+--- query
+query a_group_key_keeps_both_zeros() {
+    match { $p: Person }
+    where $p.score <= 0.0
+    return { $p.score, $p.rating, count($p) as n }
+}
+
+--- expect unordered
+{"p.score":0.0,"p.rating":0.0,"n":1}
+{"p.score":-0.0,"p.rating":-0.0,"n":1}
+
+--- expect shape
+p.score: F64?
+p.rating: F32?
+n: I64
+
+--- query
+query a_correlated_read_groups_both_zeros() {
+    match {
+        $a: Person,
+        from { match { $b: Person } where $b.score <= 0.0 return { $b.score as s, count($b) as n } }
+    }
+    where $a.handle = "p1"
+    return { $s, $n }
+}
+
+--- expect unordered
+{"s":0.0,"n":1}
+{"s":-0.0,"n":1}
+
+--- expect shape
+s: F64?
+n: I64
 
 --- query
 query a_negative_zero_divisor_is_a_zero_divisor() {

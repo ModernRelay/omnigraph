@@ -35,7 +35,7 @@ use omnigraph_planner::{
     ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields, ValueTable,
 };
 
-use super::adapters::{GqProjectionExpr, LoweringId, Projected};
+use super::adapters::{FloatIdentityKey, GqProjectionExpr, LoweringId, Projected};
 use super::collect_aggregate::{CollectUdaf, Finish};
 use super::exact_aggregate::{
     EXACT_CARRIER, ExactFloatUdaf, ExactIntegerAvgUdaf, ExactIntegerUdaf,
@@ -706,7 +706,11 @@ impl<'l, 'a> Walk<'l, 'a> {
     /// shape; `Final` while its input order mode is linear) and `ValidateExec`
     /// (its shape chosen by the plan's checks) have their emission checked.
     fn built(&mut self, id: NodeId, operator: impl ExecutionPlan) -> Lowers<Plan> {
-        let plan: Plan = Arc::new(operator);
+        self.built_plan(id, Arc::new(operator))
+    }
+
+    /// `built` for an operator already behind its `Arc`.
+    fn built_plan(&mut self, id: NodeId, plan: Plan) -> Lowers<Plan> {
         let node = self.lowering.node(id)?;
         if matches!(node, PhysicalNode::Aggregate { .. })
             && plan.properties().emission_type != EmissionType::Final
@@ -1355,6 +1359,7 @@ impl Lower for Walk<'_, '_> {
                     }
                 }
                 let filters = vec![None; aggregates.len()];
+                let (groups, restored) = identity_groups(groups, &rows_schema)?;
                 let plan = AggregateExec::try_new(
                     AggregateMode::Single,
                     PhysicalGroupBy::new_single(groups),
@@ -1366,7 +1371,7 @@ impl Lower for Walk<'_, '_> {
                 .map_err(OmniError::datafusion)?;
                 Some(CorrelateGroup {
                     slot,
-                    plan: Arc::new(plan),
+                    plan: restore_identity_groups(Arc::new(plan), &restored)?,
                     row_column,
                     first_column,
                     carried,
@@ -1673,6 +1678,7 @@ impl Lower for Walk<'_, '_> {
             }
         }
         let filters = vec![None; aggregates.len()];
+        let (groups, restored) = identity_groups(groups, &input_schema)?;
         let aggregate = AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(groups),
@@ -1682,7 +1688,11 @@ impl Lower for Walk<'_, '_> {
             input_schema,
         )
         .map_err(OmniError::datafusion)?;
-        self.built(id, aggregate)
+        if restored.iter().all(Option::is_none) {
+            return self.built(id, aggregate);
+        }
+        let restored = restore_identity_groups(Arc::new(aggregate), &restored)?;
+        self.built_plan(id, restored)
     }
 
     /// The node's keys over the columns its input carries (hidden under the
@@ -2115,4 +2125,54 @@ pub(super) fn return_order(plan: &PhysicalPlan) -> Option<Vec<String>> {
             _ => return None,
         }
     }
+}
+
+/// `groups` keyed by value identity (`FloatIdentityKey`): a key whose type
+/// holds a float groups by its bit pattern, so `-0.0` and `0.0` are two
+/// groups as the reference's `identical` has them, where DataFusion's
+/// grouping folds them into one. Each key's entry in the second vector is
+/// the value type `restore_identity_groups` maps it back to, `None` for a
+/// key grouped as it is.
+fn identity_groups(
+    groups: Vec<(Arc<dyn PhysicalExpr>, String)>,
+    schema: &Schema,
+) -> Result<(
+    Vec<(Arc<dyn PhysicalExpr>, String)>,
+    Vec<Option<arrow_schema::DataType>>,
+)> {
+    let mut keyed = Vec::with_capacity(groups.len());
+    let mut restored = Vec::with_capacity(groups.len());
+    for (expr, name) in groups {
+        let value_type = expr
+            .return_field(schema)
+            .map_err(OmniError::datafusion)?
+            .data_type()
+            .clone();
+        if FloatIdentityKey::key_type(&value_type) == value_type {
+            keyed.push((expr, name));
+            restored.push(None);
+        } else {
+            keyed.push((
+                Arc::new(FloatIdentityKey::new(expr, value_type.clone())) as Arc<dyn PhysicalExpr>,
+                name,
+            ));
+            restored.push(Some(value_type));
+        }
+    }
+    Ok((keyed, restored))
+}
+
+/// The aggregate `plan`, or with any identity key `identity_groups` made,
+/// the operator that maps those keys back to their values.
+fn restore_identity_groups(
+    plan: Arc<dyn ExecutionPlan>,
+    restored: &[Option<arrow_schema::DataType>],
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if restored.iter().all(Option::is_none) {
+        return Ok(plan);
+    }
+    Ok(Arc::new(super::operators::IdentityKeyAggregateExec::new(
+        plan,
+        restored.to_vec(),
+    )))
 }
