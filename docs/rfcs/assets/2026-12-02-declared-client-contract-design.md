@@ -180,17 +180,17 @@ on 11-26) with a daily `edge` build.
 | **GitHub REST** | `X-GitHub-Api-Version` date; at least 24 months support after a newer version; then `410 Gone`; the page lists what is breaking (remove or rename, make required, retype, remove enum values, add validation, change auth) and what is not ([versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions), [breaking](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes)). | **The classification list: yes** (it is what `oasdiff` encodes). The 24-month window: no, pre-stable with 6-to-11-day minors. A `410`-like typed refusal for an unsupported version: yes. |
 | **Kubernetes** | alpha/beta/stable tiers; element removal only by a new group version; deprecation durations by tier; **kubectl within ±1 minor of the apiserver**; objects must round-trip between versions without loss ([API versions](https://kubernetes.io/docs/reference/using-api/#api-versioning), [deprecation](https://kubernetes.io/docs/reference/using-api/deprecation-policy/), [skew](https://kubernetes.io/releases/version-skew-policy/)). | **The skew window as a client-side number and the "remove only after N releases and M days, whichever is longer" form: yes.** Conversion machinery: no. Tiers: Omnigraph is wholly pre-stable. |
 | **gRPC / protobuf / `buf breaking`** | Adding fields and enum values is wire-safe; unknown fields preserved; categories FILE, PACKAGE, WIRE_JSON, WIRE chosen per consumer layer ([protobuf](https://protobuf.dev/programming-guides/proto3/#updating), [buf](https://buf.build/docs/breaking/rules/)). | **The per-consumer-layer category idea: yes** (SDK generated code vs raw JSON clients need different strictness). It has no discovery, so it only supplies enforcement. |
-| **Kafka ApiVersions** (KIP-35, KIP-97) | Client asks the broker for `(ApiKey, MinVersion, MaxVersion)`, uses the highest both support, re-asks after reconnect; two-way compatibility; client fails locally with `ObsoleteBrokerVersion` when the broker is too old ([KIP-35](https://cwiki.apache.org/confluence/display/KAFKA/KIP-35+-+Retrieving+protocol+version), [KIP-97](https://cwiki.apache.org/confluence/display/KAFKA/KIP-97%3A+Improved+Kafka+Client+RPC+Compatibility+Policy)). | **The closest model: the server declares, the client chooses, per connection.** The set-valued `http_accepts` and the client's membership check are this, minus per-API granularity (Omnigraph has one wire shape per release, not 70 independently versioned APIs). |
+| **Broker-declared version ranges** (a common streaming-protocol design) | Client asks the server for `(ApiKey, MinVersion, MaxVersion)`, uses the highest both support, re-asks after reconnect; two-way compatibility; client fails locally when the server is too old. | **The closest model: the server declares, the client chooses, per connection.** The set-valued `http_accepts` and the client's membership check are this, minus per-API granularity (Omnigraph has one wire shape per release, not 70 independently versioned APIs). |
 | **LSP** | No version handshake; `ClientCapabilities` / `ServerCapabilities`; "ignore unknown properties"; do not fail on unknown enum values ([spec](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize)). | **Capabilities as the behavioural unit: yes.** Weakness it names for itself: no audit trail and no deprecation clock, which the CI half of this design supplies. |
-| **PostgreSQL 3.x** | 32-bit major.minor; `NegotiateProtocolVersion` counter-offer; libpq keeps 3.0 as default for old middleware; 3.1 skipped because pgbouncer lied; `3.9999` reserved for greasing ([protocol](https://www.postgresql.org/docs/current/protocol-overview.html)). | **Lessons, not mechanism.** A proxy or gateway can lie about the version (the managed gateway is such a layer; test it). Greasing: not adopted, section 11. |
-| **Neo4j Bolt** | Handshake with four preference-ordered proposals, each a range within a major; the server picks; Bolt 5.7+ manifest v1 returns version ranges **and a capability bitmask** in one exchange ([handshake](https://neo4j.com/docs/bolt/current/bolt/handshake/)). | **Shape matches ours exactly** (a graph database, version plus capabilities in one exchange), but its binary handshake is stateful. Our analogue is `/healthz`, stateless. |
+| **Database wire protocols** (common designs) | A major.minor version; a counter-offer when the server does not support the requested version; old middleware keeps the old default; a minor version skipped because a proxy lied; a reserved version number for greasing. | **Lessons, not mechanism.** A proxy or gateway can lie about the version (the managed gateway is such a layer; test it). Greasing: not adopted, section 11. |
+| **Graph database binary handshakes** (a common design) | A handshake with several preference-ordered proposals, each a range within a major; the server picks; a newer manifest returns version ranges **and a capability bitmask** in one exchange. | **Shape matches ours exactly** (a graph database, version plus capabilities in one exchange), but a binary handshake is stateful. Our analogue is `/healthz`, stateless. |
 | **oasdiff** | `breaking` / `changelog`; levels ERR (definite), WARN (cannot be confirmed from the spec), INFO; `--fail-on`; `--severity-levels` to re-level a check ([docs](https://github.com/Tufin/oasdiff/blob/main/docs/BREAKING-CHANGES.md)). | **Enforcement: yes.** The WARN tier ("cannot prove safe") is the right level for our "tolerant reader" enum additions. Not read: the severity-file syntax (verify before wiring). |
 | **Google AIP-180/185/126, Azure** | Source, wire and semantic compatibility within a major; no renames or retypes; enums documented as frozen or growing; Azure: typed `MissingApiVersionParameter` / `UnsupportedApiVersionValue` errors; extensible enums handled as strings ([AIP-180](https://google.aip.dev/180), [Azure](https://github.com/microsoft/api-guidelines/blob/vNext/azure/Guidelines.md)). | **The typed error for a missing or unsupported version: yes** (we already have `api_contract_mismatch`; it needs a body). **Extensible enums as strings: yes**, our rule R2. |
 
 **Orthogonal primitives** (this is what the design composes, from the survey): *identity* (what do I speak), *discovery*
 (how does a peer learn it), *negotiation* (who picks), *enforcement in CI*, *deprecation window*, *client tolerance*. Systems
 differ in which they pick for each, and the choices are independent. Stripe and GitHub choose a client pin plus server
-conversion; Kafka, Bolt, Postgres and LSP choose server declaration plus client choice. Omnigraph's constraints (one
+conversion; several database and streaming protocols and LSP choose server declaration plus client choice. Omnigraph's constraints (one
 shipping server per cluster, clients we control) select the second family.
 
 ---
@@ -386,7 +386,7 @@ untrusted values are unchanged.
 
 **The client rule, and why it must be set membership now.** At discovery a client computes
 `usable = client.speaks ∩ server.http_accepts`. If `usable` is empty it raises the typed mismatch. Otherwise it sends the
-highest element. It does this once per connection and re-does it on reconnect (Kafka's rule: the information is valid for
+highest element. It does this once per connection and re-does it on reconnect (a common rule: the information is valid for
 the connection) and whenever a response header differs from what it sent.
 
 Why this cannot wait for the day a window exists: suppose clients are built with equality (`response header == mine`)
@@ -597,7 +597,7 @@ compatibility mode, `gq_language` has one acceptable value per server and no dia
 typed in: `ClusterDetail.server { release, source_commit, http_contract, http_accepts, gq_language, internal_schema,
 capabilities, observed_at }` and `ClusterView.server.release`, plus `server.pending { release }` when a `successorImage` is
 queued (a one-way format change is coming). `info.version` of the control-plane `openapi.json` moves with the document,
-enforced in CI. The gateway must pass `/healthz` through with the contract header and the full body (a PostgreSQL lesson:
+enforced in CI. The gateway must pass `/healthz` through with the contract header and the full body (a lesson from database wire protocols:
 middleware can lie), pinned by a conformance test. The control-plane client's constant is no longer typed: it imports
 `omnigraph_api_types::compat::HTTP_CONTRACT` from the pinned source it already links, and the Go operator's copy is
 generated from the same value. This is issue og-control-plane#282's scope, tightened.
@@ -800,7 +800,7 @@ frozen legacy table, and (unless it speaks `0.14`) refuses with the typed mismat
   reconnect is not detected. Acceptable now; a `Omnigraph-Capabilities-Digest` response header is the cheap fix if it bites.
 - **`/healthz` is unauthenticated.** Capabilities reveal what the build does, not how it is configured (5.3 rule 4) or
   anything about a graph. `version` is already disclosed.
-- **Greasing** (PostgreSQL) is not adopted: it guards against middleboxes ossifying a handshake, and our discovery is a plain
+- **Greasing** (reserving a version number to keep middleboxes honest) is not adopted: it guards against middleboxes ossifying a handshake, and our discovery is a plain
   JSON document with a header, which middleboxes do not interpret. Revisit if the managed gateway ever rewrites it.
 - **Per-surface identity creep.** The rule in 5.1 (a peer must choose, and the cases exist) is the brake; PG, policy and
   `cluster.yaml` stay unversioned until a client must choose.
@@ -858,9 +858,7 @@ Prior art: [Stripe versions](https://docs.stripe.com/api-versions), [Stripe blog
 [GitHub versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions), [GitHub breaking changes](https://docs.github.com/en/rest/about-the-rest-api/breaking-changes),
 [Kubernetes API versioning](https://kubernetes.io/docs/reference/using-api/#api-versioning), [deprecation policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/), [version skew](https://kubernetes.io/releases/version-skew-policy/),
 [protobuf updating](https://protobuf.dev/programming-guides/proto3/#updating), [buf breaking rules](https://buf.build/docs/breaking/rules/),
-[KIP-35](https://cwiki.apache.org/confluence/display/KAFKA/KIP-35+-+Retrieving+protocol+version), [KIP-97](https://cwiki.apache.org/confluence/display/KAFKA/KIP-97%3A+Improved+Kafka+Client+RPC+Compatibility+Policy),
 [LSP initialize](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize),
-[PostgreSQL protocol](https://www.postgresql.org/docs/current/protocol-overview.html), [Bolt handshake](https://neo4j.com/docs/bolt/current/bolt/handshake/),
 [oasdiff breaking changes](https://github.com/Tufin/oasdiff/blob/main/docs/BREAKING-CHANGES.md), [AIP-180](https://google.aip.dev/180), [AIP-185](https://google.aip.dev/185), [AIP-126](https://google.aip.dev/126),
 [Azure REST guidelines](https://github.com/microsoft/api-guidelines/blob/vNext/azure/Guidelines.md).
 Evidence produced here: [`evidence/openapi-net-diff.py`](2026-12-02-declared-client-contract-openapi-net-diff.py), [`evidence/openapi-net-diff.out.txt`](2026-12-02-declared-client-contract-openapi-net-diff.out.txt).
