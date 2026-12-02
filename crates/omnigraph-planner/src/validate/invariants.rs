@@ -29,7 +29,8 @@ use crate::cost::AntiJoinStrategy;
 use crate::logical::{ColumnRef, EDGE_TYPE_MEMBER, IDENTITY_MEMBER};
 use crate::optimizer::{arm_score, contains_aggregate, derived_order};
 use crate::physical::{
-    NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, RankScope, RankedAccess, score_kind_name,
+    NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, RankScope, RankedAccess, ScanInput,
+    score_kind_name,
 };
 use crate::read_shape::ArmRank;
 use omnigraph_compiler::ir::core::ScoreKind;
@@ -1988,10 +1989,58 @@ fn check_policies(plan: &PhysicalPlan, budget: &mut Budget) -> Result<(), Valida
                 ));
             }
             let binding = spec.binding.as_deref().unwrap_or_default();
-            check_prefilter(plan, scope_root(plan, id), binding, prefilter, budget)?;
+            check_prefilter(
+                plan,
+                ranked_root(plan, id, access),
+                binding,
+                prefilter,
+                budget,
+            )?;
         }
     }
     Ok(())
+}
+
+/// The root of the rows the ranked scan `id` ranks: for a window, the input
+/// of the innermost `TargetCut` above it, the window's population, which a
+/// row written after the window does not narrow; otherwise its scope's root
+/// ([`scope_root`]).
+fn ranked_root(plan: &PhysicalPlan, id: NodeId, access: &RankedAccess) -> NodeId {
+    if access.scope == RankScope::Window {
+        let window = plan
+            .live()
+            .filter_map(|(_, node)| match node {
+                PhysicalNode::TargetCut { input, .. } => Some(*input),
+                _ => None,
+            })
+            .map(|input| (input, plan.subtree(input)))
+            .filter(|(_, below)| below.contains(&id))
+            .min_by_key(|(_, below)| below.len());
+        if let Some((input, _)) = window {
+            return input;
+        }
+    }
+    scope_root(plan, id)
+}
+
+/// The nodes every row of `root` is built from: `root` and every node
+/// reached from it through [`PhysicalNode::required_inputs`] alone.
+fn required_pipeline(
+    plan: &PhysicalPlan,
+    root: NodeId,
+    budget: &mut Budget,
+) -> Result<Vec<NodeId>, ValidationError> {
+    let mut nodes = Vec::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        budget.visit(1)?;
+        let node = plan.node(id).ok_or_else(|| {
+            ValidationError::violated("plan shape", format!("node {id} is a tombstone"))
+        })?;
+        nodes.push(id);
+        pending.extend(node.required_inputs());
+    }
+    Ok(nodes)
 }
 
 /// The root of the scope `id` belongs to: the input of the innermost
@@ -2209,10 +2258,11 @@ fn check_arm_order(
     }
 }
 
-/// Every hop of a pre-pass is a required first hop of `binding` in the
-/// pipeline under `root`: a top-level traversal leaving the scanned binding
-/// over that one edge type in that direction, at least one hop long. Such
-/// an eligible set holds every row that can survive the traversal.
+/// Every hop of a pre-pass is a required first hop of `binding` under
+/// `root`: a traversal every row of `root` is built from
+/// ([`required_pipeline`]), leaving the scanned binding over that one edge
+/// type in that direction, at least one hop long. Such an eligible set holds
+/// every row that can survive the traversal.
 fn check_prefilter(
     plan: &PhysicalPlan,
     root: NodeId,
@@ -2223,7 +2273,11 @@ fn check_prefilter(
     if prefilter.hops.is_empty() {
         return Ok(());
     }
-    let nodes = pipeline(plan, root, budget)?;
+    // Only the nodes every ranked row is built from: a hop under an
+    // `optional`, a negated block, a block read as a value, a correlated read
+    // or one `union` arm, or one written after a window, constrains no row
+    // the scan ranks, and narrowing the scan by it drops rows.
+    let nodes = required_pipeline(plan, root, budget)?;
     let scanned = nodes.iter().any(|id| {
         matches!(plan.node(*id), Some(PhysicalNode::Scan { spec, .. })
             if spec.binding.as_deref() == Some(binding)
@@ -2241,25 +2295,79 @@ fn check_prefilter(
         ));
     }
     for hop in &prefilter.hops {
-        let required = nodes.iter().any(|id| {
-            matches!(plan.node(*id), Some(PhysicalNode::Expand { src, edges, min_hops, .. })
-            if src == binding
-                && *min_hops > 0
-                && edges.named().is_some_and(|member| {
+        let mut required = false;
+        let mut far_holds = hop.far.is_none();
+        for id in &nodes {
+            let Some(PhysicalNode::Expand {
+                src,
+                dst,
+                edges,
+                min_hops,
+                max_hops,
+                ..
+            }) = plan.node(*id)
+            else {
+                continue;
+            };
+            if src != binding
+                || *min_hops == 0
+                || !edges.named().is_some_and(|member| {
                     member.edge_type == hop.edge_type && member.direction == hop.direction
-                }))
-        });
+                })
+            {
+                continue;
+            }
+            required = true;
+            // A far side narrows the hop to the neighbors its filtered build
+            // keeps: only an exact single hop whose destination a required
+            // `HashJoin` builds from that very scan.
+            if let Some(far) = hop.far
+                && *min_hops == 1
+                && *max_hops == Some(1)
+                && far_builds(plan, &nodes, dst, far)
+            {
+                far_holds = true;
+            }
+        }
+        if required && !far_holds {
+            return Err(ValidationError::violated(
+                "declared policy",
+                format!(
+                    "the pre-pass of `${binding}` narrows its {} {:?} hop by a far side that is not the filtered build of that single hop's destination",
+                    hop.edge_type, hop.direction
+                ),
+            ));
+        }
         if !required {
             return Err(ValidationError::violated(
                 "declared policy",
                 format!(
-                    "the pre-pass of `${binding}` requires a {} {:?} hop no traversal of the query requires",
+                    "the pre-pass of `${binding}` requires a {} {:?} hop that not every row it ranks traverses",
                     hop.edge_type, hop.direction
                 ),
             ));
         }
     }
     Ok(())
+}
+
+/// Whether `far` is the filtered, unranked table `Scan` of `dst` that a
+/// `HashJoin` among the required `nodes` builds `dst` from.
+fn far_builds(plan: &PhysicalPlan, nodes: &[NodeId], dst: &str, far: NodeId) -> bool {
+    let filtered_table_scan = matches!(
+        plan.node(far),
+        Some(PhysicalNode::Scan {
+            source: ScanInput::Table,
+            spec,
+            ranked: None,
+            ..
+        }) if spec.binding.as_deref() == Some(dst) && spec.filter.is_some()
+    );
+    filtered_table_scan
+        && nodes.iter().any(|id| {
+            matches!(plan.node(*id), Some(PhysicalNode::HashJoin { build, binding, .. })
+                if *build == far && binding == dst)
+        })
 }
 
 /// The node under a root hydration, else the root.

@@ -1351,9 +1351,15 @@ during synchronous optimization. Async scan
   csr` and `score $d: bm25 ran two_pass` read it from the report of the same run, joined by node `id`.
 - A pre-pass is a `Prefilter` on the scan it serves: `RankedAccess.prefilter`
   on a `nearest` scan, standing alone or a fusion arm's, feeds that scan. It
-  names the ranked type, the required first hops (the top-level `Expand`s of
-  the scan's own pipeline leaving the ranked binding with `min_hops > 0`)
-  and the scan ids it feeds. `nearest_prefilter_gate` (`engine/search.rs`)
+  names the ranked type, the required first hops (the `Expand`s leaving the
+  ranked binding with `min_hops > 0` that every row of the scan's own
+  pipeline traverses: reached through `PhysicalNode::required_inputs` alone,
+  so never one under an `optional`, a negated block, a block read as a value,
+  a correlated read or one arm of a `union` or a fusion) and the scan ids it
+  feeds. A hop that is an exact single hop may also name a far side
+  (`Hop.far`): the filtered table scan a required `HashJoin` builds its
+  destination from, so the eligible set keeps only the rows with a neighbor
+  that filter keeps; acceptance refuses a far side that is anything else. `nearest_prefilter_gate` (`engine/search.rs`)
   takes the descriptor and the policy, reads the store (adjacency, corpus
   size) and writes the
   eligible set into the `Pass` keyed by node id; a descriptor with no
@@ -1637,7 +1643,8 @@ empty and runs no scan: the whole answer of a
 `nearest` standing alone, one arm's rows under a fusion. The gate is
 answer-changing by design (it ranks the eligible entities exactly instead of
 the global window's survivors). Acceptance checks that every hop of a pre-pass is a
-required first hop of the query. The execution report records each gate's
+required first hop of the rows the scan ranks: one every row of its scope (a
+window's population, for a window) traverses through required inputs. The execution report records each gate's
 verdict with the counts it read and each probe attempt per overfetch rung
 (`search` decisions), and a replay must record the same.
 

@@ -316,7 +316,9 @@ query related_chunks($artifact_slug: String, $q: Vector(1536)) {
 ```
 
 Scoping fixes the answer, not always the cost: a `nearest` scan, an `rrf`
-arm's included, prefilters to the traversal's eligible entities only when they are few:
+arm's included, prefilters to the traversal's eligible entities only when they are few
+(only a traversal every population row takes counts; one inside `optional { }`,
+`not exists { }` or a block narrows nothing):
 within `OMNIGRAPH_RRF_GATE_RATIO` of the ranked type (default 10%) and at most
 `OMNIGRAPH_RRF_GATE_MAX_IDS` (default 100000). Otherwise the ranked type is
 scanned and the traversal keeps the rows it reaches. A `bm25` scores the

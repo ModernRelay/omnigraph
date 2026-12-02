@@ -186,11 +186,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// One required first hop from a ranked binding: a top-level `Expand` that
-/// leaves it with `min_hops > 0`. `far`, declared on an exact single hop
-/// only, is the filtered `Scan` a `HashJoin` builds the hop's destination
-/// from: the pre-pass then admits only the ranked rows with a neighbor that
-/// scan keeps, instead of any row with a neighbor at all.
+/// One required first hop from a ranked binding: an `Expand` that leaves it
+/// with `min_hops > 0`, reached from the ranked scan's scope through
+/// [`PhysicalNode::required_inputs`] alone, so every row of that scope
+/// traversed it. `far`,
+/// declared on an exact single hop only, is the filtered `Scan` a required
+/// `HashJoin` builds the hop's destination from: the pre-pass then admits
+/// only the ranked rows with a neighbor that scan keeps, instead of any row
+/// with a neighbor at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hop {
     pub edge_type: String,
@@ -202,8 +205,10 @@ pub struct Hop {
 /// ids of `ranked_type` that have every hop in `hops` and ANDs them into the
 /// scans `feeds` names as `id IN (...)`, when the gate policy admits the set.
 /// Empty `hops` admits nothing: the run records the shape fallback and the
-/// scans run as planned. Every hop is a required first hop of the query, so
-/// the eligible set holds every row that can survive the traversal.
+/// scans run as planned. Every hop is a required first hop of the ranked
+/// rows' scope, so the eligible set holds every row that can survive it; a
+/// hop only an `optional`, a negated block, a block read as a value, a
+/// correlated read or one arm of a `union` writes is not one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefilter {
     pub ranked_type: String,
@@ -1201,6 +1206,56 @@ pub fn operator_rows() -> Vec<OperatorRow> {
 }
 
 impl PhysicalNode {
+    /// The inputs every row the node yields draws a row from: a row leaves
+    /// only with a row of each. An input a row can leave without is not one:
+    /// the inner tree of an `optional` (a row leaves with nulls), of a
+    /// negated block or a block read as a value (`AntiJoin`), and of a
+    /// correlated read (`Correlate` with an input, whose read can yield a
+    /// row its inner tree never matched); and each arm of a `union` or a
+    /// fusion, since a row comes from either. A read without an input yields
+    /// its inner tree's rows, so that tree is required. A pre-pass that
+    /// narrows a ranked scan by a hop is sound only when every row needs the
+    /// hop, so it takes its hops from these inputs alone. Every kind is named,
+    /// so a new one decides.
+    pub fn required_inputs(&self) -> Vec<NodeId> {
+        match self {
+            Self::AntiJoin { input, .. }
+            | Self::OptionalJoin { input, .. }
+            | Self::Correlate {
+                input: Some(input), ..
+            } => vec![*input],
+            Self::Correlate {
+                input: None, inner, ..
+            } => vec![*inner],
+            Self::Union { .. } | Self::Fuse { .. } => Vec::new(),
+            Self::MetadataCount { .. }
+            | Self::Scan { .. }
+            | Self::SortMergeJoin { .. }
+            | Self::HashJoin { .. }
+            | Self::HydrateByAddress { .. }
+            | Self::HydrateColumns { .. }
+            | Self::RowCompare { .. }
+            | Self::ClassifyThreeWay { .. }
+            | Self::Limit { .. }
+            | Self::TargetCut { .. }
+            | Self::Score { .. }
+            | Self::Let { .. }
+            | Self::Page { .. }
+            | Self::CrossJoin { .. }
+            | Self::ContainsJoin { .. }
+            | Self::Filter { .. }
+            | Self::Expand { .. }
+            | Self::OuterReference { .. }
+            | Self::Projection { .. }
+            | Self::Aggregate { .. }
+            | Self::Sort { .. }
+            | Self::CsvSource { .. }
+            | Self::Validate { .. }
+            | Self::FragmentWrite { .. }
+            | Self::DeltaSource { .. } => self.inputs(),
+        }
+    }
+
     /// Whether the node traverses edges: an `Expand`, or an `AntiJoin`,
     /// whose inner tree runs over the CSR.
     pub fn traverses(&self) -> bool {

@@ -1839,6 +1839,120 @@ fn a_prepass_off_the_required_hops_fails_the_declared_policy() {
     }
 }
 
+/// A hop not every ranked row traverses (one an `optional`, a negated
+/// block, a block read as a value or a correlated read writes, or one
+/// written after a window) declares no pre-pass, and a plan edited to
+/// narrow the scan by it is refused: the narrowed scan would drop rows of
+/// the population that never take the hop.
+#[test]
+fn a_prepass_by_a_hop_not_every_ranked_row_takes_fails_the_declared_policy() {
+    let ranked = |population: &str, order: &str| {
+        format!(
+            "query q($v: Vector(2)) {{ match {{ let $pop = {population}, from nearest($pop, $d.embedding, $v, k: 3) as $distance }} return {{ $d.slug }} {order} }}"
+        )
+    };
+    let leading = "order { $distance } limit 3";
+    let queries = [
+        ranked(
+            "{ match { $d: Doc, optional { $e: Doc, $d cites $e } } return { $d } }",
+            leading,
+        ),
+        ranked(
+            "{ match { $d: Doc } where not exists { $e: Doc, $d cites $e } return { $d } }",
+            leading,
+        ),
+        ranked(
+            "{ match { $d: Doc, let $n = count { $e: Doc, $d cites $e } } return { $d } }",
+            leading,
+        ),
+        ranked(
+            "{ match { $d: Doc, from { match { $e: Doc, $d cites $e } return { count($e) as m } } } return { $d } }",
+            leading,
+        ),
+        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance, $e: Doc, $d cites $e } return { $d.slug } order { $d.slug } }".to_string(),
+    ];
+    for query in &queries {
+        let fixture = Fixture::new(
+            query,
+            &[(
+                "v",
+                Literal::List(vec![Literal::Float(0.0), Literal::Float(1.0)]),
+            )],
+        );
+        let mut plan = fixture.plan();
+        let Some(&scan) = node_ids(&plan, |node| node.ranked().is_some()).first() else {
+            panic!("`{query}` plans no ranked scan to narrow");
+        };
+        let declared = ranked_access(&mut plan).prefilter.clone();
+        assert!(
+            declared
+                .as_ref()
+                .is_none_or(|prefilter| prefilter.hops.is_empty()),
+            "`{query}` declares a pre-pass by a hop not every ranked row takes: {declared:?}"
+        );
+        fixture
+            .accept(plan.clone())
+            .unwrap_or_else(|error| panic!("`{query}` is not accepted: {error:?}"));
+        ranked_access(&mut plan).prefilter = Some(crate::physical::Prefilter {
+            ranked_type: "Doc".to_string(),
+            hops: vec![crate::physical::Hop {
+                edge_type: "Cites".to_string(),
+                direction: omnigraph_compiler::types::Direction::Out,
+                far: None,
+            }],
+            feeds: vec![scan],
+        });
+        let (check, detail) = fixture.refused(plan);
+        assert_eq!(check, "declared policy", "`{query}`: {detail}");
+        assert!(
+            detail.contains("not every row it ranks traverses"),
+            "`{query}`: {detail}"
+        );
+    }
+}
+
+/// A far side narrows a hop to the neighbors its filtered build keeps, so a
+/// plan declares one only for an exact single hop whose destination a
+/// required `HashJoin` builds from that filtered scan (the case
+/// `planner/nearest_scoped_by_a_filtered_single_hop_ranks_only_the_scope`
+/// holds the accepted one). Here the destination is read by a filtered scan
+/// no `HashJoin` builds from: a far side naming it, or naming the ranked scan,
+/// is refused.
+#[test]
+fn a_far_side_off_its_hops_filtered_build_fails_the_declared_policy() {
+    let fixture = Fixture::new(
+        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc, $d cites $e, $e: Doc } where $e.year = 3 return { $d, $e } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $d.slug } order { $distance } limit 3 }",
+        &[(
+            "v",
+            Literal::List(vec![Literal::Float(0.0), Literal::Float(1.0)]),
+        )],
+    );
+    let mut plan = fixture.plan();
+    assert_eq!(
+        ranked_access(&mut plan)
+            .prefilter
+            .as_ref()
+            .map(|prefilter| prefilter.hops.iter().map(|hop| hop.far).collect::<Vec<_>>()),
+        Some(vec![None]),
+        "the `cites` hop is declared with no far side"
+    );
+    fixture
+        .accept(plan.clone())
+        .expect("the declared pre-pass is accepted");
+    let ranked = node_ids(&plan, |node| node.ranked().is_some())[0];
+    let destination = node_ids(&plan, |node| {
+        matches!(node, PhysicalNode::Scan { spec, ranked: None, .. }
+            if spec.binding.as_deref() == Some("e") && spec.filter.is_some())
+    })[0];
+    for far in [destination, ranked] {
+        let mut plan = plan.clone();
+        ranked_access(&mut plan).prefilter.as_mut().unwrap().hops[0].far = Some(far);
+        let (check, detail) = fixture.refused(plan);
+        assert_eq!(check, "declared policy", "{detail}");
+        assert!(detail.contains("far side"), "{detail}");
+    }
+}
+
 /// The scope one query is accepted under.
 fn scope_of(query: &str, params: &[(&str, Literal)]) -> ValidationScope {
     let fixture = Fixture::new(query, params);

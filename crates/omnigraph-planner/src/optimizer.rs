@@ -2098,9 +2098,9 @@ fn key_set_trees(
     Ok(trees)
 }
 
-/// The nodes of the pipeline under `root` that constrain its rows: every
-/// node reachable from `root` without entering an `AntiJoin`'s inner tree.
-fn top_level(plan: &PhysicalPlan, root: NodeId) -> Vec<NodeId> {
+/// The nodes every row of `root` is built from: `root` and every node
+/// reached from it through [`PhysicalNode::required_inputs`] alone.
+fn required_nodes(plan: &PhysicalPlan, root: NodeId) -> Vec<NodeId> {
     let mut nodes = Vec::new();
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
@@ -2108,10 +2108,7 @@ fn top_level(plan: &PhysicalPlan, root: NodeId) -> Vec<NodeId> {
             continue;
         };
         nodes.push(id);
-        match node {
-            PhysicalNode::AntiJoin { input, .. } => pending.push(*input),
-            other => pending.extend(other.inputs()),
-        }
+        pending.extend(node.required_inputs());
     }
     nodes
 }
@@ -3132,11 +3129,14 @@ impl Lowering<'_> {
         Ok(scan)
     }
 
-    /// The filtered table scan a traversal destination `dst` is read from, a
-    /// `HashJoin` build side with a pushed filter; `None` when the far side
-    /// is unfiltered (narrows nothing) or an id lookup (cannot run first).
-    fn far_scan(&self, dst: &str) -> Option<NodeId> {
-        self.physical.live().find_map(|(_, node)| match node {
+    /// The filtered table scan a traversal destination `dst` is read from: a
+    /// `HashJoin` among the required nodes `top` ([`required_nodes`]) whose
+    /// build side carries a pushed filter, so every ranked row passes that
+    /// join; `None` when the far side is unfiltered (narrows nothing), an id
+    /// lookup (cannot run first), or joined only where a row can leave
+    /// without it.
+    fn far_scan(&self, top: &[NodeId], dst: &str) -> Option<NodeId> {
+        top.iter().find_map(|id| match self.physical.node(*id)? {
             PhysicalNode::HashJoin { build, binding, .. } if binding == dst => {
                 match self.physical.node(*build) {
                     Some(PhysicalNode::Scan {
@@ -3154,9 +3154,11 @@ impl Lowering<'_> {
         })
     }
 
-    /// The pre-pass the top-level nodes `top` admit for `binding` (scanned by
-    /// `scan`, feeding `feeds`): the `Expand`s leaving it with `min_hops > 0`,
-    /// none when an `Expand` introduces it (the gate's shape fence).
+    /// The pre-pass the required nodes `top` (every row of the ranked scope
+    /// is built from each, [`required_nodes`]) admit for `binding` (scanned
+    /// by `scan`, feeding `feeds`): the `Expand`s leaving it with
+    /// `min_hops > 0`, none when an `Expand` introduces it (the gate's shape
+    /// fence).
     fn prefilter(
         &self,
         top: &[NodeId],
@@ -3208,11 +3210,11 @@ impl Lowering<'_> {
                             "an unbudgeted prefilter contains an edge selection".to_string(),
                         ));
                     };
-                    let single_hop = *min_hops == 1 && max_hops.unwrap_or(1) == 1;
+                    let single_hop = *min_hops == 1 && *max_hops == Some(1);
                     hops.push(Hop {
                         edge_type: member.edge_type.clone(),
                         direction: member.direction,
-                        far: single_hop.then(|| self.far_scan(dst)).flatten(),
+                        far: single_hop.then(|| self.far_scan(top, dst)).flatten(),
                     });
                 }
                 _ => {}
@@ -3689,7 +3691,7 @@ impl Lowering<'_> {
                     policy: Some(NearestPolicy::DEFAULT),
                 };
                 let (score, scan) = self.rank(lowered, binding, access)?;
-                let top = top_level(&self.physical, lowered);
+                let top = required_nodes(&self.physical, lowered);
                 let expanded_from = top.iter().any(|id| {
                     matches!(self.physical.node(*id), Some(PhysicalNode::Expand { src, .. }) if src == binding)
                 });
