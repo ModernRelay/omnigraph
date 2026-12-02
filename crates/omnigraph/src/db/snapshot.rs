@@ -324,6 +324,19 @@ impl Snapshot {
         self.inner.open_lance_dataset(type_key).await
     }
 
+    pub(crate) async fn derived_from_table<T, F, Fut>(
+        &self,
+        type_key: &str,
+        derive: F,
+    ) -> Result<std::sync::Arc<T>>
+    where
+        T: std::any::Any + Send + Sync,
+        F: FnOnce(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.inner.derived_from_table(type_key, derive).await
+    }
+
     pub(crate) fn set_read_caches(&mut self, caches: omnigraph_catalog::SnapshotReadCaches) {
         self.inner.set_read_caches(caches);
     }
