@@ -1250,43 +1250,21 @@ fn incarnation_key(identifier: &lance::dataset::refs::BranchIdentifier) -> Resul
 /// a cutoff. Manifest times are not monotonic in the version (each writer
 /// stamps its own clock), so every undecided version is read, as many at
 /// once as the store's I/O parallelism allows.
-async fn retained_versions(
-    opened: &CollectorBranch,
-    keep: Option<u32>,
-    cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    keep_base: bool,
-    cost: &mut CollectorCost,
-) -> Result<(Vec<u64>, Vec<u64>)> {
-    let versions = opened.version_numbers().await?;
-    fail(&CLEANUP_COLLECTOR_MID_BRANCH_READ)?;
-    let (mut retained, undecided) = retained_by_position(&versions, keep, keep_base);
-    let Some(cutoff) = cutoff else {
-        return Ok((retained, undecided));
-    };
-    cost.manifest_time_reads += undecided.len() as u64;
-    let mut would_prune = Vec::new();
-    let read = opened.read_versions(&undecided).await?;
-    for (listed, manifest) in undecided.into_iter().zip(read) {
-        if manifest.timestamp >= cutoff {
-            retained.push(listed);
-        } else {
-            would_prune.push(listed);
-        }
-    }
-    retained.sort_unstable();
-    Ok((retained, would_prune))
-}
-
-/// Choose the first content publication to retain. A claim, release, or
-/// registration can advance the native version without spending a place in
-/// `--keep`. A clock reversal between commits cannot leave a hole above the
-/// floor. A fork also retains its inherited snapshot on its own tree.
+/// The branch's `__manifest` versions the policy retains, and the rest:
+/// HEAD, the newest `keep` graph commits on the branch's own publication
+/// chain (at least one) and every one newer than `cutoff`, and, for a fork,
+/// its inherited snapshot on its own tree. A claim, a cleanup release or a
+/// branch row advances the native version without a graph commit, so it
+/// never spends a place in `--keep`, at every format. A clock reversal
+/// between commits cannot leave a hole above the floor. With a `release`
+/// (format v20), the floor never drops below the completed release's and is
+/// recorded in the next one, and the fork point must still be retained.
 async fn released_versions(
     opened: &CollectorBranch,
     graph: &CommitGraph,
     keep: Option<u32>,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    release: &mut ReleaseInventory,
+    mut release: Option<&mut ReleaseInventory>,
     cost: &mut CollectorCost,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
     let versions = opened.version_numbers().await?;
@@ -1303,12 +1281,14 @@ async fn released_versions(
     loop {
         let snapshot = ReleaseSnapshot::from_commit(commit)?;
         if snapshot.native != native {
-            if !release.previous.completed_retains(&snapshot) {
-                return Err(OmniError::manifest_conflict(format!(
-                    "the fork point of '{native}' was released before this branch was captured"
-                )));
+            if let Some(release) = release.as_deref_mut() {
+                if !release.previous.completed_retains(&snapshot) {
+                    return Err(OmniError::manifest_conflict(format!(
+                        "the fork point of '{native}' was released before this branch was captured"
+                    )));
+                }
+                release.roots.bases.insert(snapshot);
             }
-            release.roots.bases.insert(snapshot);
             break;
         }
         publications.insert(snapshot.version, snapshot);
@@ -1340,9 +1320,8 @@ async fn released_versions(
     {
         let mut floor = *floor;
         let previous_floor = release
-            .previous
-            .completed
-            .as_ref()
+            .as_deref()
+            .and_then(|release| release.previous.completed.as_ref())
             .and_then(|completed| completed.roots.floor_version(native))
             .unwrap_or(0);
         floor = floor.max(previous_floor);
@@ -1362,12 +1341,14 @@ async fn released_versions(
                 }
             }
         }
-        let exact = publications.get(&floor).ok_or_else(|| {
-            OmniError::manifest_conflict(format!(
-                "the completed floor of '{native}' is absent from its publication chain"
-            ))
-        })?;
-        release.roots.set_floor(exact.clone());
+        if let Some(release) = release {
+            let exact = publications.get(&floor).ok_or_else(|| {
+                OmniError::manifest_conflict(format!(
+                    "the completed floor of '{native}' is absent from its publication chain"
+                ))
+            })?;
+            release.roots.set_floor(exact.clone());
+        }
         retained.extend(publications.range(floor..).map(|(version, _)| *version));
     }
     let listed: BTreeSet<_> = versions.iter().copied().collect();
@@ -1379,27 +1360,6 @@ async fn released_versions(
     Ok(versions
         .into_iter()
         .partition(|version| retained.contains(version)))
-}
-
-/// The part of the retention rule that version numbers decide: HEAD, the
-/// newest `keep` and, with `keep_base`, the oldest are retained; the rest,
-/// ascending, are left to the cutoff, and pruned without one.
-fn retained_by_position(
-    versions: &[u64],
-    keep: Option<u32>,
-    keep_base: bool,
-) -> (Vec<u64>, Vec<u64>) {
-    let mut sorted = versions.to_vec();
-    sorted.sort_unstable();
-    let (Some(&base), Some(&head)) = (sorted.first(), sorted.last()) else {
-        return (Vec::new(), Vec::new());
-    };
-    let floor = keep.map(|keep| sorted[sorted.len().saturating_sub((keep as usize).max(1))]);
-    sorted.into_iter().partition(|&version| {
-        version == head
-            || (keep_base && version == base)
-            || floor.is_some_and(|floor| version >= floor)
-    })
 }
 
 /// Per table location, the staged pins as `(staged version, linear twin)`
@@ -1741,29 +1701,15 @@ pub(crate) async fn plan_collection(
         }
         let head_version = opened.head_version();
         let graph = opened.commit_graph(&db.history).await?;
-        let (retained, would_prune) = match &mut report.release {
-            Some(release) => {
-                released_versions(
-                    &opened,
-                    &graph,
-                    keep_versions,
-                    cutoff,
-                    release,
-                    &mut report.cost,
-                )
-                .await?
-            }
-            None => {
-                retained_versions(
-                    &opened,
-                    keep_versions,
-                    cutoff,
-                    branch.is_some(),
-                    &mut report.cost,
-                )
-                .await?
-            }
-        };
+        let (retained, would_prune) = released_versions(
+            &opened,
+            &graph,
+            keep_versions,
+            cutoff,
+            report.release.as_mut(),
+            &mut report.cost,
+        )
+        .await?;
         let entries = opened.rows().await?;
         let cut = table_pin_keys(&entries);
         for entry in entries {
@@ -4206,47 +4152,5 @@ mod orphan_clock_tests {
             .await
             .unwrap();
         assert_eq!(cost.clock_reads, 0, "a plan makes no store request");
-    }
-}
-
-#[cfg(test)]
-mod retention_tests {
-    use super::retained_by_position;
-
-    /// HEAD always; the newest `keep` (at least one); the oldest only for a
-    /// graph branch; everything else is left to the cutoff, ascending, and
-    /// the listing's order does not matter.
-    #[test]
-    fn version_numbers_decide_head_newest_and_base() {
-        let listed = [4, 1, 5, 2, 3];
-        assert_eq!(
-            retained_by_position(&[], Some(2), true),
-            (Vec::new(), Vec::new())
-        );
-        assert_eq!(
-            retained_by_position(&listed, None, false),
-            (vec![5], vec![1, 2, 3, 4])
-        );
-        assert_eq!(
-            retained_by_position(&listed, Some(2), false),
-            (vec![4, 5], vec![1, 2, 3])
-        );
-        assert_eq!(
-            retained_by_position(&listed, Some(0), false),
-            (vec![5], vec![1, 2, 3, 4]),
-            "a zero keep still keeps HEAD"
-        );
-        assert_eq!(
-            retained_by_position(&listed, Some(9), false),
-            (vec![1, 2, 3, 4, 5], Vec::new())
-        );
-        assert_eq!(
-            retained_by_position(&listed, Some(2), true),
-            (vec![1, 4, 5], vec![2, 3])
-        );
-        assert_eq!(
-            retained_by_position(&[7], None, true),
-            (vec![7], Vec::new())
-        );
     }
 }

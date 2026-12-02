@@ -643,16 +643,21 @@ and is not checked: its graph refuses every other opener, so no `cleanup`
 runs between its stage and its commit. A failed trace keeps its table, and incomplete origin tracing
 prevents physical-file deletion across the run.
 
-`--keep N` retains the newest N `__manifest` versions per live branch, which is
-N graph commits, and every table version they pin; it never counts Lance
-versions of a dataset. Every policy takes the version numbers from the
+`--keep N` retains, per live branch, HEAD and the `__manifest` versions of the
+newest N graph commits on the branch's own publication chain (its lineage from
+the head back to its fork point), and every table version they pin; it never
+counts Lance versions of a dataset, nor a `__manifest` version that records no
+graph commit: a claim, a cleanup release, and from format 18 a branch row and
+its retirement, which are versions of main's catalog
+(`collector::released_versions`, one rule at every format). Every policy takes
+the version numbers from the
 `_versions/` listing (`Dataset::version_refs`, which reads no manifest, as
 Lance's `retain_n_versions` does since lance#9019), so `--keep` alone reads only
 the manifests it retains and those of the selected merge bases, which
 `retained_merge_bases` pins even when the policy prunes them. `--older-than`
-retains every `__manifest` version newer than the cutoff. It reads the commit
-time of each version that the newest-N, HEAD and branch-base rule leaves
-undecided through `Dataset::checkout_version` (a HEAD and a GET each), as many
+retains every graph commit newer than the cutoff. It reads the commit time of
+each publication below the newest-N floor (at format 20, above the completed
+release's floor) through `Dataset::checkout_version` (a HEAD and a GET each), as many
 at once as the store's `io_parallelism` allows, and no other: Lance stamps a
 manifest with its writer's clock, so the times are not monotonic in the version.
 Each is classified under its listed number, and a body naming another version is

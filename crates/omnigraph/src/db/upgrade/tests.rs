@@ -3089,10 +3089,12 @@ async fn cleanup_after_upgrade_with_keep_four_and_older_than() {
     let pinned_roots =
         std::collections::BTreeSet::from([source.a_root, source.b_root, source.c_root]);
     let feature = (Some("feature".to_string()), vec![2, 3, 4], vec![]);
-    for (options, main) in [
-        (week.clone(), (None, (1..=7).collect(), vec![])),
-        (keep(4), (None, vec![4, 5, 6, 7], vec![1, 2, 3])),
-    ] {
+    // Main's graph commits are its versions 1 to 3 (#1651): version 4
+    // published a contract and no commit, and the upgrade's versions 5 to 7
+    // record none either. Each policy keeps every commit and HEAD, and no
+    // version without a commit spends a place in `--keep`.
+    let main = (None, vec![1, 2, 3, 7], vec![4, 5, 6]);
+    for (options, main) in [(week.clone(), main.clone()), (keep(4), main)] {
         let (roots, branches) = person_roots(&graph, options).await;
         assert_eq!(branches, [main, feature.clone()]);
         assert_eq!(roots, pinned_roots);
@@ -3133,6 +3135,80 @@ async fn cleanup_after_upgrade_with_keep_four_and_older_than() {
     }
 }
 
+/// The `Person` rows the published graph commit `commit` serves, or the
+/// refusal of a read whose table version cleanup reclaimed.
+async fn rows_at_commit(graph: &Omnigraph, commit: &str) -> Result<usize> {
+    use crate::db::{ReadTarget, SnapshotId};
+    let snapshot = graph
+        .snapshot_of(ReadTarget::snapshot(SnapshotId::new(commit.to_string())))
+        .await?;
+    let person = graph
+        .storage()
+        .open_snapshot_at_table(&snapshot, PERSON)
+        .await?;
+    graph.storage().count_rows(&person, None).await
+}
+
+/// Below the cleanup-release format, `--keep` still counts graph commits.
+/// From format 18 a branch create publishes its row on main's catalog and a
+/// branch delete retires it there; neither is a graph commit, so neither
+/// spends a place. `--keep 2` keeps main's two newest commits readable, the
+/// one the deleted branch started at included.
+// contract: reclaim:1
+#[tokio::test]
+async fn cleanup_keep_counts_graph_commits_below_the_release_format_issue_1651() {
+    use crate::db::manifest::migrations::{BRANCH_ROWS_STAMP, CLEANUP_RELEASE_STAMP};
+    use crate::db::{ReadTarget, SnapshotId};
+    #[cfg(feature = "failpoints")]
+    let _scenario = crate::seams::FailScenario::setup();
+    for stamp in [BRANCH_ROWS_STAMP, IN_PLACE_UPGRADE_TARGET] {
+        let (_dir, uri) = fresh_graph().await;
+        let mut main = open(&uri, None).await.unwrap();
+        set_stamp_for_test(&mut main, stamp).await.unwrap();
+        let graph = Arc::new(Omnigraph::open(&uri).await.unwrap());
+        let mut commits = Vec::new();
+        for name in ["a", "b", "c"] {
+            insert(&graph, "main", name).await;
+            commits.push(
+                graph.list_commits(None).await.unwrap()[0]
+                    .graph_commit_id
+                    .clone(),
+            );
+        }
+        let before = version_of(&uri, None).await;
+        graph
+            .branch_create_from(
+                ReadTarget::snapshot(SnapshotId::new(commits[1].clone())),
+                "probe",
+            )
+            .await
+            .unwrap();
+        graph.branch_delete("probe").await.unwrap();
+        assert!(
+            version_of(&uri, None).await > before,
+            "v{stamp}: the branch's row and its retirement are versions of main's catalog"
+        );
+        assert_eq!(stamp_of(&uri, None).await, Some(stamp));
+        assert!(stamp < CLEANUP_RELEASE_STAMP);
+
+        let stats = graph.cleanup_as(keep(2), None).await.unwrap();
+        assert!(
+            stats.iter().all(|row| row.error.is_none()),
+            "v{stamp}: {stats:?}"
+        );
+        assert_eq!(
+            rows_at_commit(&graph, &commits[1]).await.unwrap(),
+            2,
+            "v{stamp}: keep 2 retains main's second-newest commit"
+        );
+        assert_eq!(rows_at_commit(&graph, &commits[2]).await.unwrap(), 3);
+        assert!(
+            rows_at_commit(&graph, &commits[0]).await.is_err(),
+            "v{stamp}: keep 2 reclaims the third-newest commit"
+        );
+    }
+}
+
 #[tokio::test]
 async fn merge_with_legacy_base_pins_and_collector_keeps_it() {
     #[cfg(feature = "failpoints")]
@@ -3144,11 +3220,14 @@ async fn merge_with_legacy_base_pins_and_collector_keeps_it() {
     );
     let graph = Arc::new(Omnigraph::open(&source.root).await.unwrap());
     let (roots, branches) = person_roots(&graph, keep(1)).await;
+    // Keep 1 is each branch's newest graph commit (main's 3, feature's 3)
+    // beside HEAD and feature's base; the upgrade's stamps record no commit
+    // (#1651).
     assert_eq!(
         branches,
         [
-            (None, vec![7], vec![1, 2, 3, 4, 5, 6]),
-            (Some("feature".to_string()), vec![2, 4], vec![3]),
+            (None, vec![3, 7], vec![1, 2, 4, 5, 6]),
+            (Some("feature".to_string()), vec![2, 3, 4], vec![]),
         ]
     );
     assert!(
