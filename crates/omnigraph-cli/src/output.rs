@@ -724,6 +724,12 @@ pub(crate) fn write_load_human(
     if let Some(diagnostic) = payload.embedding_generation {
         writeln!(writer, "{}", diagnostic.message())?;
     }
+    if let Some(error) = &payload.index_check_error {
+        writeln!(
+            writer,
+            "the index check after the load failed ({error}); see `omnigraph index status`"
+        )?;
+    }
     if let Some(indexes) = payload.indexes_not_current.as_deref()
         && !indexes.is_empty()
     {
@@ -790,17 +796,29 @@ pub(crate) fn write_index_status_human(
     for index in &report.indexes {
         write_index_status_line(index, writer)?;
     }
-    let not_current = report
-        .indexes
-        .iter()
-        .filter(|index| index.state != omnigraph_api_types::IndexState::Current)
-        .count();
-    writeln!(
+    let count = |state| {
+        report
+            .indexes
+            .iter()
+            .filter(|index| index.state == state)
+            .count()
+    };
+    use omnigraph_api_types::IndexState;
+    let unsupported = count(IndexState::Unsupported);
+    let needing_attention = report.indexes.len() - count(IndexState::Current) - unsupported;
+    write!(
         writer,
         "{} of {} declared indexes are not current",
-        not_current,
+        needing_attention + unsupported,
         report.indexes.len()
     )?;
+    if unsupported > 0 {
+        write!(
+            writer,
+            " ({unsupported} unsupported: a declaration no index is built for; no command clears it)"
+        )?;
+    }
+    writeln!(writer)?;
     Ok(())
 }
 
@@ -2618,6 +2636,7 @@ mod tests {
             actor_id: None,
             commit: None,
             indexes_not_current: None,
+            index_check_error: None,
         };
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\

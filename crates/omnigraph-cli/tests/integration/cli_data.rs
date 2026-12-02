@@ -441,15 +441,13 @@ fn upgrade_check_reports_index_states_issue_1607() {
     // Missing indexes are not an upgrade concern: the JSON names them, the human report is silent.
     let report = parse_stdout_json(&output_success(&mut check(true)));
     assert_eq!(report["indexes"]["checked"], true, "{report}");
-    assert!(
-        report["indexes"]["states"]["missing"].as_u64().unwrap() > 0,
-        "{report}"
-    );
-    assert_eq!(
-        report["indexes"]["incompatible"],
-        serde_json::json!([]),
-        "{report}"
-    );
+    let main = &report["indexes"]["branches"][0];
+    assert_eq!(main["branch"], "main", "{report}");
+    assert!(main["states"]["missing"].as_u64().unwrap() > 0, "{report}");
+    // The same zero-filled shape `/readyz` carries.
+    assert_eq!(main["states"]["incompatible"], 0, "{report}");
+    assert_eq!(main["states"]["unsupported"], 0, "{report}");
+    assert_eq!(main["incompatible"], serde_json::json!([]), "{report}");
     let human = stdout_string(&output_success(&mut check(false)));
     assert!(!human.contains("indexes"), "{human}");
     assert_eq!(
@@ -462,6 +460,12 @@ fn upgrade_check_reports_index_states_issue_1607() {
     // string properties (`@key` and `@index`) carry a full-text index, and staging leaves
     // unreferenced certificate files beside the live ones, so every certificate is removed.
     output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    // Another branch: the check reads every branch, not only `main`.
+    output_success(
+        cli()
+            .args(["branch", "create", "side", "--target"])
+            .arg(&graph),
+    );
     let built = resolved_snapshot_id(&graph, "main");
     let certificates: Vec<_> = walk_files(&graph)
         .into_iter()
@@ -475,17 +479,30 @@ fn upgrade_check_reports_index_states_issue_1607() {
         fs::remove_file(certificate).unwrap();
     }
     let report = parse_stdout_json(&output_success(&mut check(true)));
-    let mut properties: Vec<_> = report["indexes"]["incompatible"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|index| index["property"].as_str().unwrap())
-        .collect();
-    properties.sort_unstable();
-    assert_eq!(properties, ["body", "slug"], "{report}");
+    let branches = report["indexes"]["branches"].as_array().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch["branch"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["main", "side"],
+        "{report}"
+    );
+    for branch in branches {
+        let mut properties: Vec<_> = branch["incompatible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| index["property"].as_str().unwrap())
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(properties, ["body", "slug"], "{report}");
+        assert_eq!(branch["states"]["incompatible"], 2, "{report}");
+    }
     let human = stdout_string(&output_success(&mut check(false)));
     assert!(
-        human.contains("2 index(es) this binary will refuse to serve"),
+        human.contains("2 index(es) this binary will refuse to serve on main")
+            && human.contains("2 index(es) this binary will refuse to serve on side"),
         "{human}"
     );
     assert!(

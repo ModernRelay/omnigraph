@@ -6,8 +6,10 @@
 A load builds no index, and nothing builds one in the background
 ([invariant 7](../../dev/invariants.md)), so a type loaded into an empty graph
 has no index on its `@key` or `@index` properties until `index build` runs;
-every lookup on it scans. Omnigraph says so in four places, all derived from
-one read of each type's published state, by the same planner `index build` uses.
+every lookup on it scans. Omnigraph says so in five places, all derived from
+one read of each type's published state. `index status` and `index build` take
+their list of declared indexes from the same enumeration, so what a build
+builds on a freshly loaded graph is what the status calls `missing`.
 
 ## The states
 
@@ -15,9 +17,16 @@ one read of each type's published state, by the same planner `index build` uses.
 |---|---|---|---|
 | `current` | Built, and covers every entity | none | none |
 | `missing` | Declared, never built | a scan | `index build` (a served cluster: the `optimize` operation) |
-| `lagging` | Built, but entities written since are not covered, or the index records no coverage | a scan of the uncovered entities | `index build` or `optimize` for a BTREE or vector index; `index rebuild --kind full-text` for a full-text index |
-| `incompatible` | Built, and must be rebuilt before it serves: a full-text index whose analyzer does not match this binary | a full-text search is refused | `index rebuild --kind full-text` |
-| `unbuildable` | Declared, and cannot be built as things stand (a vector property with no vectors yet, a multi-property `@index`, a type with no index kind) | a scan | load data, or amend the schema |
+| `lagging` | Built, but entities written since are not covered, a vector index is split into segments, or the index records no coverage | a scan of the uncovered entities | `index build` or `optimize` for a BTREE or vector index; `index rebuild --kind full-text` for a full-text index. Unknown coverage (`coverage_unknown`, legacy metadata) is cleared only by `index rebuild --kind full-text`: `index build` skips it, and no command repairs a BTREE or vector index yet |
+| `incompatible` | Built or declared, and must be rebuilt before it serves: a full-text index whose analyzer does not match this binary. Decided by the verifier a search uses, before any coverage or emptiness rule, so an empty type or an untrained declaration segment is `incompatible` too | a full-text search is refused | `index rebuild --kind full-text` |
+| `unbuildable` | Declared, and cannot be built yet because of the data: a vector property with no vectors | a scan | load vectors, then `index build` |
+| `unsupported` | Declared, and Omnigraph builds no such index: a multi-property `@index`, or a property whose type has no index kind (a list) | a scan | none: change the schema declaration |
+
+`unsupported` is a fact about the schema, not a condition to alarm on: no
+command clears it, so it stands until the declaration changes. It is therefore
+counted apart. A load receipt does not list it, and `/readyz` reports it in its
+own count, which an alert should leave out. Every other non-`current` state is
+one a command or the data clears.
 
 Answers are the same in every state; only cost differs, except that an
 `incompatible` full-text index refuses the search. Each row carries a `reason`
@@ -35,19 +44,25 @@ An empty type is `current`: it has nothing to cover.
 - `GET /graphs/{graph_id}/index-status?branch=<b>` is the same report, gated
   by the `read` action on the branch like every graph read.
 - A load receipt lists `indexes_not_current`: the declared indexes of the types
-  the load touched that are not `current`. The human CLI output prints them
-  after the load line. The field is absent when the check could not run; the
-  load had published regardless.
+  the load touched whose state asks for action (not `current`, not
+  `unsupported`). An empty list means every index is in order. The human CLI
+  output prints them after the load line. When the check itself fails, the load
+  has published regardless; the receipt then carries `index_check_error` and no
+  `indexes_not_current`, so a failed check is not read as "nothing to build".
 - `GET /readyz` carries `index_counts`, the declared indexes of each ready
   graph's `main` counted by state. It is unauthenticated and so carries counts
   only, never a graph, type or property name. The server probes in the
   background and answers with the last figure, so a figure is at most about a
   minute old, and absent until the first probe finishes or when a graph could not
-  be probed.
-- `omnigraph upgrade --check` adds an `indexes` section: the states as this
-  binary reads them, and any `incompatible` index it will refuse to serve, so a
+  be probed. A probe never starts less than a minute after the previous one, whether
+  it succeeded or failed, so an unreadable graph cannot make the endpoint drive
+  repeated reads. The `unsupported` count is a standing figure; alert on the others.
+- `omnigraph upgrade --check` adds an `indexes` section with one entry per
+  branch (`main` first): the same state counts `/readyz` carries, and any
+  `incompatible` index this binary will refuse to serve on that branch, so a
   rebuild can be planned before the upgrade. A graph this binary cannot yet open
-  reports `checked: false`.
+  reports `checked: false`; a branch that cannot be read reports it on its own
+  entry.
 
 ## What it does not do
 

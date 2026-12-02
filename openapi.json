@@ -15291,6 +15291,13 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
           "indexes_not_current": {
             "type": [
               "array",
@@ -15299,7 +15306,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "outcome": {
             "oneOf": [
@@ -16226,6 +16233,13 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
           "indexes_not_current": {
             "type": [
               "array",
@@ -16234,7 +16248,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
@@ -16385,13 +16399,14 @@
       },
       "IndexState": {
         "type": "string",
-        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt.",
+        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt; `unsupported` is a declaration no\nindex is built for.",
         "enum": [
           "current",
           "missing",
           "lagging",
           "incompatible",
-          "unbuildable"
+          "unbuildable",
+          "unsupported"
         ]
       },
       "IndexStateCountsOutput": {
@@ -16402,7 +16417,8 @@
           "missing",
           "lagging",
           "incompatible",
-          "unbuildable"
+          "unbuildable",
+          "unsupported"
         ],
         "properties": {
           "current": {
@@ -16428,6 +16444,12 @@
           "unbuildable": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "unsupported": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
             "minimum": 0
           }
         }
@@ -16576,6 +16598,13 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
           "indexes_not_current": {
             "type": [
               "array",
@@ -16584,7 +16613,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"

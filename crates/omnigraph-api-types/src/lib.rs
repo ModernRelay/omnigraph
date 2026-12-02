@@ -864,13 +864,20 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
 }
 
 /// Load capability for a batch touching a node type with declared `@embed`.
@@ -927,18 +934,26 @@ pub struct IngestOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
 }
 
 /// The state of one declared index. `lagging` costs time (entities written
 /// since the build are read by a scan); `incompatible` refuses full-text
-/// searches until the index is rebuilt.
+/// searches until the index is rebuilt; `unsupported` is a declaration no
+/// index is built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexState {
@@ -951,8 +966,14 @@ pub enum IndexState {
     /// Built, and must be rebuilt before it serves: a full-text index whose
     /// analyzer does not match this server.
     Incompatible,
-    /// Declared, and cannot be built as things stand; the reason says why.
+    /// Declared, and cannot be built yet because of the data (a vector
+    /// property with no vectors); clears when the data allows and `index build`
+    /// runs.
     Unbuildable,
+    /// Declared, and Omnigraph builds no such index (a multi-property `@index`,
+    /// or a property whose type has no index kind). No command clears it; a
+    /// schema change does. A standing fact, not an alarm.
+    Unsupported,
 }
 
 /// One declared index of one type and what a read finds of it.
@@ -1002,6 +1023,22 @@ pub struct IndexStateCountsOutput {
     pub lagging: u64,
     pub incompatible: u64,
     pub unbuildable: u64,
+    /// A standing count of schema declarations Omnigraph builds nothing for;
+    /// alert on the other four, not on this one.
+    pub unsupported: u64,
+}
+
+impl From<omnigraph::db::IndexStateCounts> for IndexStateCountsOutput {
+    fn from(counts: omnigraph::db::IndexStateCounts) -> Self {
+        Self {
+            current: counts.current,
+            missing: counts.missing,
+            lagging: counts.lagging,
+            incompatible: counts.incompatible,
+            unbuildable: counts.unbuildable,
+            unsupported: counts.unsupported,
+        }
+    }
 }
 
 pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOutput {
@@ -1016,6 +1053,7 @@ pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOut
             Engine::Lagging => IndexState::Lagging,
             Engine::Incompatible => IndexState::Incompatible,
             Engine::Unbuildable => IndexState::Unbuildable,
+            Engine::Unsupported => IndexState::Unsupported,
         },
         reason: index.reason.map(str::to_string),
         message: index.message.clone(),
@@ -1034,12 +1072,20 @@ pub fn index_status_report_output(
     }
 }
 
-pub fn indexes_not_current_output(
-    indexes: &Option<Vec<omnigraph::db::IndexStatus>>,
-) -> Option<Vec<IndexStatusOutput>> {
-    indexes
-        .as_ref()
-        .map(|indexes| indexes.iter().map(index_status_output).collect())
+/// The two receipt fields a load's index check fills: the indexes asking for
+/// action, or the reason the check failed. Neither when it did not run.
+pub fn load_index_check_output(
+    status: &omnigraph::loader::LoadIndexStatus,
+) -> (Option<Vec<IndexStatusOutput>>, Option<String>) {
+    use omnigraph::loader::LoadIndexStatus as Check;
+    match status {
+        Check::NotChecked => (None, None),
+        Check::Checked(indexes) => (
+            Some(indexes.iter().map(index_status_output).collect()),
+            None,
+        ),
+        Check::Failed(error) => (None, Some(error.clone())),
+    }
 }
 
 /// What a `load csv` statement's plan measured as it ran, beside the
@@ -1146,13 +1192,20 @@ pub struct GraphBatchLoadOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -3891,6 +3944,7 @@ pub fn ingest_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
+        index_check_error: None,
     }
 }
 
@@ -3903,7 +3957,8 @@ pub fn ingest_receipt_output(
 ) -> IngestOutput {
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
-    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
+    (output.indexes_not_current, output.index_check_error) =
+        load_index_check_output(&receipt.index_status);
     output
 }
 
@@ -3926,6 +3981,7 @@ pub fn graph_batch_load_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
+        index_check_error: None,
     }
 }
 
@@ -3972,7 +4028,8 @@ pub fn graph_batch_load_receipt_output(
 ) -> GraphBatchLoadOutput {
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
-    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
+    (output.indexes_not_current, output.index_check_error) =
+        load_index_check_output(&receipt.index_status);
     output
 }
 
@@ -4077,6 +4134,25 @@ pub struct GraphDiscoveryOutput {
 
 #[cfg(test)]
 mod tests {
+    // A failed index check after a load is a value on the receipt, never `none missing`.
+    #[test]
+    fn a_load_receipt_tells_a_failed_index_check_from_no_index_to_build() {
+        use super::load_index_check_output;
+        use omnigraph::loader::LoadIndexStatus;
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::Checked(Vec::new())),
+            (Some(Vec::new()), None)
+        );
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::Failed("storage unreachable".into())),
+            (None, Some("storage unreachable".to_string()))
+        );
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::NotChecked),
+            (None, None)
+        );
+    }
+
     /// Every code says what it means and whether a server sends it, under
     /// which status; one that no HTTP response carries names the surface that
     /// sends it. The published enum lists every code once, in its wire

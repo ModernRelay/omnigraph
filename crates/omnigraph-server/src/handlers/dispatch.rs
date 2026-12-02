@@ -190,6 +190,8 @@ pub(super) async fn run_load_statement(
             .await
             .map_err(ApiError::from_omni)?;
         let executed = receipt.executed_plan().map(api::load_executed_output);
+        let (indexes_not_current, index_check_error) =
+            api::load_index_check_output(&receipt.index_status);
         Ok(ChangeOutput {
             branch: receipt.result.branch,
             query_name,
@@ -199,7 +201,8 @@ pub(super) async fn run_load_statement(
             commit: Some(api::commit_output(&receipt.commit)),
             outcome: None,
             executed,
-            indexes_not_current: api::indexes_not_current_output(&receipt.index_status),
+            indexes_not_current,
+            index_check_error,
         })
     })
     .await
@@ -410,6 +413,7 @@ pub(super) async fn run_branch_statement(
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,
+        index_check_error: None,
     })
 }
 
@@ -441,6 +445,7 @@ pub(super) async fn run_commit_statement(
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,
+        index_check_error: None,
     })
 }
 

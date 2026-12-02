@@ -52,20 +52,38 @@ reads. It follows the Design cascade, with these amendments (rule 3 allows
 a state-set change only by amendment):
 
 - **The state set is `current`, `missing`, `lagging`, `incompatible`,
-  `unbuildable`.** `ready` is `current`. `degraded` is split by remedy:
-  `lagging` (rows written since the build, or unknown coverage: reason
-  `uncovered_entities`, `coverage_unknown`, `multiple_segments`; costs time;
-  `optimize` or `index build` clears a BTREE or vector index, `index rebuild
-  --kind full-text` a full-text index) and `incompatible` (reason
-  `full_text_index_rebuild_required`; the index refuses searches until
-  `index rebuild --kind full-text`).
+  `unbuildable`, `unsupported`.** `ready` is `current`. `degraded` is split by
+  remedy: `lagging` (rows written since the build, a split vector index, or
+  unknown coverage: reason `uncovered_entities`, `multiple_segments`,
+  `coverage_unknown`; costs time; `optimize` or `index build` clears a BTREE or
+  vector index lagging by `uncovered_entities` or `multiple_segments`, `index
+  rebuild --kind full-text` a full-text index) and `incompatible` (reason
+  `full_text_index_rebuild_required`; the index refuses searches until `index
+  rebuild --kind full-text`). `coverage_unknown` is the one `lagging` reason
+  `index build` does not clear (it skips unknown coverage as "not evidence of
+  work"): `index rebuild --kind full-text` records coverage for a full-text
+  index, and no command repairs a BTREE or vector index yet (below).
+  `unbuildable` is what the data blocks and clears when the data allows (reason
+  `no_trainable_vectors`). `unsupported` (reason `composite_unsupported`,
+  `type_unindexable`) is a declaration no index is built for; only a schema
+  change clears it, so it is a state of its own and not an alarm: it is counted
+  apart in `/readyz` and left off a load receipt.
+- **`incompatible` is decided by the search gate's verifier**
+  (`validate_full_text_demand`), over the gate's own segment selection, before
+  any emptiness or coverage rule, so a stale full-text index on an empty type, or
+  a stale untrained declaration segment, is `incompatible` exactly when a search
+  would be refused.
+- **One enumeration.** `index status` and `index build` both read
+  `declared_indexes`; a test ties what a build builds to what the status calls
+  `missing`.
 - **Counts are entities**, not rows or fragments: `entities_indexed` and
   `entities_unindexed`, the `index_statistics` arithmetic with deletions
   excluded, so the public specification keeps physical vocabulary out.
 - **Not yet built:** `index await`, `declared: false` rows for undeclared
   physical indexes, `kind_unknown` and `edge_index_unsupported` reasons, the
   `--snapshot` addressing, `name` and `updated_at`, and the `optimize` repair of
-  `None`-bitmap indexes. The reasons that need no new probe (`composite_unsupported`,
+  `None`-bitmap indexes (a `lagging/coverage_unknown` row stays until the
+  full-text rebuild, or for a BTREE or vector index until that repair exists). The reasons that need no new probe (`composite_unsupported`,
   `type_unindexable`, `no_trainable_vectors`) are reported.
 
 ## Motivation

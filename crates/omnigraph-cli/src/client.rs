@@ -19,7 +19,7 @@ use omnigraph_api_types::{
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, indexes_not_current_output, load_executed_output,
+    graph_batch_load_receipt_output, load_executed_output, load_index_check_output,
     merge_base_output, read_output, schema_apply_output, show_read_output, snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
@@ -1526,6 +1526,7 @@ impl GraphClient {
                     outcome: None,
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1689,6 +1690,7 @@ impl GraphClient {
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1797,6 +1799,7 @@ impl GraphClient {
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1867,6 +1870,8 @@ impl GraphClient {
                     .await
                     .engine_write()?;
                 let executed = receipt.executed_plan().map(load_executed_output);
+                let (indexes_not_current, index_check_error) =
+                    load_index_check_output(&receipt.index_status);
                 Ok(ChangeOutput {
                     branch: receipt.result.branch,
                     query_name,
@@ -1876,7 +1881,8 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
-                    indexes_not_current: indexes_not_current_output(&receipt.index_status),
+                    indexes_not_current,
+                    index_check_error,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),

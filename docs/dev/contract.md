@@ -560,9 +560,12 @@ Full rules: [schema](../user/schema/index.md).
    until `cleanup`. Neither is bounded by the engine `D17`.
 
 4. `maintain:4` Each declared index is in one state, `current`, `missing`,
-   `lagging`, `incompatible` or `unbuildable`, with the entities it covers, and
-   a read reports it from one commit (`index status`). A load's answer lists the
-   indexes of the types it touched that are not `current`. A server's readiness
+   `lagging`, `incompatible`, `unbuildable` or `unsupported`, with the entities
+   it covers, and a read reports it from one commit (`index status`), from the
+   list `index build` builds from and, for `incompatible`, by the verifier a
+   search uses. A declaration no index is built for is `unsupported`, a standing
+   fact no command clears. A load's answer lists the indexes of the types it
+   touched whose state asks for action, or says its check failed. A server's readiness
    answer counts them by state across its ready graphs' `main`, within a
    bounded age, and names nothing. None of these reports changes an answer
    (`E7`), starts maintenance (`maintain:1`) or is a precondition of any

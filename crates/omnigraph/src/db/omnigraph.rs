@@ -75,7 +75,8 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    IndexState, IndexStatus, IndexStatusReport, PendingIndex, RebuiltFullTextIndex,
+    IndexState, IndexStateCounts, IndexStatus, IndexStatusReport, PendingIndex,
+    RebuiltFullTextIndex,
 };
 
 use super::commit_graph::GraphCommit;
@@ -4036,9 +4037,11 @@ impl Omnigraph {
 
     /// The status of every declared index of `branch`'s types, from one pinned
     /// snapshot: for each, a state (`current`, `missing`, `lagging`,
-    /// `incompatible` or `unbuildable`), a reason, and the entities it covers and
-    /// does not. A read built on the primitives `index build` plans with, so the
-    /// report and the build agree; it publishes nothing and starts nothing. A
+    /// `incompatible`, `unbuildable` or `unsupported`), a reason, and the
+    /// entities it covers and does not. A read built on the enumeration and
+    /// segment rules `index build` plans with, and on the search gate's own
+    /// verifier for `incompatible`, so the report and the build agree; it
+    /// publishes nothing and starts nothing. A
     /// load builds no index, so a loaded type reports `missing` until `index
     /// build` (or a served `optimize`) runs. `only` restricts the report to
     /// those table keys (`node:Person`). Answers are correct in every state; the

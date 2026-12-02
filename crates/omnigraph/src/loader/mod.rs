@@ -69,12 +69,35 @@ pub struct LoadReceipt {
     /// A JSONL load's planner document per table it validated, in table
     /// order; a `load csv` statement's one document is `plan`.
     pub validated: Vec<omnigraph_planner::explain::Explain>,
-    /// The declared indexes of the types this load touched that are not
-    /// current (`missing`, `lagging`, `incompatible` or `unbuildable`), read
-    /// from the branch after the load published: a load builds no index, so a
-    /// loaded type reports `missing` until `index build`. `None` when the
-    /// check could not run; the load itself succeeded.
-    pub index_status: Option<Vec<crate::db::IndexStatus>>,
+    /// What the index check after the load found; see [`LoadIndexStatus`].
+    pub index_status: LoadIndexStatus,
+}
+
+/// The declared indexes of the types a load touched, read from the branch
+/// after the load published: a load builds no index, so a loaded type reports
+/// `missing` until `index build`. The check is a read of a load that already
+/// succeeded, so its failure is a value here, never a failed load, and a
+/// failed check is distinguishable from a clean one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LoadIndexStatus {
+    /// The check did not run (a receipt not yet assembled).
+    #[default]
+    NotChecked,
+    /// The check ran: the indexes whose state asks for action
+    /// ([`crate::db::IndexState::needs_attention`]); empty when none does.
+    Checked(Vec<crate::db::IndexStatus>),
+    /// The check failed; the message says why. The load itself succeeded.
+    Failed(String),
+}
+
+impl LoadIndexStatus {
+    /// The indexes asking for action, when the check ran.
+    pub fn checked(&self) -> Option<&[crate::db::IndexStatus]> {
+        match self {
+            Self::Checked(indexes) => Some(indexes),
+            Self::NotChecked | Self::Failed(_) => None,
+        }
+    }
 }
 
 impl LoadReceipt {
@@ -637,10 +660,11 @@ impl Omnigraph {
 }
 
 impl Omnigraph {
-    /// The declared indexes of the types `loaded` touched that are not
-    /// current, on the branch it landed on. The load is already published, so
-    /// a failed check is logged and reported as `None`, never as a failed load.
-    async fn load_index_status(&self, loaded: &LoadResult) -> Option<Vec<crate::db::IndexStatus>> {
+    /// The declared indexes of the types `loaded` touched whose state asks for
+    /// action, on the branch it landed on. The load is already published, so a
+    /// failed check is logged and reported as [`LoadIndexStatus::Failed`],
+    /// never as a failed load.
+    async fn load_index_status(&self, loaded: &LoadResult) -> LoadIndexStatus {
         let touched: std::collections::BTreeSet<String> = loaded
             .nodes_loaded
             .keys()
@@ -653,14 +677,14 @@ impl Omnigraph {
             )
             .collect();
         match self.index_status(&loaded.branch, Some(&touched)).await {
-            Ok(report) => Some(report.not_current().cloned().collect()),
+            Ok(report) => LoadIndexStatus::Checked(report.needing_attention().cloned().collect()),
             Err(error) => {
                 tracing::warn!(
                     branch = %loaded.branch,
                     error = %error,
                     "load: the index status check after the load failed"
                 );
-                None
+                LoadIndexStatus::Failed(error.to_string())
             }
         }
     }
@@ -1416,7 +1440,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         plan: load_plan,
         executed,
         validated,
-        index_status: None,
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 
@@ -1547,7 +1571,7 @@ async fn load_csv_overwrite_plan(
         plan: Some(explain),
         executed,
         validated: Vec::new(),
-        index_status: None,
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 

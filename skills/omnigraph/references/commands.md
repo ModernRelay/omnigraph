@@ -367,16 +367,19 @@ curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report
 ```
 
 A read: it builds nothing. Each declared index of a branch is `current`, `missing`
-(declared, never built), `lagging` (built, but entities written since are not covered, or
-coverage is unknown), `incompatible` (a full-text index this binary must refuse until
-`index rebuild --kind full-text`) or `unbuildable` (a vector property with no vectors, a
-multi-property `@index`), with a `reason` token, a `message`, and `entities_indexed` /
-`entities_unindexed`. A load builds no index, so a loaded type reports `missing` until `index
-build` (a served cluster: its `optimize` operation, which builds missing declared indexes). The
-same state is reported by a load receipt (`load --json`, `POST /load`, `POST /load/ndjson`, a
-`load csv` statement's change output) as `indexes_not_current`, by `GET /readyz` as counts by
-state in `index_counts` (no names; a background probe at most about a minute old), and by
-`upgrade --check` in its `indexes` section.
+(declared, never built), `lagging` (built, but entities written since are not covered, a vector
+index is split, or coverage is unknown), `incompatible` (a full-text index this binary must refuse
+until `index rebuild --kind full-text`, decided by the verifier a search uses), `unbuildable` (a
+vector property with no vectors yet) or `unsupported` (a multi-property `@index` or a list
+property: a standing declaration fact no command clears), with a `reason` token, a `message`
+naming the remedy, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
+loaded type reports `missing` until `index build` (a served cluster: its `optimize` operation,
+which builds missing declared indexes). The same state is reported by a load receipt (`load
+--json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as
+`indexes_not_current` (or `index_check_error` when the check itself failed), by `GET /readyz` as
+counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
+on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
+per branch.
 
 ### `index rebuild` — explicit analyzer upgrade
 

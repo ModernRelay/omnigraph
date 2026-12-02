@@ -4940,7 +4940,13 @@ async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
     };
     let counts = &ready["index_counts"];
     assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
-    for state in ["current", "lagging", "incompatible", "unbuildable"] {
+    for state in [
+        "current",
+        "lagging",
+        "incompatible",
+        "unbuildable",
+        "unsupported",
+    ] {
         assert!(counts[state].is_u64(), "{state}: {ready}");
     }
     let text = ready.to_string();

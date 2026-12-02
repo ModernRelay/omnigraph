@@ -303,7 +303,11 @@ async fn index_status_reports_each_state_issue_1607() {
         .load_with_receipt("main", DATA, LoadMode::Overwrite)
         .await
         .unwrap();
-    let listed = receipt.index_status.expect("the status check ran");
+    let listed = receipt
+        .index_status
+        .checked()
+        .expect("the status check ran")
+        .to_vec();
     assert!(
         listed
             .iter()
@@ -357,7 +361,11 @@ async fn index_status_reports_each_state_issue_1607() {
         )
         .await
         .unwrap();
-    let listed = receipt.index_status.expect("the status check ran");
+    let listed = receipt
+        .index_status
+        .checked()
+        .expect("the status check ran")
+        .to_vec();
     let rank = find(&listed, "rank");
     assert_eq!(rank.state, IndexState::Lagging);
     assert_eq!(rank.reason, Some("uncovered_entities"));
@@ -455,4 +463,265 @@ async fn index_status_names_an_untrainable_vector_index_unbuildable_issue_1607()
         .unwrap();
     assert_eq!(vector.state, IndexState::Unbuildable);
     assert_eq!(vector.reason, Some("no_trainable_vectors"));
+}
+
+const ALL_KINDS_SCHEMA: &str = r#"
+node Doc {
+    slug: String @key
+    body: String @index
+    rank: I32 @index
+    embedding: Vector(4)? @index
+    tags: [String]?
+    a: String?
+    b: I32?
+    @index(tags)
+    @index(a, b)
+}
+node Plain { name: String @key }
+edge Link: Doc -> Doc { weight: I32? @index }
+"#;
+
+const ALL_KINDS_DATA: &str = r#"{"type":"Doc","data":{"slug":"x","body":"alpha","rank":1,"embedding":[0.1,0.2,0.3,0.4],"tags":["t"],"a":"p","b":1}}
+{"type":"Doc","data":{"slug":"y","body":"beta","rank":2,"embedding":[0.4,0.3,0.2,0.1],"tags":["u"],"a":"q","b":2}}
+{"type":"Plain","data":{"name":"n"}}
+{"edge":"Link","from":"x","to":"y","data":{"weight":3}}"#;
+
+fn certificates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+// `index status` and `index build` enumerate one list of declared indexes: what a build builds on
+// a freshly loaded graph is exactly the set the status calls `missing`, and after it every
+// buildable declaration is `current` and a second build has nothing to do. A declaration no
+// index is built for (a multi-property `@index`, a list property) is `unsupported`: a standing
+// fact that no build clears, which a load's receipt does not list.
+// contract: E7, maintain:4
+#[tokio::test]
+async fn index_status_agrees_with_index_build_issue_1607() {
+    use omnigraph::db::IndexState;
+    use omnigraph::loader::LoadIndexStatus;
+    use std::collections::BTreeSet;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(Omnigraph::init(uri, ALL_KINDS_SCHEMA).await.unwrap());
+    let receipt = db
+        .load_with_receipt("main", ALL_KINDS_DATA, LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let LoadIndexStatus::Checked(listed) = &receipt.index_status else {
+        panic!("the check ran: {:?}", receipt.index_status);
+    };
+    assert!(
+        listed
+            .iter()
+            .all(|index| index.state == IndexState::Missing),
+        "unsupported declarations are not listed on a receipt: {listed:?}"
+    );
+
+    let report = db.index_status("main", None).await.unwrap();
+    let unsupported: BTreeSet<(&str, &str, &str)> = report
+        .indexes
+        .iter()
+        .filter(|index| index.state == IndexState::Unsupported)
+        .map(|index| {
+            (
+                index.type_key.as_str(),
+                index.property.as_str(),
+                index.reason.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        unsupported,
+        BTreeSet::from([
+            ("node:Doc", "a,b", "composite_unsupported"),
+            ("node:Doc", "tags", "type_unindexable"),
+        ])
+    );
+    let missing: BTreeSet<(String, String, &str)> = report
+        .indexes
+        .iter()
+        .filter(|index| index.state == IndexState::Missing)
+        .map(|index| {
+            (
+                index.type_key.clone(),
+                index.property.clone(),
+                index.kind.as_str(),
+            )
+        })
+        .collect();
+    assert!(
+        report
+            .indexes
+            .iter()
+            .all(|index| matches!(index.state, IndexState::Missing | IndexState::Unsupported)),
+        "{:?}",
+        report.indexes
+    );
+    // Every kind and both table sorts are covered, or the tie below proves little.
+    for kind in ["btree", "full_text", "vector"] {
+        assert!(missing.iter().any(|(_, _, k)| *k == kind), "{kind}");
+    }
+    assert!(missing.iter().any(|(table, ..)| table.starts_with("edge:")));
+    assert!(missing.iter().any(|(table, ..)| table == "node:Plain"));
+
+    let built = db.ensure_indices_on_as("main", None).await.unwrap();
+    let built: BTreeSet<(String, String, &str)> = built
+        .indexes
+        .iter()
+        .map(|index| {
+            (
+                index.type_key.clone(),
+                index.property.clone(),
+                index.kind.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        built, missing,
+        "the build builds what the status calls missing"
+    );
+
+    let report = db.index_status("main", None).await.unwrap();
+    for index in &report.indexes {
+        let expected = if index
+            .reason
+            .is_some_and(|reason| ["composite_unsupported", "type_unindexable"].contains(&reason))
+        {
+            IndexState::Unsupported
+        } else {
+            IndexState::Current
+        };
+        assert_eq!(index.state, expected, "{index:?}");
+    }
+    let counts = report.counts();
+    assert_eq!(
+        (counts.unsupported, counts.current),
+        (2, report.indexes.len() as u64 - 2)
+    );
+    assert!(
+        db.ensure_indices_on_as("main", None)
+            .await
+            .unwrap()
+            .indexes
+            .is_empty(),
+        "a second build has nothing to do"
+    );
+}
+
+// The status reports `incompatible` by the verifier the search gate uses, over the gate's own
+// segment selection, before any emptiness or coverage rule. An empty type holding a stale
+// full-text index, and a loaded type whose only full-text segment is the untrained one that
+// declares the analyzer, are refused by a search; each is `incompatible`, not `current` or
+// `missing`. Stale is made by removing the analyzer certificate, the stand-in a changed
+// analyzer generation produces.
+// contract: E7, maintain:4
+#[tokio::test]
+async fn index_status_incompatible_follows_the_search_gate_issue_1607() {
+    use omnigraph::db::IndexState;
+    use omnigraph::error::OmniError;
+    const SEARCH: &str =
+        "query q($q: String) { match { $d: Doc search($d.body, $q) } return { $d.slug } }";
+    // `built`: the type is emptied after a build, so a stale built index sits on no rows;
+    // otherwise the type holds rows and its only full-text segment is the untrained one
+    // that declares the analyzer.
+    for emptied in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let schema = "node Doc { slug: String @key body: String @index rank: I32? @index }";
+        let db = session(Omnigraph::init(uri, schema).await.unwrap());
+        db.load_jsonl(
+            r#"{"type":"Doc","data":{"slug":"a","body":"hello world","rank":1}}"#,
+            LoadMode::Overwrite,
+        )
+        .await
+        .unwrap();
+        if emptied {
+            db.ensure_indices_as(None).await.unwrap();
+            mutate_main(
+                &db,
+                r#"query rm() { delete Doc where slug = "a" }"#,
+                "rm",
+                &params(&[]),
+            )
+            .await
+            .unwrap();
+            let report = db.index_status("main", None).await.unwrap();
+            assert!(
+                report
+                    .indexes
+                    .iter()
+                    .all(|index| index.state == IndexState::Current)
+            );
+        }
+        let find = |report: &omnigraph::db::IndexStatusReport, property: &str| {
+            report
+                .indexes
+                .iter()
+                .find(|index| index.property == property)
+                .unwrap()
+                .clone()
+        };
+        // Control: before the certificates go, nothing is incompatible and the gate admits a search.
+        let report = db.index_status("main", None).await.unwrap();
+        assert!(
+            report
+                .indexes
+                .iter()
+                .all(|index| index.state != IndexState::Incompatible)
+        );
+        query_main(&db, SEARCH, "q", &params(&[("$q", "hello")]))
+            .await
+            .unwrap();
+        let removed = certificates(dir.path());
+        assert!(!removed.is_empty());
+        for certificate in &removed {
+            std::fs::remove_file(certificate).unwrap();
+        }
+        let fresh = session(Omnigraph::open(uri).await.unwrap());
+        let error = query_main(&fresh, SEARCH, "q", &params(&[("$q", "hello")]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, OmniError::FullTextIndexRebuildRequired { .. }),
+            "emptied={emptied}: {error}"
+        );
+        let report = fresh.index_status("main", None).await.unwrap();
+        for property in ["slug", "body"] {
+            let index = find(&report, property);
+            assert_eq!(
+                index.state,
+                IndexState::Incompatible,
+                "emptied={emptied} {property}"
+            );
+            assert_eq!(index.reason, Some("full_text_index_rebuild_required"));
+        }
+        // The scalar index is not a full-text index: the gate does not look at it.
+        assert_ne!(find(&report, "rank").state, IndexState::Incompatible);
+        assert_eq!(report.counts().incompatible, 2);
+        // A load receipt, `upgrade --check` and `/readyz` read the same classification.
+        assert!(
+            fresh
+                .index_status("main", None)
+                .await
+                .unwrap()
+                .needing_attention()
+                .any(|index| index.state == IndexState::Incompatible)
+        );
+    }
 }
