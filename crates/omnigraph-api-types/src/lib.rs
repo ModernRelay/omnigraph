@@ -260,16 +260,12 @@ pub struct SettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = load_source_max_bytes_schema)]
     pub load_source_max_bytes: Option<i64>,
-    /// `query_memory_bytes`: the memory pool one read query runs under, at
-    /// least `1`; an `i64` like `traversal_work_limit`.
+    /// `query_memory_bytes`: the memory pool one read query runs under, and
+    /// the allowance a load statement's read-reuse buffers are admitted
+    /// against, at least `1`; an `i64` like `traversal_work_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = query_memory_bytes_schema)]
     pub query_memory_bytes: Option<i64>,
-    /// `load_memory_bytes`: the memory one load tracks, at least `1`; an `i64`
-    /// like `traversal_work_limit`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = load_memory_bytes_schema)]
-    pub load_memory_bytes: Option<i64>,
     /// `history_release_bytes`: the byte budget of a branch's buffer of
     /// unreleased commits for this request's mutate or merge publishes, `1024..=262144`; an
     /// `i64` like `traversal_work_limit`.
@@ -315,9 +311,6 @@ impl SettingsRequest {
         }
         if let Some(bytes) = self.query_memory_bytes {
             assignments.push((SettingId::QueryMemoryBytes, SettingValue::Integer(bytes)));
-        }
-        if let Some(bytes) = self.load_memory_bytes {
-            assignments.push((SettingId::LoadMemoryBytes, SettingValue::Integer(bytes)));
         }
         if let Some(bytes) = self.history_release_bytes {
             assignments.push((SettingId::HistoryReleaseBytes, SettingValue::Integer(bytes)));
@@ -375,10 +368,6 @@ fn load_source_max_bytes_schema() -> utoipa::openapi::schema::Object {
 
 fn query_memory_bytes_schema() -> utoipa::openapi::schema::Object {
     setting_schema(SettingId::QueryMemoryBytes)
-}
-
-fn load_memory_bytes_schema() -> utoipa::openapi::schema::Object {
-    setting_schema(SettingId::LoadMemoryBytes)
 }
 
 fn history_release_bytes_schema() -> utoipa::openapi::schema::Object {
@@ -4638,11 +4627,10 @@ mod tests {
             write_max_bytes: Some(4093),
             load_source_max_bytes: Some(8186),
             query_memory_bytes: Some(524288),
-            load_memory_bytes: Some(1048576),
             history_release_bytes: Some(2048),
         };
         let expected = format!(
-            "{{\"{}\":\"v2\",\"{}\":\"off\",\"{}\":\"off\",\"{}\":7,\"{}\":123,\"{}\":4093,\"{}\":8186,\"{}\":524288,\"{}\":1048576,\"{}\":2048}}",
+            "{{\"{}\":\"v2\",\"{}\":\"off\",\"{}\":\"off\",\"{}\":7,\"{}\":123,\"{}\":4093,\"{}\":8186,\"{}\":524288,\"{}\":2048}}",
             request_rows[0],
             request_rows[1],
             request_rows[2],
@@ -4651,10 +4639,9 @@ mod tests {
             request_rows[5],
             request_rows[6],
             request_rows[7],
-            request_rows[8],
-            request_rows[9]
+            request_rows[8]
         );
-        assert_eq!(request_rows.len(), 10);
+        assert_eq!(request_rows.len(), 9);
         assert_eq!(serde_json::to_string(&populated).unwrap(), expected);
         assert_eq!(
             populated

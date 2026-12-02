@@ -1,4 +1,3 @@
-use omnigraph_compiler::settings::SettingId;
 use thiserror::Error;
 
 pub use omnigraph_storage::{StorageFailure, StorageFailureKind};
@@ -12,23 +11,6 @@ const STORAGE_MESSAGE_PREFIX: &str = "storage: ";
 /// CSV door's own name is `csv_source_bytes`; both share one origin note.
 pub const LOAD_SOURCE_BYTES_RESOURCE: &str = "load_source_bytes";
 
-/// The setting that holds each named limit. The setting's name, environment
-/// variable and default come from the settings table
-/// ([`omnigraph_compiler::settings::DEFINITIONS`]), the one source of them, so
-/// a renamed setting cannot leave a refusal pointing at the old name. Only the
-/// resource names, which the engine raises, are spelled here.
-const LIMIT_RESOURCES: &[(&str, SettingId)] = &[
-    ("query_memory_bytes", SettingId::QueryMemoryBytes),
-    ("load_memory_bytes", SettingId::LoadMemoryBytes),
-    ("csv_source_bytes", SettingId::LoadSourceMaxBytes),
-    (LOAD_SOURCE_BYTES_RESOURCE, SettingId::LoadSourceMaxBytes),
-    ("staged_write_input_bytes", SettingId::WriteMaxBytes),
-    (
-        "retained keyed batch bytes per operation",
-        SettingId::WriteMaxBytes,
-    ),
-];
-
 /// A byte count the way an operator writes it: whole MiB as `N MiB`.
 fn bytes_spelling(spelling: &str) -> String {
     match spelling.parse::<u64>() {
@@ -38,36 +20,39 @@ fn bytes_spelling(spelling: &str) -> String {
 }
 
 /// Where a named limit comes from, appended to a refusal of that resource: the
-/// setting that holds it, a value that would admit this request, and how to
-/// set it. Empty for a resource whose limit is not a setting.
+/// setting that holds it, its environment variable and `--set` spelling, and a
+/// value that would admit this request. The setting is the row of the settings
+/// table that lists the resource in its `limits`
+/// ([`omnigraph_compiler::settings::SettingSpec::limits`]); name, environment
+/// variable and default are read from that row, so no second table can drift.
+/// Empty for a resource whose limit is not a setting.
 ///
-/// The `actual` a refusal reports is the demand when it was refused: a floor.
-/// A load shares its allowance across its parse partitions, and a running
-/// total stops at the refusing step, so the value to set leaves half again as
-/// headroom for a memory limit (a run that still refuses names the next
-/// value), and is the reported figure itself for a source size.
+/// The `actual` a refusal reports is the demand when it was refused: a floor. A
+/// load shares its memory allowance across its parse partitions, and a running
+/// total stops at the refusing step. So the value to set leaves half again as
+/// headroom for the memory pool (a run that still refuses names the next
+/// value), and is the reported figure itself for a size.
 pub fn resource_limit_origin(resource: &str, actual: &u64) -> String {
-    let Some((_, id)) = LIMIT_RESOURCES.iter().find(|(name, _)| *name == resource) else {
+    use omnigraph_compiler::settings::DEFINITIONS;
+    let Some(spec) = DEFINITIONS
+        .iter()
+        .find(|spec| spec.limits.contains(&resource))
+    else {
         return String::new();
     };
-    let spec = id.spec();
     let (setting, env) = (spec.name, spec.env);
-    let value = if matches!(id, SettingId::QueryMemoryBytes | SettingId::LoadMemoryBytes) {
+    let value = if setting == "query_memory_bytes" {
         actual.saturating_add(actual / 2)
     } else {
         *actual
     };
-    let default = if resource == LOAD_SOURCE_BYTES_RESOURCE {
-        format!(" (default {})", bytes_spelling(spec.default))
-    } else {
-        String::new()
-    };
     let mut note = format!(
-        "; the limit is the `{setting}` setting{default}: the figure above is a floor, set it to \
-         at least {value} with {env} or `--set {setting}={value}` (a served request only up to \
-         its server's ceiling)"
+        "; the limit is the `{setting}` setting (default {}): the figure above is a floor, set it \
+         to at least {value} with {env} or `--set {setting}={value}` (a served request only up \
+         to its server's ceiling)",
+        bytes_spelling(spec.default)
     );
-    if resource == LOAD_SOURCE_BYTES_RESOURCE {
+    if resource == LOAD_SOURCE_BYTES_RESOURCE || resource == "csv_source_bytes" {
         note.push_str(
             "; to load more, split the input, or load a CSV object with \
              `load csv \"<uri>\" into <type> mode overwrite`",
@@ -1158,24 +1143,6 @@ impl OmniError {
     /// refused before it is read or parsed.
     pub fn load_source_over_budget(limit: u64, actual: u64) -> Self {
         Self::resource_limit(LOAD_SOURCE_BYTES_RESOURCE, limit, actual)
-    }
-
-    /// A refusal of a load's memory pool names the load's own allowance: the
-    /// pool is the engine's one tracked-memory mechanism, and a read names it
-    /// `query_memory_bytes`, a load `load_memory_bytes`.
-    pub fn into_load_limit(self) -> Self {
-        match self {
-            Self::ResourceLimitExceeded {
-                resource,
-                limit,
-                actual,
-            } if resource == "query_memory_bytes" => Self::ResourceLimitExceeded {
-                resource: "load_memory_bytes".to_string(),
-                limit,
-                actual,
-            },
-            other => other,
-        }
     }
 
     pub fn resource_limit(resource: impl Into<String>, limit: u64, actual: u64) -> Self {

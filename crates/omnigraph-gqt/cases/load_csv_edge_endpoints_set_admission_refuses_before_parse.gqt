@@ -35,11 +35,11 @@ from,to
 2,3,4
 
 --- mutate
-set load_memory_bytes = 262144;
+set query_memory_bytes = 262144;
 load csv "malformed.csv" into edge:ManyLink mode overwrite header
---- expect error: resource limit exceeded for load_memory_bytes
+--- expect error: resource limit exceeded for query_memory_bytes
 
 --- mutate
-set load_memory_bytes = 262144;
+set query_memory_bytes = 262144;
 load csv "malformed.csv" into edge:NamedLink mode overwrite header
 --- expect error: incorrect number of fields for line 2

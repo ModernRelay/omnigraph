@@ -4442,7 +4442,6 @@ async fn request_budgets_stop_at_the_server_ceiling() {
     for (setting, above) in [
         ("traversal_work_limit", "9223372036854775807"),
         ("query_memory_bytes", "1099511627776"),
-        ("load_memory_bytes", "1099511627776"),
         ("write_max_bytes", "1099511627776"),
         ("load_source_max_bytes", "1099511627776"),
     ] {
@@ -4843,13 +4842,6 @@ async fn settings_show_all_lists_the_definition_in_order() {
             ),
             show_row(
                 "query_memory_bytes",
-                "157286400",
-                "157286400",
-                "default",
-                "request"
-            ),
-            show_row(
-                "load_memory_bytes",
                 "157286400",
                 "157286400",
                 "default",

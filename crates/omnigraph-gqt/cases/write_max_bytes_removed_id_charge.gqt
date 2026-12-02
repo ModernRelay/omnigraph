@@ -154,13 +154,13 @@ d.label: String
 
 --- mutate
 reset write_max_bytes;
-set load_memory_bytes = 65536;
+set query_memory_bytes = 65536;
 load csv "replace_load_doc.csv" into node:LoadDoc mode overwrite header
 
---- expect error: load_memory_bytes
+--- expect error: query_memory_bytes
 
 --- query
-reset load_memory_bytes;
+reset query_memory_bytes;
 query unchanged_after_load_removed_query_budget() {
     match { $d: LoadDoc }
     return { $d.label }

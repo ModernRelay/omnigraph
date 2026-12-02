@@ -59,9 +59,9 @@ i0000000000000000000000000000000000000000000000000000000000000028,28
 i0000000000000000000000000000000000000000000000000000000000000029,29
 
 --- mutate
-set load_memory_bytes = 72524;
+set query_memory_bytes = 72524;
 load csv "items.csv" into node:Item mode overwrite header
---- expect error: load_memory_bytes: actual 72525, limit 72524
+--- expect error: query_memory_bytes: actual 72525, limit 72524
 
 --- query
 query unchanged() { match { $i: Item } return { count($i) as n } }
@@ -71,7 +71,7 @@ query unchanged() { match { $i: Item } return { count($i) as n } }
 n: I64
 
 --- mutate
-set load_memory_bytes = 72525;
+set query_memory_bytes = 72525;
 load csv "items.csv" into node:Item mode overwrite header
 --- expect ok
 --- expect plan

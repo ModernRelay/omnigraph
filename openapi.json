@@ -17806,14 +17806,9 @@
             "maximum": 262144,
             "minimum": 1024
           },
-          "load_memory_bytes": {
-            "type": "integer",
-            "description": "the memory one load tracks, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused; left unset, a process derives it once when it starts from the memory it can use (an eighth of what its own cgroup and the host leave available, between this default and 4 GiB), and `show` reports the derived value with source `derived`; a value set by the environment, a file or a request is used as given; for `load csv`, left unset, `load_source_max_bytes` is raised to a tenth of it and `write_max_bytes` to a sixteenth of it",
-            "minimum": 1
-          },
           "load_source_max_bytes": {
             "type": "integer",
-            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `load_memory_bytes`), and a larger source is refused by the memory admission, which names `load_memory_bytes` and the value that would admit it",
+            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
             "minimum": 1
           },
           "merge_lineage": {
@@ -17827,7 +17822,7 @@
           },
           "query_memory_bytes": {
             "type": "integer",
-            "description": "the memory pool one read query runs under; tracked work past it is refused, and a raised value is memory one query may hold; a load has its own allowance, `load_memory_bytes`",
+            "description": "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
             "minimum": 1
           },
           "traversal_work_limit": {
@@ -17838,7 +17833,7 @@
           },
           "write_max_bytes": {
             "type": "integer",
-            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance (see `load_memory_bytes`), so entities wider than 4 KiB are staged, not refused",
+            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
             "minimum": 1
           }
         },

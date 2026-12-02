@@ -1,5 +1,5 @@
 # issue: none
-# notes: A load whose session `load_memory_bytes` cannot admit the statement's read-reuse
+# notes: A load whose session `query_memory_bytes` cannot admit the statement's read-reuse
 # notes: buffers after mandatory validation admission runs its committed reads
 # notes: uncached and still loads: over the same fragmented committed table, the small-allowance
 # notes: load and the default-allowance load land the same rows with the same outcomes.
@@ -38,7 +38,7 @@ person-0000|person-0001|1
 person-0001|person-0002|2
 
 --- mutate
-set load_memory_bytes = 3145728;
+set query_memory_bytes = 3145728;
 load csv "knows_uncached.csv" into edge:Knows mode append delimiter "|" header
 
 --- expect ok
@@ -74,7 +74,7 @@ a.id: String
 b.id: String
 
 --- mutate
-set load_memory_bytes = 3145728;
+set query_memory_bytes = 3145728;
 load csv "knows_uncached.csv" into edge:Knows mode overwrite delimiter "|" header
 --- expect ok
 

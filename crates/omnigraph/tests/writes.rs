@@ -673,27 +673,14 @@ async fn load_skip_with_every_record_rejected_publishes_no_commit() {
     assert_eq!(count_rows(&db, "node:Person").await, people);
 }
 
-/// The process defaults a door would build, with the memory the host can spare stated rather than
-/// read, so a test claims the same thing on any runner.
-fn host_defaults(
-    lookup: impl FnMut(&'static str) -> Option<String>,
-    usable_memory: Option<u64>,
-) -> (
-    omnigraph::settings::SessionSettings,
-    omnigraph::settings::Sources,
-) {
-    let (settings, sources) = omnigraph::settings::from_env_with(lookup).unwrap();
-    omnigraph::memory_budget::with_host_defaults(settings, sources, usable_memory).unwrap()
-}
-
-/// An ordinary first `load csv` is admitted out of the box: 100,000 nodes of 27 MB track about 222 MB
-/// (the process peaked near 500 MiB resident), which the fixed 150 MiB query pool refused. The load's
-/// allowance, `load csv` source bound and overwrite-batch bound derive from the host's memory when the
-/// operator set none; when a limit the operator set still refuses, the message names the setting and
-/// the value that would pass it.
+/// A memory refusal of a `load csv` names the setting that holds the limit, its environment variable,
+/// its `--set` spelling and a value that would pass, read from the settings table: 100,000 nodes of
+/// 27 MB track about 222 MB, more than the 150 MiB `query_memory_bytes` default admits. The value the
+/// message names admits the load, within a refusal or two (a refusal after a raise names the next
+/// value). The out-of-the-box limits are unchanged here.
 // contract: E5
 #[tokio::test]
-async fn first_csv_load_is_admitted_by_default_and_a_refusal_names_its_fix() {
+async fn a_load_refusal_names_its_setting_env_var_and_a_value_that_passes() {
     use omnigraph::settings::{SettingId, SettingValue, Source};
     use omnigraph_compiler::query::ast::FileBody;
     use omnigraph_compiler::query::parser::parse_query;
@@ -739,7 +726,7 @@ async fn first_csv_load_is_admitted_by_default_and_a_refusal_names_its_fix() {
     // The refusal a first load used to hit, with the setting explicit (an operator's choice stands):
     // it says which setting and what value would pass.
     db.set(
-        SettingId::LoadMemoryBytes,
+        SettingId::QueryMemoryBytes,
         &SettingValue::Integer(150 * 1024 * 1024),
         Source::Env,
     )
@@ -751,13 +738,13 @@ async fn first_csv_load_is_admitted_by_default_and_a_refusal_names_its_fix() {
     let text = error.to_string();
     assert!(
         matches!(&error, OmniError::ResourceLimitExceeded { resource, limit, actual }
-            if resource == "load_memory_bytes" && *limit == 150 * 1024 * 1024 && *actual > *limit),
+            if resource == "query_memory_bytes" && *limit == 150 * 1024 * 1024 && *actual > *limit),
         "{text}"
     );
     for named in [
-        "`load_memory_bytes`",
-        "OMNIGRAPH_LOAD_MEMORY_BYTES",
-        "--set load_memory_bytes=",
+        "`query_memory_bytes`",
+        "OMNIGRAPH_QUERY_MEMORY_BYTES",
+        "--set query_memory_bytes=",
     ] {
         assert!(text.contains(named), "the refusal names {named}: {text}");
     }
@@ -767,13 +754,13 @@ async fn first_csv_load_is_admitted_by_default_and_a_refusal_names_its_fix() {
     let mut receipt = None;
     for _ in 0..3 {
         let value: i64 = named
-            .split("--set load_memory_bytes=")
+            .split("--set query_memory_bytes=")
             .nth(1)
             .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|digits| digits.parse().ok())
             .expect("the message states the value");
         db.set(
-            SettingId::LoadMemoryBytes,
+            SettingId::QueryMemoryBytes,
             &SettingValue::Integer(value),
             Source::Env,
         )
@@ -791,96 +778,6 @@ async fn first_csv_load_is_admitted_by_default_and_a_refusal_names_its_fix() {
     }
     let receipt = receipt.expect("the value the refusal names admits the load");
     assert_eq!(receipt.result.nodes_loaded["Person"], 100_000);
-
-    // Out of the box (nothing set), a host that can spare 8 GiB admits the same load. The probe is
-    // stated, not read, so the claim holds on any runner.
-    let (defaults, sources) = host_defaults(|_| None, Some(8 * 1024 * 1024 * 1024));
-    assert_eq!(
-        sources[SettingId::LoadMemoryBytes as usize],
-        Source::Derived
-    );
-    let graph_dir = tempfile::tempdir().unwrap();
-    let graph = graph_dir.path().join("graph");
-    let policy = ExternalBlobPolicy::allow(vec![
-        ExternalBlobBase::new(
-            url::Url::from_directory_path(dir.path()).unwrap(),
-            ExternalBlobExecutionScope::EmbeddedOnly,
-        )
-        .unwrap(),
-    ])
-    .unwrap();
-    let fresh = std::sync::Arc::new(
-        Omnigraph::init(graph.to_str().unwrap(), SCHEMA)
-            .await
-            .unwrap()
-            .with_external_blob_policy(policy)
-            .unwrap(),
-    )
-    .session(defaults, sources);
-    let receipt = fresh
-        .load_csv_as_with_receipt("main", &statement("overwrite"), None)
-        .await
-        .expect("an ordinary first load is admitted by the default allowance");
-    assert_eq!(receipt.result.nodes_loaded["Person"], 100_000);
-}
-
-/// A load's allowance is derived once, when the process starts, from the memory the process can
-/// use, unless the operator set one: the derived value is the setting's value with source `derived`
-/// (so `show`, a server's ceiling and every load read one number), an explicit `load_memory_bytes` is
-/// used as given (even below the default), and the `load csv` source and overwrite-batch bounds follow
-/// the allowance unless they are set themselves.
-// contract: E5, D16
-#[tokio::test]
-async fn load_defaults_follow_host_memory_and_yield_to_explicit_settings() {
-    use omnigraph::memory_budget::FLOOR_BYTES;
-    use omnigraph::settings::{SettingId, SettingValue, Source};
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let dir = tempfile::tempdir().unwrap();
-    let db = std::sync::Arc::clone(init_and_load(&dir).await.db());
-
-    // Derived: an eighth of what the host can spare, shown as such.
-    let (settings, sources) = host_defaults(|_| None, Some(16 * GIB));
-    assert_eq!(settings.load_memory_bytes(), 2 * GIB);
-    assert_eq!(
-        sources[SettingId::LoadMemoryBytes as usize],
-        Source::Derived
-    );
-    let row = settings.row(SettingId::LoadMemoryBytes, Source::Derived);
-    assert_eq!(
-        (row.value.as_str(), row.source.as_str()),
-        ("2147483648", "derived")
-    );
-    // Reads keep their own pool, whatever the host holds.
-    assert_eq!(settings.query_memory_bytes(), 150 * 1024 * 1024);
-    let session = db.session(settings, sources);
-    assert_eq!(session.load_memory_bytes(), 2 * GIB);
-    assert_eq!(session.load_csv_source_bound(), 2 * GIB / 10);
-
-    // A host that does not say leaves the default, and says `default`.
-    let (settings, sources) = host_defaults(|_| None, None);
-    assert_eq!(settings.load_memory_bytes(), FLOOR_BYTES);
-    assert_eq!(
-        sources[SettingId::LoadMemoryBytes as usize],
-        Source::Default
-    );
-
-    // Explicit, even lower than the default: believed, and not derived over.
-    let (settings, sources) = host_defaults(
-        |name| (name == "OMNIGRAPH_LOAD_MEMORY_BYTES").then(|| "1048576".to_string()),
-        Some(16 * GIB),
-    );
-    assert_eq!(settings.load_memory_bytes(), 1024 * 1024);
-    assert_eq!(sources[SettingId::LoadMemoryBytes as usize], Source::Env);
-    let mut session = db.session(settings, sources);
-    assert_eq!(session.load_memory_bytes(), 1024 * 1024);
-    session
-        .set(
-            SettingId::LoadSourceMaxBytes,
-            &SettingValue::Integer(4096),
-            Source::Env,
-        )
-        .unwrap();
-    assert_eq!(session.load_csv_source_bound(), 4096);
 }
 
 /// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the

@@ -40,9 +40,8 @@ edits.
 > loaded. A fault of the set (duplicate key, an edge whose endpoint exists nowhere) is never
 > skipped, and `skip` is refused with `--mode overwrite`. Every JSONL door answers one report:
 > `status`, counts per type, `commit`, `rejected_count`/`rejected`, `indexes_not_current`,
-> `timings`. A load's memory is its own setting, `load_memory_bytes`, which a process derives once
-> at start from the memory it can use when unset (`show` says `derived`); a refusal names the
-> setting and a value that would pass.
+> `timings`. A limit refusal names the setting, its environment variable, its `--set` spelling and a
+> value that would pass. Out-of-the-box limits change with the planned resource-control redesign.
 
 > **Per-load bounds.** One keyed load (`append`/`merge`)
 > stages at most **8,192 entities and 32 MiB of Arrow memory per touched type**; a larger

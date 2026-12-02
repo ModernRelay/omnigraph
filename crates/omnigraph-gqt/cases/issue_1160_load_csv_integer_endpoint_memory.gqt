@@ -1,6 +1,6 @@
 # issue: 1160
 # red_on: aee2a02a; the refusal reported the pool's total at the refused grow, which depends on the order the partition threads reached the pool, so one seed reported `actual 26677` on one machine and `26285` on a loaded runner: a DST replay mismatch.
-# notes: An integer-keyed edge load is admitted against `load_memory_bytes` for its source, batches,
+# notes: An integer-keyed edge load is admitted against `query_memory_bytes` for its source, batches,
 # notes: the key set with its scan and build buffers (admitted before the parse, released after the drain) and
 # notes: the staged rows: 26,289 bytes at the 8-key shape on the local filesystem. 25 KiB refuses and keeps
 # notes: the edge, 32 KiB replaces it, header-only still refuses; the refusal replays with one `actual`.
@@ -44,9 +44,9 @@ from,to
 0,7
 
 --- mutate
-set load_memory_bytes = 25600;
+set query_memory_bytes = 25600;
 load csv "replacement.csv" into edge:Knows mode overwrite header
---- expect error: load_memory_bytes
+--- expect error: query_memory_bytes
 
 --- query
 query unchanged() { match { $a: Person $a knows $b } return { $a.id, $b.id } }
@@ -57,7 +57,7 @@ a.id: I64
 b.id: I64
 
 --- mutate
-set load_memory_bytes = 32768;
+set query_memory_bytes = 32768;
 load csv "replacement.csv" into edge:Knows mode overwrite header
 --- expect ok
 
@@ -73,7 +73,7 @@ b.id: I64
 from,to
 
 --- mutate
-set load_memory_bytes = 25600;
+set query_memory_bytes = 25600;
 load csv "empty.csv" into edge:Knows mode overwrite header
 --- expect error: the source holds no records
 

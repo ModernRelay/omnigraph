@@ -171,21 +171,6 @@ fn validate_merge_output(
     }
 }
 
-/// The process defaults every command starts from: the environment's values
-/// (`OMNIGRAPH_*`), then the defaults that depend on the host (a load's memory,
-/// derived from what this process can use when nothing set it).
-fn process_defaults() -> Result<(
-    omnigraph::settings::SessionSettings,
-    omnigraph::settings::Sources,
-)> {
-    let (settings, sources) = omnigraph::settings::from_env()?;
-    Ok(omnigraph::memory_budget::with_host_defaults(
-        settings,
-        sources,
-        omnigraph::memory_budget::usable_memory_bytes(),
-    )?)
-}
-
 /// Read the NDJSON file a remote load sends, under the one source rule: the
 /// file's length is checked against the server's fixed ingest ceiling before a
 /// byte is read, and the read stops one byte past it. The engine owns the
@@ -473,7 +458,7 @@ impl GraphClient {
     fn catalogue_scope(
         settings: &[(SettingId, SettingValue)],
     ) -> Result<omnigraph::catalogue::CatalogueScope> {
-        let (defaults, _) = process_defaults()?;
+        let (defaults, _) = omnigraph::settings::from_env()?;
         let mut scope = omnigraph::catalogue::CatalogueScope::new(defaults)?;
         for (id, value) in settings {
             scope.set(*id, value)?;
@@ -518,7 +503,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
     ) -> Result<Session> {
-        let (defaults, sources) = process_defaults()?;
+        let (defaults, sources) = omnigraph::settings::from_env()?;
         if let Some(policy) = &external_blob_policy {
             crate::admission::refuse_source_over_holding_root(binding, policy).await?;
         }
@@ -557,7 +542,7 @@ impl GraphClient {
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         stderr: &mut dyn Write,
     ) -> Result<Session> {
-        let (defaults, sources) = process_defaults()?;
+        let (defaults, sources) = omnigraph::settings::from_env()?;
         let storage = crate::admission::embedded_storage(binding, base);
         let db =
             crate::admission::open_writable(binding, storage, external_blob_policy, stderr).await?;
@@ -601,9 +586,6 @@ impl GraphClient {
                 SettingId::QueryMemoryBytes => {
                     request.query_memory_bytes =
                         Some(given.get(SettingId::QueryMemoryBytes).parse()?)
-                }
-                SettingId::LoadMemoryBytes => {
-                    request.load_memory_bytes = Some(given.get(SettingId::LoadMemoryBytes).parse()?)
                 }
                 SettingId::HistoryReleaseBytes => {
                     request.history_release_bytes =
@@ -1457,7 +1439,7 @@ impl GraphClient {
                 // The effective `load_source_max_bytes` (environment, then
                 // `--set`) refuses an oversized file from its metadata, and
                 // the file is read, before storage is opened or claimed.
-                let mut effective = process_defaults()?.0;
+                let mut effective = omnigraph::settings::from_env()?.0;
                 for (id, value) in settings {
                     effective.set(*id, value)?;
                 }

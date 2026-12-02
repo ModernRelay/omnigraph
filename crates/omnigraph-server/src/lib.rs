@@ -469,7 +469,7 @@ pub struct AppState {
     shutdown_grace: std::time::Duration,
     /// The process defaults every request's session starts from and `reset`
     /// returns to (the Session settings RFC): the settings definition's defaults, replaced
-    /// by `serve` with the values `settings::from_env` read at startup, then the host-derived defaults.
+    /// by `serve` with the values `settings::from_env` read at startup.
     process_defaults: Arc<ProcessDefaults>,
 }
 
@@ -499,11 +499,6 @@ impl ProcessDefaults {
     /// start then.
     pub fn from_env() -> std::result::Result<Self, omnigraph::settings::SessionSettingsError> {
         let (settings, sources) = omnigraph::settings::from_env()?;
-        let (settings, sources) = omnigraph::memory_budget::with_host_defaults(
-            settings,
-            sources,
-            omnigraph::memory_budget::usable_memory_bytes(),
-        )?;
         Ok(Self { settings, sources })
     }
 }
@@ -1189,7 +1184,7 @@ impl AppState {
 
 /// Refuse request settings that raise a resource budget past this server's
 /// ceiling: the larger of its own value and the built-in default. A served
-/// request may lower `traversal_work_limit`, `query_memory_bytes`, `load_memory_bytes`,
+/// request may lower `traversal_work_limit`, `query_memory_bytes`,
 /// `write_max_bytes` and `load_source_max_bytes`, or raise one back to the
 /// default an operator lowered it from; going further is the operator's
 /// decision, made through the process environment, since a raised budget is
@@ -1214,11 +1209,6 @@ pub(crate) fn refuse_raised_budgets(
             server
                 .query_memory_bytes()
                 .max(default.query_memory_bytes()),
-        ),
-        (
-            SettingId::LoadMemoryBytes,
-            requested.load_memory_bytes(),
-            server.load_memory_bytes().max(default.load_memory_bytes()),
         ),
         (
             SettingId::WriteMaxBytes,

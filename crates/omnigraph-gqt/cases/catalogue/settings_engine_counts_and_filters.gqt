@@ -40,7 +40,6 @@ query settings_with_defaults() {
 {"s.name":"write_max_bytes","s.kind":"integer(1..)","s.default":"33554432","s.scope":"request"}
 {"s.name":"load_source_max_bytes","s.kind":"integer(1..)","s.default":"33554432","s.scope":"request"}
 {"s.name":"query_memory_bytes","s.kind":"integer(1..)","s.default":"157286400","s.scope":"request"}
-{"s.name":"load_memory_bytes","s.kind":"integer(1..)","s.default":"157286400","s.scope":"request"}
 {"s.name":"history_release_bytes","s.kind":"integer(1024..=262144)","s.default":"262144","s.scope":"request"}
 {"s.name":"explain_dump_dir","s.kind":"text","s.default":"","s.scope":"process"}
 

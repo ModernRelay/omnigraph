@@ -101,51 +101,34 @@ One type answers every door, so the fields cannot differ between them. The
 human CLI output prints the same facts. A `load csv` statement answers its own
 change report with the plan's measured operators.
 
-## Defaults that admit a first load
+## Limits and refusals
 
-A load tracks its memory against its own allowance, `load_memory_bytes`. A
-`load csv` reads its source in pieces and stages it in batches of up to 8,192
-entities, bounded by `load_source_max_bytes` and `write_max_bytes`. The fixed
-defaults (150 MiB, 32 MiB, 32 MiB) refused an ordinary first load: a
-100,000-node CSV of 27 MB tracks about 222 MB (the process peaked near 500 MiB
-resident).
+A load is bounded by `query_memory_bytes` (the memory a load statement tracks),
+`load_source_max_bytes` (the largest source) and `write_max_bytes` (each staged
+input); the [settings table](../queries/settings.md) gives each default. A
+100,000-node CSV of 27 MB tracks about 222 MB, more than the 150 MiB default of
+`query_memory_bytes`, so an ordinary first `load csv` needs the setting raised.
+**The out-of-the-box limits are not changed here: they change with the planned
+redesign of resource control** (a memory ledger and one naming scheme for these
+settings), so do not rely on today's defaults or setting names staying as they
+are.
 
-When you have not set `load_memory_bytes`, the process works it out **once, when
-it starts**, from the memory it can use: what the host reports available,
-bounded by the headroom (limit minus usage) of the process's own cgroup and of
-each cgroup above it, in cgroup version 1 or 2. It takes an eighth of that,
-between 150 MiB and 4 GiB. The value is the setting's value, so `show
-load_memory_bytes` reports it with the source `derived`, a server's ceiling for
-requests is that value, and every load reads the same number. A value you set
-(the environment, `--set`, a request) is used as given, even below the default.
-A platform that reports no memory keeps the 150 MiB default, and `show` says
-`default`; set `load_memory_bytes` there if a load is refused.
-
-For `load csv`, when you have set neither, `load_source_max_bytes` is raised to
-a tenth of the allowance and `write_max_bytes` for a `load csv` overwrite's
-staged batches to a sixteenth of it. The allowance is per load: a server's
-workload admission reserves a load's source length plus `load_source_max_bytes`,
-not its allowance, so several large loads at once can together hold more than
-one allowance (`D16`). `query_memory_bytes` is the pool of one read and is
-unchanged.
-
-When a limit still refuses, the message names the setting and a value that
-would admit the request, for example:
+When a limit refuses, the message names the setting, its environment variable,
+its `--set` spelling and a value that would admit the request, all read from the
+settings table:
 
 ```text
-resource limit exceeded for load_memory_bytes: actual 221716773, limit 157286400;
-the limit is the `load_memory_bytes` setting: the figure above is a floor, set it
-to at least 332575159 with OMNIGRAPH_LOAD_MEMORY_BYTES or
-`--set load_memory_bytes=332575159` (a served request only up to its server's
+resource limit exceeded for query_memory_bytes: actual 221716773, limit 157286400;
+the limit is the `query_memory_bytes` setting (default 150 MiB): the figure above is a
+floor, set it to at least 332575159 with OMNIGRAPH_QUERY_MEMORY_BYTES or
+`--set query_memory_bytes=332575159` (a served request only up to its server's
 ceiling)
 ```
 
 The figure a refusal reports is the demand when it refused, a floor: a load's
 allowance is shared out across its parse partitions, and a running total stops at
-the refusing step. For a memory limit the value to set adds half again as
+the refusing step. For the memory pool the value to set adds half again as
 headroom; a load that still refuses names the next value. A `max_rejected`
 refusal cannot know how many records would be rejected in all: it names the
 bound and the first fault, and `load --check --on-error skip --max-rejected N`
 with a larger `N` lists them.
-
-See the [settings table](../queries/settings.md) for each setting.

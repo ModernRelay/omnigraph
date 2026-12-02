@@ -1,1 +1,0 @@
-- A load's memory is now `load_memory_bytes`, derived once at start from host memory when unset; `query_memory_bytes` bounds reads only. Set `OMNIGRAPH_LOAD_MEMORY_BYTES` where you set the old one for loads.

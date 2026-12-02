@@ -172,19 +172,19 @@ impl Session {
         }
         let (resolved, catalog) = self.capture_read_view(target).await?;
         let request = CsvLoadRequest::from_statement(stmt);
-        let source_bytes =
-            csv::probe_csv_source_size(self.db(), &request, self.load_csv_source_bound()).await?;
+        let source_bytes = csv::probe_csv_source_size(
+            self.db(),
+            &request,
+            self.settings().load_source_max_bytes(),
+        )
+        .await?;
         let decision = plan_load(
             &catalog,
             &resolved.snapshot,
             &request,
             source_bytes,
-            self.load_memory_bytes(),
-            if request.mode == crate::loader::LoadMode::Overwrite {
-                self.load_overwrite_batch_budget().bytes()
-            } else {
-                WriteBudget::from_settings(self.settings()).bytes()
-            },
+            self.settings().query_memory_bytes(),
+            WriteBudget::from_settings(self.settings()).bytes(),
             self.settings().stage_write_concurrency(),
         )
         .await?;

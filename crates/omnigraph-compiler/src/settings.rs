@@ -73,6 +73,10 @@ pub struct SettingSpec {
     pub read: ReadAt,
     /// The environment variable the process doors read the default from.
     pub env: &'static str,
+    /// The resource names a refusal raises when this setting's limit is
+    /// exceeded (`ResourceLimitExceeded.resource`); empty for a setting that
+    /// bounds no resource. The one place that ties a refusal to its setting.
+    pub limits: &'static [&'static str],
     /// What the setting chooses, the sentence the user docs table and the
     /// OpenAPI schema print.
     pub doc: &'static str,
@@ -86,6 +90,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_ENGINE",
+        limits: &[],
         doc: "the engine a read query runs on; `v2`, the plan runner, is the one value; this setting does not change change-feed or merge execution",
     },
     SettingSpec {
@@ -95,6 +100,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_RRF_PLAN",
+        limits: &[],
         doc: "the reciprocal rank fusion plan on a traversal-constrained `nearest`, for diagnosis",
     },
     SettingSpec {
@@ -104,6 +110,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_MERGE_LINEAGE",
+        limits: &[],
         doc: "how a merge finds the entities it classifies: the full-scan walk, the lineage path, or both compared",
     },
     SettingSpec {
@@ -113,6 +120,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_CHANGE_LINEAGE",
+        limits: &[],
         doc: "how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared",
     },
     SettingSpec {
@@ -122,6 +130,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_ANN_NPROBES",
+        limits: &[],
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
     SettingSpec {
@@ -134,6 +143,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_CPU_THREADS",
+        limits: &[],
         doc: "the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from; `0` sets no budget and every pool keeps its own default; read once when the process starts; admission is `compute_inflight_max`",
     },
     SettingSpec {
@@ -146,6 +156,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+        limits: &[],
         doc: "the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; `0` is unlimited; read once when the server starts; a claim and not a measurement of cores, and not per actor",
     },
     SettingSpec {
@@ -158,6 +169,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_BULK_COMPUTE_MAX",
+        limits: &[],
         doc: "the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts",
     },
     SettingSpec {
@@ -170,6 +182,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_CONCURRENCY",
+        limits: &[],
         doc: "the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many)",
     },
     SettingSpec {
@@ -182,6 +195,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_TRAVERSAL_WORK_LIMIT",
+        limits: &[],
         doc: "the finite work budget shared by edge selections in one query; exhaustion terminates the query with an error",
     },
     SettingSpec {
@@ -191,7 +205,12 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_WRITE_MAX_BYTES",
-        doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance (see `load_memory_bytes`), so entities wider than 4 KiB are staged, not refused",
+        limits: &[
+            "staged_write_input_bytes",
+            "strict_input_arrow_bytes",
+            "retained keyed batch bytes per operation",
+        ],
+        doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
     },
     SettingSpec {
         name: "load_source_max_bytes",
@@ -200,7 +219,8 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
-        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `load_memory_bytes`), and a larger source is refused by the memory admission, which names `load_memory_bytes` and the value that would admit it",
+        limits: &["load_source_bytes", "csv_source_bytes"],
+        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
     },
     SettingSpec {
         name: "query_memory_bytes",
@@ -209,16 +229,8 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_QUERY_MEMORY_BYTES",
-        doc: "the memory pool one read query runs under; tracked work past it is refused, and a raised value is memory one query may hold; a load has its own allowance, `load_memory_bytes`",
-    },
-    SettingSpec {
-        name: "load_memory_bytes",
-        kind: SettingKind::Integer { min: 1, max: None },
-        default: "157286400",
-        scope: SettingScope::Request,
-        read: ReadAt::Operation,
-        env: "OMNIGRAPH_LOAD_MEMORY_BYTES",
-        doc: "the memory one load tracks, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused; left unset, a process derives it once when it starts from the memory it can use (an eighth of what its own cgroup and the host leave available, between this default and 4 GiB), and `show` reports the derived value with source `derived`; a value set by the environment, a file or a request is used as given; for `load csv`, left unset, `load_source_max_bytes` is raised to a tenth of it and `write_max_bytes` to a sixteenth of it",
+        limits: &["query_memory_bytes"],
+        doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
     },
     SettingSpec {
         name: "history_release_bytes",
@@ -230,6 +242,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_HISTORY_RELEASE_BYTES",
+        limits: &[],
         doc: "the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of this session whose buffer and head reach it closes a history block and the publish after it writes the block under `__history`; query results never change, only where settled commits are stored and how many requests a publish makes",
     },
     SettingSpec {
@@ -239,6 +252,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_EXPLAIN_DUMP_DIR",
+        limits: &[],
         doc: "the directory each finished explain document is written into, one `<operation>_<logical_hash>.explain.json` per planned operation; empty disables the write",
     },
 ];
@@ -259,7 +273,6 @@ pub enum SettingId {
     WriteMaxBytes,
     LoadSourceMaxBytes,
     QueryMemoryBytes,
-    LoadMemoryBytes,
     HistoryReleaseBytes,
     ExplainDumpDir,
 }
@@ -280,7 +293,6 @@ impl SettingId {
         SettingId::WriteMaxBytes,
         SettingId::LoadSourceMaxBytes,
         SettingId::QueryMemoryBytes,
-        SettingId::LoadMemoryBytes,
         SettingId::HistoryReleaseBytes,
         SettingId::ExplainDumpDir,
     ];
@@ -492,9 +504,6 @@ pub enum Source {
     Env,
     Request,
     File,
-    /// Computed once from the host when the process started (a setting whose
-    /// default depends on what the host can spare).
-    Derived,
 }
 
 impl Source {
@@ -504,7 +513,6 @@ impl Source {
             Source::Env => "env",
             Source::Request => "request",
             Source::File => "file",
-            Source::Derived => "derived",
         }
     }
 }
@@ -535,7 +543,6 @@ pub struct SessionSettings {
     write_max_bytes: u64,
     load_source_max_bytes: u64,
     query_memory_bytes: u64,
-    load_memory_bytes: u64,
     history_release_bytes: usize,
     explain_dump_dir: String,
 }
@@ -559,7 +566,6 @@ impl Default for SessionSettings {
             write_max_bytes: 1,
             load_source_max_bytes: 1,
             query_memory_bytes: 1,
-            load_memory_bytes: 1,
             history_release_bytes: 1024,
             explain_dump_dir: String::new(),
         };
@@ -658,10 +664,6 @@ impl SessionSettings {
                 self.query_memory_bytes = u64::try_from(parse_integer(id, value)?)
                     .expect("invariant: the row's range is 1..=i64::MAX");
             }
-            SettingId::LoadMemoryBytes => {
-                self.load_memory_bytes = u64::try_from(parse_integer(id, value)?)
-                    .expect("invariant: the row's range is 1..=i64::MAX");
-            }
             SettingId::HistoryReleaseBytes => {
                 self.history_release_bytes = usize::try_from(parse_integer(id, value)?)
                     .expect("invariant: the row's range is 1024..=262144");
@@ -694,9 +696,6 @@ impl SessionSettings {
             SettingId::QueryMemoryBytes => {
                 self.query_memory_bytes = from.query_memory_bytes;
             }
-            SettingId::LoadMemoryBytes => {
-                self.load_memory_bytes = from.load_memory_bytes;
-            }
             SettingId::HistoryReleaseBytes => {
                 self.history_release_bytes = from.history_release_bytes;
             }
@@ -724,7 +723,6 @@ impl SessionSettings {
             SettingId::WriteMaxBytes => self.write_max_bytes.to_string(),
             SettingId::LoadSourceMaxBytes => self.load_source_max_bytes.to_string(),
             SettingId::QueryMemoryBytes => self.query_memory_bytes.to_string(),
-            SettingId::LoadMemoryBytes => self.load_memory_bytes.to_string(),
             SettingId::HistoryReleaseBytes => self.history_release_bytes.to_string(),
             SettingId::ExplainDumpDir => self.explain_dump_dir.clone(),
         }
@@ -814,11 +812,6 @@ impl SessionSettings {
     /// refused.
     pub fn query_memory_bytes(&self) -> u64 {
         self.query_memory_bytes
-    }
-
-    /// The memory one load tracks; tracked work past it is refused.
-    pub fn load_memory_bytes(&self) -> u64 {
-        self.load_memory_bytes
     }
 
     /// The byte budget of a branch's buffer of unreleased commits for this
@@ -949,29 +942,6 @@ pub fn from_env_with(
         sources[id as usize] = Source::Env;
     }
     Ok((settings, sources))
-}
-
-/// Give `id` a value computed from the host when nothing set it: a setting
-/// left at its definition's default takes `spelling` and the source
-/// [`Source::Derived`]; one the environment, a file or a request set is left
-/// as given. The one door by which a derived default enters the process
-/// defaults, so `show`, the server's ceiling and every load read one number.
-///
-/// # Errors
-///
-/// The definition's refusal of `spelling`.
-pub fn derive_default(
-    settings: &mut SessionSettings,
-    sources: &mut Sources,
-    id: SettingId,
-    spelling: &str,
-) -> Result<(), SessionSettingsError> {
-    if sources[id as usize] != Source::Default {
-        return Ok(());
-    }
-    settings.set(id, &SettingValue::from_spelling(spelling))?;
-    sources[id as usize] = Source::Derived;
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1359,7 +1329,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, load_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(

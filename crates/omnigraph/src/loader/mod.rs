@@ -604,7 +604,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.load_memory_bytes(),
+            self.settings().query_memory_bytes(),
         )
         .await?
         .published()
@@ -652,7 +652,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.load_memory_bytes(),
+            self.settings().query_memory_bytes(),
         )
         .await?
         .published()
@@ -741,7 +741,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.load_memory_bytes(),
+            self.settings().query_memory_bytes(),
         )
         .await
     }
@@ -764,16 +764,12 @@ impl Session {
             "",
             request.mode,
             actor_id,
-            LoadInputShape::Csv(request, self.load_csv_source_bound(), self.db()),
+            LoadInputShape::Csv(request, self.settings().load_source_max_bytes(), self.db()),
             LoadOptions::default(),
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
-            if request.mode == LoadMode::Overwrite {
-                self.load_overwrite_batch_budget()
-            } else {
-                WriteBudget::from_settings(self.settings())
-            },
-            self.load_memory_bytes(),
+            WriteBudget::from_settings(self.settings()),
+            self.settings().query_memory_bytes(),
         )
         .await?
         .published()
@@ -806,7 +802,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        load_memory_bytes: u64,
+        query_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         // Engine-layer policy gate (MR-722 fan-out / PR #3). Scope is
         // `Branch(branch)` to match the HTTP-layer Change convention.
@@ -829,7 +825,7 @@ impl Omnigraph {
             stage_write_concurrency,
             history_release_bytes,
             write_budget,
-            load_memory_bytes,
+            query_memory_bytes,
         ))
         .await
     }
@@ -847,7 +843,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        load_memory_bytes: u64,
+        query_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         // Schema/catalog authority is captured once via the `WriteTxn` (plus its
         // cheap trailing identity-marker fence); the only second full validation
@@ -895,7 +891,7 @@ impl Omnigraph {
                 stage_write_concurrency,
                 history_release_bytes,
                 write_budget,
-                load_memory_bytes,
+                query_memory_bytes,
             )
             .await
             .map_err(|error| {
@@ -1044,7 +1040,7 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         write_budget: WriteBudget,
-        load_memory_bytes: u64,
+        query_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
         load_jsonl_data(
             self,
@@ -1057,7 +1053,7 @@ impl Omnigraph {
             stage_write_concurrency,
             history_release_bytes,
             write_budget,
-            load_memory_bytes,
+            query_memory_bytes,
         )
         .await
     }
@@ -1118,43 +1114,13 @@ async fn load_jsonl_data(
     stage_write_concurrency: usize,
     history_release_bytes: HistoryReleaseBytes,
     write_budget: WriteBudget,
-    load_memory_bytes: u64,
-) -> Result<LoadOutcome> {
-    load_jsonl_data_attempts(
-        db,
-        branch,
-        data,
-        mode,
-        actor_id,
-        input_shape,
-        options,
-        stage_write_concurrency,
-        history_release_bytes,
-        write_budget,
-        load_memory_bytes,
-    )
-    .await
-    .map_err(OmniError::into_load_limit)
-}
-
-async fn load_jsonl_data_attempts(
-    db: &Omnigraph,
-    branch: Option<&str>,
-    data: &str,
-    mode: LoadMode,
-    actor_id: Option<&str>,
-    input_shape: LoadInputShape<'_>,
-    options: LoadOptions,
-    stage_write_concurrency: usize,
-    history_release_bytes: HistoryReleaseBytes,
-    write_budget: WriteBudget,
-    load_memory_bytes: u64,
+    query_memory_bytes: u64,
 ) -> Result<LoadOutcome> {
     // Every public load entry point already owns a stable `&str` payload
     // (`load_file_as` reads its file once). Replay that slice directly on a
     // pre-effect retry; copying it into a second raw byte buffer would double
     // peak input memory before the parser's per-type materialization.
-    let memory = crate::engine::LoadMemory::new(load_memory_bytes)?;
+    let memory = crate::engine::LoadMemory::new(query_memory_bytes)?;
     let csv_input;
     let input = match input_shape {
         LoadInputShape::LoaderCompatible => LoadAttemptInput::LoaderCompatible,
@@ -5149,7 +5115,7 @@ mod tests {
             ),
             (
                 "resource limit",
-                OmniError::resource_limit("load_memory_bytes", 1, 2),
+                OmniError::resource_limit("query_memory_bytes", 1, 2),
                 Fault::Set,
             ),
         ];

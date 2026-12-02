@@ -1,7 +1,7 @@
 # issue: none
 # csv_slice_bytes: 4096
 # notes: A `load csv` overwrite admits its memory once, before any partition reads: after the key sets are
-# notes: charged, what `load_memory_bytes` leaves past the statement's holdings is shared out per parse partition
+# notes: charged, what `query_memory_bytes` leaves past the statement's holdings is shared out per parse partition
 # notes: (two of 4096 bytes here), and a share under one partition's source admission plus one slice refuses
 # notes: with the smallest admitting limit as `actual`, a figure from the plan's constants (48,670 for 32 KiB under
 # notes: the DST), the same on every run and seed; nothing is read or staged and the type keeps its rows. A limit
@@ -129,9 +129,9 @@ i0000000000000000000000000000000000000000000000000000000000000098,98
 i0000000000000000000000000000000000000000000000000000000000000099,99
 
 --- mutate
-set load_memory_bytes = 32768;
+set query_memory_bytes = 32768;
 load csv "items.csv" into node:Item mode overwrite header
---- expect error: load_memory_bytes
+--- expect error: query_memory_bytes
 
 --- query
 query unchanged() { match { $i: Item } return { $i.id, $i.n } }
@@ -142,7 +142,7 @@ i.id: String
 i.n: I64
 
 --- mutate
-set load_memory_bytes = 1048576;
+set query_memory_bytes = 1048576;
 load csv "items.csv" into node:Item mode overwrite header
 --- expect ok
 --- expect plan
