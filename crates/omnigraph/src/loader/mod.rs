@@ -668,28 +668,33 @@ impl Session {
             .await
     }
 
-    /// Read a JSONL source file for a load under the one source rule: its
-    /// length, from file metadata, is checked against `load_source_max_bytes`
-    /// before a byte is read, and the read itself stops one byte past the
-    /// limit, so a file that grows between the check and the read is still
-    /// refused without being held whole.
+    /// [`read_load_source_file`] under this session's `load_source_max_bytes`.
     pub fn read_load_source_file(&self, path: &str) -> Result<String> {
-        use std::io::Read;
-        let limit = self.settings().load_source_max_bytes();
-        let file = std::fs::File::open(path).map_err(OmniError::Io)?;
-        check_load_source_len(file.metadata().map_err(OmniError::Io)?.len(), limit)?;
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(OmniError::Io)?;
-        check_load_source_len(bytes.len() as u64, limit)?;
-        String::from_utf8(bytes).map_err(|error| {
-            OmniError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                error.utf8_error(),
-            ))
-        })
+        read_load_source_file(path, self.settings().load_source_max_bytes())
     }
+}
+
+/// Read a JSONL source file for a load under the one source rule: its length,
+/// from file metadata, is checked against `limit` (`load_source_max_bytes`)
+/// before a byte is read, and the read itself stops one byte past the limit,
+/// so a file that grows between the check and the read is still refused
+/// without being held whole. Needs no open graph, so a caller can refuse
+/// before it opens storage.
+pub fn read_load_source_file(path: &str, limit: u64) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(OmniError::Io)?;
+    check_load_source_len(file.metadata().map_err(OmniError::Io)?.len(), limit)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(OmniError::Io)?;
+    check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|error| {
+        OmniError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.utf8_error(),
+        ))
+    })
 }
 
 /// Refuse a load source of `len` bytes over `limit`, the session's

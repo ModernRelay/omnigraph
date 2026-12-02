@@ -1352,11 +1352,23 @@ impl GraphClient {
                 base,
             } => {
                 refuse_noncanonical_branches([Some(branch), from])?;
+                // The effective `load_source_max_bytes` (environment, then
+                // `--set`) refuses an oversized file from its metadata, and
+                // the file is read, before storage is opened or claimed.
+                let mut effective = omnigraph::settings::from_env()?.0;
+                for (id, value) in settings {
+                    effective.set(*id, value)?;
+                }
+                let data = match omnigraph::loader::read_load_source_file(
+                    data,
+                    effective.load_source_max_bytes(),
+                ) {
+                    Ok(data) => data,
+                    Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
+                    Err(error) => return Err(error).engine_write(),
+                };
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
-                // The session's `load_source_max_bytes` refuses an oversized
-                // file from its metadata, before the file is read or claimed.
-                let data = session.read_load_source_file(data).engine_write()?;
                 crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.

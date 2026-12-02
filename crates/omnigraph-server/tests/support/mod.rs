@@ -113,7 +113,17 @@ pub async fn init_graph_with_schema_and_data(schema: &str, data: &str) -> tempfi
     Omnigraph::init(graph.to_str().unwrap(), schema)
         .await
         .unwrap();
-    let db = session(Omnigraph::open(graph.to_str().unwrap()).await.unwrap());
+    // A seed may be larger than the default `load_source_max_bytes`; the seed is
+    // not what a test asserts, so its session admits the seed's own length.
+    let settings = SessionSettings::default();
+    let seed_limit = settings.load_source_max_bytes().max(data.len() as u64);
+    let settings = settings
+        .with("load_source_max_bytes", &seed_limit.to_string())
+        .unwrap();
+    let db = Session::from_defaults(
+        Arc::new(Omnigraph::open(graph.to_str().unwrap()).await.unwrap()),
+        settings,
+    );
     db.load_jsonl(data, LoadMode::Overwrite).await.unwrap();
     temp
 }
