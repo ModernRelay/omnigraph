@@ -717,6 +717,7 @@ expand $d Knows $e: mode indexed_scan
 filter reads [d.rank, e.rank]
 sort tiebreak [$d, $e]
 hydrate $d: columns [body]
+decision access_path $e: hash_join
 pass projection_pushdown
 not pass aggregate_pushdown
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
@@ -875,6 +876,30 @@ what acceptance checked of the plan, as the document's `validation` reports
 it; a failed planning step has no document and keeps its `expect error:`.
 Nothing is compared as rendered text, so a planner that reaches the same
 facts by another route keeps the case green.
+
+A `decision <pass> $var[ $var]: <choice>` line selects the records of the
+explain document's `decisions` that `<pass>` made for the named bindings (the
+destination binding of `access_path`, the source and destination of
+`expand_mode`, the binding of `late_materialization`, the correlation binding
+of `anti_join_strategy`) and claims what each chose: `hash_join` or
+`id_lookup`, `csr` or `indexed_scan`, `late` or `early`, `key_set` or
+`correlated`. It fails when the document records no such decision, which is
+how a choice no cost rule made reads: a pinned traversal mode writes no
+record. `early` leaves no node of its own in the plan, so this line is its
+only claim; on a `correlated` block it tells a priced one from a block with
+no `key_set` form, which has no record.
+
+Every successful inspected query also holds the document's `decisions` to its
+own physical plan, without a plan section: every `HashJoin`, every `Expand`
+that lists an alternative, every hydrated binding and every `key_set` block
+has a record with its choice (an `Expand`'s also with its
+`frontier_estimate`), and no more records than nodes; every record stands on
+such a node, on an id-lookup scan or on a `correlated` block, with that
+node's input as its `rows_of`, an `early` one on the scan of its binding; and
+every `rows_of` has a row in the execution report. The second arm of an `rrf`
+plan is a copy of the first, so one record stands for both arms' nodes and
+names the first arm's. A record that breaks one is the step's failure, so
+the failing directions live in the crate's unit test.
 
 A nearest ranked-scan line may end in `diagnostics present`, for example
 `scan Doc as $d: ranked nearest fetch 3 diagnostics present`. Every selected
