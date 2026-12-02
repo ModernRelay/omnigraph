@@ -901,11 +901,13 @@ observation and confirmed absence. The serving role uses these conditional
 | `operations.json` | On confirmed absence, create with `If-None-Match: *`. Stamp a valid existing record with `If-Match` on its ETag. Both writes are boot requirements even when no recorded operation is requested. |
 
 Lease maintenance also uses `s3:DeleteObject` under `__cluster/lease/*`.
-After acknowledging beat `n`, the owner prunes beat `n−2` when it exists.
+After acknowledging beat `n`, the owner advances its deadline and tries to
+prune beat `n−2` when it exists. The next renewal takes priority when due.
+Failed or interrupted pruning can leave an old beat until clean release.
 On clean shutdown it stops renewal, lists and deletes its lease directory's
-contents, then issues a delete for the exact `lease/<lock-id>` key. A
-returned pruning error leaves the beat acknowledged. A returned directory
-cleanup error is logged and the checked release of `lock.json` still runs.
+contents, then issues a delete for the exact `lease/<lock-id>` key. If
+directory cleanup returns an error, the owner logs it and proceeds to the
+checked release of `lock.json`.
 Repeated pruning failures grow the live owner's directory. A successor
 lists the whole directory on each observation. Beats left after a clean
 release are inert. Takeover intentionally retains the predecessor's
