@@ -39,7 +39,7 @@ use crate::seams::{decide_seam, fail};
 /// How many datasets to optimize/cleanup concurrently. Each has separate
 /// Lance dataset so there is no shared state; the bound is there to avoid
 /// flooding the runtime and the S3 connection pool.
-const DEFAULT_MAINT_CONCURRENCY: usize = 8;
+const DEFAULT_MAINT_CONCURRENCY: usize = crate::cpu_budget::DEFAULT_MAINTENANCE_WIDTH;
 
 fn maint_concurrency() -> usize {
     std::env::var("OMNIGRAPH_MAINTENANCE_CONCURRENCY")
@@ -501,7 +501,8 @@ impl OptimizeCancellation {
         self.0.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn cancelled(&self) {
+    /// Resolves once the run is cancelled.
+    pub async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
@@ -1666,12 +1667,8 @@ async fn prepare_optimize_table(
         .iter()
         .flat_map(|task| task.fragments.iter().cloned())
         .collect::<Vec<_>>();
-    // The lag measured here is complete: a stable-row-id rewrite carries every
-    // row-id-domain index's coverage to the new fragments (Lance 13's
-    // `manifest_build.rs`; only zone-map, Bloom and FM indexes report row
-    // addresses, and the engine builds none, and only a data overlay newer
-    // than an index drops a fragment from it, and no engine writer creates
-    // one), so compaction alone causes no fold after it.
+    // Staged compaction remaps address-domain indices in its Rewrite.
+    // Row-ID-domain coverage follows stable IDs without a separate fold.
     let will_index = needs_reindex || index_work.needs_commit;
     let source_bytes = match measure_plan(snapshot.dataset(), &source, will_index, limits).await? {
         Ok(source_bytes) => source_bytes,
@@ -1759,7 +1756,7 @@ async fn measure_plan(
         }
     }
     if let Some(ceiling) = ceilings.index_rows
-        && index_work
+        && (index_work || TableStore::compaction_remaps_index(ds, source.iter()).await?)
     {
         let rows = ds.count_rows(None).await.map_err(|error| {
             OmniError::storage_context("optimize: count the rows an index would cover", error)
@@ -1772,9 +1769,9 @@ async fn measure_plan(
 }
 
 /// The bytes of `source`'s data, overlay and deletion files: a data file's
-/// recorded size, or a HEAD of the file when none is recorded, and a HEAD of
-/// each deletion file, which records no size in Lance 13. Each file resolves
-/// through the collector's base rule. The recorded sizes are summed first,
+/// recorded size, or a HEAD when none is recorded. Inline deletion vectors
+/// contribute their encoded size; external deletion files require a HEAD.
+/// The recorded sizes are summed first,
 /// since they cost no request; the HEADs then run side by side, as many as
 /// the table's object store allows (`io_parallelism`), and are counted in
 /// file order. Counting stops once it passes `ceiling`, so a total above it
@@ -1802,12 +1799,21 @@ async fn source_file_bytes(
     for fragment in source {
         for file in fragment.referenced_lance_files() {
             if file.file_size_bytes.get().is_none() {
-                unsized_files.push(super::collector::data_file_location(ds, file).await?);
+                unsized_files.push(
+                    ds.resolve_data_file_location(file)
+                        .await
+                        .map_err(OmniError::storage)?,
+                );
             }
         }
         if let Some(deletion) = &fragment.deletion_file {
-            unsized_files
-                .push(super::collector::deletion_file_location(ds, fragment.id, deletion).await?);
+            if let Some(bytes) = &deletion.inline {
+                total = total.saturating_add(bytes.len() as u64);
+            } else {
+                unsized_files.push(
+                    super::collector::deletion_file_location(ds, fragment.id, deletion).await?,
+                );
+            }
         }
     }
     if unsized_files.is_empty() {
@@ -1910,12 +1916,8 @@ async fn apply_optimize_table_effects(
         links += 1;
         fail(&OPTIMIZE_POST_TABLE_EFFECT)?;
     }
-    // Fold every index whose coverage lags (appended fragments) as a detached
-    // rebuild chained on the rewrite, then build the declared indexes the
-    // table lacks. The rewrite itself leaves none lagging: Lance 13 carries a
-    // row-id-domain index's coverage to the new fragments, the engine builds
-    // no address-domain index, and no engine writer creates the data overlays
-    // that would also drop coverage.
+    // Fold lagging indices as a detached rebuild chained on the rewrite,
+    // then build the declared indices the table lacks.
     let mut pending_indexes = work.pending_indexes;
     let mut skipped_folds = Vec::new();
     let fold = stage_fold_link(
@@ -2313,9 +2315,26 @@ async fn cleanup_detached_only(
     table_tasks: &[(String, String)],
 ) -> Result<Vec<DatasetCleanupStats>> {
     let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
-    let plan = super::collector::plan_collection(db, keep_versions, cutoff, graph_branches).await?;
-    // Recheck after inventory even when the sweep is empty.
-    db.coordinator.load_full().check_main_writer().await?;
+    let plan =
+        super::collector::authorize_collection(db, keep_versions, cutoff, graph_branches).await?;
+    if plan.release.is_some() && plan.tables.iter().any(|table| !table.errors.is_empty()) {
+        let mut errors = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for table in &plan.tables {
+            errors
+                .entry(table.table_key.clone())
+                .or_default()
+                .extend_from_slice(&table.errors);
+        }
+        return Ok(errors.into_iter().map(|(type_key, errors)| DatasetCleanupStats {
+            type_key,
+            error: Some(if errors.is_empty() {
+                "cleanup did not sweep because another table's retained roots could not be verified".to_string()
+            } else {
+                format!("the collector's trace did not finish: {}", errors.join("; "))
+            }),
+            ..DatasetCleanupStats::default()
+        }).collect());
+    }
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
         .iter()
@@ -2649,27 +2668,44 @@ async fn manifest_tree_inventory(
             }
         };
     }
+    // A ref follows its registration. Snapshot every candidate key before
+    // reloading main so a concurrently created branch cannot lose its ref.
+    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     dataset
         .checkout_latest()
         .await
         .map_err(OmniError::storage)?;
     let rows = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
+    let incarnations_only = crate::db::manifest::migrations::guard_stamp(&dataset)?
+        >= crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP;
+    let can_remove_tree = |native: &str| {
+        !incarnations_only
+            || crate::branch_names::split_native_branch_name(native)
+                .1
+                .is_some()
+    };
+    // An unregistered bare prefix can acquire a valid descendant between
+    // release and deletion. A fresh graph only owns incarnation-named trees,
+    // and no legal logical name can nest under such a path.
+    trees.retain(|native| can_remove_tree(native));
     for candidates in listed {
         let row_named = candidates
             .iter()
             .rev()
             .find(|native| rows.branch(native).is_some() || rows.is_retired(native));
-        trees.extend(row_named.or(candidates.first()).cloned());
+        trees.extend(
+            row_named
+                .filter(|native| can_remove_tree(native))
+                .or_else(|| candidates.iter().find(|native| can_remove_tree(native)))
+                .cloned(),
+        );
     }
-    let tagged = dataset
-        .tags()
-        .list()
-        .await
-        .map_err(OmniError::storage)?
+    let tagged = crate::db::manifest::retention::ManifestTagInventory::capture(&dataset)
+        .await?
+        .tags
         .into_values()
         .filter_map(|tag| tag.branch)
         .collect();
-    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     Ok(Some(ManifestTreeInventory {
         trees,
         live: rows.live().cloned().collect(),
@@ -2828,6 +2864,9 @@ async fn collect_manifest_trees(
         }
     }
     for name in &inventory.ref_files {
+        if retained.contains(name) || (inventory.trees.contains(name) && !removed.contains(name)) {
+            continue;
+        }
         match crate::branch_control::unlink_branch_ref(&dataset, name).await {
             Ok(()) => stats.ref_files_unlinked += 1,
             Err(error) => stats
@@ -3280,7 +3319,8 @@ async fn reconcile_orphaned_branches_under_control_gates(
 ) -> Result<BranchReconcileStats> {
     let frozen = prepare_native_fork_reconciliation(db, before_timestamp).await?;
     let branches = cleanup_graph_branches(db).await?;
-    let plan = super::collector::plan_collection(db, Some(1), None, &branches).await?;
+    let mut clock = super::collector::OrphanClock::advisory(crate::dst_clock::now_utc());
+    let plan = super::collector::plan_collection(db, Some(1), None, &branches, &mut clock).await?;
     reconcile_frozen_native_forks(db, frozen, &plan).await
 }
 
@@ -3482,7 +3522,10 @@ mod tests {
             .unwrap();
         for stat in &report.datasets {
             assert!(stat.committed(), "{stat:?}");
-            assert!(stat.fragments_removed > 1, "one compaction task: {stat:?}");
+            assert_eq!(
+                stat.fragments_removed, 2,
+                "rewrite the uncovered fragments: {stat:?}"
+            );
             assert!(stat.index_failure.is_none(), "{stat:?}");
             let table = snapshot.open_dataset(&stat.type_key).await.unwrap();
             assert_eq!(

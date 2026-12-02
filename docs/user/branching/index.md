@@ -89,8 +89,8 @@ after review. Live branches keep the history they depend on from `cleanup`.
 
 ## Branch names
 
-A new branch name holds letters and digits (`é` too), `.`, `-`, `_` and `/`, in
-non-empty segments, with no `..` or final `.`; create refuses others by name.
+A new branch name holds letters, digits (`é` too), `.`, `-`, `_` and `/` in non-empty segments. A `.` segment, `..` anywhere and a trailing `.` are refused.
+The encoded native name can take 211 bytes including its lifetime suffix, allowing up to 184 ASCII letters or digits.
 Live names must not be path prefixes of one another (`review`, `review/alice`);
 `main` is reserved. Deleting a parent keeps its descendants. A segment ending in
 `.` and 26 upper-case letters and digits is reserved; `release.1.2` is fine.
@@ -190,12 +190,10 @@ branch was forked off in `from`, for a commit start the branch that wrote the
 commit, and the commit it starts at in `from_commit_id`. Every receipt carries
 `from_commit_id`: for a start from a branch it is that branch's head when the
 branch was created. A branch starts only at a commit whose whole snapshot is
-still there under the graph's current schema; otherwise nothing is created,
-and the error's `code` is `branch_start_refusal`, with `action: fix`:
+available under the graph's current schema. On a v20 graph, a commit outside the completed cleanup release returns `410 snapshot_released` even while its files still exist. Choose a retained commit. If a cleanup is still deciding whether to release that commit, refresh and retry after cleanup completes. If data is missing for an eligible commit, check the graph and your backup. Other branch-start refusals carry `branch_start_refusal` and `action: fix`.
 
 | `from_commit` names | Answer | `branch_start_refusal.reason` |
 |---|---|---|
-| A commit whose table versions `cleanup` reclaimed, wholly or in a run that stopped part way | `410` | `not_retained`, with the type in `type_name` |
 | A commit written under an earlier schema than the graph's | `409` | `schema_changed` |
 | A commit written before the storage upgrade | `409` | `earlier_storage_format` |
 | A commit of a branch that was deleted, even if a branch has since been created under its name | `409` | `branch_deleted`, with the branch in `branch` |

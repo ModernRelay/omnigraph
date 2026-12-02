@@ -6,6 +6,27 @@ pub type Result<T> = std::result::Result<T, OmniError>;
 
 const STORAGE_MESSAGE_PREFIX: &str = "storage: ";
 
+/// The resource a load source over `load_source_max_bytes` is refused under,
+/// at every door that reads a JSONL source (embedded, CLI, HTTP, MCP). The
+/// CSV door's own name is `csv_source_bytes`; both share one origin note.
+pub const LOAD_SOURCE_BYTES_RESOURCE: &str = "load_source_bytes";
+
+/// Where a named limit comes from, appended to a refusal of that resource:
+/// the setting that holds it, how it is raised, and the way around it. Empty
+/// for a resource whose limit is not a setting. One table, so every door that
+/// refuses a load source says the same thing.
+pub fn resource_limit_origin(resource: &str) -> &'static str {
+    match resource {
+        LOAD_SOURCE_BYTES_RESOURCE | "csv_source_bytes" => {
+            "; the limit is the `load_source_max_bytes` setting (default 32 MiB; set it with \
+             OMNIGRAPH_LOAD_SOURCE_MAX_BYTES or `--set load_source_max_bytes=<bytes>`, a served \
+             load only up to its server's ceiling); to load more, split the input, or load a \
+             CSV object with `load csv \"<uri>\" into <type> mode overwrite`"
+        }
+        _ => "",
+    }
+}
+
 /// Evidence supplied by the operation that owns its effect boundary, independent
 /// of the error's cause. This does not authorize replay or prove native I/O drain.
 ///
@@ -93,6 +114,25 @@ pub enum ManifestConflictDetails {
         admission: Option<u64>,
         current_admission: u64,
     },
+    /// A write's detached commit names an object it staged that the store no
+    /// longer holds, or that the store dates more than the collector's
+    /// unverified-object age before the manifest naming it: a `cleanup` may
+    /// have collected it, or may still collect it, as an orphan. The write is
+    /// refused before publication and the graph is unchanged; sending the
+    /// request again stages fresh objects.
+    StagedObjectExpired(Box<StagedObjectExpiry>),
+}
+
+/// The object a [`ManifestConflictDetails::StagedObjectExpired`] write
+/// could not prove, boxed so every `OmniError` stays one small value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedObjectExpiry {
+    /// The object, as the store addresses it.
+    pub object: String,
+    /// Its store time, absent when the store no longer holds it.
+    pub written_at: Option<String>,
+    /// The store time of the detached manifest that names it.
+    pub named_at: String,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -212,11 +252,6 @@ fn format_key_conflict(type_key: &str) -> String {
 /// any effect; none is approximated by a nearby commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchStartRefusal {
-    /// Cleanup reclaimed a table version the commit's snapshot pins.
-    NotRetained {
-        table_key: String,
-        published_dataset_version: u64,
-    },
     /// The commit was written under another accepted schema than the graph's.
     SchemaChanged,
     /// The commit's `__manifest` version predates the storage upgrade; this
@@ -245,14 +280,6 @@ fn format_branch_exists(branch: &str, live: &str) -> String {
 
 fn format_branch_start_refusal(graph_commit_id: &str, reason: &BranchStartRefusal) -> String {
     let why = match reason {
-        BranchStartRefusal::NotRetained {
-            table_key,
-            published_dataset_version,
-        } => format!(
-            "it is no longer retained: cleanup reclaimed version {published_dataset_version} of \
-             {}; start the branch at a retained commit",
-            graph_type_subject(table_key)
-        ),
         BranchStartRefusal::SchemaChanged => "it was written under an earlier schema; start the \
              branch at a commit written under the current schema"
             .to_string(),
@@ -329,6 +356,9 @@ pub enum OmniError {
     /// the common opener so historical APIs never infer retention from error text.
     #[error("historical published dataset version {published_dataset_version} was reclaimed")]
     HistoricalVersionReclaimed { published_dataset_version: u64 },
+    /// A completed cleanup release explicitly excludes this graph snapshot.
+    #[error("cleanup released graph commit {graph_commit_id}; select a retained snapshot")]
+    SnapshotReleased { graph_commit_id: String },
     /// The snapshot selected an FTS artifact whose analyzer generation cannot
     /// be proven compatible. Ordinary reads remain available; do not return a
     /// partial indexed result or infer provenance from the dataset writer.
@@ -376,7 +406,7 @@ pub enum OmniError {
     /// A write was rejected before publication because its bounded
     /// physical plan would exceed an explicit safety ceiling. This is a
     /// retryable input-shaping error, not a partial-success signal.
-    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}")]
+    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource))]
     ResourceLimitExceeded {
         resource: String,
         limit: u64,
@@ -809,6 +839,7 @@ impl OmniError {
             | Self::ReadTargetNotFound { .. }
             | Self::AmbiguousReadTarget { .. }
             | Self::BranchStartRefused { .. }
+            | Self::SnapshotReleased { .. }
             | Self::ChangeFeedGap { .. }
             | Self::CommitHasNoParent { .. }
             | Self::ChangeSchemaBoundary { .. }
@@ -1074,6 +1105,12 @@ impl OmniError {
         }
     }
 
+    /// A load source of `actual` bytes over the `limit` of `load_source_max_bytes`,
+    /// refused before it is read or parsed.
+    pub fn load_source_over_budget(limit: u64, actual: u64) -> Self {
+        Self::resource_limit(LOAD_SOURCE_BYTES_RESOURCE, limit, actual)
+    }
+
     pub fn resource_limit(resource: impl Into<String>, limit: u64, actual: u64) -> Self {
         Self::ResourceLimitExceeded {
             resource: resource.into(),
@@ -1296,6 +1333,39 @@ impl OmniError {
         )
     }
 
+    /// A write's staged object is gone, or older than the unverified-object
+    /// age at the time its detached manifest was written, so its publication
+    /// could name an object `cleanup` collects. Nothing was published.
+    pub fn staged_object_expired(
+        object: impl Into<String>,
+        written_at: Option<String>,
+        named_at: impl Into<String>,
+    ) -> Self {
+        let object = object.into();
+        let named_at = named_at.into();
+        let message = match &written_at {
+            None => format!(
+                "staged object '{object}' is gone before its write published; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+            Some(written_at) => format!(
+                "staged object '{object}' was written at {written_at}, more than the unverified-object \
+                 age before its manifest at {named_at}, so cleanup may collect it; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+        };
+        Self::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
+                ManifestConflictDetails::StagedObjectExpired(Box::new(StagedObjectExpiry {
+                    object,
+                    written_at,
+                    named_at,
+                })),
+            ),
+        )
+        .with_completion_evidence(CompletionEvidence::Unpublished)
+    }
+
     pub fn manifest_read_set_changed(
         member: impl Into<String>,
         expected: Option<String>,
@@ -1344,8 +1414,25 @@ impl OmniError {
 }
 
 pub fn is_scratch_exhaustion(error: &datafusion::error::DataFusionError) -> bool {
-    matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(message)
+    if matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(message)
         if message.contains("disk space") || message.contains("max_temp_directory_size"))
+    {
+        return true;
+    }
+    // The local DataFusion spill writer reports its quota from Write::write.
+    // An IPC or DataFusion wrapper can carry the original I/O error.
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..MAX_ENGINE_SOURCE_DEPTH {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::Other
+                && io
+                    .to_string()
+                    .contains("datafusion.runtime.max_temp_directory_size");
+        }
+        let Some(source) = cause.source() else { break };
+        cause = source;
+    }
+    false
 }
 
 // Match the storage classifier's public eight-link contract. Its constant is
@@ -1487,7 +1574,8 @@ fn classify_engine_storage_source<'a>(
             | lance::Error::TooMuchWriteContention { .. }
             | lance::Error::RefConflict { .. }
             | lance::Error::VersionConflict { .. }
-            | lance::Error::Fenced { .. } => Break(StorageFailureKind::Precondition),
+            | lance::Error::Fenced { .. }
+            | lance::Error::StaleMemWal { .. } => Break(StorageFailureKind::Precondition),
             lance::Error::CorruptFile { .. }
             | lance::Error::SchemaMismatch { .. }
             | lance::Error::Internal { .. }
@@ -1502,6 +1590,7 @@ fn classify_engine_storage_source<'a>(
             lance::Error::IO { source, .. } | lance::Error::External { source } => {
                 Continue(Some(source.as_ref()))
             }
+            lance::Error::Shared { source } => Continue(Some(source.as_ref())),
             lance::Error::Wrapped { error, .. } => Continue(Some(error.as_ref())),
             lance::Error::Namespace { source, .. } => Continue(Some(source.as_ref())),
         };

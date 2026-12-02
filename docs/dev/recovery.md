@@ -17,7 +17,7 @@ conversion and refuses a graph that carries a pending one; the offline
 
 | Interrupted | What is on storage | Who finishes it |
 |---|---|---|
-| Before the manifest commit | Unreferenced detached Lance versions and possibly an unregistered original empty added-type dataset | A replay-safe caller retries from a fresh capture. A durably accepted prepared schema invocation instead retains its original identity and uses settlement below. The collector reclaims detached versions only when their recorded publication authority is gone. Added-type retry preserves the existing path and qualifies its original Create as described in [writes.md](writes.md) |
+| Before the manifest commit | Unreferenced detached Lance versions and possibly an unregistered original empty added-type dataset | A replay-safe caller retries from a fresh capture. A durably accepted prepared schema invocation instead retains its original identity and uses settlement below. The collector reclaims detached versions only when their recorded publication authority is gone, and staged files no manifest names only by their age on the store's clock; a write whose commit names an object the store no longer holds, or dates past that age, refuses before publication ([writes.md](writes.md#failure-outcomes)). Added-type retry preserves the existing path and qualifies its original Create as described in [writes.md](writes.md) |
 | After the manifest commit | Complete table pins and the accepted contract row in the branch's `__manifest` | No durable installation remains. Reads open the published pins and contract; refresh rebuilds disposable memory |
 | During an `omnigraph upgrade` conversion | `UPGRADE_PENDING_KEY` on main's `__manifest` and the state the step table below lists | `omnigraph upgrade` rerun offline: this executable resumes an intent it owns, and an intent it cannot read is finished by the executable that started it. Ordinary open refuses the graph |
 
@@ -234,8 +234,8 @@ At or above the branch-row stamp (storage format 18) a graph branch exists as
 a `branch` row of `main`'s catalog, carried in `main`'s version file and
 published through the publisher as a strict zero-retry overwrite of `main`'s
 version (RFC 2026-11-19, "Branch existence in the catalog"). Create publishes
-the row, then writes the branch's tree as a shallow clone of the fork point. A
-process that dies between the two leaves a not-ready branch: listed by name,
+the row, writes its native Lance ref with create-if-absent, then shallow-clones
+the fork point. A process that dies before the clone leaves a not-ready branch: listed by name,
 refusing reads and writes with `branch_not_ready`, retired by `branch delete`
 in one commit on `main` (no tombstone, since no chain exists), and left alone
 by `cleanup`, which keeps its fork point's tree while the row names it. Delete
@@ -246,7 +246,7 @@ between the two leaves a tombstoned branch that refuses reads and writes with
 finishes it, since a delete that finds its tombstone already landed completes
 the retirement. Two creates of one name race on `main`'s version: the loser
 reloads, finds the name live and refuses `branch_exists` before it has written
-a tree. No ref file is written and no marker, archive or unlink runs. The
+a native ref or tree. The
 collector reclaims every tree under `__manifest/tree/` that no live row names
 by `remove_dir_all` of that tree alone, keeps a tree a tag pins, a not-ready
 row's fork point and every tree a kept head's `base_paths` reach, and removes
@@ -256,17 +256,18 @@ retired row assert `main`'s writer epoch, the tombstone asserts none: a
 process that claimed `main` is the one that creates and deletes branches, and
 `branch create` or `branch delete` run beside it is refused `writer_fenced`.
 The upgrade's stamp route writes a row per live ref in `main`'s stamp commit
-and unlinks the ref files as its follow-up.
+and preserves the physical refs for Lance checkout. A missing native ref on
+an existing tree is a storage error. Restore from a verified backup or use
+the originating binary to export a graph created with ref-less trees.
 
-Below the stamp the ref protocol runs untouched. Deletion writes the reserved
+Below the stamp a native ref carries graph branch authority. Deletion writes the reserved
 `omnigraph.retired_manifest_branch` metadata value through Lance's public
 `Branches::replace_metadata`, preserving unrelated metadata; the versioned
 marker binds the native name and identifier, and unknown fields, versions, or
 mismatched identity fail closed. Retirement then archives the exact
-`BranchContents` inside the native tree before unlinking the active ref. A
+`BranchContents` inside the native tree and keeps the marked ref while its tree is retained. A
 retry validates that identity in the ref or archive; bare absence is not proof
-of completed retirement. Required native history remains readable through the
-archive, while branch-name reads and writes require an unretired ref. Explicit
+of completed retirement. The marked ref opens required native history. Branch-name reads and writes require an unretired ref. Explicit
 cleanup reclaims unneeded table forks and retired manifest trees with their
 archives after checking native dependencies, tags, table roots and historical
 merge-base providers; delayed staging is classified from a complete post-list

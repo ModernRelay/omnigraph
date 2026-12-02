@@ -9,7 +9,9 @@ use crate::operations::OwnedResult;
 use crate::redacted_cause::RedactedCause;
 use crate::registry::{GraphEntry, StartupFailure};
 use crate::serving::{GraphRequest, ServingView};
-use crate::workload::{AdmissionGuard, IngressLease};
+use crate::workload::{
+    self, AdmissionGuard, COMPUTE_WEIGHT_OPERATION, ComputeWeight, IngressLease, WorkloadController,
+};
 use futures::StreamExt;
 use omnigraph::Session;
 use omnigraph::db::{BranchCreated, MergeResult, SnapshotId};
@@ -113,6 +115,21 @@ pub(crate) async fn server_ready(
     let blocked_graph_count = served_graph_count - ready_graph_count - loading_graph_count;
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
+    // Answer the last index-coverage figure without waiting; a stale or
+    // missing one is refreshed in the background for the next request.
+    let (coverage, ticket) = state.index_coverage.observe();
+    if let Some(ticket) = ticket {
+        let engines = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                GraphEntry::Ready(view) => Some(Arc::clone(&view.handle().engine)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        tokio::spawn(ticket.run(engines));
+    }
+    // One snapshot, so the three held figures describe the same instant.
+    let compute = state.workload.snapshot();
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -135,6 +152,18 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        index_counts: coverage,
+        compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
+        bulk_compute_max: state
+            .workload
+            .limits()
+            .class_cap(workload::ComputeClass::Bulk)
+            .map(u64::from),
+        compute_held: compute.compute_count,
+        bulk_compute_held: compute.bulk_compute_count,
+        bulk_compute_waiting: compute.bulk_waiting as u64,
+        cpu_budget: omnigraph::cpu_budget::installed()
+            .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };
     let status = if ready {
         StatusCode::OK
@@ -879,6 +908,50 @@ pub(crate) fn authorize_request(
 
 #[utoipa::path(
     get,
+    path = "/index-status",
+    tag = "indexes",
+    params(IndexStatusQuery),
+    responses(
+        (status = 200, description = "State of every declared index of the branch", body = api::IndexStatusReportOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden", body = ErrorOutput),
+        (status = 404, description = "Unknown branch", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Report the state of every declared index of a branch.
+///
+/// Each index is `current`, `missing`, `lagging`, `incompatible` or
+/// `unbuildable`, with a reason and the entities it covers and does not, read
+/// from one pinned snapshot. A load builds no index, so a freshly loaded type
+/// reports `missing` until `index build` or a served `optimize` runs. A read:
+/// it builds nothing, and is gated like every graph read. Defaults to `main`.
+pub(crate) async fn server_index_status(
+    Extension(handle): Extension<GraphRequest>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiQuery(query): ApiQuery<IndexStatusQuery>,
+) -> std::result::Result<Json<api::IndexStatusReportOutput>, ApiError> {
+    let branch = query.branch.unwrap_or_else(|| "main".to_string());
+    authorize_request(
+        actor.as_ref().map(|Extension(actor)| actor),
+        handle.policy.as_deref(),
+        PolicyRequest {
+            action: PolicyAction::Read,
+            branch: Some(branch.clone()),
+            target_branch: None,
+        },
+    )?;
+    let report = handle
+        .engine
+        .index_status(&branch, None)
+        .await
+        .map_err(ApiError::from_omni)?;
+    Ok(Json(api::index_status_report_output(&report)))
+}
+
+#[utoipa::path(
+    get,
     path = "/snapshot",
     tag = "snapshots",
     params(SnapshotQuery),
@@ -1039,6 +1112,7 @@ pub(crate) fn access_body(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 424, description = "A load explain could not probe an allowed external source", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
     ),
@@ -1092,6 +1166,7 @@ pub(crate) async fn server_query(
         request.params.as_ref(),
         request.branch,
         request.snapshot,
+        &state.workload,
     )
     .await?
     .into_read_output()?;
@@ -1662,6 +1737,15 @@ pub(crate) async fn server_export(
             target_branch: None,
         },
     )?;
+    // Bulk compute weight comes first and is held for the whole stream: an
+    // export is long, so a few must not take the capacity reads need. It waits
+    // a bounded time for its turn and is then refused with 429, before it
+    // holds graph authority or transport memory.
+    let compute = state
+        .workload
+        .compute(ComputeWeight::EXPORT)
+        .await
+        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the root cut so
     // a saturated client population can never hold graph authority while it
     // waits for process memory. Both operations finish before the 200 headers.
@@ -1682,6 +1766,7 @@ pub(crate) async fn server_export(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
+            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             // The producer half prevents disconnect from recycling queue bytes
@@ -1913,7 +1998,7 @@ pub(crate) async fn run_mutate(
         query.len() as u64 + params_json.map(|p| p.to_string().len() as u64).unwrap_or(0);
     let admission = state
         .workload
-        .try_admit(&actor_arc, est_bytes)
+        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
 
     let query = query.to_owned();
@@ -1940,6 +2025,8 @@ pub(crate) async fn run_mutate(
             commit: receipt.commit.as_ref().map(api::commit_output),
             outcome: None,
             executed: None,
+            indexes_not_current: None,
+            index_check_error: None,
         })
     })
     .await
@@ -2017,6 +2104,7 @@ pub(crate) async fn run_query(
     params_json: Option<&Value>,
     branch: Option<String>,
     snapshot: Option<String>,
+    workload: &WorkloadController,
 ) -> std::result::Result<ReadDispatch, ApiError> {
     let file = classify(query)?;
     refuse_process_settings(&file.settings, session.baseline())?;
@@ -2115,6 +2203,10 @@ pub(crate) async fn run_query(
     let params = query_params_from_json(&query_decl.params, params_json)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
+    // The one read-execution door: a read holds a compute permit while it runs.
+    let _compute = workload
+        .try_compute(COMPUTE_WEIGHT_OPERATION)
+        .map_err(ApiError::from_workload_reject)?;
     let (result, graph_commit_id) = session
         .query_with_head(target.clone(), query, &selected_name, &params)
         .await
@@ -2199,6 +2291,7 @@ fn engine_error_with_cause(error: OmniError) -> (ApiError, Option<RedactedCause>
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 404, description = "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers", body = ErrorOutput),
         (status = 409, description = "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 413, description = "Keyed write exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
         (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
@@ -2523,6 +2616,7 @@ async fn invoke_stored_query(
             req.params.as_ref(),
             req.branch,
             req.snapshot,
+            &state.workload,
         )
         .await?
         .into_read_output()?;
@@ -2687,12 +2781,19 @@ async fn run_json_load(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
+    // The one source rule, before admission: the `data` string is already
+    // in memory, so only its length is left to refuse.
+    let session = state.session(&handle, None)?;
+    omnigraph::loader::check_load_source_len(
+        request.data.len() as u64,
+        session.settings().load_source_max_bytes(),
+    )
+    .map_err(ApiError::from_omni)?;
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
-        .try_admit(&actor_arc, est_bytes)
+        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
         let receipt = session
@@ -2764,7 +2865,10 @@ pub(crate) async fn server_load(
     ))
 }
 
-async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiError> {
+async fn collect_graph_batch_body(
+    body: Body,
+    source_max_bytes: u64,
+) -> std::result::Result<Bytes, ApiError> {
     let mut body = body.into_data_stream();
     let mut data = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -2772,6 +2876,9 @@ async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiE
             ApiError::bad_request(format!("failed to read graph-batch request body: {err}"))
         })?;
         let actual = data.len().saturating_add(chunk.len());
+        // The one source rule, before the transport ceiling below.
+        omnigraph::loader::check_load_source_len(actual as u64, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
         if actual > INGEST_REQUEST_BODY_LIMIT_BYTES {
             return Err(ApiError::resource_limit(
                 format!(
@@ -2853,12 +2960,21 @@ pub(crate) async fn server_load_ndjson(
         ));
     }
 
-    if let Some(actual) = request
+    let session = state.session(&handle, None)?;
+    let source_max_bytes = session.settings().load_source_max_bytes();
+    let declared_length = request
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
+        .and_then(|value| value.parse::<u64>().ok());
+    // The one source rule, from the declared length alone, before a body byte
+    // is polled.
+    if let Some(actual) = declared_length {
+        omnigraph::loader::check_load_source_len(actual, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
+    }
+    if let Some(actual) =
+        declared_length.filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
     {
         return Err(ApiError::resource_limit(
             format!(
@@ -2878,9 +2994,12 @@ pub(crate) async fn server_load_ndjson(
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let data = tokio::time::timeout_at(deadline.0, collect_graph_batch_body(request.into_body()))
-        .await
-        .map_err(|_| ingress::body_timeout())??;
+    let data = tokio::time::timeout_at(
+        deadline.0,
+        collect_graph_batch_body(request.into_body(), source_max_bytes),
+    )
+    .await
+    .map_err(|_| ingress::body_timeout())??;
     ingress
         .shrink(data.len() as u64)
         .map_err(ApiError::from_workload_reject)?;
@@ -2893,10 +3012,9 @@ pub(crate) async fn server_load_ndjson(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     let admission = state
         .workload
-        .try_admit(&actor_arc, data.len() as u64)
+        .try_admit_weighted(&actor_arc, data.len() as u64, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
 
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
         let receipt = session
@@ -3034,7 +3152,7 @@ async fn branch_list_body(
         // one that does not exist.
         (status = 404, description = "`from` names no branch, or `from_commit` names no commit the actor may branch from", body = ErrorOutput),
         (status = 409, description = "The branch exists (`branch_exists`), its source was deleted under the create or the commit it starts at is on a deleted branch (`branch_deleted`), another process holds `main` (`writer_fenced`), or the commit `from_commit` names cannot start a branch; see branch_start_refusal", body = ErrorOutput),
-        (status = 410, description = "The commit `from_commit` names is no longer retained; see branch_start_refusal", body = ErrorOutput),
+        (status = 410, description = "Cleanup released the commit named by `from_commit` (snapshot_released)", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
         (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
@@ -3361,6 +3479,7 @@ async fn branch_delete_body(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Merge conflict, or a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 413, description = "Merge entity, byte, or recovery-chain ceiling exceeded before effects", body = ErrorOutput),
         (status = 424, description = "A merge could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
@@ -3535,7 +3654,7 @@ fn admit_branch_merge(
     // estimate suffices for the actor in-flight count.
     state
         .workload
-        .try_admit(&actor_arc, 256)
+        .try_admit_weighted(&actor_arc, 256, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)
 }
 
@@ -5118,6 +5237,15 @@ pub(crate) async fn server_changes_baseline(
             target_branch: None,
         },
     )?;
+    // Bulk compute weight comes first and is held for the whole stream: an
+    // export is long, so a few must not take the capacity reads need. It waits
+    // a bounded time for its turn and is then refused with 429, before it
+    // holds graph authority or transport memory.
+    let compute = state
+        .workload
+        .compute(ComputeWeight::EXPORT)
+        .await
+        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the cut so a
     // saturated client population can never hold graph authority while it
     // waits for process memory (the served-export ordering).
@@ -5139,6 +5267,7 @@ pub(crate) async fn server_changes_baseline(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
+            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             let _producer_queue_lease = producer_queue_lease;

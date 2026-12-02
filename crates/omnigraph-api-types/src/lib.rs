@@ -255,8 +255,8 @@ pub struct SettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = write_max_bytes_schema)]
     pub write_max_bytes: Option<i64>,
-    /// `load_source_max_bytes`: the largest object a `load csv` statement
-    /// reads, at least `1`; an `i64` like `traversal_work_limit`.
+    /// `load_source_max_bytes`: the largest source one load reads
+    /// (a `load csv` object or a JSONL source), at least `1`; an `i64` like `traversal_work_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = load_source_max_bytes_schema)]
     pub load_source_max_bytes: Option<i64>,
@@ -864,6 +864,20 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
 }
 
 /// Load capability for a batch touching a node type with declared `@embed`.
@@ -920,6 +934,169 @@ pub struct IngestOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
+}
+
+/// The state of one declared index. `lagging` costs time (entities written
+/// since the build are read by a scan); `incompatible` refuses full-text
+/// searches until the index is rebuilt; `unsupported` is a declaration no
+/// index is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    /// Built, and covers every current entity.
+    Current,
+    /// Declared and never built: lookups scan.
+    Missing,
+    /// Built, but entities written since are not covered, or coverage is unknown.
+    Lagging,
+    /// Built, and must be rebuilt before it serves: a full-text index whose
+    /// analyzer does not match this server.
+    Incompatible,
+    /// Declared, and cannot be built yet because of the data (a vector
+    /// property with no vectors); clears when the data allows and `index build`
+    /// runs.
+    Unbuildable,
+    /// Declared, and Omnigraph builds no such index (a multi-property `@index`,
+    /// or a property whose type has no index kind). No command clears it; a
+    /// schema change does. A standing fact, not an alarm.
+    Unsupported,
+}
+
+/// One declared index of one type and what a read finds of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IndexStatusOutput {
+    /// The type: `node:<Type>` or `edge:<Type>`.
+    pub type_key: String,
+    /// The indexed property: a declared property (several, comma-joined, for a
+    /// composite), or `@id`, `@src` or `@dst` for the identity and endpoint
+    /// indexes every type has. Always these logical names, however the graph
+    /// was created.
+    pub property: String,
+    /// `btree`, `full_text` or `vector`.
+    pub kind: String,
+    pub state: IndexState,
+    /// A machine-readable cause of a state other than `current`; an open set
+    /// of tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,
+    /// `multiple_segments`, `full_text_index_rebuild_required`,
+    /// `no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,
+    /// `edge_index_unsupported`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What clears the state, as a closed token: `index_build`,
+    /// `full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no
+    /// command repairs it yet). Absent for `current`. A key's full-text index
+    /// reads `lagging` with `full_text_rebuild` after every later load, because
+    /// an ordinary build never folds full-text: that is its steady state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+    /// The reason in words, with its remedy where there is one. For people,
+    /// not for scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Entities the index covers; absent when coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities_indexed: Option<u64>,
+    /// Entities the index does not cover; absent when coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities_unindexed: Option<u64>,
+}
+
+/// The status of every declared index of a branch, from one pinned snapshot
+/// (`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IndexStatusReportOutput {
+    pub graph_branch: String,
+    pub graph_manifest_version: u64,
+    pub indexes: Vec<IndexStatusOutput>,
+}
+
+/// How many declared indexes are in each state, over the ready graphs' `main`
+/// (`GET /readyz`): counts only, with no graph, type or property name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IndexStateCountsOutput {
+    pub current: u64,
+    pub missing: u64,
+    pub lagging: u64,
+    pub incompatible: u64,
+    pub unbuildable: u64,
+    /// A standing count of schema declarations Omnigraph builds nothing for;
+    /// alert on the other four, not on this one.
+    pub unsupported: u64,
+}
+
+impl From<omnigraph::db::IndexStateCounts> for IndexStateCountsOutput {
+    fn from(counts: omnigraph::db::IndexStateCounts) -> Self {
+        Self {
+            current: counts.current,
+            missing: counts.missing,
+            lagging: counts.lagging,
+            incompatible: counts.incompatible,
+            unbuildable: counts.unbuildable,
+            unsupported: counts.unsupported,
+        }
+    }
+}
+
+pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOutput {
+    use omnigraph::db::IndexState as Engine;
+    IndexStatusOutput {
+        type_key: index.type_key.clone(),
+        property: index.property.clone(),
+        kind: index.kind.as_str().to_string(),
+        state: match index.state {
+            Engine::Current => IndexState::Current,
+            Engine::Missing => IndexState::Missing,
+            Engine::Lagging => IndexState::Lagging,
+            Engine::Incompatible => IndexState::Incompatible,
+            Engine::Unbuildable => IndexState::Unbuildable,
+            Engine::Unsupported => IndexState::Unsupported,
+        },
+        reason: index.reason.map(str::to_string),
+        remedy: index.remedy.map(|remedy| remedy.as_str().to_string()),
+        message: index.message.clone(),
+        entities_indexed: index.entities_indexed,
+        entities_unindexed: index.entities_unindexed,
+    }
+}
+
+pub fn index_status_report_output(
+    report: &omnigraph::db::IndexStatusReport,
+) -> IndexStatusReportOutput {
+    IndexStatusReportOutput {
+        graph_branch: report.graph_branch.clone(),
+        graph_manifest_version: report.graph_manifest_version,
+        indexes: report.indexes.iter().map(index_status_output).collect(),
+    }
+}
+
+/// The two receipt fields a load's index check fills: the indexes asking for
+/// action, or the reason the check failed. Neither when it did not run.
+pub fn load_index_check_output(
+    status: &omnigraph::loader::LoadIndexStatus,
+) -> (Option<Vec<IndexStatusOutput>>, Option<String>) {
+    use omnigraph::loader::LoadIndexStatus as Check;
+    match status {
+        Check::NotChecked => (None, None),
+        Check::Checked(indexes) => (
+            Some(indexes.iter().map(index_status_output).collect()),
+            None,
+        ),
+        Check::Failed(error) => (None, Some(error.clone())),
+    }
 }
 
 /// What a `load csv` statement's plan measured as it ran, beside the
@@ -1026,6 +1203,20 @@ pub struct GraphBatchLoadOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
+    /// The declared indexes of the touched types whose state asks for action
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
+    /// not the standing `unsupported`), read after the load published. A load
+    /// builds no index, so a loaded type lists its indexes as `missing` until
+    /// `index build` (or a served `optimize`) builds them; answers are
+    /// unchanged. An empty list means every index is in order. Absent when the
+    /// check did not succeed: see `index_check_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
+    /// Why the index check after the load failed. Present only then, and then
+    /// `indexes_not_current` is absent: a failed check is not "no index to
+    /// build". The load itself succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -2116,6 +2307,15 @@ pub struct SnapshotQuery {
     pub branch: Option<String>,
 }
 
+/// Query parameters for `GET /graphs/{graph_id}/index-status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct IndexStatusQuery {
+    /// Branch whose indexes to report. Defaults to `main`.
+    pub branch: Option<String>,
+}
+
 /// Query parameters for `GET /graphs/{graph_id}/access`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -2410,6 +2610,52 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
+/// The process CPU budget a process reports: the `cpu_threads` setting, the
+/// CPUs the process may use and who chose them, and the size of every pool
+/// derived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in
+/// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuBudgetOutput {
+    /// The `cpu_threads` setting; absent when no budget is set, in which case
+    /// every pool keeps its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u64>,
+    /// The CPUs this process may use.
+    pub allowance: CpuAllowanceOutput,
+    pub pools: Vec<CpuPoolOutput>,
+}
+
+/// The CPUs a process may use, and who chose that number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuAllowanceOutput {
+    pub threads: u64,
+    /// `configured` (the `cpu_threads` setting), `container` (a CPU quota or
+    /// affinity mask leaves fewer CPUs than the host has) or `host`.
+    pub source: String,
+}
+
+impl CpuBudgetOutput {
+    /// The output of an engine budget report, which serializes to this shape
+    /// (`omnigraph::cpu_budget::CpuBudget`); `None` if the shapes ever drift,
+    /// which the engine's report test pins.
+    pub fn from_report(report: &impl Serialize) -> Option<Self> {
+        serde_json::from_value(serde_json::to_value(report).ok()?).ok()
+    }
+}
+
+/// One pool's effective size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuPoolOutput {
+    /// `tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,
+    /// `maintenance_concurrency` or `load_concurrency`.
+    pub pool: String,
+    /// Absent when the library chooses the size per use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
+    /// `budget`, `environment` or `default`.
+    pub source: String,
+}
+
 /// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
@@ -2439,6 +2685,34 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
+    /// How many declared indexes of the ready graphs' `main` are in each
+    /// state (a load builds none, so freshly loaded types count as `missing`):
+    /// the figure the last background probe found, at most about a minute old.
+    /// Absent until the first probe finishes, and when a graph could not be
+    /// probed. Counts only: a load's receipt and `GET .../index-status` name
+    /// the indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_counts: Option<IndexStateCountsOutput>,
+    /// The `compute_inflight_max` setting: how many compute operations (read
+    /// queries, mutations, loads, merges) the server runs at once; absent when
+    /// unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_inflight_max: Option<u64>,
+    /// The most compute weight bulk operations (`optimize`, `export`, a change
+    /// baseline) hold at once, from the `bulk_compute_max` setting or its
+    /// derived share; absent when unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_compute_max: Option<u64>,
+    /// The compute weight held now, in cores claimed.
+    pub compute_held: u64,
+    /// The part of `compute_held` held by bulk operations.
+    pub bulk_compute_held: u64,
+    /// Bulk operations waiting for weight.
+    pub bulk_compute_waiting: u64,
+    /// The process CPU budget and the pool sizes derived from it. Absent when
+    /// the host embedding the server did not install one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_budget: Option<CpuBudgetOutput>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
@@ -2465,9 +2739,8 @@ macro_rules! error_codes {
             }
 
             /// The HTTP statuses a server answers this code with, the usual
-            /// one first; empty for a code no HTTP response carries. Only a
-            /// code's details choose among several, as
-            /// [`ErrorOutput::http_status`] says.
+            /// one first; empty for a code no HTTP response carries. See
+            /// [`ErrorOutput::http_status`] for a response body's status.
             pub const fn http_statuses(self) -> &'static [u16] {
                 match self { $(ErrorCode::$code => &[$($status),*],)+ }
             }
@@ -2524,6 +2797,9 @@ error_codes! {
     /// Retained history can no longer reconstruct a change continuation; see
     /// `change_feed_gap`. Resume from a new baseline.
     ChangeFeedGap = "change_feed_gap", [410];
+    /// A completed cleanup release excludes the requested graph snapshot.
+    /// Select a retained commit or branch head.
+    SnapshotReleased = "snapshot_released", [410];
     /// The graph, branch, commit, query, entity or route the request names
     /// does not exist, or the caller may not learn that it does.
     NotFound = "not_found", [404];
@@ -2538,8 +2814,8 @@ error_codes! {
     Conflict = "conflict", [409];
     /// `branch create` could not start the branch at the commit
     /// `from_commit` named, and nothing was created; see
-    /// `branch_start_refusal`, whose `not_retained` reason answers 410.
-    BranchStartRefusal = "branch_start_refusal", [409, 410];
+    /// `branch_start_refusal` for the reason.
+    BranchStartRefusal = "branch_start_refusal", [409];
     /// The commit is an unattached snapshot, a kind that never publishes.
     /// Distinct from `conflict`, the authority-moved refusal of a publishable
     /// proposal.
@@ -2548,6 +2824,11 @@ error_codes! {
     /// the branch, or the serving process holds no claim on it; see
     /// `writer_fenced`. Nothing was written.
     WriterFenced = "writer_fenced", [409];
+    /// A staged file the write added was collected, or is old enough that a
+    /// `cleanup` may collect it, before the write could publish; see
+    /// `cleanup`'s seven-day rule. The write was refused and nothing was
+    /// published, so sending it again stages fresh files and can succeed.
+    StagedObjectExpired = "staged_object_expired", [409];
     /// `branch create` names a branch that exists: a live branch has the
     /// name, or one above or below it in the `/` hierarchy. Nothing was
     /// created.
@@ -2635,9 +2916,10 @@ impl ErrorCode {
     /// the request's effects are unknown and must be reconciled first.
     pub const fn action(self) -> DispositionAction {
         match self {
-            Self::TooManyRequests | Self::ServiceUnavailable | Self::GraphUnavailable => {
-                DispositionAction::Retry
-            }
+            Self::TooManyRequests
+            | Self::ServiceUnavailable
+            | Self::GraphUnavailable
+            | Self::StagedObjectExpired => DispositionAction::Retry,
             Self::RecoveryRequired => DispositionAction::Recover,
             Self::OutcomeUnknown => DispositionAction::Reconcile,
             Self::RequestTimeout | Self::Cancelled | Self::DeadlineExceeded => {
@@ -2653,6 +2935,7 @@ impl ErrorCode {
             | Self::MethodNotAllowed
             | Self::UnattachedCannotPublish
             | Self::BranchStartRefusal
+            | Self::SnapshotReleased
             | Self::PayloadTooLarge
             | Self::UnsupportedMediaType
             | Self::RangeNotSatisfiable
@@ -2732,6 +3015,35 @@ pub struct ResourceLimitOutput {
     pub resource: String,
     pub limit: u64,
     pub actual: u64,
+}
+
+/// Which class of compute work a refusal is about: *serving* work (a read
+/// query, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,
+/// `changes baseline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeClass {
+    Serving,
+    Bulk,
+}
+
+/// A request refused with HTTP 429 because the compute weight in flight is at
+/// its limit. The operation did not start. A serving refusal is immediate and
+/// worth retrying soon; a bulk refusal came after `waited_ms` in the bulk
+/// queue. `retry_after_ms` is an estimate from how long operations of that
+/// class recently held their weight, and `Retry-After` carries it in seconds.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ComputeRefusalOutput {
+    pub class: ComputeClass,
+    /// The class capacity in cores claimed; `0` is a class that admits nothing
+    /// until `bulk_compute_max` is set.
+    pub cap: u64,
+    pub waited_ms: u64,
+    /// When to come back. Absent when no retry can succeed until the operator
+    /// changes the configuration (`class: bulk` with `cap: 0`); the response
+    /// then has no `Retry-After` either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 /// Normalized half-open range details for an unsatisfiable managed Blob read.
@@ -2820,8 +3132,6 @@ pub struct ChangeDiffRefusalOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchStartRefusalReason {
-    /// HTTP 410: cleanup reclaimed data the commit's snapshot names.
-    NotRetained,
     /// HTTP 409: the commit was written under an earlier schema.
     SchemaChanged,
     /// HTTP 409: the commit was written before the storage upgrade.
@@ -2838,25 +3148,12 @@ pub enum BranchStartRefusalReason {
     Unknown,
 }
 
-impl BranchStartRefusalReason {
-    /// The HTTP status a server answers a refusal for this reason with.
-    pub const fn http_status(self) -> u16 {
-        match self {
-            Self::NotRetained => 410,
-            _ => 409,
-        }
-    }
-}
-
 /// A branch create refused at the graph commit `from_commit` named; nothing
 /// was created.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BranchStartRefusalOutput {
     pub reason: BranchStartRefusalReason,
     pub graph_commit_id: String,
-    /// For `not_retained`, the graph type whose stored version cleanup reclaimed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub type_name: Option<String>,
     /// For `branch_deleted`, the branch that wrote the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -3061,6 +3358,10 @@ pub struct ErrorOutput {
     /// rejected attempt has no durable effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_limit: Option<ResourceLimitOutput>,
+    /// Set with HTTP 429 when the compute weight in flight is at its limit:
+    /// which class refused, its capacity, the wait, and when to come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_refusal: Option<ComputeRefusalOutput>,
     /// Set with HTTP 416 for a valid but unsatisfiable managed Blob byte range.
     /// `start..end` is half-open and `length` is the selected Blob length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3089,7 +3390,7 @@ pub struct ErrorOutput {
     /// commit or an unprovable schema boundary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_diff_refusal: Option<ChangeDiffRefusalOutput>,
-    /// Set with HTTP 409, or 410 for `not_retained`, when `branch create`
+    /// Set with HTTP 409 when `branch create`
     /// cannot start a branch at the commit `from_commit` named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_start_refusal: Option<BranchStartRefusalOutput>,
@@ -3111,17 +3412,10 @@ pub struct ErrorOutput {
 }
 
 impl ErrorOutput {
-    /// The HTTP status a server answers this body with: its code's usual one,
-    /// or the one its details select for a code sent under several. `None`
+    /// The HTTP status of this body's error code. `None`
     /// for a body without a code, or one whose code no HTTP response carries.
     pub fn http_status(&self) -> Option<u16> {
-        let code = self.code?;
-        if code == ErrorCode::BranchStartRefusal
-            && let Some(refusal) = &self.branch_start_refusal
-        {
-            return Some(refusal.reason.http_status());
-        }
-        code.http_statuses().first().copied()
+        self.code?.http_statuses().first().copied()
     }
 
     /// An error body carrying `error` and nothing else; every typed detail is
@@ -3137,6 +3431,7 @@ impl ErrorOutput {
             writer_fenced: None,
             key_conflict: None,
             resource_limit: None,
+            compute_refusal: None,
             blob_range: None,
             external_blob_source: None,
             recovery_required: None,
@@ -3685,6 +3980,8 @@ pub fn ingest_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
+        indexes_not_current: None,
+        index_check_error: None,
     }
 }
 
@@ -3697,6 +3994,8 @@ pub fn ingest_receipt_output(
 ) -> IngestOutput {
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
+    (output.indexes_not_current, output.index_check_error) =
+        load_index_check_output(&receipt.index_status);
     output
 }
 
@@ -3718,6 +4017,8 @@ pub fn graph_batch_load_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
+        indexes_not_current: None,
+        index_check_error: None,
     }
 }
 
@@ -3764,6 +4065,8 @@ pub fn graph_batch_load_receipt_output(
 ) -> GraphBatchLoadOutput {
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
+    (output.indexes_not_current, output.index_check_error) =
+        load_index_check_output(&receipt.index_status);
     output
 }
 
@@ -3868,6 +4171,25 @@ pub struct GraphDiscoveryOutput {
 
 #[cfg(test)]
 mod tests {
+    // A failed index check after a load is a value on the receipt, never `none missing`.
+    #[test]
+    fn a_load_receipt_tells_a_failed_index_check_from_no_index_to_build() {
+        use super::load_index_check_output;
+        use omnigraph::loader::LoadIndexStatus;
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::Checked(Vec::new())),
+            (Some(Vec::new()), None)
+        );
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::Failed("storage unreachable".into())),
+            (None, Some("storage unreachable".to_string()))
+        );
+        assert_eq!(
+            load_index_check_output(&LoadIndexStatus::NotChecked),
+            (None, None)
+        );
+    }
+
     /// Every code says what it means and whether a server sends it, under
     /// which status; one that no HTTP response carries names the surface that
     /// sends it. The published enum lists every code once, in its wire
@@ -3945,27 +4267,6 @@ mod tests {
             body.code = Some(*code);
             assert_eq!(body.http_status(), statuses.first().copied(), "{code:?}");
         }
-        // The one code sent under two statuses: its details choose.
-        let mut body = super::ErrorOutput::message("refused");
-        body.code = Some(ErrorCode::BranchStartRefusal);
-        for (reason, status) in [
-            (super::BranchStartRefusalReason::NotRetained, 410),
-            (super::BranchStartRefusalReason::SchemaChanged, 409),
-            (super::BranchStartRefusalReason::UnattachedSnapshot, 409),
-        ] {
-            body.branch_start_refusal = Some(super::BranchStartRefusalOutput {
-                reason,
-                graph_commit_id: "01JTEST".into(),
-                type_name: None,
-                branch: None,
-            });
-            assert_eq!(body.http_status(), Some(status), "{reason:?}");
-            assert!(
-                ErrorCode::BranchStartRefusal
-                    .http_statuses()
-                    .contains(&status)
-            );
-        }
         let RefOr::T(Schema::Object(schema)) = <ErrorCode as utoipa::PartialSchema>::schema()
         else {
             panic!("ErrorCode is a string enum");
@@ -3979,7 +4280,7 @@ mod tests {
                 "{description}"
             );
         }
-        assert!(description.contains("- `branch_start_refusal` (409, 410): "));
+        assert!(description.contains("- `branch_start_refusal` (409): "));
     }
 
     #[test]

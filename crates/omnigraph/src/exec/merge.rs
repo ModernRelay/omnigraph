@@ -93,6 +93,22 @@ fn captured_merge_target_ref(txn: &WriteTxn) -> Result<Option<&str>> {
     }
 }
 
+/// The release already admitted this snapshot. A missing table version is
+/// storage damage, unless the durable graph authority says it was released.
+async fn open_merge_input(snapshot: &Snapshot, table_key: &str) -> Result<Dataset> {
+    snapshot
+        .open_lance_dataset(table_key)
+        .await
+        .map_err(|error| match error {
+            OmniError::HistoricalVersionReclaimed {
+                published_dataset_version,
+            } => OmniError::manifest_internal(format!(
+                "retained merge input '{table_key}' is missing version {published_dataset_version}"
+            )),
+            error => error,
+        })
+}
+
 /// Open an existing physical target without consulting the handle's binding.
 /// The pinned open refuses a linear HEAD that moved past the captured pin,
 /// and this exact handle is retained for the effect phase.
@@ -599,7 +615,7 @@ impl OrderedTableCursor {
         id_col: &'static str,
     ) -> Result<Self> {
         let dataset = match snapshot.dataset(table_key) {
-            Some(_) => Some(snapshot.open_lance_dataset(table_key).await?),
+            Some(_) => Some(open_merge_input(snapshot, table_key).await?),
             None => None,
         };
         Self::from_dataset_with(
@@ -1017,8 +1033,8 @@ async fn try_proven_pure_insert_history(
     let history_timing = crate::instrumentation::start_merge_timing(
         crate::instrumentation::MergeTimingPhase::ProvenInsertHistory,
     );
-    let base = base_snapshot.open_lance_dataset(table_key).await?;
-    let source = source_snapshot.open_lance_dataset(table_key).await?;
+    let base = open_merge_input(base_snapshot, table_key).await?;
+    let source = open_merge_input(source_snapshot, table_key).await?;
     if !opened_at_pin(&source, source_entry)
         || !opened_at_pin(&base, base_entry)
         || !source.manifest.uses_stable_row_ids()
@@ -1261,6 +1277,7 @@ mod pure_insert_certificate_tests {
                 new_fragments: vec![fragment],
                 fields_modified: Vec::new(),
                 compacted_sstables: Vec::new(),
+                mem_wal_dir_id: None,
                 fields_for_preserving_frag_bitmap: PREORDER_FIELDS.to_vec(),
                 update_mode: Some(UpdateMode::RewriteRows),
                 inserted_rows_filter: Some(filter.build()),
@@ -2643,11 +2660,11 @@ async fn plan_lineage_merge(
     }
 
     let base = match base_entry {
-        Some(_) => Some(base_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(base_snapshot, table_key).await?),
         None => None,
     };
     let source = match source_entry {
-        Some(_) => Some(source_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(source_snapshot, table_key).await?),
         None => None,
     };
     // A target that pins the base's exact table state (an adopt: only the
@@ -2655,7 +2672,7 @@ async fn plan_lineage_merge(
     let target_is_base = same_manifest_state(base_entry, target_entry);
     let target = match target_entry {
         Some(_) if target_is_base => base.clone(),
-        Some(_) => Some(target_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(target_snapshot, table_key).await?),
         None => None,
     };
 
@@ -5313,6 +5330,12 @@ decide_seam! {
 }
 
 decide_seam! {
+    /// All inputs were eligible at capture, before the first tag PUT. A
+    /// collector may complete a release while those PUTs are delayed.
+    pub static BRANCH_MERGE_PRE_INPUT_TAGS = ("branch_merge.pre_input_tags", BranchMerge, [Fail]);
+}
+
+decide_seam! {
     /// The merge's input `__manifest` versions are tagged (unless this is a
     /// dry run, which tags nothing), before the probe that proves them
     /// current, so a publication parked here makes the input-capture check
@@ -5559,6 +5582,13 @@ impl Omnigraph {
             });
         }
         let head_is_base = base_commit.graph_commit_id == target_head_commit_id;
+        use crate::db::manifest::cleanup_release::ReleaseSnapshot;
+        let source_input = ReleaseSnapshot::from_commit(source_commits.graph.head())?;
+        let target_input = ReleaseSnapshot::from_commit(target_commits.graph.head())?;
+        let base_input = ReleaseSnapshot::from_commit(&base_commit)?;
+        let inputs = std::iter::once(&source_input)
+            .chain(std::iter::once(&target_input))
+            .chain((!head_is_base).then_some(&base_input));
         let merged_parent =
             source_commits.into_records(&base_commit.graph_commit_id, &target_commits);
         if merged_parent.head.commit.graph_commit_id != source_head_commit_id {
@@ -5575,39 +5605,36 @@ impl Omnigraph {
             &witness,
         );
         let preparation = async {
-            // A dry run holds its inputs only as this read's snapshots: a
-            // cleanup that reclaims one mid-run surfaces as a typed gap,
-            // never as a tag the run left behind.
-            if !dry_run {
-                input_guard.pin(source_txn.manifest_probe.dataset()).await?;
-                input_guard.pin(target_txn.manifest_probe.dataset()).await?;
+            // Resolve eligibility from lineage before opening a historical base.
+            // This remains decisive even if its version still happens to open.
+            let current_release = || source_txn.manifest_probe.current_cleanup_release();
+            let release = current_release().await?;
+            for input in inputs.clone() {
+                release.check_snapshot(input, None)?;
             }
-            let base_snapshot = if head_is_base {
-                target_txn.base.clone()
-            } else {
-                let base = ManifestCoordinator::pinned_graph_commit_with_session(
-                    self.uri(),
-                    &base_commit,
-                    &self.control_session(),
-                )
-                .await?;
-                if !dry_run {
-                    input_guard.pin(&base.dataset).await?;
+            if !dry_run {
+                fail(&BRANCH_MERGE_PRE_INPUT_TAGS)?;
+                for input in inputs.clone() {
+                    if let Err(error) = input_guard.pin(input).await {
+                        // A sweep may have reclaimed the input while the PUT was
+                        // in flight. Check its authority before diagnosing damage.
+                        current_release().await?.check_snapshot(input, None)?;
+                        return Err(error);
+                    }
                 }
-                Snapshot::wrap(base.snapshot)
-            };
+            }
             fail(&BRANCH_MERGE_POST_INPUT_TAGS_PRE_PROBE)?;
+            if !dry_run {
+                // A cleanup may have prepared or completed after the first
+                // read. Only this read, after every tag PUT, admits the pins.
+                let release = current_release().await?;
+                for (input, tag) in inputs.clone().zip(input_guard.tag_names()) {
+                    release.check_snapshot(input, Some(tag))?;
+                }
+            }
             // The tags must name inputs that are still what the merge reads.
-            // A current probe proves that the tagged `__manifest` version is
-            // still the head after its tag exists. A publication that changed
-            // nothing the merge read (a branch row a create or delete adds to
-            // `main`'s catalog) moves the probed version, so a stale probe
-            // re-reads both inputs and proves only that their head, schema and
-            // table pins are unchanged: the tag then names a version that is
-            // no longer the head, which a concurrent `cleanup` in another
-            // process can remove (`G2`). A later cleanup then fails closed on
-            // the tag until the merge releases it, and an `as commit` proposal
-            // whose held source version was removed cannot be published.
+            // A control publication can move a probed head without changing its
+            // graph snapshot. In that case compare both heads, schemas and pins.
             if !source_txn.manifest_probe.is_current().await?
                 || !target_txn.manifest_probe.is_current().await?
             {
@@ -5627,6 +5654,17 @@ impl Omnigraph {
                     &live_target,
                 )?;
             }
+            let base_snapshot = if head_is_base {
+                target_txn.base.clone()
+            } else {
+                let base = ManifestCoordinator::pinned_graph_commit_with_session(
+                    self.uri(),
+                    &base_commit,
+                    &self.control_session(),
+                )
+                .await?;
+                Snapshot::wrap(base.snapshot)
+            };
             fail(&BRANCH_MERGE_POST_AUTHORITY_CAPTURE)?;
             Ok(base_snapshot)
         }
@@ -5646,12 +5684,11 @@ impl Omnigraph {
         // The captured transaction supplies every physical and publish target.
         let target_was_active = self.active_branch().await == target_branch;
         let publication = if as_commit {
-            let source_manifest = source_txn.manifest_probe.dataset();
             crate::db::omnigraph::Publication::Propose(Some(
                 crate::db::manifest::UnpublishedMergeInputs {
                     source_branch: source_branch.clone().unwrap_or_else(|| "main".to_string()),
-                    source_native: source_manifest.manifest().branch.clone(),
-                    source_manifest_version: source_manifest.version().version,
+                    source_native: (source_input.native != "main").then_some(source_input.native),
+                    source_manifest_version: source_input.version,
                     source_head_commit_id: source_head_commit_id.clone(),
                     merge_base_commit_id: base_commit.graph_commit_id.clone(),
                     input_tags: input_guard.tag_names().to_vec(),

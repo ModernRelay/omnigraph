@@ -210,7 +210,7 @@ Operation names are those of the shared inventory in
 
 | Kind | Operations |
 |---|---|
-| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
+| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
 | `write` | `mutate`, `query invoke` of a stored mutation, `load`, `blob put`, `blob clear`, `commit publish`; a mutation written `as commit` or `as unattached branch` stores its commit on no branch |
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
@@ -274,7 +274,11 @@ in [Boundary](#boundary).
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
-to try again. When the store cannot be reached, every operation is refused:
+to try again (or that only a configuration change helps); a bulk operation (`optimize`, `export`) first waits a bounded
+time for its turn and is kept from starvation, and a compute refusal names
+the class that refused (`serving` or `bulk`) and an estimate of when to come
+back taken from that class's recent hold times. Compute weight is a claim of
+cores, not a measure of them. When the store cannot be reached, every operation is refused:
 none is served stale or queued.
 *Why:* nobody is watching to notice a hung or shortened answer.
 *Kept by:* invariant 11.
@@ -322,7 +326,7 @@ this page promises.
 | | sees | changes | refuses when | cost grows with |
 |---|---|---|---|---|
 | **read** | head at start, or a named commit | nothing | commit reclaimed; search index missing | rows touched |
-| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved | what changed |
+| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
@@ -559,11 +563,32 @@ Full rules: [schema](../user/schema/index.md).
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
 
+4. `maintain:4` Each declared index of a node or edge type is in one state,
+   `current`, `missing`, `lagging`, `incompatible`, `unbuildable` or
+   `unsupported`, with the entities it covers, and a read reports it from one
+   commit (`index status`, a `read` gated by `E6` like any other), from the
+   list `index build` builds from and, for `incompatible`, by the verifier a
+   search uses. The identity and endpoint indexes every table has are named
+   `@id`, `@src` and `@dst`. A declaration no index is built for (an edge
+   property `@index`, a multi-property `@index`, a property type with no index
+   kind) is `unsupported`, a standing fact no command clears; the composite
+   entry a multi-property `@key` implies is not a declaration. A load's answer
+   lists the indexes of the types it touched whose state asks for action, read
+   at the load's own commit, or says its check failed. A server's
+   readiness answer counts the states across its ready graphs' `main` and
+   names nothing (it is unauthenticated, `E6`); it serves no figure older than
+   a fixed bound, and a refresh that exceeds its deadline is a failed attempt.
+   None of these reports changes an answer (`E7`), starts maintenance
+   (`maintain:1`) or is a precondition of any operation; an `incompatible`
+   full-text index refuses a search until it is rebuilt. Cost: a handle open
+   and an index list per touched type, for the loads of Acquire and Sync in
+   [the work](workload.md#what-an-agent-does), and never a scan except in an
+   explicit `index status`.
+
 ### reclaim
 
 1. `reclaim:1` `cleanup` removes commits outside the keep rule (`--keep`,
-   `--older-than`). It never removes a live head, a commit needed as a merge
-   ancestor, or a proposal or snapshot that has not expired. A change-feed cursor retains nothing: a
+   `--older-than`). It keeps every live head, each still-retained merge base selected by the captured heads, and every unexpired proposal or snapshot. On a fresh v20 graph, cleanup records its decision on `main` before deleting. A fork or merge that needs a released snapshot refuses even if its files still exist. A change-feed cursor retains nothing: a
    consumer behind the keep rule is refused and installs a new baseline.
 2. `reclaim:2` `cleanup` asks for consent in the CLI only.
 3. `reclaim:3` Removing a graph from a cluster deployment deletes its whole
@@ -626,7 +651,7 @@ statement. "See" names the invariant or the design that bears on it.
 | Gap | Where | Today | See |
 |---|---|---|---|
 | `G1` | `E4` | On a local filesystem an acknowledged commit survives a crash of the process, not necessarily a power loss. On an object store it is stored for good at success | Invariants deny-list: no acknowledgement before durable visibility |
-| `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md), accepted, in progress |
+| `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md), accepted, in progress |
 | `G3` | `E7`, `maintain.changes` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7 |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
@@ -710,7 +735,10 @@ says so in its contract line.
   they are guarded by consent.
 - **Time.** No promise about what is seen or in what order depends on a
   clock. Clocks are used for timestamps, for `now()` in a query, for
-  `cleanup --older-than` and the seven-day orphan rule, and for a server's
+  `cleanup --older-than`, for the seven-day orphan rule, which reads each
+  store's own clock and is enforced on the write as well (a write stalled
+  past seven days between staging and its detached commit is refused, never
+  published as a head that names a collected file), and for a server's
   hold on its cluster. A skewed clock can make `cleanup --older-than` drop
   or keep a commit early, never a live head, a merge ancestor or a live
   proposal.

@@ -21,9 +21,7 @@ means the data request was not sent. HTTP discovery refusals retain their status
 
 ## HTTP errors
 
-Each `code` is sent under the statuses `ErrorCode` in `openapi.json` names
-beside its meaning: one, except `branch_start_refusal`, which is `409`, or `410`
-for `not_retained`.
+The `ErrorCode` schema in `openapi.json` lists each code together with its HTTP status.
 
 | Status | Meaning | Usual action |
 |---:|---|---|
@@ -33,14 +31,14 @@ for `not_retained`.
 | 404 | Graph, query, branch, entity, or route is unavailable | Check the name and applied cluster revision; stored-query denials may also appear as 404 |
 | 405 | The path is served, but not with this method (`method_not_allowed`) | Use a method the `Allow` header lists |
 | 408 | The request body did not arrive before its deadline (`request_timeout`) | Send the request again; nothing was admitted |
-| 409 | Concurrent change, duplicate ID, merge conflict, existing resource, incompatible full-text index, a branch whose writer epoch refuses the writing process (`writer_fenced`), a `branch create` of a name a branch holds (`branch_exists`), a branch that was deleted (`branch_deleted`) or whose create wrote no tree (`branch_not_ready`), or a commit no branch can start at (`branch_start_refusal`) | Inspect structured details; not every conflict is retryable. A not-ready branch is removed by `branch delete`; a deleted branch's retirement is finished by the next `branch delete` |
-| 410 | Required change-feed history was reclaimed, or the commit a branch start names (`branch_start_refusal`, `not_retained`) | Capture and durably install a new baseline, then resume from its terminal cursor; start the branch at a retained commit |
+| 409 | Concurrent change, duplicate ID, merge conflict, existing resource, incompatible full-text index, a branch whose writer epoch refuses the writing process (`writer_fenced`), a write whose staged file `cleanup` may have collected (`staged_object_expired`), a `branch create` of a name a branch holds (`branch_exists`), a branch that was deleted (`branch_deleted`) or whose create wrote no tree (`branch_not_ready`), or a commit no branch can start at (`branch_start_refusal`) | Inspect structured details; not every conflict is retryable. A not-ready branch is removed by `branch delete`; a deleted branch's retirement is finished by the next `branch delete` |
+| 410 | Required change-feed history was reclaimed, or a completed cleanup release excludes a fork or merge input (`snapshot_released`) | Capture and durably install a new baseline, then resume from its terminal cursor; choose a retained input for a fork or merge |
 | 412 | Blob entity-tag or graph-commit precondition failed (`precondition_failed`), or `Omnigraph-If-Actor` named another actor than the credential (`actor_mismatch`) | For `precondition_failed`, refresh the Blob ETag (a Blob write's `blob_precondition_failure` names the current one), or re-read the branch and retry the mutation with its current graph commit. For `actor_mismatch` nothing ran: use the named actor's credential or correct the header; retrying unchanged fails again |
 | 413 | Request or operation exceeded a bounded resource limit (`payload_too_large`) | Split or reduce the operation using the reported limit. Blob limits are listed in [Blob limits](../blobs.md#limits) |
 | 415 | The body's content type is not one the route accepts (`unsupported_media_type`) | Send JSON with `Content-Type: application/json`, or the type the route names |
 | 416 | Blob byte range is outside the value (`range_not_satisfiable`) | Use the returned length to choose a valid range |
 | 424 | An allowed external Blob source could not be read | Restore source availability or correct its URI/credentials |
-| 429 | Server or per-actor admission limit reached | Use the whole-command disposition below before retrying; preserve `Retry-After` |
+| 429 | Server or per-actor admission limit reached, or [`compute_inflight_max`](compute-admission.md) or its bulk share is reached (`the operation did not start`; an `export` waits up to 10 seconds first, and a refused `optimize` ends its record `failed`) | Use the whole-command disposition below before retrying; preserve `Retry-After` |
 | 500 | Server or stored-data integrity failure | Check server logs; do not assume partial success. A Blob delivery, change-route or streamed-response failure logs its error class (`error_variant`, and `storage_kind` for a storage failure), never its storage path; see below |
 | 503 | Admission is closed, the server's OIDC identity snapshot has expired, or the graph is not served (`service_unavailable`, `graph_unavailable`, both with `Retry-After`), or a published schema change requires completion (`recovery_required`) | Inspect the structured error; generic 503 is not permission to repeat a write |
 
@@ -89,10 +87,11 @@ the request it answered by the first row that matches:
 
 A refusal's own action follows its code: `recover` for a recovery intent or a
 full-text index to build, `retry` for `too_many_requests`,
-`service_unavailable`, `graph_unavailable` and `request_timeout`, `fix` for
+`service_unavailable`, `graph_unavailable`, `request_timeout` and
+`staged_object_expired`, `fix` for
 `unauthorized`, `bad_request`, `api_contract_mismatch`, `actor_mismatch`,
 `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
-`branch_start_refusal`, `payload_too_large`, `unsupported_media_type` and
+`branch_start_refusal`, `snapshot_released`, `payload_too_large`, `unsupported_media_type` and
 `range_not_satisfiable`, and
 `refresh` for the rest: `forbidden`, `precondition_failed`, `conflict`,
 `writer_fenced`, `branch_exists`, `branch_deleted`, `branch_not_ready`,

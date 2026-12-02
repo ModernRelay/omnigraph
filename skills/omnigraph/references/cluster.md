@@ -158,7 +158,7 @@ and restore the backup at the original path before checking the ID.
 Create a fresh cluster root for ledger v5. Use the originating build to
 operate older roots. The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
-Managed claims require graph storage format 19. The serving admission
+Managed claims require graph storage format 19 or later. The serving admission
 claims each graph's `main` before accepting writes.
 To publish directly on a stopped cluster's claimed `main`, pass `--claim`
 to the direct command and supply an actor permitted `branch_claim` when

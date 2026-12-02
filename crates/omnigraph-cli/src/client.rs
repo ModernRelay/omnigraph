@@ -19,8 +19,8 @@ use omnigraph_api_types::{
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, load_executed_output, merge_base_output, read_output,
-    schema_apply_output, show_read_output, snapshot_payload,
+    graph_batch_load_receipt_output, load_executed_output, load_index_check_output,
+    merge_base_output, read_output, schema_apply_output, show_read_output, snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -49,7 +49,7 @@ use crate::helpers::{
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
 
-const MANAGED_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
+const REMOTE_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
 
 /// A merge compares both sides since their base, so its time grows with what
 /// they changed. Every merge request, published or previewed, through the
@@ -162,19 +162,21 @@ fn validate_merge_output(
     }
 }
 
-/// The engine owns parsed-table limits. This bound covers only the exact
-/// UTF-8 NDJSON body sent to the existing server route, before any request.
-fn read_managed_load_data(path: &str) -> Result<String> {
+/// Read the NDJSON file a remote load sends, under the one source rule: the
+/// file's length is checked against the server's fixed ingest ceiling before a
+/// byte is read, and the read stops one byte past it. The engine owns the
+/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
+/// the existing server route, before any request.
+fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
+    let limit = REMOTE_LOAD_REQUEST_LIMIT as u64;
     let file = std::fs::File::open(path)?;
+    omnigraph::loader::check_load_source_len(file.metadata()?.len(), limit)?;
     let mut bytes = Vec::new();
-    file.take(MANAGED_LOAD_REQUEST_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MANAGED_LOAD_REQUEST_LIMIT {
-        bail!("managed load request exceeds 32 MiB; split the input into bounded batches");
-    }
-    String::from_utf8(bytes).map_err(|_| eyre!("managed load input must be valid UTF-8"))
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    omnigraph::loader::check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|_| eyre!("load input must be valid UTF-8"))
 }
 
 fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::RequestBuilder {
@@ -472,7 +474,7 @@ impl GraphClient {
 
     /// Read dispatch uses no writable opener or retained writer admission.
     /// Settings are still checked before storage access, as for write dispatch.
-    async fn open_read_session(
+    pub(crate) async fn open_read_session(
         uri: &str,
         binding: &CapturedStorageBinding,
         base: Option<&str>,
@@ -581,6 +583,9 @@ impl GraphClient {
                         Some(given.get(SettingId::HistoryReleaseBytes).parse()?)
                 }
                 SettingId::RrfPlan
+                | SettingId::CpuThreads
+                | SettingId::ComputeInflightMax
+                | SettingId::BulkComputeMax
                 | SettingId::StageWriteConcurrency
                 | SettingId::ExplainDumpDir => {
                     bail!(
@@ -712,6 +717,44 @@ impl GraphClient {
                     .map_err(|error| eyre!(error))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("snapshot")),
+        }
+    }
+
+    /// `index status`: the state of every declared index of `branch`, read
+    /// from one pinned snapshot. Both arms return the route's body: the remote
+    /// arm as the server sent it, the embedded arm built by the constructor the
+    /// route uses.
+    pub(crate) async fn index_status(
+        &self,
+        branch: &str,
+    ) -> Result<omnigraph_api_types::IndexStatusReportOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["index-status"], &[("branch", branch)])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
+                let report = db.index_status(branch, None).await?;
+                Ok(omnigraph_api_types::index_status_report_output(&report))
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("index status")),
         }
     }
 
@@ -1322,11 +1365,7 @@ impl GraphClient {
                 if !settings.is_empty() {
                     bail!("{}", SETTINGS_AT_SERVED_LOAD);
                 }
-                let data = if response_limit.is_some() {
-                    read_managed_load_data(data)?
-                } else {
-                    std::fs::read_to_string(data)?
-                };
+                let data = read_remote_load_data(data)?;
                 let mut query = vec![("branch", branch), ("mode", mode.as_str())];
                 if let Some(from) = from {
                     query.push(("from", from));
@@ -1354,7 +1393,21 @@ impl GraphClient {
                 base,
             } => {
                 refuse_noncanonical_branches([Some(branch), from])?;
-                let data = std::fs::read_to_string(data)?;
+                // The effective `load_source_max_bytes` (environment, then
+                // `--set`) refuses an oversized file from its metadata, and
+                // the file is read, before storage is opened or claimed.
+                let mut effective = omnigraph::settings::from_env()?.0;
+                for (id, value) in settings {
+                    effective.set(*id, value)?;
+                }
+                let data = match omnigraph::loader::read_load_source_file(
+                    data,
+                    effective.load_source_max_bytes(),
+                ) {
+                    Ok(data) => data,
+                    Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
+                    Err(error) => return Err(error).engine_write(),
+                };
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
@@ -1485,6 +1538,8 @@ impl GraphClient {
                     commit: receipt.commit.as_ref().map(commit_output),
                     outcome: None,
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1647,6 +1702,8 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1754,6 +1811,8 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1824,6 +1883,8 @@ impl GraphClient {
                     .await
                     .engine_write()?;
                 let executed = receipt.executed_plan().map(load_executed_output);
+                let (indexes_not_current, index_check_error) =
+                    load_index_check_output(&receipt.index_status);
                 Ok(ChangeOutput {
                     branch: receipt.result.branch,
                     query_name,
@@ -1833,6 +1894,8 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
+                    indexes_not_current,
+                    index_check_error,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),
@@ -4524,18 +4587,18 @@ mod tests {
     }
 
     #[test]
-    fn managed_load_request_has_its_own_deadline_and_exact_input_bound() {
+    fn remote_load_request_has_its_own_deadline_and_exact_input_bound() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(32 * 1024 * 1024).unwrap();
         assert_eq!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap()
                 .len(),
             32 * 1024 * 1024
         );
         file.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
         assert!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("32 MiB")

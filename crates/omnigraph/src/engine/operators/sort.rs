@@ -116,6 +116,8 @@ impl DisplayAs for SortExec {
 }
 
 impl ExecutionPlan for SortExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "SortExec"
     }

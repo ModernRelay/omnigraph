@@ -1779,6 +1779,183 @@ async fn write_invalidates_table_cache_for_changed_table() {
     );
 }
 
+/// The index facts the planner read for `node:Person` in one `explain` of
+/// `get_person`: the `statistic` rows named `index_facts(node:Person)`,
+/// parsed to `(index name, covered, total)` fragments.
+async fn person_index_coverage(db: &Session, branch: &str) -> Vec<(String, u64, u64)> {
+    fn find(doc: &serde_json::Value, out: &mut Vec<String>) {
+        match doc {
+            serde_json::Value::Object(map) => {
+                if map.get("statistic").and_then(|v| v.as_str()) == Some("index_facts(node:Person)")
+                {
+                    out.extend(
+                        map.get("value")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    );
+                }
+                map.values().for_each(|v| find(v, out));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| find(v, out)),
+            _ => {}
+        }
+    }
+    let doc = db
+        .explain_query(
+            ReadTarget::branch(branch),
+            TEST_QUERIES,
+            "get_person",
+            &params(&[("$name", "Alice")]),
+        )
+        .await
+        .unwrap();
+    let mut values = Vec::new();
+    find(&doc, &mut values);
+    assert!(
+        !values.is_empty(),
+        "the plan names the Person index facts: {doc}"
+    );
+    let facts: Vec<serde_json::Value> = serde_json::from_str(&values[0]).unwrap();
+    let mut coverage: Vec<_> = facts
+        .iter()
+        .filter_map(|fact| {
+            let covered = fact.pointer("/coverage/covered")?.as_u64()?;
+            let total = fact.pointer("/coverage/total")?.as_u64()?;
+            Some((fact["name"].as_str()?.to_string(), covered, total))
+        })
+        .collect();
+    coverage.sort();
+    coverage
+}
+
+/// How many pinned-table fact derivations one call performs.
+async fn fact_derivations<F: std::future::Future>(call: F) -> (F::Output, u64) {
+    let probes = QueryIoProbes::default();
+    let out = with_query_io_probes(probes.clone(), call).await;
+    (out, probes.table_fact_derivations.load(Ordering::Relaxed))
+}
+
+/// The planner's per-table facts (index coverage, fragment count, stored
+/// bytes) are derived once per pinned table version and reused by every warm
+/// read of that pin. They are cost inputs: a stale "fully covered" fact
+/// changes the plan, never the rows (invariant 7), so row counts cannot show
+/// it. This test reads the facts themselves, through `explain`, and counts
+/// derivations: it fails when a fact outlives its pin (the coverage after a
+/// write or an index build stays the old one, or no derivation follows) and
+/// when nothing is ever reused (a warm repeat derives again).
+#[tokio::test]
+async fn pinned_table_facts_follow_the_pin_across_writes_branches_and_index_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let _loader = init_and_load(&dir).await;
+    // A fresh handle holds no landed version and no warm facts.
+    let db = session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    let person = |branch: &'static str, name: &'static str| {
+        let db = &db;
+        async move {
+            db.query(
+                ReadTarget::branch(branch),
+                TEST_QUERIES,
+                "get_person",
+                &params(&[("$name", name)]),
+            )
+            .await
+            .unwrap()
+            .num_rows()
+        }
+    };
+    let (rows, cold) = fact_derivations(async { person("main", "Alice").await }).await;
+    assert_eq!(rows, 1);
+    assert!(cold > 0, "a pin read for the first time derives its facts");
+    let before = person_index_coverage(&db, "main").await;
+    assert!(
+        !before.is_empty()
+            && before
+                .iter()
+                .all(|(_, covered, total)| covered == total && *total == 1),
+        "the loaded and indexed table is one fragment, fully covered: {before:?}"
+    );
+
+    // A warm repeat of the same pin derives nothing, whatever the key.
+    let ((), warm) = fact_derivations(async {
+        assert_eq!(person("main", "Alice").await, 1);
+        assert_eq!(person("main", "Zed").await, 0);
+    })
+    .await;
+    assert_eq!(warm, 0, "a warm read of an unchanged pin reuses its facts");
+
+    // A write adds a fragment the index does not cover: a new pin, so its
+    // facts are derived again and say so.
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Zed")], &[("$age", 41)]),
+    )
+    .await
+    .unwrap();
+    let (rows, after_write) = fact_derivations(async { person("main", "Zed").await }).await;
+    assert_eq!(rows, 1, "the unindexed row is found");
+    assert!(
+        after_write > 0,
+        "the written table's new pin derives its facts"
+    );
+    let written = person_index_coverage(&db, "main").await;
+    assert!(
+        written
+            .iter()
+            .all(|(_, covered, total)| *total == 2 && *covered == 1),
+        "one of two fragments is indexed after the write: {written:?}"
+    );
+    let ((), warm) = fact_derivations(async {
+        assert_eq!(person("main", "Zed").await, 1);
+    })
+    .await;
+    assert_eq!(warm, 0, "and the new pin's facts are then reused");
+
+    // A branch is its own pin: it starts from the facts of its own table
+    // version, and a write there leaves main's untouched.
+    db.branch_create("feature").await.unwrap();
+    assert_eq!(person("feature", "Zed").await, 1);
+    mutate_branch(
+        &db,
+        "feature",
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Yan")], &[("$age", 29)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(person("feature", "Yan").await, 1);
+    assert_eq!(person("main", "Yan").await, 0);
+    let on_branch = person_index_coverage(&db, "feature").await;
+    assert!(
+        on_branch
+            .iter()
+            .all(|(_, covered, total)| *total == 3 && *covered == 1),
+        "the branch's write is a third fragment, uncovered: {on_branch:?}"
+    );
+    assert_eq!(
+        person_index_coverage(&db, "main").await,
+        written,
+        "main's facts did not move with the branch's write"
+    );
+
+    // Reconciling the indexes publishes new table versions: the facts follow.
+    db.ensure_indices_as(None).await.unwrap();
+    let (rows, after_build) = fact_derivations(async { person("main", "Zed").await }).await;
+    assert_eq!(rows, 1);
+    assert!(
+        after_build > 0,
+        "the index build's new pin derives its facts"
+    );
+    let built = person_index_coverage(&db, "main").await;
+    assert!(
+        built.contains(&("__id_idx".to_string(), 2, 2)),
+        "the id index covers both fragments after the build: {built:?}"
+    );
+    assert_ne!(built, written, "the coverage moved with the index build");
+}
+
 // ─── Topology-index build cost (A1 cross-branch reuse + A2 scoped build) ─────
 //
 // These force the CSR build path (the indexed path builds no topology) through

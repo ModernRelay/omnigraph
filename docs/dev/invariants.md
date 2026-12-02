@@ -71,7 +71,16 @@ five more changes like this one?**
    version on every live branch still opens and every path its manifest
    lists still exists after the run; and progress, that a table version no
    retained `__manifest` version names is gone after a run that retains
-   nothing else. Foreign movement fails closed: a linear commit above a
+   nothing else, except unpublished staging whose recorded publication
+   authority is still current at the run's cut, which a write in flight may
+   yet publish. A staged file that no manifest names yet is the one effect
+   reclaimed by age: once the store dates it more than the unverified-object
+   age before the store time the run read ahead of listing the table's
+   manifests. Age alone still never makes a publishable effect unreachable: a
+   write proves, after its detached commit lands and before it publishes,
+   that the store holds every object the commit added and dates each within
+   that age of the commit's manifest, and refuses otherwise, so a file age
+   reclaims is never published. Foreign movement fails closed: a linear commit above a
    table's last linear version is reported by the collector (`cleanup`'s
    `foreign_versions`), never deleted and never adopted.
    See [recovery.md](recovery.md).
@@ -205,7 +214,7 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   publications on `main`, and the tombstone on the branch's chain asserts no
   epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
   of a retired row's entry carry no epoch assertion, so a later takeover
-  can overlap the sweep. `optimize`'s configuration commit, the stamp-only
+  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit, the stamp-only
   route of `omnigraph upgrade`, and below format 18 the ref metadata and ref
   deletes are not fenced. The process that holds its handle's bound branch
   reads it, and opens and revalidates its writes on

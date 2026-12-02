@@ -32,6 +32,7 @@ Every section ends with the file that holds the rest; print one with
 | `cluster.yaml`, deploy, serve; HTTP server and policy | `references/cluster.md`, `references/server-policy.md` |
 | Stored queries and aliases | `references/stored-queries.md`, `references/aliases.md` |
 | Timeouts, 504s and safe retries | `references/remote-ops.md` |
+| One host: memory, threads, scratch, indexes after a load, one server for many graphs, local S3, bulk load | `references/one-machine.md` |
 | Upgrades and storage formats | `references/migrations.md` |
 | An error message and its fix | `references/gotchas.md` |
 
@@ -288,7 +289,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 ## CLI Reference (condensed)
 
 `omnigraph version` prints the CLI version, the HTTP contract (`0.14`) and the
-storage formats, `internal-schema 19 (serves v14 to v19)`: the format a new
+storage formats, `internal-schema 20 (serves v14 to v20)`: the format a new
 graph gets, then the range served. Upgrade the CLI, server and integrations
 together; `references/migrations.md` covers upgrades and offline conversion. Each command
 prints its resolved target on stderr and results on stdout.

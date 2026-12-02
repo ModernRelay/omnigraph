@@ -31,9 +31,10 @@ than failed: on S3 that conflict can answer the first request, still landing.
 ## Unknown publications
 
 The outcome stays unknown if no re-issue settles the request or the committed
-version cannot be read back reliably. A local filesystem error can also occur
-after a write has taken effect, so an error alone does not prove that nothing
-was published. When the outcome remains unknown, the write answers 500
+version cannot be read back reliably. On Windows local storage, for example,
+the rename can publish the manifest before the read that retrieves its ETag
+fails. Reopening the exact version can still confirm the write. When the
+outcome remains unknown, the write answers 500
 `outcome_unknown` on HTTP and MCP alike, and the server keeps serving. Each
 manifest version is created only if absent, so the request lands before the
 branch's next publication or never: the branch's next write either finds it and
