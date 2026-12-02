@@ -1019,6 +1019,15 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
     let streamed = consume_export(response.into_body()).await;
     assert!(!streamed.is_empty());
     release.await.unwrap();
+    // The producer task drops its weight when it ends, just after the last
+    // chunk is read: wait for it, as for the logical owners.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while workload.snapshot().compute_count != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the export's compute weight is released when its stream ends");
     assert_admission_open(&operations, &workload, "export finished").await;
 }
 
