@@ -28,7 +28,7 @@ mod input;
 mod pipelined;
 mod runtime_filter;
 
-pub(super) use input::Lookup;
+pub(super) use input::{Lookup, lookup_rows};
 pub(super) use runtime_filter::{Filled, Needles};
 pub(in crate::engine) use runtime_filter::{RuntimeFilterSlot, lance_batch};
 

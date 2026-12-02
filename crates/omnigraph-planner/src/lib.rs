@@ -88,7 +88,7 @@ pub use physical::{
     HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OperatorRow, OrderKey, OverfetchRung,
     PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink, PipelineSource,
     PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX, RankArm, RankKind,
-    RankScope, RankedAccess, ScanInput, SideChain, StatisticSource, operator_rows,
+    RankScope, RankedAccess, ScanInput, SideChain, StatisticSource, operator_rows, outer_scan_of,
     validate_streams,
 };
 pub use ranking::{PlannedRanking, planned_ranking};

@@ -137,6 +137,30 @@ impl Streamed for Lookup {
     }
 }
 
+/// The rows of `spec`'s type whose ids are `ids` (distinct), in `declared`'s
+/// shape: one id read under `spec`'s pushed filters and projection, the kept
+/// side of an `AntiJoin` that took its `id_lookup` fallback.
+pub(in crate::engine::operators) async fn lookup_rows(
+    spec: &LookupSpec,
+    ids: &[String],
+    declared: &SchemaRef,
+    memory: &WorkMemory,
+) -> Result<RecordBatch> {
+    let rows = hydrate_nodes(
+        &spec.snapshot,
+        &spec.catalog,
+        &spec.type_name,
+        ids,
+        &spec.filters,
+        spec.projection.as_ref(),
+        &spec.params,
+        memory,
+    )
+    .await?;
+    memory.hold(&rows).map_err(|error| memory.error(error))?;
+    conform(prefix_batch(&rows, &spec.binding)?, declared)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_candidates(
     candidates: &RecordBatch,

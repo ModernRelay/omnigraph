@@ -82,6 +82,7 @@ fn multi_input_samples(plan: &mut PhysicalPlan) -> Vec<PhysicalNode> {
             predicate: SubqueryPredicate::not_exists(),
             aggregate: None,
             strategy: AntiJoinStrategy::Correlated,
+            fallback: None,
         },
         PhysicalNode::RankFuse {
             arms: [

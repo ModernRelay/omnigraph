@@ -2274,6 +2274,7 @@ mod result_contract {
                     right,
                 },
                 strategy: omnigraph_planner::AntiJoinStrategy::Correlated,
+                fallback: None,
             });
             bound.plan.set_root(id);
             assert_eq!(check_bound_plan_round_trip(&bound), Ok(()));

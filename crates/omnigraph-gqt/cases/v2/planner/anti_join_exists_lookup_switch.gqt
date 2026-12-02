@@ -1,0 +1,266 @@
+# issue: none
+# red_on: 573c2148; `ran` is no claim an `anti join` line takes, and the `AntiJoin` row declares no `fallback`: an `exists` block under `key_set` always read its outer table whole.
+# notes: An `exists` block under `key_set` whose outer side is the unranked table scan of its
+# notes: binding declares the `id_lookup` fallback: the block's pattern runs first and its distinct
+# notes: keys are the kept rows. Few keys against the table (keys × 8 under the row count) are
+# notes: fetched by id and the table is never read (`ran id_lookup`); more, and the scan runs and
+# notes: is kept by the key set (`ran sequential`). Both sides apply the scan's pushed filter and
+# notes: return the rows the correlated form returns. A `count { … } > 0` block is an `exists` block and
+# notes: takes the switch; a `not` block declares no fallback.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    slug: String @key
+    team: String
+}
+node Post {
+    slug: String @key
+}
+node Tag {
+    slug: String @key
+}
+edge Authored: Person -> Post
+edge Tagged: Post -> Tag
+
+--- seed
+{"type":"Person","data":{"slug":"p01","team":"blue"}}
+{"type":"Person","data":{"slug":"p02","team":"blue"}}
+{"type":"Person","data":{"slug":"p03","team":"red"}}
+{"type":"Person","data":{"slug":"p04","team":"blue"}}
+{"type":"Person","data":{"slug":"p05","team":"red"}}
+{"type":"Person","data":{"slug":"p06","team":"blue"}}
+{"type":"Person","data":{"slug":"p07","team":"red"}}
+{"type":"Person","data":{"slug":"p08","team":"blue"}}
+{"type":"Person","data":{"slug":"p09","team":"red"}}
+{"type":"Person","data":{"slug":"p10","team":"blue"}}
+{"type":"Person","data":{"slug":"p11","team":"red"}}
+{"type":"Person","data":{"slug":"p12","team":"blue"}}
+{"type":"Person","data":{"slug":"p13","team":"red"}}
+{"type":"Person","data":{"slug":"p14","team":"blue"}}
+{"type":"Person","data":{"slug":"p15","team":"red"}}
+{"type":"Person","data":{"slug":"p16","team":"blue"}}
+{"type":"Person","data":{"slug":"p17","team":"red"}}
+{"type":"Person","data":{"slug":"p18","team":"blue"}}
+{"type":"Person","data":{"slug":"p19","team":"red"}}
+{"type":"Person","data":{"slug":"p20","team":"blue"}}
+{"type":"Tag","data":{"slug":"rare"}}
+{"type":"Tag","data":{"slug":"pair"}}
+{"type":"Tag","data":{"slug":"common"}}
+{"type":"Post","data":{"slug":"r1"}}
+{"type":"Post","data":{"slug":"r2"}}
+{"type":"Post","data":{"slug":"q1"}}
+{"type":"Post","data":{"slug":"q2"}}
+{"type":"Post","data":{"slug":"c1"}}
+{"type":"Post","data":{"slug":"c2"}}
+{"type":"Post","data":{"slug":"c3"}}
+{"type":"Post","data":{"slug":"untagged"}}
+{"edge":"Authored","from":"p01","to":"r1"}
+{"edge":"Authored","from":"p01","to":"r2"}
+{"edge":"Authored","from":"p02","to":"q1"}
+{"edge":"Authored","from":"p03","to":"q2"}
+{"edge":"Authored","from":"p04","to":"c1"}
+{"edge":"Authored","from":"p05","to":"c2"}
+{"edge":"Authored","from":"p06","to":"c3"}
+{"edge":"Authored","from":"p07","to":"untagged"}
+{"edge":"Tagged","from":"r1","to":"rare"}
+{"edge":"Tagged","from":"r2","to":"rare"}
+{"edge":"Tagged","from":"q1","to":"pair"}
+{"edge":"Tagged","from":"q2","to":"pair"}
+{"edge":"Tagged","from":"c1","to":"common"}
+{"edge":"Tagged","from":"c2","to":"common"}
+{"edge":"Tagged","from":"c3","to":"common"}
+
+--- query
+set engine = v2;
+query one_author($tag: String) {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "rare"}
+--- expect unordered
+{"p.slug":"p01"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran id_lookup
+pass anti_join_strategy
+
+--- query
+set engine = v2;
+query two_authors($tag: String) {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "pair"}
+--- expect unordered
+{"p.slug":"p02"}
+{"p.slug":"p03"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran id_lookup
+
+--- query
+set engine = v2;
+query three_authors($tag: String) {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "common"}
+--- expect unordered
+{"p.slug":"p04"}
+{"p.slug":"p05"}
+{"p.slug":"p06"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran sequential
+
+--- query
+set engine = v2;
+query no_author($tag: String) {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { count($p) as authors }
+}
+--- params
+{"tag": "unknown"}
+--- expect unordered
+{"authors":0}
+--- expect shape
+authors: I64
+--- expect plan
+anti join $p: key_set ran id_lookup
+
+--- query
+set engine = v2;
+query blue_pair_author($tag: String) {
+    match {
+        $p: Person { team: "blue" }
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "pair"}
+--- expect unordered
+{"p.slug":"p02"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran id_lookup
+
+--- query
+set engine = v2;
+query blue_common_authors($tag: String) {
+    match {
+        $p: Person { team: "blue" }
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "common"}
+--- expect unordered
+{"p.slug":"p04"}
+{"p.slug":"p06"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran sequential
+
+--- query
+set engine = v2;
+query count_block_as_exists($tag: String) {
+    match {
+        $p: Person
+        count {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        } > 0
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "rare"}
+--- expect unordered
+{"p.slug":"p01"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran id_lookup
+
+--- query
+set engine = v2;
+query not_an_author($tag: String) {
+    match {
+        $p: Person
+        not {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { count($p) as others }
+}
+--- params
+{"tag": "rare"}
+--- expect unordered
+{"others":19}
+--- expect shape
+others: I64
+--- expect plan
+anti join $p: key_set

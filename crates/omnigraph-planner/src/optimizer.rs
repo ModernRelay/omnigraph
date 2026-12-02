@@ -39,7 +39,7 @@ use crate::physical::{
     Assumptions, Eligibility, EmptyEligible, Estimate, Hop, HydratedBinding, HydratedColumn,
     NearestPolicy, NodeId, OrderKey, OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter,
     Properties, RankArm, RankKind, RankScope, RankedAccess, ScanInput, StatisticSource,
-    TextContains,
+    TextContains, outer_scan_of,
 };
 use crate::source::{FullTextCoverage, NodeTypeSpec, PlanSource, SideId};
 use crate::validate::subset::{Role, Rule, Tracer};
@@ -3429,6 +3429,7 @@ impl Lowering<'_> {
                         lowered
                     }
                 };
+                let fallback = self.exists_lookup_fallback(lowered, outer_var, predicate, strategy);
                 Ok(self.physical.add(PhysicalNode::AntiJoin {
                     input: lowered,
                     inner: inner_lowered,
@@ -3436,6 +3437,7 @@ impl Lowering<'_> {
                     predicate: predicate.clone(),
                     aggregate: crate::plan_block_aggregate(&predicate.left)?,
                     strategy,
+                    fallback,
                 }))
             }
             LogicalNode::OuterReference { outer_var } => {
@@ -4176,6 +4178,22 @@ impl Lowering<'_> {
             key_set_rows: key_set,
         });
         chosen
+    }
+
+    /// The `id_lookup` fallback of an `exists` block under `KeySet` whose
+    /// input is the table scan `outer_scan_of` admits (the inner tree's keys
+    /// name exactly the rows that scan keeps); any other block declares none.
+    fn exists_lookup_fallback(
+        &self,
+        input: NodeId,
+        outer_var: &str,
+        predicate: &omnigraph_compiler::ir::SubqueryPredicate,
+        strategy: AntiJoinStrategy,
+    ) -> Option<AccessPath> {
+        if strategy != AntiJoinStrategy::KeySet || predicate.existence() != Some(true) {
+            return None;
+        }
+        outer_scan_of(&self.physical, input, outer_var).map(|_| AccessPath::IdLookup)
     }
 
     fn set_ordered(&mut self, id: NodeId, value: bool) {
