@@ -1029,6 +1029,8 @@ gateway_surfaces! {
         "has_btree_index_on", "has_fts_index_on", "has_fts_postings_on", "has_vector_index_on",
         "current_fragments", "is_btree_index", "key_column_coverage", "key_column_uncovered_tail",
         "key_column_covered_fragments",
+        "full_text_segments_to_verify", "verify_full_text_for_fields", "user_segments_for_field",
+        "is_btree_details", "is_vector_index",
     ],
     "omnigraph-core/staging.rs" => "(free fn)" => GatewayDisposition::ReadOrPure => [
         "is_detached_version",
