@@ -46,7 +46,6 @@ use lance::dataset::{
 };
 use lance::datatypes::Schema as LanceSchema;
 use lance::index::DatasetIndexExt;
-use lance::index::scalar::IndexDetails;
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
 use lance_core::{
     datatypes::BlobHandling,
@@ -3461,10 +3460,7 @@ impl TableStore {
 
     /// Whether a foldable index is a vector index.
     pub(crate) fn index_is_vector(index: &IndexMetadata) -> bool {
-        index
-            .index_details
-            .as_ref()
-            .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+        crate::dataset_index::is_vector_index(index)
     }
 
     /// Coverage candidates for ordinary optimize: foldable index names whose

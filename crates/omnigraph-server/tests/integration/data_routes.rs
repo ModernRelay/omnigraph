@@ -5082,6 +5082,84 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
     );
 }
 
+/// `/readyz` counts the declared indexes of the served graphs by state (a load builds none, so a
+/// freshly loaded graph counts `missing`), as counts only: the first request starts a background
+/// probe and answers without waiting, a later one carries the figure, and no graph, type or
+/// property name appears in the unauthenticated body. Rust: the figure is a background derived
+/// view of a served process.
+// contract: E7, maintain:1, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let counts = &ready["index_counts"];
+    assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
+    for state in [
+        "current",
+        "lagging",
+        "incompatible",
+        "unbuildable",
+        "unsupported",
+    ] {
+        assert!(counts[state].is_u64(), "{state}: {ready}");
+    }
+    let text = ready.to_string();
+    for name in ["Person", "Company", "node:", "edge:"] {
+        assert!(
+            !text.contains(name),
+            "/readyz names no schema element ({name}): {text}"
+        );
+    }
+}
+
+/// `GET /graphs/{id}/index-status` reports the state of every declared index of a branch: a read
+/// gated like the others, defaulting to `main`, with a reason and the entities each index covers.
+/// A load builds no index, so the loaded fixture reports `missing`; an unknown branch is a 404.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn index_status_route_reports_declared_index_states_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["graph_branch"], "main");
+    assert!(report["graph_manifest_version"].as_u64().unwrap() > 0);
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty(), "{report}");
+    for index in indexes {
+        let property = index["property"].as_str().unwrap();
+        assert!(
+            !property.starts_with("__") && property != "id",
+            "{property}"
+        );
+    }
+    let person_key = indexes
+        .iter()
+        .find(|index| index["type_key"] == "node:Person")
+        .unwrap_or_else(|| panic!("a Person index is reported: {report}"));
+    assert_eq!(person_key["state"], "missing", "{report}");
+    assert_eq!(person_key["reason"], "not_built");
+    assert_eq!(person_key["entities_indexed"], 0);
+    assert!(person_key["entities_unindexed"].as_u64().unwrap() > 0);
+
+    let (status, again) = get_json(&app, g("/index-status?branch=main")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, report, "a read changes nothing");
+    let (status, refused) = get_json(&app, g("/index-status?branch=nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+}
+
 /// The raw NDJSON load route refuses a source over `load_source_max_bytes` as the one
 /// `load_source_bytes` refusal: from the declared `Content-Length` before the body is polled, and,
 /// for a body that declares nothing true, as it is collected. Both name the setting and the CSV
@@ -9282,4 +9360,140 @@ async fn removed_routes_and_legacy_query_fields_refuse_without_graph_effects() {
         }
     }
     assert_eq!(main_head_commit_id(&app).await, before);
+}
+
+/// Rewrite every full-text analyzer certificate under `root` to name the previous analyzer
+/// generation (`lance11…` for `lance15…`: the same length, so the certificate's size still matches
+/// its inventory and verification reaches the generation check). This is the state a graph built
+/// by the previous engine generation is in when the current one opens it.
+fn stamp_previous_analyzer_generation(root: &std::path::Path) -> usize {
+    let mut rewritten = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains(omnigraph::FTS_ANALYZER_GENERATION), "{text}");
+                let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+                assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+                fs::write(
+                    &path,
+                    text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+                )
+                .unwrap();
+                rewritten += 1;
+            }
+        }
+    }
+    rewritten
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this build: `index status` and `/readyz` report them `incompatible` (reason, remedy token),
+/// the search is refused with the same verdict, and `index rebuild --kind full-text` makes them
+/// `current` and the search answers. The fixture is the previous generation's certificate, the
+/// one thing that generation leaves behind that this build checks.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    const SEARCH: &str =
+        "query q($q: String) { match { $d: Doc search($d.body, $q) } return { $d.slug } }";
+    let temp = init_graph_with_schema_and_data(
+        "node Doc { slug: String @key body: String @index }",
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    )
+    .await;
+    let graph = graph_path(temp.path());
+    let uri = graph.to_string_lossy().to_string();
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .ensure_indices_as(None)
+        .await
+        .unwrap();
+    let search = json!({"query": SEARCH, "name": "q", "params": {"q": "hello"}});
+
+    // Control: as built, the search answers and nothing is incompatible.
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    drop(app);
+
+    assert!(stamp_previous_analyzer_generation(&graph) >= 2);
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let incompatible: Vec<&Value> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    let mut properties: Vec<&str> = incompatible
+        .iter()
+        .map(|index| index["property"].as_str().unwrap())
+        .collect();
+    properties.sort_unstable();
+    assert_eq!(properties, ["body", "slug"], "{report}");
+    for index in &incompatible {
+        assert_eq!(index["reason"], "full_text_index_rebuild_required");
+        assert_eq!(index["remedy"], "full_text_rebuild");
+        assert!(
+            index["message"]
+                .as_str()
+                .unwrap()
+                .contains("index rebuild --kind full-text"),
+            "{index}"
+        );
+    }
+    let (status, refused) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("full_text_index_rebuild_required"),
+        "{refused}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(ready["index_counts"]["incompatible"], 2, "{ready}");
+    drop(app);
+
+    // The explicit rebuild clears it, and the search answers again.
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .rebuild_full_text_indices_on_as("main", None)
+        .await
+        .unwrap();
+    let app = build_app(AppState::open(uri).await.unwrap());
+    let (_, report) = get_json(&app, g("/index-status")).await;
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|index| index["property"] == "body" || index["property"] == "slug")
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
 }
