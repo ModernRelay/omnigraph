@@ -333,7 +333,13 @@ async fn measure(
     let read =
         NodeRead::for_index_split(ds.clone(), "Person", true, &filters, &params, catalog, None)
             .unwrap();
-    let (plan, filter) = read.plan_with_filter().await.unwrap();
+    let (plan, filter) = read
+        .plan_inspected(
+            crate::engine::operators::lance_batch(1 << 20),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
     if finalized {
         assert!(matches!(
             inspect(&plan, &ds, filter).await.unwrap(),

@@ -1613,6 +1613,21 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
     )
     .await;
     assert_eq!(loaded["result"]["isError"], false, "{loaded}");
+    // `check` over MCP runs every validation and writes nothing: the report says it only
+    // checked, names no commit, and the row it would load is not there afterwards.
+    // contract: write:8
+    let checked = call(
+        &app,
+        "secret",
+        "load",
+        json!({"graph":"default","mode":"merge","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
+    )
+    .await;
+    assert_eq!(checked["result"]["isError"], false, "{checked}");
+    let report = &checked["result"]["structuredContent"];
+    assert_eq!(report["status"], "checked", "{checked}");
+    assert!(report["commit"].is_null(), "{checked}");
+    assert_eq!(report["total_entities"], 1, "{checked}");
     for (tool, arguments) in [
         (
             "branches_create",
@@ -1646,6 +1661,7 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         assert!(rows.contains(name), "{name}: {rows}");
     }
     assert!(!rows.contains("Frank"));
+    assert!(!rows.contains("Zara"), "a check wrote nothing: {rows}");
     let branches = call(&app, "secret", "branches_list", json!({"graph":"default"})).await;
     assert_eq!(
         branches["result"]["structuredContent"]["branches"],

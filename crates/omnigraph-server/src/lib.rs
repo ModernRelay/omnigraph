@@ -59,12 +59,10 @@ use api::{
     BlobReadQuery, BlobSelectorOutput, BlobWriteOutput, BlobWriteQuery, BranchCreateOutput,
     BranchCreateRequest, BranchDeleteOutput, BranchListOutput, BranchMergeOutput,
     BranchMergeRequest, ChangeOutput, ChangeRequest, CommitListOutput, CommitListQuery, ErrorCode,
-    ErrorOutput, ExportRequest, GraphBatchLoadOutput, GraphBatchLoadQuery, GraphDiscoveryEntry,
-    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER,
-    IndexStatusQuery, IngestOutput, IngestRequest, InvokeStoredQueryOutput,
-    InvokeStoredQueryRequest, QueriesCatalogOutput, QueryRequest, ReadOutput, ReadinessOutput,
-    SchemaOutput, SnapshotQuery, graph_batch_load_receipt_output, ingest_receipt_output,
-    snapshot_payload,
+    ErrorOutput, ExportRequest, GraphBatchLoadQuery, GraphDiscoveryEntry, GraphDiscoveryOutput,
+    GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IndexStatusQuery, IngestRequest,
+    InvokeStoredQueryOutput, InvokeStoredQueryRequest, LoadReportOutput, QueriesCatalogOutput,
+    QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery, snapshot_payload,
 };
 pub use auth::{AWS_SECRET_ENV, EnvOrFileTokenSource, TokenSource, resolve_token_source};
 use axum::body::{Body, Bytes};
@@ -183,7 +181,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         recorded_operations::get_operation,
         recorded_operations::cancel_operation,
     ),
-    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput)),
+    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput, api::LoadOnError)),
     modifiers(&SecurityAddon),
 )]
 pub struct ApiDoc;

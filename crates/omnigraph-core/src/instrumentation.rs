@@ -307,6 +307,10 @@ pub struct QueryIoProbes {
     /// count, stored bytes, per-column sizes): the misses of
     /// `TableHandleCache::derived`, counted where the facts are computed.
     pub table_fact_derivations: Arc<AtomicU64>,
+    /// Lance scan plans built (`Scanner::create_plan`) for a graph-table read:
+    /// one per scan the engine plans or executes without reusing a plan built
+    /// earlier in the same query.
+    pub scan_plans_built: Arc<AtomicU64>,
     /// Full-text validations entered (`TableStore::validate_full_text_demand`):
     /// scans with a full-text query, a SQL-string filter, or a `contains_tokens`
     /// demand in a typed filter; other scans record nothing.
@@ -1361,6 +1365,11 @@ pub fn record_table_fact_derivation() {
     let _ = current(|p| p.table_fact_derivations.fetch_add(1, Ordering::Relaxed));
 }
 
+/// Probe-only: one Lance scan plan built.
+pub fn record_scan_plan_built() {
+    let _ = current(|p| p.scan_plans_built.fetch_add(1, Ordering::Relaxed));
+}
+
 /// Probe-only: one full-text validation entered by a scan.
 pub fn record_fts_validation() {
     let _ = current(|p| p.fts_validations.fetch_add(1, Ordering::Relaxed));
@@ -1518,6 +1527,9 @@ pub struct MergeWriteProbes {
     pub stage_append_rows: Arc<AtomicU64>,
     pub stage_merge_insert_calls: Arc<AtomicU64>,
     pub stage_merge_insert_rows: Arc<AtomicU64>,
+    /// Of the `stage_merge_insert_calls`, those that ran Lance's indexed merge
+    /// route (the id BTREE probe) instead of the full-table key join.
+    pub stage_indexed_merge_insert_calls: Arc<AtomicU64>,
     /// Update-only keyed stages whose ids were proven present by merge
     /// classification. Kept separate from insertion-capable Upsert.
     pub stage_known_present_update_calls: Arc<AtomicU64>,
@@ -1630,6 +1642,10 @@ impl MergeWriteProbes {
     }
     pub fn stage_merge_insert_rows(&self) -> u64 {
         self.stage_merge_insert_rows.load(Ordering::Relaxed)
+    }
+    pub fn stage_indexed_merge_insert_calls(&self) -> u64 {
+        self.stage_indexed_merge_insert_calls
+            .load(Ordering::Relaxed)
     }
     pub fn stage_known_present_update_calls(&self) -> u64 {
         self.stage_known_present_update_calls
@@ -1849,6 +1865,14 @@ pub fn record_stage_merge_insert(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_merge_insert_calls.fetch_add(1, Ordering::Relaxed);
         p.stage_merge_insert_rows.fetch_add(rows, Ordering::Relaxed);
+    });
+}
+
+/// Record that the merge-insert stage just recorded ran the indexed route.
+pub fn record_stage_indexed_merge_insert() {
+    let _ = MERGE_WRITE_PROBES.try_with(|p| {
+        p.stage_indexed_merge_insert_calls
+            .fetch_add(1, Ordering::Relaxed);
     });
 }
 

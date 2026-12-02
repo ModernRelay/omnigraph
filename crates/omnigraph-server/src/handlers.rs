@@ -2763,14 +2763,14 @@ async fn authorize_load_scope(
 
 /// JSON `POST /load`:
 /// branch-exists / fork-if-`from` check, Cedar authorization, admission, the
-/// bulk `load_as`, and the `IngestOutput` mapping.
+/// bulk `load_as`, and the `LoadReportOutput` mapping.
 async fn run_json_load(
     state: AppState,
     handle: GraphRequest,
     ingress: IngressLease,
     actor: Option<&AuthenticatedActor>,
     request: IngestRequest,
-) -> std::result::Result<IngestOutput, ApiError> {
+) -> std::result::Result<LoadReportOutput, ApiError> {
     let branch = request.branch.unwrap_or_else(|| "main".to_string());
     let from = request.from;
     let mode = request.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
@@ -2794,21 +2794,26 @@ async fn run_json_load(
         .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
+    let options = omnigraph::loader::LoadOptions {
+        check: request.check.unwrap_or(false),
+        on_error: omnigraph::loader::OnError::Fail,
+    };
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_as_with_receipt(
+        let outcome = session
+            .load_with_options_as(
                 &branch,
                 from.as_deref(),
                 &request.data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
 
-        Ok(ingest_receipt_output(
-            handle.uri.as_str(),
-            &receipt,
+        Ok(api::load_report(
+            Some(handle.uri.as_str()),
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,
@@ -2823,7 +2828,7 @@ async fn run_json_load(
     tag = "mutations",
     request_body = IngestRequest,
     responses(
-        (status = 200, description = "Load results", body = IngestOutput),
+        (status = 200, description = "Load results", body = LoadReportOutput),
         (status = 400, description = "Bad request", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2851,7 +2856,7 @@ pub(crate) async fn server_load(
     Extension(ingress): Extension<IngressLease>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiJson(request): ApiJson<IngestRequest>,
-) -> std::result::Result<Json<IngestOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
             state,
@@ -2907,7 +2912,7 @@ async fn collect_graph_batch_body(
         description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
-        (status = 200, description = "One committed graph-batch result", body = GraphBatchLoadOutput),
+        (status = 200, description = "One committed graph-batch result", body = LoadReportOutput),
         (status = 400, description = "Malformed query or graph batch", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2934,7 +2939,7 @@ pub(crate) async fn server_load_ndjson(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiQuery(query): ApiQuery<GraphBatchLoadQuery>,
     request: Request,
-) -> std::result::Result<Json<GraphBatchLoadOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     let ingress = request
         .extensions()
         .get::<IngressLease>()
@@ -2944,6 +2949,15 @@ pub(crate) async fn server_load_ndjson(
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
     let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
+    let options = omnigraph::loader::LoadOptions {
+        check: query.check.unwrap_or(false),
+        on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
+            api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
+            api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {
+                max_rejected: query.max_rejected.unwrap_or(api::DEFAULT_MAX_REJECTED),
+            },
+        },
+    };
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
 
@@ -3016,18 +3030,20 @@ pub(crate) async fn server_load_ndjson(
 
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_graph_batch_as_with_receipt(
+        let outcome = session
+            .load_graph_batch_with_options_as(
                 &branch,
                 from.as_deref(),
                 &data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
-        Ok(Json(graph_batch_load_receipt_output(
-            &receipt,
+        Ok(Json(api::load_report(
+            None,
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,

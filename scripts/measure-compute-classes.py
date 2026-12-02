@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 
 BIN = os.environ.get("OMNIGRAPH_BIN_DIR", "target/release")
-HTTP_CONTRACT = "0.14"
+API_VERSION = "1"
 TOKEN = "op-secret"
 POOL_VARIABLES = (
     "OMNIGRAPH_CPU_THREADS",
@@ -118,7 +118,7 @@ def prepare(args):
 def call(method, url, body=None, timeout=300):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(
-        url, data, {"content-type": "application/json", "omnigraph-http-api": HTTP_CONTRACT,
+        url, data, {"content-type": "application/json", "omnigraph-api": API_VERSION,
                     "authorization": f"Bearer {TOKEN}"}, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

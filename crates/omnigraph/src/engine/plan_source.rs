@@ -27,6 +27,7 @@ use omnigraph_planner::{
 };
 
 use super::ResolvedParams;
+use super::planned_scans::PlannedScans;
 use super::scan::ir_expr_to_df_expr;
 use super::{fill_declared_params, validate_params};
 use crate::db::Snapshot;
@@ -130,6 +131,8 @@ pub(crate) struct QuerySource<'a> {
     /// The error the source met answering the planner's last lookup, handed
     /// back to the caller in place of the planner's wrapper.
     source_failure: std::sync::Mutex<Option<OmniError>>,
+    /// The Lance plans `scan_access` builds to inspect, handed on to the run.
+    planned: PlannedScans,
 }
 
 /// What one pinned table version says of itself before any query is asked:
@@ -183,6 +186,7 @@ impl<'a> QuerySource<'a> {
             expand_caps: ExpandCaps::from_env(),
             table_stats,
             source_failure: std::sync::Mutex::new(None),
+            planned: PlannedScans::default(),
         };
         source
             .load_column_statistics(&Operation::Query(Box::new(source.ir.clone())))
@@ -193,6 +197,11 @@ impl<'a> QuerySource<'a> {
     /// The memory constants the planner declares against: the change-feed
     /// values, so one explain document reads the same on every operation, and
     /// the memory limit `gather` captured, which sizes the run's pool.
+    /// The scan plans planning builds on this source, for the run to take.
+    pub(crate) fn planned(&self) -> PlannedScans {
+        self.planned.clone()
+    }
+
     pub(crate) fn bounds(&self) -> Bounds {
         engine_bounds(
             self.memory_limit,
@@ -1110,6 +1119,7 @@ query people() { match { $p: Person } return { count($p) as n } }
                 catalog: &catalog,
                 graph_index: Arc::new(GraphIndexHandle::none()),
                 load: None,
+                planned: Default::default(),
             };
             let lowering = Lowering::new(bound, &context);
             assert_eq!(lowering.plan.assumptions().memory_limit, CAPTURED);

@@ -16,6 +16,8 @@ use lance_index::scalar::expression::{ScalarIndexExpr, create_filter_plan};
 use omnigraph_planner::{IndexQuery, Predicate, RuntimeInput, ScanAccess, ScanSpec};
 
 use super::QuerySource;
+use crate::engine::operators::lance_batch;
+use crate::engine::operators::memory::batch_bytes_for_limit;
 use crate::engine::scan::NodeRead;
 use crate::engine::search::NeededColumns;
 use crate::error::{OmniError, Result};
@@ -45,7 +47,8 @@ pub(super) async fn index_split(source: &QuerySource<'_>, spec: &ScanSpec) -> Re
         source.catalog,
         columns.as_ref(),
     )?;
-    let (plan, filter) = read.plan_with_filter().await?;
+    let batch = lance_batch(batch_bytes_for_limit(source.memory_limit));
+    let (plan, filter) = read.plan_inspected(batch, &source.planned).await?;
     inspect(&plan, &dataset, filter).await
 }
 

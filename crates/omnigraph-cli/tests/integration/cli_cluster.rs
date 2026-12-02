@@ -1796,7 +1796,7 @@ fn managed_data_issue_633_explicit_targets_ignore_folder_context() {
                         "branch":"main", "base_branch":null, "branch_created":false,
                         "mode":"append", "nodes":[{"name":"Person", "entities_loaded":1}],
                         "edges":[], "total_entities":1, "actor_id":"legacy-actor", "commit":null,
-                        "embedding_generation":null
+                        "status":"published", "embedding_generation":null
                     })
                 };
                 let data = IntentApiFixture::graph(vec![IntentReply::json(200, reply)]);

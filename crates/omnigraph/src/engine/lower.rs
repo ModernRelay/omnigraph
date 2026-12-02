@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::planned_scans::PlannedScans;
+
 use arrow_array::{Array, StringArray};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::datasource::sink::DataSinkExec;
@@ -67,6 +69,8 @@ pub(super) struct Lowering<'a> {
     pub(super) graph_index: &'a Arc<GraphIndexHandle>,
     pub(super) catalog: &'a Arc<Catalog>,
     pub(super) load: Option<&'a LoadFacts>,
+    /// The Lance plans planning built, for the lowered scans to take.
+    pub(super) planned: &'a PlannedScans,
 }
 
 pub(super) struct Lowered {
@@ -116,6 +120,7 @@ impl<'a> Lowering<'a> {
             graph_index: &context.graph_index,
             catalog: context.catalog,
             load: context.load,
+            planned: &context.planned,
         }
     }
 
@@ -324,6 +329,7 @@ impl<'a> Lowering<'a> {
             lookup.snapshot,
             lookup.catalog,
         )
+        .map(|scan| scan.with_planned_scans(self.planned.clone()))
     }
 
     /// The edge the bulk CSR degree answers for a row-count block: one

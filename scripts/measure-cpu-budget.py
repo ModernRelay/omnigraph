@@ -31,14 +31,14 @@ import urllib.request
 BIN = os.environ.get("OMNIGRAPH_BIN_DIR", "target/debug")
 
 
-def http_contract():
-    """The `Omnigraph-Http-Api` value the built CLI sends: its one source."""
+def api_version():
+    """The `Omnigraph-Api` envelope version the built CLI speaks: its one source."""
     out = subprocess.run([os.path.join(BIN, "omnigraph"), "version", "--json"],
                          check=True, capture_output=True, text=True).stdout
-    return json.loads(out)["http_contract"]
+    return str(json.loads(out)["api"]["max"])
 
 
-HTTP_CONTRACT = http_contract()
+API_VERSION = api_version()
 POOL_VARIABLES = (
     "OMNIGRAPH_CPU_THREADS",
     "TOKIO_WORKER_THREADS",
@@ -98,7 +98,7 @@ def prepare(args):
 def post(url, body):
     request = urllib.request.Request(
         url, json.dumps(body).encode(),
-        {"content-type": "application/json", "omnigraph-http-api": HTTP_CONTRACT})
+        {"content-type": "application/json", "omnigraph-api": API_VERSION})
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
             response.read()
