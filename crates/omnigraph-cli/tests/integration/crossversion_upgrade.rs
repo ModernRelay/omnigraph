@@ -2224,8 +2224,10 @@ query title_contains_case() {
     // refuses without returning rows. The supported rollback is the backup
     // restore below.
     //
-    // The predecessor plans `title_contains` on main through the candidate's
-    // NGRAM index, so its equal answer below covers that index kind.
+    // The candidate builds main's NGRAM over row addresses, format version 1
+    // (Lance 15 labels an NGRAM on a stable-row-id table so), which the
+    // predecessor's Lance does not read: it plans `title_contains` as a scan,
+    // and its equal answer below shows that index kind changes no row.
     let explain = support::parse_stdout_json(&run(
         &old,
         &[
@@ -2248,7 +2250,7 @@ query title_contains_case() {
     let scan: Value = serde_json::from_str(scan["detail"].as_str().unwrap()).unwrap();
     assert_eq!(
         (&scan["access"], &scan["index"]),
-        (&json!("index_probe"), &json!(["title_ngram"]))
+        (&json!("sequential"), &Value::Null)
     );
     for (index, branch) in BRANCHES.into_iter().enumerate() {
         assert_eq!(export(&old, branch), export(&current, branch));
@@ -2413,7 +2415,7 @@ fn storage_upgrade_preserves_history(
     let temp = tempdir().unwrap();
     let graph = temp.path().join("standalone.omni");
     let uri = graph.to_str().unwrap();
-    let current = omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION;
+    let current = 19; // The existing in-place history conversion target.
     let [schema, data, queries, predecessor_queries] = journey_fixture(temp.path());
     let query_path = queries.to_str().unwrap();
     let predecessor_query_path = predecessor_queries.to_str().unwrap();

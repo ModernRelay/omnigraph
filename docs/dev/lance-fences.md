@@ -430,6 +430,12 @@ the recheck keeps rows exact, but a debug build's overflow checks and a
 release flags and patches nothing. Drop that override at the bump whose prepper
 folds before lowercasing.
 
+Graph tables use stable row IDs, so Lance 15 builds an NGRAM over row
+addresses and labels it format version 1 (`NGRAM_ROW_ADDR_DOMAIN_VERSION`); a
+remap keeps that domain. Lance 13 and earlier read only version 0, so an
+earlier binary does not read an NGRAM this build made and answers `contains`
+with a scan, the same rows.
+
 **Owners:**
 `lance_surface_guards.rs::ngram_returns_a_case_folded_superset_that_lance_rechecks`
 (its trigram-less half requires the native recheck),
@@ -437,7 +443,8 @@ folds before lowercasing.
 first assertion goes red at the folding bump),
 `cases/planner/scalar_index_ngram_serves_contains_with_a_recheck.gqt` (the
 `contains_no_trigram` and `delete_no_trigram` steps),
-`cases/planner/ngram_index_builds_over_a_letter_before_a_trade_mark_sign.gqt`
+`cases/planner/ngram_index_builds_over_a_letter_before_a_trade_mark_sign.gqt`,
+the CLI's `genuine_lance11_storage_upgrade_round_trip` (the predecessor's scan)
 
 ### Pushed filter simplification
 
