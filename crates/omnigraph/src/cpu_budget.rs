@@ -9,7 +9,7 @@
 //! operations run at once is a separate setting, `compute_inflight_max`,
 //! taken by the server's `workload` controller.
 //!
-//! # What it reuses from Lance (13.0.0)
+//! # What it reuses from Lance
 //!
 //! - Lance's compute runtime is already a process-wide, queueing pool for
 //!   decode and index work (`lance-core/src/utils/tokio.rs`, `spawn_cpu`):
@@ -565,7 +565,7 @@ mod tests {
     /// The derivation table as data: one row per budget, one column per pool in
     /// [`POOLS`] order: tokio, lance cpu, lance io (never derived), rayon, scan
     /// partitions (a follower: its pool's size), maintenance width, load
-    /// width; Lance's reservation is 2.
+    /// width with two cores reserved for I/O.
     #[test]
     fn cpu_threads_derives_every_pool() {
         let rows: &[(usize, [Option<usize>; 7])] = &[
