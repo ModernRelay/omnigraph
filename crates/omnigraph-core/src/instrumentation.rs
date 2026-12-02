@@ -287,6 +287,10 @@ pub struct QueryIoProbes {
     /// Misses of `ReadCaches::compiled_queries`, counted in
     /// `Omnigraph::compile_named_query`.
     pub query_compiles: Arc<AtomicU64>,
+    /// Derivations of a pinned table's planning facts (index facts, stored
+    /// bytes, per-column sizes): the misses of
+    /// `TableHandleCache::derived`, counted where the facts are computed.
+    pub table_fact_derivations: Arc<AtomicU64>,
     /// Full-text validations entered (`dataset_index::validate_full_text_demand`):
     /// a scan with a SQL-string filter, or with a `contains_tokens` demand in
     /// its typed filter. No query reads a full-text index, so a lexical
@@ -1277,6 +1281,11 @@ pub fn record_catalog_build() {
 /// Probe-only: one named-query compilation (a compiled-query cache miss).
 pub fn record_query_compile() {
     let _ = current(|p| p.query_compiles.fetch_add(1, Ordering::Relaxed));
+}
+
+/// Probe-only: one derivation of a pinned table's planning facts.
+pub fn record_table_fact_derivation() {
+    let _ = current(|p| p.table_fact_derivations.fetch_add(1, Ordering::Relaxed));
 }
 
 /// Probe-only: one full-text validation entered by a scan.

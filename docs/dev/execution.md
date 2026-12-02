@@ -210,6 +210,15 @@ A query runs against one resolved `ReadTarget`:
    and a replay folds the count its own value table binds; a `nearest`
    window `k: $k`, a ranking step's `window_param`, takes its count, at
    least 1, the same way), statistics, settings and index facts.
+   The statistics and index facts of a table are functions of its pinned
+   version alone, so a live branch read derives them once per pin and keeps
+   them with the held table handle (`TableHandleCache::derived`): a write,
+   a branch or an index build names another pin and starts from none, and
+   evicting the handle drops them. On a location with no e_tag (a local
+   filesystem) the pin cannot tell a table deleted and recreated at a reused
+   version from the old one; the facts inherit the handle's answer, the
+   `invalidate_all` of a refresh that reloads rows. The cache's byte budget
+   weighs manifests only, so a derived type must stay small.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
