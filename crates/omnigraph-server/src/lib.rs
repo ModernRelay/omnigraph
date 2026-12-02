@@ -1788,6 +1788,9 @@ impl ApiError {
                             current_admission: Some(current_admission),
                         },
                     ),
+                    Some(ManifestConflictDetails::StagedObjectExpired(_)) => {
+                        Self::new(ErrorCode::StagedObjectExpired, err.message)
+                    }
                     _ => Self::conflict(err.message),
                 },
                 ManifestErrorKind::Internal => Self::internal(err.message),
@@ -2403,6 +2406,25 @@ mod api_error_tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_expired_staged_object_is_409_staged_object_expired_and_retryable() {
+        let body = conflict_body(
+            ApiError::from_omni(OmniError::staged_object_expired(
+                "data/x.lance",
+                None,
+                "2026-12-01T00:00:00+00:00",
+            ))
+            .after_owned_write(),
+        )
+        .await;
+        assert_eq!(body["code"], "staged_object_expired", "{body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "retry"}),
+            "{body}"
+        );
     }
 
     #[tokio::test]

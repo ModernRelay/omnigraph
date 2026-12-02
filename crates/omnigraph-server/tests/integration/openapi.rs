@@ -1809,6 +1809,7 @@ fn error_code_schema_has_expected_variants() {
             "branch_start_refusal",
             "unattached_cannot_publish",
             "writer_fenced",
+            "staged_object_expired",
             "branch_exists",
             "branch_deleted",
             "branch_not_ready",

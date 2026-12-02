@@ -26,8 +26,8 @@ use omnigraph::{BlobCell, BlobContent, BlobEtag, BlobPrecondition, BlobWriteOutc
 use serial_test::serial;
 
 use helpers::collector::{
-    detached_versions, insert_person, keep_one, main_plan, merge_three_chunk_chain,
-    pins_in_history, staged_since,
+    KEY_SCORE_SCHEMA, detached_versions, insert_person, insert_scored, keep_one, main_plan,
+    merge_three_chunk_chain, pins_in_history, staged_since, table_uri,
 };
 use helpers::recovery::{branch_head_commit_id, sidecar_operation_ids};
 use helpers::{
@@ -11868,6 +11868,184 @@ async fn collector_keeps_live_staging_and_reclaims_it_once_the_head_moves() {
             "the dead staging {version} is gone: {remaining:?}"
         );
     }
+}
+
+/// A write parked between staging its data file and its detached commit,
+/// whose staged file the store dates past the unverified-object age: a
+/// `cleanup` meanwhile collects the file as an orphan, and the write, once
+/// released, must refuse with a typed error before publication. It must not
+/// publish a head whose pin names the missing file. The head, its commit and
+/// the table's pin stay where they were, and the table still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let person_uri = table_uri(&db, "Person").await;
+    let data_dir = std::path::Path::new(&person_uri).join("data");
+    let data_files = || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before_files = data_files();
+    let head_before = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let pin_before = pinned_version(&db, "main", "node:Person").await;
+    let rows_before = count_rows(&db, "node:Person").await;
+
+    let (guard, hold) = catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE.hold();
+    let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    let write = tokio::spawn(async move {
+        writer
+            .mutate(
+                "main",
+                "query insert_scored($name: String) {\n    insert Person { name: $name, score: 2 }\n}\n",
+                "insert_scored",
+                &params(&[("$name", "b")]),
+            )
+            .await
+    });
+    let reached = hold.clone();
+    tokio::task::spawn_blocking(move || reached.wait_until_reached())
+        .await
+        .unwrap();
+    let staged: Vec<_> = (&data_files() - &before_files).into_iter().collect();
+    assert_eq!(staged.len(), 1, "the parked write staged one data file");
+    // The store dates the staged file eight days back: what it reports after
+    // a writer stalls that long, or to a cleanup host whose clock runs ahead.
+    let eight_days_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&staged[0])
+        .unwrap()
+        .set_modified(eight_days_ago)
+        .unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(
+        !staged[0].exists(),
+        "cleanup collects the unnamed, store-dated-old staged file as an orphan"
+    );
+
+    hold.release();
+    let outcome = write.await.unwrap();
+    drop(guard);
+    assert!(!hold.timed_out(), "the hold was released, not timed out");
+    let error =
+        outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
+    assert!(
+        format!("{error:?}").contains("StagedObjectExpired"),
+        "the refusal is the typed staged-object conflict: {error:?}"
+    );
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::Unpublished),
+        "the refusal says nothing was published: {error:?}"
+    );
+
+    let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        head_before,
+        "the refused write published no commit"
+    );
+    assert_eq!(
+        pinned_version(&reader, "main", "node:Person").await,
+        pin_before,
+        "the table's pin did not move"
+    );
+    assert_eq!(
+        count_rows(&reader, "node:Person").await,
+        rows_before,
+        "the head's pin still opens and reads every file it names"
+    );
+}
+
+/// The report-only plan writes nothing to the graph's storage, so read access
+/// is enough, while a sweep reads the store's clock by writing one object
+/// beside `main`'s `__manifest`. `cleanup_plan` dates unreferenced objects by
+/// the host clock it is given, never by the store's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_plan_writes_nothing_and_a_sweep_reads_the_store_clock_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let clock_objects = || {
+        helpers::files_under(dir.path())
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains("collector_clock"))
+            .count()
+    };
+    let before = helpers::files_under(dir.path());
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    assert_eq!(report.cost.clock_reads, 0, "a plan reads no store clock");
+    assert_eq!(
+        helpers::files_under(dir.path()),
+        before,
+        "a plan writes no object"
+    );
+    assert_eq!(clock_objects(), 0);
+
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert_eq!(clock_objects(), 1, "a sweep wrote the store's clock object");
+}
+
+/// A write whose detached manifest's store time cannot be read is refused
+/// before publication, `Unpublished`, with the graph unchanged; sent again
+/// without the fault, it publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_whose_manifest_head_fails_publishes_nothing_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let head_before = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let pin_before = pinned_version(&db, "main", "node:Person").await;
+    let rows_before = count_rows(&db, "node:Person").await;
+
+    let fault = catalog::STAGED_VERIFY_MANIFEST_HEAD.fail_always();
+    let error = db
+        .mutate(
+            "main",
+            "query insert_scored($name: String) {\n    insert Person { name: $name, score: 2 }\n}\n",
+            "insert_scored",
+            &params(&[("$name", "b")]),
+        )
+        .await
+        .expect_err("a failed manifest HEAD must refuse the write, not publish it");
+    drop(fault);
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::Unpublished),
+        "the refusal says nothing was published: {error:?}"
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        head_before
+    );
+    assert_eq!(pinned_version(&db, "main", "node:Person").await, pin_before);
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before);
+
+    insert_scored(&db, "b").await;
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before + 1);
 }
 
 /// A publication between the graph cut and final validation refuses cleanup;
