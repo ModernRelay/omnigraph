@@ -710,7 +710,14 @@ def fmt(mean, half, places):
 
 def report(sources, baseline=None, out=None):
     recs = load_results(sources)
-    arms = list(dict.fromkeys(r["arm"] for r in recs))
+    # arms in the order the runs named them (meta.json), then any relabelled ones
+    named = []
+    for spec in sources:
+        path, _, label = spec.partition("=")
+        meta = Path(path) / "meta.json"
+        named += [label] if label else (list(json.loads(meta.read_text()).get("arms") or [])
+                                        if meta.is_file() else [])
+    arms = [a for a in dict.fromkeys(named + [r["arm"] for r in recs]) if any(r["arm"] == a for r in recs)]
     baseline = baseline or arms[0]
     if baseline not in arms:
         sys.exit(f"no arm {baseline}; the runs hold {', '.join(arms)}")
