@@ -18,12 +18,7 @@ pub(super) fn registry(
 ) -> Arc<ObjectStoreRegistry> {
     let registry = match scope {
         Some(scope) => super::scoped::registry(scope),
-        None => {
-            let registry = ObjectStoreRegistry::default();
-            #[cfg(feature = "dst")]
-            super::object_store_seam::hook(&registry);
-            Arc::new(registry)
-        }
+        None => Arc::new(super::durable::registry()),
     };
     let schemes: &[&str] = match binding.kind() {
         StorageKind::Local => &["file", "file-object-store"],

@@ -257,7 +257,7 @@ hold only for the constraints it is told.
 
 **E4. Its answer is true and final.** Success names the commit `D15`, or says
 that nothing was published, and comes only after the commit is stored for good
-and visible to every later read `G1`. A failure says what it left behind:
+and visible to every later read. A failure says what it left behind:
 nothing, part, or unknown `D12`, and whether sending it again can succeed:
 a moved head or contention may, a broken constraint or a denial cannot. A
 write can carry a request identity its client chose: sent again with the same
@@ -636,7 +636,7 @@ under snapshot isolation.
 | Session guarantees | All four on one branch; none across branches until a merge | `read:2` |
 | Ordering of history | Total on one branch, partial across branches | `merge:1` |
 | Integrity | Every declared constraint at every commit, edge endpoints included, and no other rule | `E3`, `write:6`, `merge:3` |
-| Durability | What the store survives | `E4`, `G1` |
+| Durability | What the store survives | `E4` |
 | Availability | Consistency over availability | `E5` |
 | Time | Commit time only | Definitions, `D22` |
 | Delivery of changes | At least once, in commit order, with no gaps | `read:5`, `read:7` |
@@ -650,7 +650,6 @@ statement. "See" names the invariant or the design that bears on it.
 
 | Gap | Where | Today | See |
 |---|---|---|---|
-| `G1` | `E4` | On a local filesystem an acknowledged commit survives a crash of the process, not necessarily a power loss. On an object store it is stored for good at success | Invariants deny-list: no acknowledgement before durable visibility |
 | `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md), accepted, in progress |
 | `G3` | `E7`, `maintain.changes` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7 |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |

@@ -896,6 +896,23 @@ chunks (`ordered_cursor.rs`).
 `integration/merge_fast_forward.rs` wide-row tests
 (`tests/helpers/wide_rows.rs`)
 
+### Local durability
+
+Lance 15 syncs a local write only when the store carries the storage option
+`local_fsync` (default off): with it, data, transaction and manifest files and
+the directories that publish them are synced before a write is reported,
+deep-clone copies included ([object stores](https://lance.org/guide/object_store/),
+"Local filesystem durability"). Omnigraph's acknowledgement is its `__manifest`
+publication, so `lance_access/durable.rs` is the one place every registry of
+the engine (process, scoped, captured and read-through) gets its `file` and
+`file-object-store` providers wrapped to set it, and refuses a dynamic option
+provider on a local store. No call site passes the option. Control objects
+take the same rule from `durable_local_file_system` in `omnigraph-storage`.
+Cost: about seven file and seven directory syncs per commit, independent of
+the rows it writes.
+
+**Owners:** `power_cut.rs`; core `lance_access::durable` unit test
+
 ### MemWAL
 
 Upstream MemWAL has no Omnigraph consumer: no stream profile, token ledger,

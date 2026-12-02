@@ -361,8 +361,10 @@ bytes match. An unscoped S3 or Azure client retries internally (its
 `max_retries`, and an S3 if-match's 409), so its first conflict is read back
 too and its permission or authentication error is ambiguous, where a scope's
 single-attempt client makes both definite. Local filesystem puts finish before
-they answer and publish last (`LocalFileSystem::new()`, fsync off), so a local
-error is a refusal there. `forbidden_apis.rs`
+they answer and publish last, then sync the directory that holds the name
+(`durable_local_file_system`, fsync on), so a local error is a refusal there,
+except a disk error from that final directory sync, which reports an error for
+a name that is already visible. `forbidden_apis.rs`
 (`mutable_key_requests_are_registered_issue_1067`) registers every
 unconditional request to a reused key in the engine, core, catalog, storage,
 cluster, server and Azure admission crates with why its late landing is

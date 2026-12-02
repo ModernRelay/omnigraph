@@ -1,0 +1,1 @@
+- An acknowledged commit on a local (`file://`) graph root now survives a power loss or kernel crash, not only a crash of the Omnigraph process: Lance's `local_fsync` is on for every local store and control objects are synced with their directory. Each commit costs about seven file and seven directory syncs more.

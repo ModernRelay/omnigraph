@@ -1358,13 +1358,22 @@ struct AzureLocation {
     canonical_uri: String,
 }
 
+/// The one constructor of the local file system every control object and
+/// read-through layer uses. `with_fsync` syncs a put's data before it is
+/// published and the directory that holds the published name after it, so a
+/// write that returns survives a power cut, as the graph's own Lance writes do
+/// (`omnigraph_core`'s `lance_access::durable`).
+fn durable_local_file_system() -> LocalFileSystem {
+    LocalFileSystem::new().with_fsync(true)
+}
+
 impl ObjectStorageAdapter {
     /// Local-filesystem backend rooted at `/`. URIs are plain paths or
     /// `file://` URIs; relative paths are lexically absolutized against the
     /// current working directory.
     pub fn local() -> Self {
         Self {
-            store: Arc::new(LocalFileSystem::new()),
+            store: Arc::new(durable_local_file_system()),
             scope: None,
             codec: UriCodec::Local,
             supports_conditional_update: false,
@@ -1777,7 +1786,7 @@ impl ObjectStorageAdapter {
                 format!("invalid local object path for '{root_uri}': {err}"),
             )
         })?;
-        let layer: Arc<DynObjectStore> = Arc::new(LocalFileSystem::new());
+        let layer: Arc<DynObjectStore> = Arc::new(durable_local_file_system());
         let frozen = FrozenDirectory::local(&base)
             .await
             .map_err(|err| storage_backend_error("read_through_open", base_uri, err))?;
@@ -2088,9 +2097,10 @@ impl ObjectStorageAdapter {
 
     /// What one failed copy of a conditional put says; `update` is an
     /// if-match. The local filesystem finishes a put before it answers and
-    /// publishes it last, by a link or a rename with no fsync after it
-    /// (`LocalFileSystem::new()` leaves fsync off), so its error means the
-    /// put did not apply.
+    /// publishes it last, by a link or a rename, so its error means the put
+    /// did not apply. The one exception is a failing directory sync after
+    /// that publish (the disk reported an error): the name is then visible
+    /// under an error, a storage fault no retry resolves.
     fn conditional_answer<T>(
         &self,
         error: object_store::Error,

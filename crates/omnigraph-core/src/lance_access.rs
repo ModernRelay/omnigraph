@@ -9,12 +9,8 @@ use lance::session::Session;
 /// Lance's registry owns the reusable client pool and keys stores by provider
 /// identity plus storage parameters. The registry itself keeps weak references,
 /// so sharing it does not keep unused stores alive.
-static STORE_REGISTRY: LazyLock<Arc<ObjectStoreRegistry>> = LazyLock::new(|| {
-    let registry = ObjectStoreRegistry::default();
-    #[cfg(feature = "dst")]
-    object_store_seam::hook(&registry);
-    Arc::new(registry)
-});
+static STORE_REGISTRY: LazyLock<Arc<ObjectStoreRegistry>> =
+    LazyLock::new(|| Arc::new(durable::registry()));
 
 /// The split Lance access context for one graph handle.
 ///
@@ -78,6 +74,7 @@ impl LanceAccessContext {
 }
 
 mod bound;
+mod durable;
 mod read_through;
 mod scoped;
 

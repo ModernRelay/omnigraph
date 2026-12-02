@@ -170,6 +170,15 @@ control-object and native Lance reads/conditional creates against fake HTTP
 endpoints, destination aliases and ambient-option drift, including cached Azure
 options and rotating credential providers. Storage's `binding` unit tests own
 option classification and fixed defaults; these are not live-cloud qualification.
+The engine's `power_cut.rs` owns local durability (`E4`). Its C shim,
+preloaded into a re-executed child, follows the file-system calls that decide
+what survives a power cut (file data no `fsync` covered; a created, linked or
+renamed name no directory `fsync` covered) and lists the losses under the graph
+root when the child exits. The child runs init, load, index build, mutations on
+`main` and a branch, a merge and control objects through the local storage
+adapter; two control tests show the shim reports an unsynced write and nothing
+after a sync. It is Linux and `cc` only, and its own binary because it
+re-executes itself.
 The engine's `bound_storage.rs` (S3-configured, run by the RustFS job; its own
 binary because it re-executes itself) carries a bound handle's whole workload
 past that capture: a child whose ambient endpoint variables name a recording

@@ -22,9 +22,7 @@ pub(super) fn registry(
     mount: ReadThroughMount,
     scope: Option<StorageIoScope>,
 ) -> Arc<ObjectStoreRegistry> {
-    let registry = ObjectStoreRegistry::default();
-    #[cfg(feature = "dst")]
-    super::object_store_seam::hook(&registry);
+    let registry = super::durable::registry();
     for scheme in ["file", "file-object-store", "s3"] {
         if let Some(inner) = registry.get_provider(scheme) {
             let provider = Arc::new(MountedProvider {

@@ -10,9 +10,7 @@ use omnigraph_storage::StorageIoScope;
 use url::Url;
 
 pub(super) fn registry(scope: StorageIoScope) -> Arc<ObjectStoreRegistry> {
-    let registry = ObjectStoreRegistry::default();
-    #[cfg(feature = "dst")]
-    super::object_store_seam::hook(&registry);
+    let registry = super::durable::registry();
     wrap_providers(&registry, scope);
     Arc::new(registry)
 }
