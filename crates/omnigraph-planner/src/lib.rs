@@ -26,6 +26,7 @@
 pub mod aggregate;
 pub mod bound;
 pub mod cost;
+pub mod decision;
 pub mod error;
 pub mod explain;
 pub mod gate;
@@ -52,14 +53,16 @@ pub use aggregate::{
 };
 pub use bound::{BOUND_PLAN_VERSION, BoundPlan, ValueTable};
 pub use cost::{
-    AccessPath, AntiJoinStrategy, CSR_BUILD_FACTOR, CoverageProvenance, EndpointProbe,
-    ExpandCostInputs, ExpandMode, ExpandPolicy, HASH_JOIN_POOL_DIVISOR, HASH_JOIN_RATIO,
-    HYDRATE_ROW_RATIO, IndexCoverage, PROBE_CHUNK_KEYS, SOURCE_PARTITION_BYTES, ValidateAccess,
-    ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, chain_rows, choose_access_path,
-    choose_anti_join_strategy, choose_expand_mode, choose_validate_access,
-    coverage_validate_access, direction_probe_factor, estimate_rows, executed_hops,
-    hydrate_chunk_bytes, scan_row_estimate, should_switch_to_csr,
+    AccessCostInputs, AccessPath, AntiJoinStrategy, CSR_BUILD_FACTOR, CoverageProvenance,
+    EndpointProbe, ExpandCostInputs, ExpandMode, ExpandPolicy, HASH_JOIN_POOL_DIVISOR,
+    HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization, PROBE_CHUNK_KEYS,
+    SOURCE_PARTITION_BYTES, ValidateAccess, ValidateCostInputs, ValidateIndexCoverage,
+    ValidateRemoval, chain_rows, choose_access_path, choose_anti_join_strategy, choose_expand_mode,
+    choose_materialization, choose_validate_access, coverage_validate_access,
+    direction_probe_factor, estimate_rows, executed_hops, hydrate_chunk_bytes, scan_row_estimate,
+    should_switch_to_csr,
 };
+pub use decision::CostDecision;
 pub use error::PlanError;
 pub use explain::Explain;
 pub use gate::{Decision, Unrouted, accept_query, accept_query_explained, plan_query, route};

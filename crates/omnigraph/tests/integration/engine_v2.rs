@@ -632,8 +632,9 @@ async fn explained_expand(
     (expand.expect("the traversal plans an Expand"), passes)
 }
 
-/// GQT checks automatic mode and rows; frontier estimates and the harness-only
-/// traversal override require the embedded explain API.
+/// GQT checks automatic mode and rows; frontier estimates, the harness-only
+/// traversal override and the explain statement's rows, which GQT refuses,
+/// require the embedded API.
 #[tokio::test]
 #[serial]
 async fn explain_records_frontier_estimates_and_honors_the_traversal_pin() {
@@ -643,12 +644,52 @@ async fn explain_records_frontier_estimates_and_honors_the_traversal_pin() {
         let (expand, _) = explained_expand(&auto, query).await;
         assert_eq!(expand["frontier_estimate"], 4);
     }
+    let (expand, _) = explained_expand(&auto, "one_hop").await;
+    let document = auto
+        .explain_query("main", HOP_QUERIES, "one_hop", &params(&[]))
+        .await
+        .unwrap();
+    let recorded = &document["decisions"];
+    assert_eq!(recorded[0]["pass"], "expand_mode", "{recorded}");
+    assert_eq!(recorded[0]["chosen"], expand["mode"]);
+    assert_eq!(recorded[0]["frontier_rows"], expand["frontier_estimate"]);
+    assert_eq!(recorded[0]["rows_of"], expand["inputs"][0]["id"]);
+    let one_hop = "explain query one_hop() { match { $a: Person $a knows $b } return { $b.name } }";
+    let rows = query_main(&auto, one_hop, "one_hop", &params(&[]))
+        .await
+        .unwrap()
+        .concat_batches()
+        .unwrap();
+    let column = |name| {
+        let column = rows.column_by_name(name).unwrap();
+        column
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let (nodes, details) = (column("node"), column("detail"));
+    let row = (0..rows.num_rows())
+        .find(|row| nodes.value(*row) == "decisions")
+        .expect("the row form carries the document's `decisions`");
+    let listed: serde_json::Value = serde_json::from_str(details.value(row)).unwrap();
+    assert_eq!(&listed, recorded);
     let indexed = with_traversal(&auto, Traversal::Indexed);
     let (expand, passes) = explained_expand(&indexed, "two_hops").await;
     assert_eq!(expand["mode"], "indexed_scan");
     assert!(
         !passes.iter().any(|pass| pass == "expand_mode"),
         "{passes:?}"
+    );
+    let pinned = indexed
+        .explain_query("main", HOP_QUERIES, "two_hops", &params(&[]))
+        .await
+        .unwrap();
+    let mut recorded = pinned["decisions"].as_array().into_iter().flatten();
+    assert!(
+        recorded.all(|record| record["pass"] != "expand_mode"),
+        "a pinned mode is no decision: {}",
+        pinned["decisions"]
     );
     let csr = with_traversal(&auto, Traversal::Csr);
     let (expand, _) = explained_expand(&csr, "one_hop").await;
