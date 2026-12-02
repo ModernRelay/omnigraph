@@ -1,0 +1,1 @@
+- A write whose staged files `cleanup` collected is refused (`staged_object_expired`, retryable) instead of publishing an unreadable head; the seven-day orphan age uses the storage's clock.

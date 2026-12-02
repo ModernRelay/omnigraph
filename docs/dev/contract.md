@@ -274,7 +274,11 @@ in [Boundary](#boundary).
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
-to try again. When the store cannot be reached, every operation is refused:
+to try again (or that only a configuration change helps); a bulk operation (`optimize`, `export`) first waits a bounded
+time for its turn and is kept from starvation, and a compute refusal names
+the class that refused (`serving` or `bulk`) and an estimate of when to come
+back taken from that class's recent hold times. Compute weight is a claim of
+cores, not a measure of them. When the store cannot be reached, every operation is refused:
 none is served stale or queued.
 *Why:* nobody is watching to notice a hung or shortened answer.
 *Kept by:* invariant 11.
@@ -322,7 +326,7 @@ this page promises.
 | | sees | changes | refuses when | cost grows with |
 |---|---|---|---|---|
 | **read** | head at start, or a named commit | nothing | commit reclaimed; search index missing | rows touched |
-| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved | what changed |
+| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
@@ -710,7 +714,10 @@ says so in its contract line.
   they are guarded by consent.
 - **Time.** No promise about what is seen or in what order depends on a
   clock. Clocks are used for timestamps, for `now()` in a query, for
-  `cleanup --older-than` and the seven-day orphan rule, and for a server's
+  `cleanup --older-than`, for the seven-day orphan rule, which reads each
+  store's own clock and is enforced on the write as well (a write stalled
+  past seven days between staging and its detached commit is refused, never
+  published as a head that names a collected file), and for a server's
   hold on its cluster. A skewed clock can make `cleanup --older-than` drop
   or keep a commit early, never a live head, a merge ancestor or a live
   proposal.

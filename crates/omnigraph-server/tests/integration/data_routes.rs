@@ -877,6 +877,237 @@ async fn assert_admission_open(
     );
 }
 
+/// With `compute_inflight_max` spent, a read, a mutation and a load are each
+/// refused at once with 429 and a message saying the operation did not start,
+/// nothing is charged, and a cheap statement is still served; when the weight
+/// frees, the same requests run. Issue 1608.
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+    let write = json!({
+        "query": MUTATION_QUERIES, "name": "insert_person",
+        "params": {"name": "Cpu", "age": 3}
+    });
+    let load = json!({
+        "branch": "main", "mode": "append",
+        "data": r#"{"type":"Person","data":{"name":"CpuLoad","age":4}}"#
+    });
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::COMPUTE_WEIGHT_OPERATION)
+        .unwrap();
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, refused) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        let message = refused["error"].as_str().unwrap();
+        assert!(
+            message.contains("compute operations in flight") && message.contains("did not start"),
+            "{route}: {refused}"
+        );
+    }
+    // The refusal is typed: its class, capacity and when to come back, with a
+    // `Retry-After` from the class's estimate and not the global default.
+    let response = app
+        .clone()
+        .oneshot(json_post("/query", &read))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let typed: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        typed["compute_refusal"],
+        json!({"class": "serving", "cap": 1, "waited_ms": 0, "retry_after_ms": 1000}),
+        "{typed}"
+    );
+    let (status, _) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a cheap statement needs no compute weight"
+    );
+    assert_eq!(
+        workload.snapshot().compute_count,
+        1,
+        "refusals charged nothing"
+    );
+
+    drop(held);
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, answered) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {answered}");
+    }
+    assert_admission_open(&operations, &workload, "weight released").await;
+}
+
+/// Bulk work (an export, a change baseline) takes compute weight from its own
+/// class: with `bulk_compute_max` spent it waits its bounded time and is then
+/// refused with 429 before it starts, reads keep the rest of the capacity, and
+/// when the weight frees the export streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(2),
+            bulk_compute_max: Some(1),
+            bulk_admission_wait: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::ComputeWeight::EXPORT)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the export waited its bound before it was refused"
+    );
+    let message = refused["error"].as_str().unwrap();
+    assert!(
+        message.contains("bulk compute operations in flight") && message.contains("did not start"),
+        "{refused}"
+    );
+    // Typed as the bulk class, with the time it waited, so a client need not
+    // parse the text to tell it from a serving refusal.
+    let typed = &refused["compute_refusal"];
+    assert_eq!(typed["class"], "bulk", "{refused}");
+    assert_eq!(typed["cap"], 1, "{refused}");
+    assert!(typed["waited_ms"].as_u64().unwrap() >= 300, "{refused}");
+    assert_eq!(typed["retry_after_ms"], 1000, "{refused}");
+    // The read class keeps its share: a read runs while bulk is spent.
+    let (status, answered) = json_response(&app, json_post("/query", &read)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let snapshot = workload.snapshot();
+    assert_eq!(
+        (
+            snapshot.compute_count,
+            snapshot.bulk_compute_count,
+            snapshot.bulk_waiting
+        ),
+        (1, 1, 0),
+        "the refused export charged nothing and left the queue"
+    );
+
+    // A waiting export is served when the weight is released in time.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    });
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let streamed = consume_export(response.into_body()).await;
+    assert!(!streamed.is_empty());
+    release.await.unwrap();
+    // The producer task drops its weight when it ends, just after the last
+    // chunk is read: wait for it, as for the logical owners.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while workload.snapshot().compute_count != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the export's compute weight is released when its stream ends");
+    assert_admission_open(&operations, &workload, "export finished").await;
+}
+
+/// A budget of one admits no bulk work, and no retry can change that until the
+/// operator sets `bulk_compute_max`: the 429 says `cap: 0`, carries no retry
+/// estimate and no `Retry-After`, so a client that follows the header cannot
+/// loop; and it comes at once, with no wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            bulk_admission_wait: Duration::from_secs(30),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload,
+    );
+    let app = build_app(state);
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no wait can help"
+    );
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        response.headers().get("retry-after").is_none(),
+        "a retry cannot succeed, so there is nothing to follow"
+    );
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        refused["compute_refusal"],
+        json!({"class": "bulk", "cap": 0, "waited_ms": 0}),
+        "{refused}"
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("`bulk_compute_max`"),
+        "{refused}"
+    );
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every
@@ -4575,6 +4806,9 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
+            show_row("cpu_threads", "0", "0", "default", "process"),
+            show_row("compute_inflight_max", "0", "0", "default", "process"),
+            show_row("bulk_compute_max", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",
@@ -4846,6 +5080,58 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
         StatusCode::OK,
         "a request may raise an environment default: {body}"
     );
+}
+
+/// The raw NDJSON load route refuses a source over `load_source_max_bytes` as the one
+/// `load_source_bytes` refusal: from the declared `Content-Length` before the body is polled, and,
+/// for a body that declares nothing true, as it is collected. Both name the setting and the CSV
+/// bulk path and publish nothing. Rust: the declared length and the streamed bytes are transport
+/// facts; the embedded door's counterpart is
+/// `writes.rs::load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collection_issue_1612() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let limit = omnigraph_compiler::settings::SessionSettings::default().load_source_max_bytes();
+    let request = |declared: Option<u64>, body: Vec<u8>| {
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branch=main&mode=append"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson");
+        if let Some(declared) = declared {
+            builder = builder.header("content-length", declared.to_string());
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    for (what, declared, body) in [
+        ("declared", Some(limit + 1), b"{ not json".to_vec()),
+        ("streamed", None, vec![b'x'; limit as usize + 1]),
+    ] {
+        let (status, body) = json_response(&app, request(declared, body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {body}");
+        assert_eq!(
+            body["resource_limit"]["resource"], "load_source_bytes",
+            "{what}: {body}"
+        );
+        assert_eq!(body["resource_limit"]["limit"], limit, "{what}: {body}");
+        let text = body["error"].as_str().unwrap_or_default();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(
+                text.contains(named),
+                "{what}: the refusal names {named}: {body}"
+            );
+        }
+        assert_eq!(
+            main_head_commit_id(&app).await,
+            head,
+            "{what}: nothing published"
+        );
+    }
 }
 
 /// Both carriers are accepted at `branch merge` and the merge runs; that the

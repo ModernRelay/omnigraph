@@ -39,7 +39,7 @@ use crate::seams::{decide_seam, fail};
 /// How many datasets to optimize/cleanup concurrently. Each has separate
 /// Lance dataset so there is no shared state; the bound is there to avoid
 /// flooding the runtime and the S3 connection pool.
-const DEFAULT_MAINT_CONCURRENCY: usize = 8;
+const DEFAULT_MAINT_CONCURRENCY: usize = crate::cpu_budget::DEFAULT_MAINTENANCE_WIDTH;
 
 fn maint_concurrency() -> usize {
     std::env::var("OMNIGRAPH_MAINTENANCE_CONCURRENCY")
@@ -501,7 +501,8 @@ impl OptimizeCancellation {
         self.0.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn cancelled(&self) {
+    /// Resolves once the run is cancelled.
+    pub async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);
@@ -2313,7 +2314,12 @@ async fn cleanup_detached_only(
     table_tasks: &[(String, String)],
 ) -> Result<Vec<DatasetCleanupStats>> {
     let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
-    let plan = super::collector::plan_collection(db, keep_versions, cutoff, graph_branches).await?;
+    // The sweep deletes on the strength of the dates, so it reads each
+    // store's own clock.
+    let mut clock = super::collector::OrphanClock::stores();
+    let plan =
+        super::collector::plan_collection(db, keep_versions, cutoff, graph_branches, &mut clock)
+            .await?;
     // Recheck after inventory even when the sweep is empty.
     db.coordinator.load_full().check_main_writer().await?;
     let mut table_tasks = table_tasks.to_vec();
@@ -3280,7 +3286,8 @@ async fn reconcile_orphaned_branches_under_control_gates(
 ) -> Result<BranchReconcileStats> {
     let frozen = prepare_native_fork_reconciliation(db, before_timestamp).await?;
     let branches = cleanup_graph_branches(db).await?;
-    let plan = super::collector::plan_collection(db, Some(1), None, &branches).await?;
+    let mut clock = super::collector::OrphanClock::advisory(crate::dst_clock::now_utc());
+    let plan = super::collector::plan_collection(db, Some(1), None, &branches, &mut clock).await?;
     reconcile_frozen_native_forks(db, frozen, &plan).await
 }
 

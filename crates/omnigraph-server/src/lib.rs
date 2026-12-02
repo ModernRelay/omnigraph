@@ -11,6 +11,7 @@ mod handlers;
 mod http_contract;
 mod http_operations;
 mod ingress;
+pub mod process_runtime;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
 mod mcp;
@@ -545,6 +546,7 @@ enum ApiErrorDetails {
     WriterFenced(api::WriterFencedOutput),
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
+    ComputeRefusal(api::ComputeRefusalOutput),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
     RecoveryRequired(api::RecoveryRequiredOutput),
@@ -584,6 +586,7 @@ impl ApiErrorDetails {
             | Self::WriterFenced(_)
             | Self::KeyConflict(_)
             | Self::ResourceLimit(_)
+            | Self::ComputeRefusal(_)
             | Self::ExternalBlobSource(_)
             | Self::PreconditionFailure(_)
             | Self::BlobPreconditionFailure(_)
@@ -1473,6 +1476,20 @@ impl ApiError {
             | workload::RejectReason::ReadIngressByteBudgetExceeded { .. } => {
                 Self::too_many_requests(reject.to_string())
             }
+            workload::RejectReason::ComputeExceeded(refusal) => Self::too_many_requests(
+                refusal.to_string(),
+            )
+            .with_details(ApiErrorDetails::ComputeRefusal(api::ComputeRefusalOutput {
+                class: match refusal.class {
+                    workload::ComputeClass::Serving => api::ComputeClass::Serving,
+                    workload::ComputeClass::Bulk => api::ComputeClass::Bulk,
+                },
+                cap: u64::from(refusal.cap),
+                waited_ms: u64::try_from(refusal.waited.as_millis()).unwrap_or(u64::MAX),
+                retry_after_ms: refusal
+                    .retry_after
+                    .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX)),
+            })),
             workload::RejectReason::IngressReservationExceeded { .. } => {
                 Self::internal(reject.to_string())
             }
@@ -1785,6 +1802,9 @@ impl ApiError {
                             current_admission: Some(current_admission),
                         },
                     ),
+                    Some(ManifestConflictDetails::StagedObjectExpired(_)) => {
+                        Self::new(ErrorCode::StagedObjectExpired, err.message)
+                    }
                     _ => Self::conflict(err.message),
                 },
                 ManifestErrorKind::Internal => Self::internal(err.message),
@@ -1820,7 +1840,7 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                OmniError::resource_limit(resource.clone(), limit, actual).to_string(),
                 api::ResourceLimitOutput {
                     resource,
                     limit,
@@ -2103,8 +2123,8 @@ fn format_key_conflict(
     )
 }
 
-/// Constant `Retry-After` value (seconds) emitted on every 429 and every 503
-/// whose action is `retry`.
+/// `Retry-After` value (seconds) emitted on every 429 and every 503 whose action
+/// is `retry`, except a compute refusal, which carries its class's estimate.
 const RETRY_AFTER_SECONDS: &str = "60";
 
 impl IntoResponse for ApiError {
@@ -2114,6 +2134,13 @@ impl IntoResponse for ApiError {
         // settle answers 500 whatever failed underneath.
         let status = error.status();
         let mut headers = axum::http::HeaderMap::new();
+        // A compute refusal knows when to come back: its class's own estimate.
+        let compute_retry_after = match error.details.as_deref() {
+            Some(ApiErrorDetails::ComputeRefusal(refusal)) => Some(refusal.retry_after_ms),
+            _ => None,
+        };
+        // `Some(None)`: a refusal no retry can cure has no `Retry-After`.
+        let no_retry_helps = compute_retry_after == Some(None);
         if let Some(ApiErrorDetails::BlobPreconditionFailure(failure)) = error.details.as_deref()
             && let Some(etag) = failure
                 .current_etag
@@ -2132,6 +2159,7 @@ impl IntoResponse for ApiError {
         if output
             .disposition
             .is_some_and(|disposition| disposition.action == api::DispositionAction::Retry)
+            && !no_retry_helps
             && matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -2139,7 +2167,10 @@ impl IntoResponse for ApiError {
         {
             headers.insert(
                 axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
+                compute_retry_after.flatten().map_or_else(
+                    || axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
+                    |millis| axum::http::HeaderValue::from(millis.div_ceil(1000).max(1)),
+                ),
             );
         }
         let mut response = (status, headers, Json(output)).into_response();
@@ -2188,6 +2219,7 @@ impl ApiError {
                 ApiErrorDetails::WriterFenced(value) => output.writer_fenced = Some(value),
                 ApiErrorDetails::KeyConflict(value) => output.key_conflict = Some(value),
                 ApiErrorDetails::ResourceLimit(value) => output.resource_limit = Some(value),
+                ApiErrorDetails::ComputeRefusal(value) => output.compute_refusal = Some(value),
                 ApiErrorDetails::BlobRange(value) => output.blob_range = Some(value),
                 ApiErrorDetails::ExternalBlobSource(value) => {
                     output.external_blob_source = Some(value)
@@ -2400,6 +2432,25 @@ mod api_error_tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_expired_staged_object_is_409_staged_object_expired_and_retryable() {
+        let body = conflict_body(
+            ApiError::from_omni(OmniError::staged_object_expired(
+                "data/x.lance",
+                None,
+                "2026-12-01T00:00:00+00:00",
+            ))
+            .after_owned_write(),
+        )
+        .await;
+        assert_eq!(body["code"], "staged_object_expired", "{body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "retry"}),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -4283,6 +4334,13 @@ async fn serve_config(
     let tokens = token_source.load().await?;
     let process_defaults = ProcessDefaults::from_env()
         .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
+    if let Some(budget) = omnigraph::cpu_budget::installed() {
+        info!(
+            cpu_threads = budget.cpu_threads.unwrap_or(0),
+            pools = %serde_json::to_string(&budget.pools).unwrap_or_default(),
+            "process CPU budget"
+        );
+    }
 
     // For runtime-state classification, "any policy configured" means
     // either the top-level/single-mode policy file OR a server-level
