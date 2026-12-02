@@ -19,8 +19,8 @@ use omnigraph_api_types::{
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, load_executed_output, merge_base_output, read_output,
-    schema_apply_output, show_read_output, snapshot_payload, unindexed_indexes_output,
+    graph_batch_load_receipt_output, indexes_not_current_output, load_executed_output,
+    merge_base_output, read_output, schema_apply_output, show_read_output, snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -472,7 +472,7 @@ impl GraphClient {
 
     /// Read dispatch uses no writable opener or retained writer admission.
     /// Settings are still checked before storage access, as for write dispatch.
-    async fn open_read_session(
+    pub(crate) async fn open_read_session(
         uri: &str,
         binding: &CapturedStorageBinding,
         base: Option<&str>,
@@ -714,6 +714,44 @@ impl GraphClient {
                     .map_err(|error| eyre!(error))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("snapshot")),
+        }
+    }
+
+    /// `index status`: the state of every declared index of `branch`, read
+    /// from one pinned snapshot. Both arms return the route's body: the remote
+    /// arm as the server sent it, the embedded arm built by the constructor the
+    /// route uses.
+    pub(crate) async fn index_status(
+        &self,
+        branch: &str,
+    ) -> Result<omnigraph_api_types::IndexStatusReportOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["index-status"], &[("branch", branch)])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
+                let report = db.index_status(branch, None).await?;
+                Ok(omnigraph_api_types::index_status_report_output(&report))
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("index status")),
         }
     }
 
@@ -1487,7 +1525,7 @@ impl GraphClient {
                     commit: receipt.commit.as_ref().map(commit_output),
                     outcome: None,
                     executed: None,
-                    unindexed_indexes: None,
+                    indexes_not_current: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1650,7 +1688,7 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
-                    unindexed_indexes: None,
+                    indexes_not_current: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1758,7 +1796,7 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
-                    unindexed_indexes: None,
+                    indexes_not_current: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1838,7 +1876,7 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
-                    unindexed_indexes: unindexed_indexes_output(&receipt.unindexed),
+                    indexes_not_current: indexes_not_current_output(&receipt.index_status),
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),

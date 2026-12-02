@@ -75,7 +75,7 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    PendingIndex, RebuiltFullTextIndex, UnindexedIndex,
+    IndexState, IndexStatus, IndexStatusReport, PendingIndex, RebuiltFullTextIndex,
 };
 
 use super::commit_graph::GraphCommit;
@@ -4034,20 +4034,23 @@ impl Omnigraph {
         table_ops::ensure_indices_on_as(self, branch, actor).await
     }
 
-    /// The declared indexes the tables of `branch` have no index built for,
-    /// each with the rows it leaves uncovered (a table with no index on a
-    /// column has none covered): what `index build` would build, read without
-    /// publishing. A load builds no index, so a loaded table appears here until
-    /// `index build` (or a served `optimize`) runs. `only` restricts the answer
-    /// to those table keys (`node:Person`). Reads stay correct meanwhile; the
-    /// cost of an unindexed property is a scan.
-    pub async fn unindexed_indexes_on(
+    /// The status of every declared index of `branch`'s types, from one pinned
+    /// snapshot: for each, a state (`current`, `missing`, `lagging`,
+    /// `incompatible` or `unbuildable`), a reason, and the entities it covers and
+    /// does not. A read built on the primitives `index build` plans with, so the
+    /// report and the build agree; it publishes nothing and starts nothing. A
+    /// load builds no index, so a loaded type reports `missing` until `index
+    /// build` (or a served `optimize`) runs. `only` restricts the report to
+    /// those table keys (`node:Person`). Answers are correct in every state; the
+    /// states differ in cost, and `incompatible` in whether a full-text search
+    /// is served at all.
+    pub async fn index_status(
         &self,
         branch: &str,
         only: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Vec<UnindexedIndex>> {
+    ) -> Result<IndexStatusReport> {
         let branch = normalize_branch_name(branch)?;
-        table_ops::unindexed_indexes_on_branch(self, branch.as_deref(), only).await
+        table_ops::index_status_on_branch(self, branch.as_deref(), only).await
     }
 
     /// Fully rebuild all declared or existing supported full-text indexes from

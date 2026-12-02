@@ -44,18 +44,73 @@ pub(crate) async fn run(
         omnigraph::storage::storage_for_binding(&binding)?,
     )
     .await?;
-    finish_report(&report, json, stdout)
+    // A check also reads the graph's indexes through this binary: an index it
+    // will refuse to serve (a full-text index built under another analyzer
+    // generation) is found before the upgrade, not at the first search.
+    let indexes = if check {
+        Some(index_check(&uri, &binding).await)
+    } else {
+        None
+    };
+    finish_report(&report, indexes.as_ref(), json, stdout)
+}
+
+/// The state of every declared index of `main` as this binary reads it, for
+/// `upgrade --check`. A graph this binary cannot open (it needs the upgrade
+/// first) reports `checked: false` with the reason, never an error: the
+/// check's own verdict is the conversion's.
+async fn index_check(
+    uri: &str,
+    binding: &omnigraph::storage::CapturedStorageBinding,
+) -> serde_json::Value {
+    let report = async {
+        let db = crate::client::GraphClient::open_read_session(uri, binding, None, &[]).await?;
+        Ok::<_, color_eyre::eyre::Report>(db.index_status("main", None).await?)
+    }
+    .await;
+    match report {
+        Err(error) => serde_json::json!({
+            "checked": false,
+            "reason": error.to_string(),
+        }),
+        Ok(report) => {
+            let output = omnigraph_api_types::index_status_report_output(&report);
+            let mut counts = std::collections::BTreeMap::<&'static str, u64>::new();
+            for index in &report.indexes {
+                *counts.entry(index.state.as_str()).or_default() += 1;
+            }
+            let incompatible: Vec<_> = output
+                .indexes
+                .iter()
+                .filter(|index| index.state == omnigraph_api_types::IndexState::Incompatible)
+                .collect();
+            serde_json::json!({
+                "checked": true,
+                "branch": output.graph_branch,
+                "states": counts,
+                "incompatible": incompatible,
+            })
+        }
+    }
 }
 
 fn finish_report(
     report: &omnigraph::db::UpgradeReport,
+    indexes: Option<&serde_json::Value>,
     json: bool,
     stdout: &mut dyn Write,
 ) -> Result<Completion> {
     if json {
-        write_json(report, stdout)?;
+        let mut value = serde_json::to_value(report)?;
+        if let (Some(indexes), Some(object)) = (indexes, value.as_object_mut()) {
+            object.insert("indexes".to_owned(), indexes.clone());
+        }
+        write_json(&value, stdout)?;
     } else {
         write_human(report, stdout)?;
+        if let Some(indexes) = indexes {
+            write_index_check_human(indexes, stdout)?;
+        }
     }
     if !report.success() {
         stdout.flush()?;
@@ -157,6 +212,50 @@ fn write_human(report: &omnigraph::db::UpgradeReport, writer: &mut dyn Write) ->
              maintenance, retain a verified backup of the whole root, then run `omnigraph \
              upgrade --target <graph>` without `--check`."
         )?;
+    }
+    Ok(())
+}
+
+fn write_index_check_human(indexes: &serde_json::Value, writer: &mut dyn Write) -> Result<()> {
+    if indexes["checked"] != true {
+        writeln!(
+            writer,
+            "indexes: not checked ({})",
+            indexes["reason"].as_str().unwrap_or("unknown")
+        )?;
+        return Ok(());
+    }
+    let states = &indexes["states"];
+    let count = |state: &str| states[state].as_u64().unwrap_or(0);
+    writeln!(
+        writer,
+        "indexes on {}: {} current, {} missing, {} lagging, {} incompatible, {} unbuildable",
+        indexes["branch"].as_str().unwrap_or("main"),
+        count("current"),
+        count("missing"),
+        count("lagging"),
+        count("incompatible"),
+        count("unbuildable"),
+    )?;
+    let incompatible = indexes["incompatible"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !incompatible.is_empty() {
+        writeln!(
+            writer,
+            "{} index(es) this binary will refuse to serve; run `omnigraph index rebuild --kind full-text` after the upgrade:",
+            incompatible.len()
+        )?;
+        for index in incompatible {
+            writeln!(
+                writer,
+                "  {}: property {} ({})",
+                index["type_key"].as_str().unwrap_or("?"),
+                index["property"].as_str().unwrap_or("?"),
+                index["reason"].as_str().unwrap_or("incompatible")
+            )?;
+        }
     }
     Ok(())
 }
@@ -294,7 +393,7 @@ mod tests {
                         fail_flush,
                         ..ReportWriter::default()
                     };
-                    let result = finish_report(&report, json, &mut writer);
+                    let result = finish_report(&report, None, json, &mut writer);
                     if fail_flush && !report.success() {
                         assert_eq!(
                             result
@@ -312,7 +411,8 @@ mod tests {
                 }
 
                 let mut prefix = [0_u8; 7];
-                let error = finish_report(&report, json, &mut prefix.as_mut_slice()).unwrap_err();
+                let error =
+                    finish_report(&report, None, json, &mut prefix.as_mut_slice()).unwrap_err();
                 assert_eq!(
                     error.downcast_ref::<io::Error>().unwrap().kind(),
                     io::ErrorKind::WriteZero

@@ -3,11 +3,11 @@ rfc: "0046"
 title: "Read-only index status"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: partial
 authors:
   - Azim Afroozeh
 created: 2026-08-25
-updated: 2026-09-01
+updated: 2026-12-02
 discussion: https://github.com/ModernRelay/omnigraph/issues/550
 supersedes: []
 superseded_by: []
@@ -39,6 +39,34 @@ exception rides along: `optimize` gains a repair for `btree` and
 it); full-text conditions route to
 [RFC 0043](0043-full-text-index-compatibility.md)'s explicit
 rebuild command instead.
+
+## Amendment 2026-12-02: first implementation
+
+The core of this RFC shipped in [#1628](https://github.com/ModernRelay/omnigraph/pull/1628):
+`Omnigraph::index_status`, `omnigraph index status [--branch] [--json]`,
+`GET /graphs/{graph_id}/index-status` (gated by the read action on the
+branch), and derived views: a load receipt lists the indexes of the types it
+touched that are not current, `GET /readyz` counts declared indexes by state
+(counts only, RFC 0049), and `upgrade --check` reports the states this binary
+reads. It follows the Design cascade, with these amendments (rule 3 allows
+a state-set change only by amendment):
+
+- **The state set is `current`, `missing`, `lagging`, `incompatible`,
+  `unbuildable`.** `ready` is `current`. `degraded` is split by remedy:
+  `lagging` (rows written since the build, or unknown coverage: reason
+  `uncovered_entities`, `coverage_unknown`, `multiple_segments`; costs time;
+  `optimize` or `index build` clears a BTREE or vector index, `index rebuild
+  --kind full-text` a full-text index) and `incompatible` (reason
+  `full_text_index_rebuild_required`; the index refuses searches until
+  `index rebuild --kind full-text`).
+- **Counts are entities**, not rows or fragments: `entities_indexed` and
+  `entities_unindexed`, the `index_statistics` arithmetic with deletions
+  excluded, so the public specification keeps physical vocabulary out.
+- **Not yet built:** `index await`, `declared: false` rows for undeclared
+  physical indexes, `kind_unknown` and `edge_index_unsupported` reasons, the
+  `--snapshot` addressing, `name` and `updated_at`, and the `optimize` repair of
+  `None`-bitmap indexes. The reasons that need no new probe (`composite_unsupported`,
+  `type_unindexable`, `no_trainable_vectors`) are reported.
 
 ## Motivation
 

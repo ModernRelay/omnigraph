@@ -276,65 +276,79 @@ async fn optimize_shares_one_index_build_budget_across_tables_issue_1385() {
     }
 }
 
-// A load builds no index, so it reports which declared indexes of the tables it touched have none
-// (with the rows each leaves uncovered); `index build` leaves nothing to report, and the report
-// is a read: it filters by table key and publishes nothing. Lagging coverage (an index built
-// before later rows landed) is not "no index built" and is not listed.
-// contract: E7, maintain:1
+// A load builds no index, so a loaded type's declared indexes are `missing` and the load's receipt
+// lists them; `index build` makes the BTREEs `current`; rows written afterwards leave every index
+// `lagging` (full-text coverage is only refreshed by `index rebuild --kind full-text`, which
+// `ensure_indices` does not do); an index whose analyzer certificate does not verify is
+// `incompatible`; a vector property with no vectors is `unbuildable`. Each report is a read: it
+// publishes nothing and starts nothing.
+// contract: E7, maintain:1, maintain:4
 #[tokio::test]
-async fn load_reports_unindexed_indexes_until_index_build_issue_1607() {
+async fn index_status_reports_each_state_issue_1607() {
+    use omnigraph::db::{IndexState, IndexStatus};
     use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+    let find = |report: &[IndexStatus], property: &str| -> IndexStatus {
+        report
+            .iter()
+            .find(|index| index.property == property)
+            .unwrap_or_else(|| panic!("no status for {property}: {report:?}"))
+            .clone()
+    };
 
+    // Missing: a load builds nothing, and says so.
     let receipt = db
         .load_with_receipt("main", DATA, LoadMode::Overwrite)
         .await
         .unwrap();
-    let reported = receipt.unindexed.expect("the coverage check ran");
-    let properties: BTreeSet<&str> = reported
-        .iter()
-        .map(|index| index.property.as_str())
-        .collect();
-    for expected in ["status", "published", "rank", "title"] {
-        assert!(
-            properties.contains(expected),
-            "{expected} is unindexed: {reported:?}"
+    let listed = receipt.index_status.expect("the status check ran");
+    assert!(
+        listed
+            .iter()
+            .all(|index| index.state == IndexState::Missing)
+    );
+    for property in ["status", "published", "rank", "title"] {
+        let index = find(&listed, property);
+        assert_eq!(index.reason, Some("not_built"));
+        assert_eq!(
+            (index.entities_indexed, index.entities_unindexed),
+            (Some(0), Some(3))
         );
     }
-    assert!(
-        reported
-            .iter()
-            .all(|index| index.type_key == "node:Item" && index.rows == 3),
-        "every missing index leaves the table's three rows uncovered: {reported:?}"
-    );
-    let title = reported
-        .iter()
-        .find(|index| index.property == "title")
-        .unwrap();
-    assert_eq!(title.kind.as_str(), "full_text");
-
-    // The same answer from the read, and a filter that names another table finds nothing.
-    let direct = db.unindexed_indexes_on("main", None).await.unwrap();
-    assert_eq!(direct, reported);
+    assert_eq!(find(&listed, "title").kind.as_str(), "full_text");
+    let report = db.index_status("main", None).await.unwrap();
+    assert!(report.graph_manifest_version > 0 && report.graph_branch == "main");
+    assert_eq!(report.not_current().count(), report.indexes.len());
     let other = BTreeSet::from(["node:Nothing".to_string()]);
     assert!(
-        db.unindexed_indexes_on("main", Some(&other))
+        db.index_status("main", Some(&other))
             .await
             .unwrap()
+            .indexes
             .is_empty()
     );
 
+    // Current: a build leaves every index covering every entity.
     db.ensure_indices_as(None).await.unwrap();
+    let report = db.index_status("main", None).await.unwrap();
     assert!(
-        db.unindexed_indexes_on("main", None)
-            .await
-            .unwrap()
-            .is_empty()
+        report
+            .indexes
+            .iter()
+            .all(|index| index.state == IndexState::Current),
+        "{:?}",
+        report.indexes
+    );
+    assert!(
+        report
+            .indexes
+            .iter()
+            .all(|index| index.entities_unindexed == Some(0))
     );
 
-    // A later load adds rows the built indexes do not cover yet: lag, not absence.
+    // Lagging: a row written after the build is read by a scan beside each index.
     let receipt = db
         .load_with_receipt(
             "main",
@@ -343,5 +357,102 @@ async fn load_reports_unindexed_indexes_until_index_build_issue_1607() {
         )
         .await
         .unwrap();
-    assert_eq!(receipt.unindexed, Some(Vec::new()));
+    let listed = receipt.index_status.expect("the status check ran");
+    let rank = find(&listed, "rank");
+    assert_eq!(rank.state, IndexState::Lagging);
+    assert_eq!(rank.reason, Some("uncovered_entities"));
+    assert_eq!(
+        (rank.entities_indexed, rank.entities_unindexed),
+        (Some(3), Some(1))
+    );
+
+    // A build folds the BTREEs; the full-text index stays lagging until its own rebuild.
+    db.ensure_indices_as(None).await.unwrap();
+    let report = db.index_status("main", None).await.unwrap();
+    assert_eq!(find(&report.indexes, "rank").state, IndexState::Current);
+    assert_eq!(find(&report.indexes, "title").state, IndexState::Lagging);
+    db.rebuild_full_text_indices_on_as("main", None)
+        .await
+        .unwrap();
+    let report = db.index_status("main", None).await.unwrap();
+    assert_eq!(find(&report.indexes, "title").state, IndexState::Current);
+    assert!(
+        report
+            .indexes
+            .iter()
+            .all(|index| index.state == IndexState::Current)
+    );
+
+    // Incompatible: a full-text index whose analyzer certificate does not verify refuses
+    // searches until rebuilt, and the status says so. (The same verifier decides when the
+    // engine's analyzer generation changes.)
+    let snapshot = snapshot_main(&db).await.unwrap();
+    let entry = snapshot.dataset("node:Item").unwrap();
+    let dataset = snapshot.open_dataset("node:Item").await.unwrap();
+    let title_field = dataset.schema().field("title").unwrap().id;
+    let indices = dataset.load_indices().await.unwrap();
+    let index = indices
+        .iter()
+        .find(|index| {
+            index.fields.contains(&title_field)
+                && index.files.as_ref().is_some_and(|files| {
+                    files
+                        .iter()
+                        .any(|file| file.path == "omnigraph_fts_compat.json")
+                })
+        })
+        .expect("the full-text index carries its certificate");
+    let certificate = dir
+        .path()
+        .join(&entry.dataset_path)
+        .join("_indices")
+        .join(index.uuid.to_string())
+        .join("omnigraph_fts_compat.json");
+    let proof = std::fs::read(&certificate).unwrap();
+    std::fs::remove_file(&certificate).unwrap();
+    // A fresh session observes the deliberate out-of-band removal.
+    let fresh = session(Omnigraph::open(uri).await.unwrap());
+    let report = fresh.index_status("main", None).await.unwrap();
+    let title = find(&report.indexes, "title");
+    assert_eq!(title.state, IndexState::Incompatible);
+    assert_eq!(title.reason, Some("full_text_index_rebuild_required"));
+    assert!(
+        title
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("index rebuild --kind full-text")
+    );
+    assert_eq!(find(&report.indexes, "rank").state, IndexState::Current);
+    std::fs::write(&certificate, proof).unwrap();
+}
+
+// A vector property with no vectors has nothing to train on: its declared index is `unbuildable`
+// (the planner's pending work), and a type with no rows is vacuously current.
+// contract: E7
+#[tokio::test]
+async fn index_status_names_an_untrainable_vector_index_unbuildable_issue_1607() {
+    use omnigraph::db::IndexState;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = "node Doc { slug: String @key embedding: Vector(4)? @index }";
+    let db = session(Omnigraph::init(uri, schema).await.unwrap());
+    let empty = db.index_status("main", None).await.unwrap();
+    assert!(
+        empty
+            .indexes
+            .iter()
+            .all(|index| index.state == IndexState::Current)
+    );
+    db.load_jsonl(r#"{"type":"Doc","data":{"slug":"a"}}"#, LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let report = db.index_status("main", None).await.unwrap();
+    let vector = report
+        .indexes
+        .iter()
+        .find(|index| index.property == "embedding")
+        .unwrap();
+    assert_eq!(vector.state, IndexState::Unbuildable);
+    assert_eq!(vector.reason, Some("no_trainable_vectors"));
 }

@@ -52,7 +52,7 @@ deployment.
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
 - [Maintenance](operations/maintenance.md)
-- [Index coverage](operations/index-coverage.md)
+- [Index status](operations/index-status.md)
 - [CPU budget](operations/cpu-budget.md)
 - [Compute admission](operations/compute-admission.md)
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`

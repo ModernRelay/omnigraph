@@ -9,7 +9,7 @@
 - Schema · offline storage upgrade · lint · embed · init
 - Load (bulk JSONL)
 - Query / mutate
-- Maintenance (optimize, index build and rebuild, cleanup)
+- Maintenance (optimize, index status, build and rebuild, cleanup)
 - Stored queries
 - Operator config & credentials
 - MCP for agents (mcp)
@@ -45,7 +45,7 @@ prints the exact flags of the installed binary.
 | `init` | — | Create a graph from a `.pg` schema |
 | `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
-| `index` | `build` `rebuild` | Build a branch's missing or lagging indexes; replace its full-text indexes |
+| `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
 | `cleanup` | — | Delete table versions no retained graph commit pins (destructive) |
 | `lint` | — | Validate `.gq` source against a schema or a graph |
 | `queries` | `validate` `list` | Check a cluster's stored queries; list a cluster's or a served graph's |
@@ -359,12 +359,24 @@ Only those are pending: a rebuild that fails for another reason, a storage
 failure for one, fails the command.
 The remedy for `FullTextIndexRequired` on any branch.
 
-A load builds no index. Its receipt (`load --json`, `POST /load`, `POST /load/ndjson`,
-a `load csv` statement's change output) lists `unindexed_indexes`: each declared index
-of the touched tables with none built (`type_key`, `property`, `kind`, `entities_uncovered`); lookups on those properties scan until `index build` (a served cluster:
-its `optimize` operation, which builds missing declared indexes). `GET /readyz` reports
-only the counts `unindexed_index_count` and `unindexed_graph_count`, from a background
-probe at most about a minute old.
+### `index status` - the state of every declared index
+
+```bash
+omnigraph index status --target "$REPO" --branch main --json   # direct or served
+curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report, a read
+```
+
+A read: it builds nothing. Each declared index of a branch is `current`, `missing`
+(declared, never built), `lagging` (built, but entities written since are not covered, or
+coverage is unknown), `incompatible` (a full-text index this binary must refuse until
+`index rebuild --kind full-text`) or `unbuildable` (a vector property with no vectors, a
+multi-property `@index`), with a `reason` token, a `message`, and `entities_indexed` /
+`entities_unindexed`. A load builds no index, so a loaded type reports `missing` until `index
+build` (a served cluster: its `optimize` operation, which builds missing declared indexes). The
+same state is reported by a load receipt (`load --json`, `POST /load`, `POST /load/ndjson`, a
+`load csv` statement's change output) as `indexes_not_current`, by `GET /readyz` as counts by
+state in `index_counts` (no names; a background probe at most about a minute old), and by
+`upgrade --check` in its `indexes` section.
 
 ### `index rebuild` — explicit analyzer upgrade
 

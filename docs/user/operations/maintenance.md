@@ -137,7 +137,7 @@ On any branch, `index build` builds every declared index a table lacks, such as
 those of a type whose first rows were loaded there, and rebuilds whole each
 BTREE or vector index that leaves rows uncovered. Every table publishes in one
 graph commit on that branch; other branches and snapshots keep their indexes,
-and a branch with nothing to do publishes nothing. The default branch is `main`. [Index coverage](index-coverage.md) says which indexes a load left unbuilt.
+and a branch with nothing to do publishes nothing. The default branch is `main`. [Index status](index-status.md) says which indexes are missing, lagging or incompatible.
 As with optimize, a write that lands on a table while its batch is staged fails
 the run with a read-set conflict; run the command again. A vector property with
 no vectors yet and full-text coverage stay pending: only `index rebuild --kind

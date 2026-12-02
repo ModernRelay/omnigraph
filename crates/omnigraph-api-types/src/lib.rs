@@ -864,12 +864,13 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
-    /// Declared indexes of the touched types that have no index built, read
-    /// after the load published. A load builds no index, so each property
-    /// listed scans until `index build` (or a served `optimize`) builds one;
-    /// answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types that are not current
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
+    /// load published. A load builds no index, so a loaded type lists its
+    /// indexes as `missing` until `index build` (or a served `optimize`)
+    /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
 }
 
 /// Load capability for a batch touching a node type with declared `@embed`.
@@ -926,17 +927,37 @@ pub struct IngestOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// Declared indexes of the touched types that have no index built, read
-    /// after the load published. A load builds no index, so each property
-    /// listed scans until `index build` (or a served `optimize`) builds one;
-    /// answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types that are not current
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
+    /// load published. A load builds no index, so a loaded type lists its
+    /// indexes as `missing` until `index build` (or a served `optimize`)
+    /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
 }
 
-/// One declared index a type has no index built for.
+/// The state of one declared index. `lagging` costs time (entities written
+/// since the build are read by a scan); `incompatible` refuses full-text
+/// searches until the index is rebuilt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    /// Built, and covers every current entity.
+    Current,
+    /// Declared and never built: lookups scan.
+    Missing,
+    /// Built, but entities written since are not covered, or coverage is unknown.
+    Lagging,
+    /// Built, and must be rebuilt before it serves: a full-text index whose
+    /// analyzer does not match this server.
+    Incompatible,
+    /// Declared, and cannot be built as things stand; the reason says why.
+    Unbuildable,
+}
+
+/// One declared index of one type and what a read finds of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct UnindexedIndexOutput {
+pub struct IndexStatusOutput {
     /// The type: `node:<Type>` or `edge:<Type>`.
     pub type_key: String,
     /// The indexed property: a declared property, or the identity (`id`) or
@@ -944,24 +965,81 @@ pub struct UnindexedIndexOutput {
     pub property: String,
     /// `btree`, `full_text` or `vector`.
     pub kind: String,
-    /// Entities the missing index does not cover: every live entity of the type.
-    pub entities_uncovered: u64,
+    pub state: IndexState,
+    /// A machine-readable cause of a state other than `current`; an open set
+    /// of tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,
+    /// `multiple_segments`, `full_text_index_rebuild_required`,
+    /// `no_trainable_vectors`, `composite_unsupported`, `type_unindexable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The reason in words, with its remedy where there is one. For people,
+    /// not for scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Entities the index covers; absent when coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities_indexed: Option<u64>,
+    /// Entities the index does not cover; absent when coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities_unindexed: Option<u64>,
 }
 
-pub fn unindexed_indexes_output(
-    unindexed: &Option<Vec<omnigraph::db::UnindexedIndex>>,
-) -> Option<Vec<UnindexedIndexOutput>> {
-    unindexed.as_ref().map(|indexes| {
-        indexes
-            .iter()
-            .map(|index| UnindexedIndexOutput {
-                type_key: index.type_key.clone(),
-                property: index.property.clone(),
-                kind: index.kind.as_str().to_string(),
-                entities_uncovered: index.rows,
-            })
-            .collect()
-    })
+/// The status of every declared index of a branch, from one pinned snapshot
+/// (`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IndexStatusReportOutput {
+    pub graph_branch: String,
+    pub graph_manifest_version: u64,
+    pub indexes: Vec<IndexStatusOutput>,
+}
+
+/// How many declared indexes are in each state, over the ready graphs' `main`
+/// (`GET /readyz`): counts only, with no graph, type or property name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IndexStateCountsOutput {
+    pub current: u64,
+    pub missing: u64,
+    pub lagging: u64,
+    pub incompatible: u64,
+    pub unbuildable: u64,
+}
+
+pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOutput {
+    use omnigraph::db::IndexState as Engine;
+    IndexStatusOutput {
+        type_key: index.type_key.clone(),
+        property: index.property.clone(),
+        kind: index.kind.as_str().to_string(),
+        state: match index.state {
+            Engine::Current => IndexState::Current,
+            Engine::Missing => IndexState::Missing,
+            Engine::Lagging => IndexState::Lagging,
+            Engine::Incompatible => IndexState::Incompatible,
+            Engine::Unbuildable => IndexState::Unbuildable,
+        },
+        reason: index.reason.map(str::to_string),
+        message: index.message.clone(),
+        entities_indexed: index.entities_indexed,
+        entities_unindexed: index.entities_unindexed,
+    }
+}
+
+pub fn index_status_report_output(
+    report: &omnigraph::db::IndexStatusReport,
+) -> IndexStatusReportOutput {
+    IndexStatusReportOutput {
+        graph_branch: report.graph_branch.clone(),
+        graph_manifest_version: report.graph_manifest_version,
+        indexes: report.indexes.iter().map(index_status_output).collect(),
+    }
+}
+
+pub fn indexes_not_current_output(
+    indexes: &Option<Vec<omnigraph::db::IndexStatus>>,
+) -> Option<Vec<IndexStatusOutput>> {
+    indexes
+        .as_ref()
+        .map(|indexes| indexes.iter().map(index_status_output).collect())
 }
 
 /// What a `load csv` statement's plan measured as it ran, beside the
@@ -1068,12 +1146,13 @@ pub struct GraphBatchLoadOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// Declared indexes of the touched types that have no index built, read
-    /// after the load published. A load builds no index, so each property
-    /// listed scans until `index build` (or a served `optimize`) builds one;
-    /// answers are unchanged. Absent when the check could not run.
+    /// The declared indexes of the touched types that are not current
+    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
+    /// load published. A load builds no index, so a loaded type lists its
+    /// indexes as `missing` until `index build` (or a served `optimize`)
+    /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
+    pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -2164,6 +2243,15 @@ pub struct SnapshotQuery {
     pub branch: Option<String>,
 }
 
+/// Query parameters for `GET /graphs/{graph_id}/index-status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct IndexStatusQuery {
+    /// Branch whose indexes to report. Defaults to `main`.
+    pub branch: Option<String>,
+}
+
 /// Query parameters for `GET /graphs/{graph_id}/access`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -2533,16 +2621,14 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
-    /// Declared indexes of the ready graphs' `main` that have no index built
-    /// (a load builds none), so their lookups scan: the figure the last
-    /// background probe found, at most about a minute old. Absent until the
-    /// first probe finishes, and when a graph could not be probed. Counts
-    /// only: the properties are named by a load's receipt and by `index build`.
+    /// How many declared indexes of the ready graphs' `main` are in each
+    /// state (a load builds none, so freshly loaded types count as `missing`):
+    /// the figure the last background probe found, at most about a minute old.
+    /// Absent until the first probe finishes, and when a graph could not be
+    /// probed. Counts only: a load's receipt and `GET .../index-status` name
+    /// the indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unindexed_index_count: Option<u64>,
-    /// Ready graphs with at least one such index; absent when the count is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unindexed_graph_count: Option<usize>,
+    pub index_counts: Option<IndexStateCountsOutput>,
     /// The `compute_inflight_max` setting: how many compute operations (read
     /// queries, mutations, loads, merges) the server runs at once; absent when
     /// unlimited.
@@ -3804,7 +3890,7 @@ pub fn ingest_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
-        unindexed_indexes: None,
+        indexes_not_current: None,
     }
 }
 
@@ -3817,7 +3903,7 @@ pub fn ingest_receipt_output(
 ) -> IngestOutput {
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
-    output.unindexed_indexes = unindexed_indexes_output(&receipt.unindexed);
+    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
     output
 }
 
@@ -3839,7 +3925,7 @@ pub fn graph_batch_load_output(
         embedding_generation: LoadEmbeddingGeneration::for_load(catalog, result),
         actor_id,
         commit: None,
-        unindexed_indexes: None,
+        indexes_not_current: None,
     }
 }
 
@@ -3886,7 +3972,7 @@ pub fn graph_batch_load_receipt_output(
 ) -> GraphBatchLoadOutput {
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
-    output.unindexed_indexes = unindexed_indexes_output(&receipt.unindexed);
+    output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
     output
 }
 

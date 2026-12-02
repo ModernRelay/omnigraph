@@ -13,8 +13,8 @@ use crate::output::{write_cleanup, write_full_text_rebuild, write_index_build, w
 pub(crate) mod args;
 mod served;
 pub(crate) use args::{
-    CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, OptimizeArgs,
-    RebuildFullTextIndexesArgs, UpgradeArgs,
+    CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, IndexStatusArgs,
+    OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
 };
 
 /// Only the existing global arguments consumed by this command family.
@@ -128,6 +128,30 @@ pub(crate) async fn run_optimize(
     Ok(Completion::success())
 }
 
+async fn run_index_status(
+    args: IndexStatusArgs,
+    scope: MaintenanceScope<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    let IndexStatusArgs { branch, json } = args;
+    let client = crate::client::GraphClient::from_target(
+        scope.operator,
+        scope.target,
+        scope.graph,
+        None,
+        stderr,
+    )
+    .await?;
+    let report = client.index_status(&branch).await?;
+    if json {
+        crate::output::write_json(&report, stdout)?;
+    } else {
+        crate::output::write_index_status_human(&report, stdout)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_index(
     command: IndexCommand,
     scope: MaintenanceScope<'_>,
@@ -135,6 +159,11 @@ pub(crate) async fn run_index(
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
     match command {
+        IndexCommand::Status(args) => {
+            // Boxed: the status read keeps its client and report off the stack
+            // of the command dispatcher's future.
+            Box::pin(run_index_status(args, scope, stdout, stderr)).await?;
+        }
         IndexCommand::Build(IndexBuildArgs { branch, json }) => {
             let uri = crate::scope::direct_graph_uri(scope.target, scope.graph).await?;
             let binding = crate::scope::capture_storage_binding(scope.target)?.for_uri(&uri)?;

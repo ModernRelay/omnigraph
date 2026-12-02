@@ -331,6 +331,109 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
     }
 }
 
+/// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
+/// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
+/// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+// contract: E7, maintain:4
+#[test]
+fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let data = fixture("test.jsonl");
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--json", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    let listed = loaded["indexes_not_current"].as_array().unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the load receipt lists the missing indexes: {loaded}"
+    );
+    assert!(
+        listed.iter().all(|index| index["state"] == "missing"),
+        "{loaded}"
+    );
+
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(report["graph_branch"], "main");
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a status read publishes nothing"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("missing"), "{human}");
+    assert!(
+        human.contains("node Person"),
+        "the logical type name: {human}"
+    );
+    assert!(!human.contains("node:Person"), "{human}");
+
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("0 of"), "{human}");
+}
+
+/// `upgrade --check` also reads the graph's indexes through this binary and reports their states
+/// (and names any index this binary will refuse to serve), without writing anything. The
+/// incompatible classification itself is covered at the engine
+/// (`scalar_indexes::index_status_reports_each_state_issue_1607`).
+// contract: E7
+#[test]
+fn upgrade_check_reports_index_states_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(
+        cli()
+            .args(["upgrade", "--check", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let indexes = &report["indexes"];
+    assert_eq!(indexes["checked"], true, "{report}");
+    assert!(
+        indexes["states"]["missing"].as_u64().unwrap() > 0,
+        "{report}"
+    );
+    assert_eq!(indexes["incompatible"], serde_json::json!([]), "{report}");
+    let human = stdout_string(&output_success(
+        cli().args(["upgrade", "--check", "--target"]).arg(&graph),
+    ));
+    assert!(human.contains("indexes on main:"), "{human}");
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+}
+
 #[test]
 fn blob_get_honors_branch_and_immutable_snapshot_targets() {
     let temp = tempdir().unwrap();

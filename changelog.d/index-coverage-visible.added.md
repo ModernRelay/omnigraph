@@ -1,1 +1,1 @@
-- A load receipt lists the declared indexes of its tables with no index built, and `GET /readyz` counts them; nothing builds an index automatically.
+- `omnigraph index status`, `GET /graphs/{id}/index-status`, load receipts, `/readyz` and `upgrade --check` report each declared index as current, missing, lagging, incompatible or unbuildable.

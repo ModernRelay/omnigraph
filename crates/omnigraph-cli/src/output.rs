@@ -724,27 +724,83 @@ pub(crate) fn write_load_human(
     if let Some(diagnostic) = payload.embedding_generation {
         writeln!(writer, "{}", diagnostic.message())?;
     }
-    if let Some(unindexed) = payload.unindexed_indexes.as_deref()
-        && !unindexed.is_empty()
+    if let Some(indexes) = payload.indexes_not_current.as_deref()
+        && !indexes.is_empty()
     {
         writeln!(
             writer,
-            "{} declared indexes have no index built, so lookups on them scan until `omnigraph index build` runs (a served cluster: the `optimize` operation):",
-            unindexed.len()
+            "{} declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):",
+            indexes.len()
         )?;
-        for index in unindexed {
-            // The logical type name, not the table key (`node:Person`).
-            let (kind, name) = index
-                .type_key
-                .split_once(':')
-                .unwrap_or(("type", &index.type_key));
-            writeln!(
-                writer,
-                "  {} {}, property {} ({}, {} entities not covered)",
-                kind, name, index.property, index.kind, index.entities_uncovered
-            )?;
+        for index in indexes {
+            write_index_status_line(index, writer)?;
         }
     }
+    Ok(())
+}
+
+/// One index of an index-status report, by its logical type name (not the
+/// table key).
+fn write_index_status_line(
+    index: &omnigraph_api_types::IndexStatusOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let (kind, name) = index
+        .type_key
+        .split_once(':')
+        .unwrap_or(("type", &index.type_key));
+    write!(
+        writer,
+        "  {} {}, property {} ({}): {}",
+        kind,
+        name,
+        index.property,
+        index.kind,
+        serde_json::to_value(index.state)?
+            .as_str()
+            .unwrap_or("unknown")
+    )?;
+    match (index.entities_indexed, index.entities_unindexed) {
+        (Some(indexed), Some(unindexed)) => {
+            write!(writer, ", {indexed} entities indexed, {unindexed} not")?
+        }
+        _ => write!(writer, ", coverage unknown")?,
+    }
+    if let Some(message) = &index.message {
+        write!(writer, " - {message}")?;
+    }
+    writeln!(writer)?;
+    Ok(())
+}
+
+/// `omnigraph index status`: one line per declared index, then a summary.
+pub(crate) fn write_index_status_human(
+    report: &omnigraph_api_types::IndexStatusReportOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    writeln!(
+        writer,
+        "index status of branch {} at graph manifest version {}",
+        report.graph_branch, report.graph_manifest_version
+    )?;
+    if report.indexes.is_empty() {
+        writeln!(writer, "no declared indexes")?;
+        return Ok(());
+    }
+    for index in &report.indexes {
+        write_index_status_line(index, writer)?;
+    }
+    let not_current = report
+        .indexes
+        .iter()
+        .filter(|index| index.state != omnigraph_api_types::IndexState::Current)
+        .count();
+    writeln!(
+        writer,
+        "{} of {} declared indexes are not current",
+        not_current,
+        report.indexes.len()
+    )?;
     Ok(())
 }
 
@@ -2561,7 +2617,7 @@ mod tests {
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
             commit: None,
-            unindexed_indexes: None,
+            indexes_not_current: None,
         };
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
@@ -2575,16 +2631,20 @@ mod tests {
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
-        output.unindexed_indexes = Some(vec![omnigraph_api_types::UnindexedIndexOutput {
+        output.indexes_not_current = Some(vec![omnigraph_api_types::IndexStatusOutput {
             type_key: "node:Doc".to_string(),
             property: "id".to_string(),
             kind: "btree".to_string(),
-            entities_uncovered: 2,
+            state: omnigraph_api_types::IndexState::Missing,
+            reason: Some("not_built".to_string()),
+            message: None,
+            entities_indexed: Some(0),
+            entities_unindexed: Some(2),
         }]);
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
-             1 declared indexes have no index built, so lookups on them scan until `omnigraph index build` runs (a served cluster: the `optimize` operation):\n\
-             \x20 node Doc, property id (btree, 2 entities not covered)\n",
+             1 declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):\n\
+             \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
     }

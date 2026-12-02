@@ -4916,32 +4916,33 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
     );
 }
 
-/// `/readyz` reports how many declared indexes of the served graphs have no index built (a load
-/// builds none), as counts only: the first request starts a background probe and answers without
-/// waiting, a later one carries the figure, and no graph, type or property name appears in the
-/// unauthenticated body. Rust: the figure is a background derived view of a served process.
-// contract: E7, maintain:1
+/// `/readyz` counts the declared indexes of the served graphs by state (a load builds none, so a
+/// freshly loaded graph counts `missing`), as counts only: the first request starts a background
+/// probe and answers without waiting, a later one carries the figure, and no graph, type or
+/// property name appears in the unauthenticated body. Rust: the figure is a background derived
+/// view of a served process.
+// contract: E7, maintain:1, maintain:4
 #[tokio::test(flavor = "multi_thread")]
-async fn readyz_reports_unindexed_index_counts_without_names_issue_1607() {
+async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
     let (_temp, app) = app_for_loaded_graph().await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let ready = loop {
         let (status, ready) = get_json(&app, "/readyz".to_string()).await;
         assert_eq!(status, StatusCode::OK, "{ready}");
-        if ready.get("unindexed_index_count").is_some() {
+        if ready.get("index_counts").is_some() {
             break ready;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no coverage figure: {ready}"
+            "no index figure: {ready}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert!(
-        ready["unindexed_index_count"].as_u64().unwrap() > 0,
-        "{ready}"
-    );
-    assert_eq!(ready["unindexed_graph_count"], 1, "{ready}");
+    let counts = &ready["index_counts"];
+    assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
+    for state in ["current", "lagging", "incompatible", "unbuildable"] {
+        assert!(counts[state].is_u64(), "{state}: {ready}");
+    }
     let text = ready.to_string();
     for name in ["Person", "Company", "node:", "edge:"] {
         assert!(
@@ -4949,6 +4950,35 @@ async fn readyz_reports_unindexed_index_counts_without_names_issue_1607() {
             "/readyz names no schema element ({name}): {text}"
         );
     }
+}
+
+/// `GET /graphs/{id}/index-status` reports the state of every declared index of a branch: a read
+/// gated like the others, defaulting to `main`, with a reason and the entities each index covers.
+/// A load builds no index, so the loaded fixture reports `missing`; an unknown branch is a 404.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn index_status_route_reports_declared_index_states_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["graph_branch"], "main");
+    assert!(report["graph_manifest_version"].as_u64().unwrap() > 0);
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty(), "{report}");
+    let person_key = indexes
+        .iter()
+        .find(|index| index["type_key"] == "node:Person")
+        .unwrap_or_else(|| panic!("a Person index is reported: {report}"));
+    assert_eq!(person_key["state"], "missing", "{report}");
+    assert_eq!(person_key["reason"], "not_built");
+    assert_eq!(person_key["entities_indexed"], 0);
+    assert!(person_key["entities_unindexed"].as_u64().unwrap() > 0);
+
+    let (status, again) = get_json(&app, g("/index-status?branch=main")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, report, "a read changes nothing");
+    let (status, refused) = get_json(&app, g("/index-status?branch=nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
 }
 
 /// Both carriers are accepted at `branch merge` and the merge runs; that the

@@ -72,49 +72,304 @@ pub(super) async fn ensure_indices_on_as(
     })
 }
 
-/// One declared index a table has no index built for: reads of the property
-/// scan its `rows` rows until `index build` (or `optimize`) builds one.
-/// Derived state ([invariant 7](../../../../docs/dev/invariants.md)): the
-/// absence changes cost, never an answer. `property` is a declared property or
-/// the identity or endpoint column a table indexes by default.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnindexedIndex {
-    pub type_key: String,
-    pub property: String,
-    pub kind: BuiltIndexKind,
-    /// The rows the missing index does not cover: every live row of the table,
-    /// since a table with no index on the column has none covered.
-    pub rows: u64,
+/// The state of one declared index, as a read observes it. Derived from the
+/// published state alone ([invariant 7](../../../../docs/dev/invariants.md):
+/// physical acceleration changes cost, never an answer), by the same
+/// primitives `index build` plans with, so report and build cannot drift.
+/// RFC 0046's `degraded` is split in two because the remedies differ: lag costs
+/// time, an incompatible full-text index refuses queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IndexState {
+    /// Built, and covers every current entity.
+    Current,
+    /// Declared and never built: lookups scan.
+    Missing,
+    /// Built, but entities written since are not covered (or coverage is
+    /// unknown): those are read by a scan beside the index.
+    Lagging,
+    /// Built, and must be rebuilt before it serves: a full-text index whose
+    /// analyzer certificate does not verify for this engine.
+    Incompatible,
+    /// Declared, and cannot be built as things stand (see the reason).
+    Unbuildable,
 }
 
-impl UnindexedIndex {
-    fn from_spec(type_key: &str, spec: &crate::storage_layer::IndexBuildSpec, rows: u64) -> Self {
-        use crate::storage_layer::IndexBuildSpec;
-        let (property, kind) = match spec {
-            IndexBuildSpec::BTree { column, .. } => (column, BuiltIndexKind::Btree),
-            IndexBuildSpec::FullText { column } => (column, BuiltIndexKind::FullText),
-            IndexBuildSpec::Vector { column } => (column, BuiltIndexKind::Vector),
-        };
-        Self {
-            type_key: type_key.to_string(),
-            property: property.clone(),
-            kind,
-            rows,
+impl IndexState {
+    pub const ALL: [Self; 5] = [
+        Self::Current,
+        Self::Missing,
+        Self::Lagging,
+        Self::Incompatible,
+        Self::Unbuildable,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Missing => "missing",
+            Self::Lagging => "lagging",
+            Self::Incompatible => "incompatible",
+            Self::Unbuildable => "unbuildable",
         }
     }
 }
 
-/// The declared indexes the tables of `branch` have no index built for, in
-/// table-key then column order. `only` restricts the answer to those table
-/// keys. A read: it opens each table at its pinned version through the held
-/// handle cache and publishes nothing. An empty table has no work, and a
-/// vector column with nothing to train on is `pending` for `index build`, not
-/// unindexed.
-pub(super) async fn unindexed_indexes_on_branch(
+/// One declared index of one type and what a read finds of it. `reason` is an
+/// open token set (a state's machine-readable cause); `message` is free text
+/// for people, never contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStatus {
+    pub type_key: String,
+    /// A declared property, or the identity or endpoint property every type
+    /// indexes by default.
+    pub property: String,
+    pub kind: BuiltIndexKind,
+    pub state: IndexState,
+    pub reason: Option<&'static str>,
+    pub message: Option<String>,
+    /// Entities the index covers and does not cover (deleted ones excluded).
+    /// `None` when coverage is unknown or cannot be counted.
+    pub entities_indexed: Option<u64>,
+    pub entities_unindexed: Option<u64>,
+}
+
+/// The status of every declared index of a branch's types, from one pinned
+/// snapshot, in type-key then declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStatusReport {
+    pub graph_branch: String,
+    pub graph_manifest_version: u64,
+    pub indexes: Vec<IndexStatus>,
+}
+
+impl IndexStatusReport {
+    /// Indexes in any state but [`IndexState::Current`].
+    pub fn not_current(&self) -> impl Iterator<Item = &IndexStatus> {
+        self.indexes
+            .iter()
+            .filter(|index| index.state != IndexState::Current)
+    }
+}
+
+/// Entities of one fragment, deletions excluded: `None` when its metadata
+/// does not say (legacy fragments).
+fn fragment_entities(fragment: &lance_table::format::Fragment) -> Option<u64> {
+    let physical = u64::try_from(fragment.physical_rows?).ok()?;
+    let deleted = match &fragment.deletion_file {
+        None => 0,
+        Some(file) => u64::try_from(file.num_deleted_rows?).ok()?,
+    };
+    Some(physical.saturating_sub(deleted))
+}
+
+/// The declared indexes the status of a type is read for: the planner's list
+/// (`plan_index_work_node`, `plan_index_work_edge_on_dataset`), plus the
+/// declarations it cannot build, which a status names as `unbuildable`.
+fn declared_indexes(
+    catalog: &Catalog,
+    table_key: &str,
+) -> Vec<(String, BuiltIndexKind, Option<&'static str>)> {
+    let columns = catalog.system_columns;
+    if let Some(type_name) = table_key.strip_prefix("node:") {
+        let mut declared = vec![(columns.id.to_string(), BuiltIndexKind::Btree, None)];
+        let Some(node_type) = catalog.node_types.get(type_name) else {
+            return declared;
+        };
+        for index_cols in &node_type.indices {
+            if index_cols.len() != 1 {
+                declared.push((
+                    index_cols.join(","),
+                    BuiltIndexKind::Btree,
+                    Some("composite_unsupported"),
+                ));
+                continue;
+            }
+            let property = &index_cols[0];
+            let Some(prop_type) = node_type.properties.get(property) else {
+                continue;
+            };
+            match prop_type.index_kind() {
+                Some(PropIndexKind::FullText) => {
+                    declared.push((property.clone(), BuiltIndexKind::FullText, None))
+                }
+                Some(PropIndexKind::Vector) => {
+                    declared.push((property.clone(), BuiltIndexKind::Vector, None))
+                }
+                Some(PropIndexKind::Btree) => {
+                    declared.push((property.clone(), BuiltIndexKind::Btree, None))
+                }
+                None => declared.push((
+                    property.clone(),
+                    BuiltIndexKind::Btree,
+                    Some("type_unindexable"),
+                )),
+            }
+        }
+        declared
+    } else {
+        // Edges receive only the identity and endpoint BTREEs.
+        [columns.id, columns.src, columns.dst]
+            .into_iter()
+            .map(|column| (column.to_string(), BuiltIndexKind::Btree, None))
+            .collect()
+    }
+}
+
+/// Classify one declared index of one table at the pinned snapshot `ds`.
+async fn classify_index(
+    db: &Omnigraph,
+    ds: &SnapshotHandle,
+    table_key: &str,
+    property: &str,
+    kind: BuiltIndexKind,
+    unbuildable: Option<&'static str>,
+    total_entities: u64,
+    indices: &[lance_table::format::IndexMetadata],
+) -> Result<IndexStatus> {
+    let status = |state, reason, message: Option<String>, indexed, unindexed| IndexStatus {
+        type_key: table_key.to_string(),
+        property: property.to_string(),
+        kind,
+        state,
+        reason,
+        message,
+        entities_indexed: indexed,
+        entities_unindexed: unindexed,
+    };
+    if let Some(reason) = unbuildable {
+        let message = match reason {
+            "composite_unsupported" => {
+                "multi-property indexes are not built; declare single-property indexes"
+            }
+            _ => "the property's type has no index kind",
+        };
+        return Ok(status(
+            IndexState::Unbuildable,
+            Some(reason),
+            Some(message.to_string()),
+            None,
+            None,
+        ));
+    }
+    // An empty table has nothing to cover: vacuously current.
+    if total_entities == 0 {
+        return Ok(status(IndexState::Current, None, None, Some(0), Some(0)));
+    }
+    let dataset = ds.dataset();
+    let Some(field_id) = dataset.schema().field(property).map(|field| field.id) else {
+        return Ok(status(
+            IndexState::Missing,
+            Some("not_built"),
+            Some("the property is not in the table".to_string()),
+            Some(0),
+            Some(total_entities),
+        ));
+    };
+    let segments: Vec<&lance_table::format::IndexMetadata> = indices
+        .iter()
+        .filter(|index| index.fields.first() == Some(&field_id))
+        .filter(|index| match kind {
+            BuiltIndexKind::Btree => crate::dataset_index::is_btree_index(index),
+            BuiltIndexKind::FullText => crate::dataset_index::is_full_text_index(index),
+            BuiltIndexKind::Vector => TableStore::index_is_vector(index),
+        })
+        .collect();
+    if segments.is_empty()
+        || segments
+            .iter()
+            .all(|segment| crate::dataset_index::covers_no_fragment(segment))
+    {
+        if kind == BuiltIndexKind::Vector && !vector_column_trainable(db, ds, property).await? {
+            return Ok(status(
+                IndexState::Unbuildable,
+                Some("no_trainable_vectors"),
+                Some("the property has no non-null vectors to train on yet".to_string()),
+                Some(0),
+                Some(total_entities),
+            ));
+        }
+        return Ok(status(
+            IndexState::Missing,
+            Some("not_built"),
+            None,
+            Some(0),
+            Some(total_entities),
+        ));
+    }
+    if kind == BuiltIndexKind::FullText {
+        for segment in &segments {
+            match omnigraph_core::fts_compat::verify_index(dataset, segment).await {
+                Ok(()) => {}
+                Err(OmniError::FullTextIndexRebuildRequired { reason, .. }) => {
+                    return Ok(status(
+                        IndexState::Incompatible,
+                        Some("full_text_index_rebuild_required"),
+                        Some(format!(
+                            "{reason}; run `omnigraph index rebuild --kind full-text` on this branch"
+                        )),
+                        None,
+                        None,
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let current = crate::dataset_index::current_fragments(dataset);
+    let coverage = crate::dataset_index::SegmentCoverage::of(segments.iter().copied(), &current);
+    if !coverage.known {
+        return Ok(status(
+            IndexState::Lagging,
+            Some("coverage_unknown"),
+            Some("the index records no coverage; a build records it".to_string()),
+            None,
+            None,
+        ));
+    }
+    if !coverage.covers_every(&current) {
+        let uncovered: Option<u64> = dataset
+            .fragments()
+            .iter()
+            .filter(|fragment| !coverage.covered.contains(&(fragment.id)))
+            .map(|fragment| fragment_entities(fragment))
+            .sum();
+        return Ok(status(
+            IndexState::Lagging,
+            Some("uncovered_entities"),
+            Some("entities written since the index was built are read by a scan".to_string()),
+            uncovered.map(|uncovered| total_entities.saturating_sub(uncovered)),
+            uncovered,
+        ));
+    }
+    if kind == BuiltIndexKind::Vector && segments.len() > 1 {
+        return Ok(status(
+            IndexState::Lagging,
+            Some("multiple_segments"),
+            Some(format!(
+                "the index is split into {} segments; a build collapses them",
+                segments.len()
+            )),
+            Some(total_entities),
+            Some(0),
+        ));
+    }
+    Ok(status(
+        IndexState::Current,
+        None,
+        None,
+        Some(total_entities),
+        Some(0),
+    ))
+}
+
+/// The status of every declared index of `branch`'s types (or only the table
+/// keys in `only`), read from one pinned snapshot. A read: it opens each table
+/// at its pinned version through the held handle cache and publishes nothing.
+pub(super) async fn index_status_on_branch(
     db: &Omnigraph,
     branch: Option<&str>,
     only: Option<&std::collections::BTreeSet<String>>,
-) -> Result<Vec<UnindexedIndex>> {
+) -> Result<IndexStatusReport> {
     let snapshot = db.snapshot_for_branch(branch).await?;
     let catalog = db.catalog();
     let mut table_keys: Vec<String> = catalog
@@ -125,25 +380,40 @@ pub(super) async fn unindexed_indexes_on_branch(
         .filter(|key| only.is_none_or(|only| only.contains(key)))
         .collect();
     table_keys.sort();
-    let mut unindexed = Vec::new();
+    let mut indexes = Vec::new();
     for table_key in table_keys {
         let Some(entry) = snapshot.dataset(&table_key) else {
             continue;
         };
         let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
         let ds = db.open_pinned_for_write(&full_path, entry).await?;
-        let work = plan_index_work_on_dataset_for_catalog(db, &catalog, &table_key, &ds).await?;
-        if work.specs.is_empty() {
-            continue;
+        let total = db.storage().count_rows(&ds, None).await? as u64;
+        let inventory = ds
+            .dataset()
+            .load_indices()
+            .await
+            .map_err(OmniError::storage)?;
+        for (property, kind, unbuildable) in declared_indexes(&catalog, &table_key) {
+            indexes.push(
+                classify_index(
+                    db,
+                    &ds,
+                    &table_key,
+                    &property,
+                    kind,
+                    unbuildable,
+                    total,
+                    &inventory,
+                )
+                .await?,
+            );
         }
-        let rows = db.storage().count_rows(&ds, None).await? as u64;
-        unindexed.extend(
-            work.specs
-                .iter()
-                .map(|spec| UnindexedIndex::from_spec(&table_key, spec, rows)),
-        );
     }
-    Ok(unindexed)
+    Ok(IndexStatusReport {
+        graph_branch: branch.unwrap_or("main").to_string(),
+        graph_manifest_version: snapshot.graph_manifest_version(),
+        indexes,
+    })
 }
 
 /// What one successful index build did on its branch.
