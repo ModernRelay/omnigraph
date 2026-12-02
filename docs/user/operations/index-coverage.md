@@ -9,8 +9,8 @@ until `index build` runs; every lookup on it scans. Two reports say so:
 
 - A load's receipt lists `unindexed_indexes`: for each table the load touched,
   every declared index with no index built, with its `type_key`, `property`,
-  `kind` and the `rows` it leaves uncovered (all of the table's rows, since a
-  table with no index on a column has none covered). The human output prints
+  `kind` and the `entities_uncovered` it leaves (all of the type's entities, since a
+  type with no index on a property has none covered). The human output prints
   the same list after the load line. The field is absent when the check could
   not run; the load had published regardless. It lists missing indexes only: an
   index built before later rows landed lags, and the next `index build` or

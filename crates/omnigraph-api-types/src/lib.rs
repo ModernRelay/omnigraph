@@ -864,7 +864,7 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
-    /// Declared indexes of the touched tables that have no index built, read
+    /// Declared indexes of the touched types that have no index built, read
     /// after the load published. A load builds no index, so each property
     /// listed scans until `index build` (or a served `optimize`) builds one;
     /// answers are unchanged. Absent when the check could not run.
@@ -926,7 +926,7 @@ pub struct IngestOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// Declared indexes of the touched tables that have no index built, read
+    /// Declared indexes of the touched types that have no index built, read
     /// after the load published. A load builds no index, so each property
     /// listed scans until `index build` (or a served `optimize`) builds one;
     /// answers are unchanged. Absent when the check could not run.
@@ -934,18 +934,18 @@ pub struct IngestOutput {
     pub unindexed_indexes: Option<Vec<UnindexedIndexOutput>>,
 }
 
-/// One declared index a table has no index built for.
+/// One declared index a type has no index built for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UnindexedIndexOutput {
-    /// The table: `node:<Type>` or `edge:<Type>`.
+    /// The type: `node:<Type>` or `edge:<Type>`.
     pub type_key: String,
-    /// The indexed column: a declared property, or the identity (`id`) or
-    /// endpoint column a table indexes by default.
+    /// The indexed property: a declared property, or the identity (`id`) or
+    /// endpoint property every type indexes by default.
     pub property: String,
     /// `btree`, `full_text` or `vector`.
     pub kind: String,
-    /// Rows the missing index does not cover: every live row of the table.
-    pub rows: u64,
+    /// Entities the missing index does not cover: every live entity of the type.
+    pub entities_uncovered: u64,
 }
 
 pub fn unindexed_indexes_output(
@@ -958,7 +958,7 @@ pub fn unindexed_indexes_output(
                 type_key: index.type_key.clone(),
                 property: index.property.clone(),
                 kind: index.kind.as_str().to_string(),
-                rows: index.rows,
+                entities_uncovered: index.rows,
             })
             .collect()
     })
@@ -1068,7 +1068,7 @@ pub struct GraphBatchLoadOutput {
     pub embedding_generation: Option<LoadEmbeddingGeneration>,
     pub actor_id: Option<String>,
     pub commit: Option<CommitOutput>,
-    /// Declared indexes of the touched tables that have no index built, read
+    /// Declared indexes of the touched types that have no index built, read
     /// after the load published. A load builds no index, so each property
     /// listed scans until `index build` (or a served `optimize`) builds one;
     /// answers are unchanged. Absent when the check could not run.

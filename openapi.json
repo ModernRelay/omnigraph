@@ -15022,7 +15022,7 @@
             "items": {
               "$ref": "#/components/schemas/UnindexedIndexOutput"
             },
-            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
+            "description": "Declared indexes of the touched types that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           }
         }
       },
@@ -15956,7 +15956,7 @@
             "items": {
               "$ref": "#/components/schemas/UnindexedIndexOutput"
             },
-            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
+            "description": "Declared indexes of the touched types that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           }
         }
       },
@@ -16173,7 +16173,7 @@
             "items": {
               "$ref": "#/components/schemas/UnindexedIndexOutput"
             },
-            "description": "Declared indexes of the touched tables that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
+            "description": "Declared indexes of the touched types that have no index built, read\nafter the load published. A load builds no index, so each property\nlisted scans until `index build` (or a served `optimize`) builds one;\nanswers are unchanged. Absent when the check could not run."
           },
           "uri": {
             "type": "string"
@@ -17372,31 +17372,31 @@
       },
       "UnindexedIndexOutput": {
         "type": "object",
-        "description": "One declared index a table has no index built for.",
+        "description": "One declared index a type has no index built for.",
         "required": [
           "type_key",
           "property",
           "kind",
-          "rows"
+          "entities_uncovered"
         ],
         "properties": {
+          "entities_uncovered": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entities the missing index does not cover: every live entity of the type.",
+            "minimum": 0
+          },
           "kind": {
             "type": "string",
             "description": "`btree`, `full_text` or `vector`."
           },
           "property": {
             "type": "string",
-            "description": "The indexed column: a declared property, or the identity (`id`) or\nendpoint column a table indexes by default."
-          },
-          "rows": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Rows the missing index does not cover: every live row of the table.",
-            "minimum": 0
+            "description": "The indexed property: a declared property, or the identity (`id`) or\nendpoint property every type indexes by default."
           },
           "type_key": {
             "type": "string",
-            "description": "The table: `node:<Type>` or `edge:<Type>`."
+            "description": "The type: `node:<Type>` or `edge:<Type>`."
           }
         }
       },

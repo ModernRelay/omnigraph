@@ -740,8 +740,8 @@ pub(crate) fn write_load_human(
                 .unwrap_or(("type", &index.type_key));
             writeln!(
                 writer,
-                "  {} {}, property {} ({}, {} rows not covered)",
-                kind, name, index.property, index.kind, index.rows
+                "  {} {}, property {} ({}, {} entities not covered)",
+                kind, name, index.property, index.kind, index.entities_uncovered
             )?;
         }
     }
@@ -2579,12 +2579,12 @@ mod tests {
             type_key: "node:Doc".to_string(),
             property: "id".to_string(),
             kind: "btree".to_string(),
-            rows: 2,
+            entities_uncovered: 2,
         }]);
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
              1 declared indexes have no index built, so lookups on them scan until `omnigraph index build` runs (a served cluster: the `optimize` operation):\n\
-             \x20 node Doc, property id (btree, 2 rows not covered)\n",
+             \x20 node Doc, property id (btree, 2 entities not covered)\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
     }

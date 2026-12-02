@@ -361,8 +361,7 @@ The remedy for `FullTextIndexRequired` on any branch.
 
 A load builds no index. Its receipt (`load --json`, `POST /load`, `POST /load/ndjson`,
 a `load csv` statement's change output) lists `unindexed_indexes`: each declared index
-of the touched tables with none built (`type_key`, `property`, `kind`, `rows` not
-covered); lookups on those properties scan until `index build` (a served cluster:
+of the touched tables with none built (`type_key`, `property`, `kind`, `entities_uncovered`); lookups on those properties scan until `index build` (a served cluster:
 its `optimize` operation, which builds missing declared indexes). `GET /readyz` reports
 only the counts `unindexed_index_count` and `unindexed_graph_count`, from a background
 probe at most about a minute old.
