@@ -2603,6 +2603,11 @@ error_codes! {
     /// the branch, or the serving process holds no claim on it; see
     /// `writer_fenced`. Nothing was written.
     WriterFenced = "writer_fenced", [409];
+    /// A staged file the write added was collected, or is old enough that a
+    /// `cleanup` may collect it, before the write could publish; see
+    /// `cleanup`'s seven-day rule. The write was refused and nothing was
+    /// published, so sending it again stages fresh files and can succeed.
+    StagedObjectExpired = "staged_object_expired", [409];
     /// `branch create` names a branch that exists: a live branch has the
     /// name, or one above or below it in the `/` hierarchy. Nothing was
     /// created.
@@ -2690,9 +2695,10 @@ impl ErrorCode {
     /// the request's effects are unknown and must be reconciled first.
     pub const fn action(self) -> DispositionAction {
         match self {
-            Self::TooManyRequests | Self::ServiceUnavailable | Self::GraphUnavailable => {
-                DispositionAction::Retry
-            }
+            Self::TooManyRequests
+            | Self::ServiceUnavailable
+            | Self::GraphUnavailable
+            | Self::StagedObjectExpired => DispositionAction::Retry,
             Self::RecoveryRequired => DispositionAction::Recover,
             Self::OutcomeUnknown => DispositionAction::Reconcile,
             Self::RequestTimeout | Self::Cancelled | Self::DeadlineExceeded => {
