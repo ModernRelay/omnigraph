@@ -273,6 +273,21 @@ mod tests {
         assert_eq!(first(9, "a"), None);
     }
 
+    /// Each build keys its hash at random: the same keys hash differently
+    /// under two builds, so ids chosen against one build's hash do not
+    /// collide in the next. (Two random 64-bit seeds agree with probability
+    /// 2^-64, so the assertion cannot flake in practice.)
+    #[test]
+    fn key_groups_hash_with_a_key_chosen_per_build() {
+        let keys = StringArray::from(vec!["a", "b", "c"]);
+        let hash_under = |state: &RandomState| {
+            let mut hashes = vec![0u64; keys.len()];
+            create_hashes([&keys as &dyn Array], state, &mut hashes).unwrap();
+            hashes
+        };
+        assert_ne!(hash_under(&key_hash_state()), hash_under(&key_hash_state()));
+    }
+
     /// The string map the groups replaced, kept here only as the
     /// instrument's baseline: one SipHash lookup per row.
     fn string_map_groups(keys: &StringArray, probe: &StringArray) -> (usize, usize) {

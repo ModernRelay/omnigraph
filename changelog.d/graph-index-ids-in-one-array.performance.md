@@ -1,1 +1,1 @@
-- The graph index keeps each node id once, in one Arrow array, so building or loading it holds less memory. Results are unchanged.
+- The graph index keeps each node id once, in one Arrow array, so building or loading it holds less memory. The operators' key-group hash now takes a random key per build instead of a fixed public one. Results are unchanged.
