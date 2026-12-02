@@ -1,0 +1,11 @@
+version: 1
+graphs:
+  knowledge:
+    schema: ./people.pg
+policies:
+  management:
+    file: ./management.yaml
+    applies_to: [cluster]
+  graphs:
+    file: ./graph.yaml
+    applies_to: [knowledge]

@@ -55,42 +55,61 @@ pub(crate) async fn run(
     finish_report(&report, indexes.as_ref(), json, stdout)
 }
 
-/// The state of every declared index of `main` as this binary reads it, for
-/// `upgrade --check`. A graph this binary cannot open (it needs the upgrade
-/// first) reports `checked: false` with the reason, never an error: the
-/// check's own verdict is the conversion's.
+/// The state of every declared index of every branch as this binary reads it,
+/// for `upgrade --check`: an index this binary refuses to serve is refused on
+/// whichever branch a search runs, so the check reads them all. A graph this
+/// binary cannot open (it needs the upgrade first) reports `checked: false`
+/// with the reason, never an error: the check's own verdict is the
+/// conversion's. A branch whose read fails is `checked: false` on its own
+/// entry and does not hide the others. The states are the `/readyz` tally
+/// ([`omnigraph::db::IndexStatusReport::counts`]), zero-filled.
 async fn index_check(
     uri: &str,
     binding: &omnigraph::storage::CapturedStorageBinding,
 ) -> serde_json::Value {
-    let report = async {
-        let db = crate::client::GraphClient::open_read_session(uri, binding, None, &[]).await?;
-        Ok::<_, color_eyre::eyre::Report>(db.index_status("main", None).await?)
+    let branches = async {
+        let session = crate::client::GraphClient::open_read_session(uri, binding, None, &[]).await?;
+        let mut names = session.branch_list().await?;
+        names.sort();
+        // `main` first, then the others in name order.
+        names.retain(|name| name != "main");
+        names.insert(0, "main".to_owned());
+        let mut branches = Vec::new();
+        for name in names {
+            branches.push(match session.index_status_unprobed(&name, None).await {
+                Err(error) => serde_json::json!({
+                    "branch": name,
+                    "checked": false,
+                    "reason": error.to_string(),
+                }),
+                Ok(report) => {
+                    let output = omnigraph_api_types::index_status_report_output(&report);
+                    let incompatible: Vec<_> = output
+                        .indexes
+                        .iter()
+                        .filter(|index| index.state == omnigraph_api_types::IndexState::Incompatible)
+                        .collect();
+                    serde_json::json!({
+                        "branch": name,
+                        "checked": true,
+                        "states": omnigraph_api_types::IndexStateCountsOutput::from(report.counts()),
+                        "incompatible": incompatible,
+                    })
+                }
+            });
+        }
+        Ok::<_, color_eyre::eyre::Report>(branches)
     }
     .await;
-    match report {
+    match branches {
         Err(error) => serde_json::json!({
             "checked": false,
             "reason": error.to_string(),
         }),
-        Ok(report) => {
-            let output = omnigraph_api_types::index_status_report_output(&report);
-            let mut counts = std::collections::BTreeMap::<&'static str, u64>::new();
-            for index in &report.indexes {
-                *counts.entry(index.state.as_str()).or_default() += 1;
-            }
-            let incompatible: Vec<_> = output
-                .indexes
-                .iter()
-                .filter(|index| index.state == omnigraph_api_types::IndexState::Incompatible)
-                .collect();
-            serde_json::json!({
-                "checked": true,
-                "branch": output.graph_branch,
-                "states": counts,
-                "incompatible": incompatible,
-            })
-        }
+        Ok(branches) => serde_json::json!({
+            "checked": true,
+            "branches": branches,
+        }),
     }
 }
 
@@ -112,9 +131,13 @@ fn finish_report(
         // attention: an incompatible index is what an engine upgrade breaks.
         // (`--json` always carries the section.)
         if let Some(indexes) = indexes.filter(|indexes| {
-            indexes["incompatible"]
-                .as_array()
-                .is_some_and(|incompatible| !incompatible.is_empty())
+            indexes["branches"].as_array().is_some_and(|branches| {
+                branches.iter().any(|branch| {
+                    branch["incompatible"]
+                        .as_array()
+                        .is_some_and(|incompatible| !incompatible.is_empty())
+                })
+            })
         }) {
             write_index_check_human(indexes, stdout)?;
         }
@@ -228,36 +251,47 @@ fn write_index_check_human(indexes: &serde_json::Value, writer: &mut dyn Write) 
         )?;
         return Ok(());
     }
-    let states = &indexes["states"];
-    let count = |state: &str| states[state].as_u64().unwrap_or(0);
-    writeln!(
-        writer,
-        "indexes on {}: {} current, {} missing, {} lagging, {} incompatible, {} unbuildable",
-        indexes["branch"].as_str().unwrap_or("main"),
-        count("current"),
-        count("missing"),
-        count("lagging"),
-        count("incompatible"),
-        count("unbuildable"),
-    )?;
-    let incompatible = indexes["incompatible"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if !incompatible.is_empty() {
-        writeln!(
-            writer,
-            "{} index(es) this binary will refuse to serve; run `omnigraph index rebuild --kind full-text` after the upgrade:",
-            incompatible.len()
-        )?;
-        for index in incompatible {
+    for branch in indexes["branches"].as_array().into_iter().flatten() {
+        let name = branch["branch"].as_str().unwrap_or("?");
+        if branch["checked"] != true {
             writeln!(
                 writer,
-                "  {}: property {} ({})",
-                index["type_key"].as_str().unwrap_or("?"),
-                index["property"].as_str().unwrap_or("?"),
-                index["reason"].as_str().unwrap_or("incompatible")
+                "indexes on {name}: not checked ({})",
+                branch["reason"].as_str().unwrap_or("unknown")
             )?;
+            continue;
+        }
+        let states = &branch["states"];
+        let count = |state: &str| states[state].as_u64().unwrap_or(0);
+        writeln!(
+            writer,
+            "indexes on {name}: {} current, {} missing, {} lagging, {} incompatible, {} unbuildable, {} unsupported",
+            count("current"),
+            count("missing"),
+            count("lagging"),
+            count("incompatible"),
+            count("unbuildable"),
+            count("unsupported"),
+        )?;
+        let incompatible = branch["incompatible"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !incompatible.is_empty() {
+            writeln!(
+                writer,
+                "{} index(es) this binary will refuse to serve on {name}; run `omnigraph index rebuild --kind full-text --branch {name}` after the upgrade:",
+                incompatible.len()
+            )?;
+            for index in incompatible {
+                writeln!(
+                    writer,
+                    "  {}: property {} ({})",
+                    index["type_key"].as_str().unwrap_or("?"),
+                    index["property"].as_str().unwrap_or("?"),
+                    index["reason"].as_str().unwrap_or("incompatible")
+                )?;
+            }
         }
     }
     Ok(())

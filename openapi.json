@@ -15374,6 +15374,13 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
           "indexes_not_current": {
             "type": [
               "array",
@@ -15382,7 +15389,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent when the check could not run."
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "outcome": {
             "oneOf": [
@@ -16436,13 +16443,14 @@
       },
       "IndexState": {
         "type": "string",
-        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt.",
+        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt; `unsupported` is a declaration no\nindex is built for.",
         "enum": [
           "current",
           "missing",
           "lagging",
           "incompatible",
-          "unbuildable"
+          "unbuildable",
+          "unsupported"
         ]
       },
       "IndexStateCountsOutput": {
@@ -16453,7 +16461,8 @@
           "missing",
           "lagging",
           "incompatible",
-          "unbuildable"
+          "unbuildable",
+          "unsupported"
         ],
         "properties": {
           "current": {
@@ -16479,6 +16488,12 @@
           "unbuildable": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "unsupported": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
             "minimum": 0
           }
         }
@@ -16524,14 +16539,21 @@
           },
           "property": {
             "type": "string",
-            "description": "The indexed property: a declared property, or the identity (`id`) or\nendpoint property every type indexes by default."
+            "description": "The indexed property: a declared property (several, comma-joined, for a\ncomposite), or `@id`, `@src` or `@dst` for the identity and endpoint\nindexes every type has. Always these logical names, however the graph\nwas created."
           },
           "reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`)."
+            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,\n`edge_index_unsupported`)."
+          },
+          "remedy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
           },
           "state": {
             "$ref": "#/components/schemas/IndexState"
@@ -16857,6 +16879,13 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
           "indexes_not_current": {
             "type": [
               "array",
@@ -16865,7 +16894,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. Absent unless the load published,\nand when the check could not run."
+            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. An empty list means every index is\nin order. Absent unless the load published, and when the check did not\nsucceed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"

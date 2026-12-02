@@ -117,8 +117,8 @@ pub(crate) async fn server_ready(
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
     // Answer the last index-coverage figure without waiting; a stale or
     // missing one is refreshed in the background for the next request.
-    let (coverage, refresh) = state.index_coverage.observe();
-    if refresh {
+    let (coverage, ticket) = state.index_coverage.observe();
+    if let Some(ticket) = ticket {
         let engines = entries
             .iter()
             .filter_map(|entry| match entry {
@@ -126,7 +126,7 @@ pub(crate) async fn server_ready(
                 _ => None,
             })
             .collect::<Vec<_>>();
-        tokio::spawn(Arc::clone(&state.index_coverage).refresh(engines));
+        tokio::spawn(ticket.run(engines));
     }
     // One snapshot, so the three held figures describe the same instant.
     let compute = state.workload.snapshot();
@@ -2026,6 +2026,7 @@ pub(crate) async fn run_mutate(
             outcome: None,
             executed: None,
             indexes_not_current: None,
+            index_check_error: None,
         })
     })
     .await

@@ -18,8 +18,8 @@ use omnigraph_api_types::{
     LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
-    change_scope, commit_changes_output, commit_output, diff_output, indexes_not_current_output,
-    load_executed_output, merge_base_output, read_output, schema_apply_output, show_read_output,
+    change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
+    load_index_check_output, merge_base_output, read_output, schema_apply_output, show_read_output,
     snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
@@ -171,11 +171,6 @@ fn validate_merge_output(
     }
 }
 
-/// Read the NDJSON file a remote load sends, under the one source rule: the
-/// file's length is checked against the server's fixed ingest ceiling before a
-/// byte is read, and the read stops one byte past it. The engine owns the
-/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
-/// the existing server route, before any request.
 /// The process defaults every command starts from: the environment's values
 /// (`OMNIGRAPH_*`), then the defaults that depend on the host (a load's memory,
 /// derived from what this process can use when nothing set it).
@@ -191,6 +186,11 @@ fn process_defaults() -> Result<(
     )?)
 }
 
+/// Read the NDJSON file a remote load sends, under the one source rule: the
+/// file's length is checked against the server's fixed ingest ceiling before a
+/// byte is read, and the read stops one byte past it. The engine owns the
+/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
+/// the existing server route, before any request.
 fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
@@ -1613,6 +1613,7 @@ impl GraphClient {
                     outcome: None,
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1776,6 +1777,7 @@ impl GraphClient {
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1884,6 +1886,7 @@ impl GraphClient {
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1954,6 +1957,8 @@ impl GraphClient {
                     .await
                     .engine_write()?;
                 let executed = receipt.executed_plan().map(load_executed_output);
+                let (indexes_not_current, index_check_error) =
+                    load_index_check_output(&receipt.index_status);
                 Ok(ChangeOutput {
                     branch: receipt.result.branch,
                     query_name,
@@ -1963,7 +1968,8 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
-                    indexes_not_current: indexes_not_current_output(&receipt.index_status),
+                    indexes_not_current,
+                    index_check_error,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),
