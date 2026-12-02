@@ -438,6 +438,7 @@ impl Beat {
         let next = now + beat_interval(seconds);
         if let Some(stale) = beat.checked_sub(2) {
             let uri = beat_uri(&self.dir, stale);
+            let delete = self.adapter.delete(&uri);
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(next) => {
@@ -446,7 +447,7 @@ impl Beat {
                     }
                     return;
                 }
-                _ = self.request.run(beat, "prune_beat", self.adapter.delete(&uri)) => {}
+                _ = self.request.run(beat, "prune_beat", delete) => {}
             }
         }
         tokio::time::sleep_until(next).await;
