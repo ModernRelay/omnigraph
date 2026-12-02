@@ -1779,6 +1779,85 @@ async fn write_invalidates_table_cache_for_changed_table() {
     );
 }
 
+/// The planner's per-table facts (index coverage, fragment count, stored
+/// bytes) are derived once per pinned table version and reused by every
+/// warm read of that pin. A key lookup answers the same rows after each
+/// change that moves the pin: a write that adds an unindexed fragment, a
+/// branch write, a delete, and an index reconcile. A fact kept past its pin
+/// would plan the old coverage and miss the new row.
+#[tokio::test]
+async fn pinned_table_facts_follow_the_pin_across_writes_branches_and_index_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let named = |name: &str| params(&[("$name", name)]);
+    let people = |branch: &'static str, name: &'static str| {
+        let db = &db;
+        async move {
+            let rows = db
+                .query(
+                    ReadTarget::branch(branch),
+                    TEST_QUERIES,
+                    "get_person",
+                    &params(&[("$name", name)]),
+                )
+                .await
+                .unwrap();
+            rows.num_rows()
+        }
+    };
+
+    // Warm the facts of the indexed pin, twice so the second read is a hit.
+    assert_eq!(people("main", "Alice").await, 1);
+    assert_eq!(people("main", "Alice").await, 1);
+    assert_eq!(people("main", "Zed").await, 0);
+
+    // A write adds a fragment the index does not cover: a new pin.
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Zed")], &[("$age", 41)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(people("main", "Zed").await, 1, "the unindexed row is found");
+    assert_eq!(people("main", "Alice").await, 1);
+
+    // A branch write is its own pin: its row is on the branch only, and
+    // main's cached facts neither hide it there nor leak it here.
+    db.branch_create("feature").await.unwrap();
+    assert_eq!(people("feature", "Zed").await, 1);
+    mutate_branch(
+        &db,
+        "feature",
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Yan")], &[("$age", 29)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(people("feature", "Yan").await, 1);
+    assert_eq!(people("main", "Yan").await, 0);
+    assert_eq!(people("main", "Zed").await, 1);
+
+    // A delete moves the pin again.
+    mutate_main(&db, MUTATION_QUERIES, "remove_person", &named("Zed"))
+        .await
+        .unwrap();
+    assert_eq!(people("main", "Zed").await, 0);
+    assert_eq!(
+        people("feature", "Zed").await,
+        1,
+        "the branch keeps its own pin"
+    );
+
+    // Reconciling the indexes rewrites index state under the same rows.
+    db.ensure_indices_as(None).await.unwrap();
+    assert_eq!(people("main", "Alice").await, 1);
+    assert_eq!(people("main", "Zed").await, 0);
+    assert_eq!(people("feature", "Yan").await, 1);
+}
+
 // ─── Topology-index build cost (A1 cross-branch reuse + A2 scoped build) ─────
 //
 // These force the CSR build path (the indexed path builds no topology) through

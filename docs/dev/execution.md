@@ -15,6 +15,11 @@ A query runs against one resolved `ReadTarget`:
 4. Gather the planning inputs once: bound parameters (`now()` among them),
    constants folded to their values, statistics, settings and the index
    facts the full-text coverage of every ranked property is derived from.
+   The statistics and index facts of a table are functions of its pinned
+   version alone, so a live branch read derives them once per pin and keeps
+   them with the held table handle (`TableHandleCache::derived`): a write,
+   a branch or an index build names another pin and starts from none, and
+   evicting the handle drops them.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
