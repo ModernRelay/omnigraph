@@ -235,7 +235,10 @@ pub(crate) async fn verify_staged_objects(
             if base_files.contains(&(file.base_id, file.path.clone())) {
                 continue;
             }
-            let (store, path) = data_file_location(committed, file).await?;
+            let (store, path) = committed
+                .resolve_data_file_location(file)
+                .await
+                .map_err(OmniError::storage)?;
             if has_blob_columns && let Some(stem) = file.path.strip_suffix(".lance") {
                 let directory = probe_directory(committed, file.base_id, "data")?.join(stem);
                 objects.push(StagedObject::Sidecars(store.clone(), directory));
