@@ -1,0 +1,97 @@
+name: Compatibility
+
+# Pull-request checks of the declared client contract (docs/dev/ci.md,
+# "Compatibility declaration"): breaking changelog fragments name their
+# surface and capability delta, and the `openapi.json` change is classified
+# with oasdiff. Reporting checks, not required contexts. The token of a fork
+# pull request is read-only, so the comment degrades to the job summary.
+on:
+  pull_request:
+
+concurrency:
+  group: compat-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Pinned by exact version and archive checksum; bump both together.
+  OASDIFF_VERSION: 1.41.0
+  OASDIFF_SHA256: 96365453163118e6503eb71742643d9ee67f91aedbaadd1a1ce9c6213e3b71c7
+
+jobs:
+  compat_fragments:
+    name: Compatibility Fragments
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Self-test the checks
+        run: python3 scripts/check-compat-fragments.py --self-test
+
+      - name: Check the surface and capability delta of breaking fragments
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check-compat-fragments.py --base "$BASE_SHA"
+
+  openapi_classify:
+    name: OpenAPI Classification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install oasdiff
+        run: |
+          set -euo pipefail
+          archive="oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}/${archive}"
+          echo "${OASDIFF_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --strict -c -
+          mkdir -p "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/oasdiff" oasdiff
+
+      - name: Classify the openapi.json change
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base="$(git merge-base "$BASE_SHA" HEAD)"
+          git show "$base:openapi.json" > "$RUNNER_TEMP/base-openapi.json"
+          "$RUNNER_TEMP/oasdiff/oasdiff" changelog "$RUNNER_TEMP/base-openapi.json" openapi.json \
+            --severity-levels .github/oasdiff-severity.txt --format json > "$RUNNER_TEMP/changelog.json"
+          status=0
+          python3 scripts/classify-openapi.py --changelog "$RUNNER_TEMP/changelog.json" \
+            --base "$base" --out "$RUNNER_TEMP/classification.md" || status=$?
+          cat "$RUNNER_TEMP/classification.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_ENV"
+
+      # One sticky comment, found by its marker. A read-only token (a fork)
+      # cannot write it: the summary above already carries the text.
+      - name: Update the pull-request comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- openapi-classify -->")) | .id' 2>/dev/null | head -n1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/classification.md" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/classification.md" >/dev/null
+          fi || echo "::notice::could not write the pull-request comment (read-only token); see the job summary"
+          exit 0
+
+      - name: Fail on an unacceptable classification
+        run: exit "$status"

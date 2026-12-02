@@ -21,10 +21,12 @@ pub(crate) struct VersionOutput {
     pub(crate) channel: Option<&'static str>,
     /// The full commit a packaged build was compiled from; null otherwise.
     pub(crate) commit: Option<&'static str>,
-    pub(crate) http_contract: &'static str,
+    /// The declaration `/healthz` serves: HTTP contract and accepted set, GQ
+    /// language, storage range and capabilities, from one table.
+    #[serde(flatten)]
+    pub(crate) declaration: omnigraph_api_types::compat::Declaration,
     /// Versions of the machine-readable CLI command contracts.
     pub(crate) protocols: ProtocolVersionsOutput,
-    pub(crate) internal_schema: InternalSchemaOutput,
     /// The process CPU budget and the size of every pool derived from it.
     pub(crate) cpu_budget: Option<omnigraph_api_types::CpuBudgetOutput>,
 }
@@ -37,30 +39,18 @@ pub(crate) struct ProtocolVersionsOutput {
     pub(crate) access: u32,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct InternalSchemaOutput {
-    /// The stamp of a graph this binary creates, the highest it writes.
-    pub(crate) writes: u32,
-    /// The inclusive range of stamps normal open serves, lowest first.
-    pub(crate) serves: [u32; 2],
-}
-
 impl VersionOutput {
     pub(crate) fn current() -> Self {
         Self {
             version: PACKAGE_VERSION.clone(),
             channel: omnigraph_api_types::build::RELEASE_CHANNEL,
             commit: omnigraph_api_types::build::SOURCE_COMMIT,
-            http_contract: omnigraph_api_types::HTTP_API_CONTRACT,
+            declaration: omnigraph_api_types::compat::Declaration::current(),
             protocols: ProtocolVersionsOutput {
                 studio: crate::targets::STUDIO_PROTOCOL,
                 target: crate::targets::TARGET_PROTOCOL,
                 credential: crate::targets::CREDENTIAL_PROTOCOL,
                 access: crate::targets::ACCESS_PROTOCOL,
-            },
-            internal_schema: InternalSchemaOutput {
-                writes: omnigraph_api_types::build::INTERNAL_SCHEMA_WRITES,
-                serves: omnigraph_api_types::build::INTERNAL_SCHEMA_SERVES,
             },
             cpu_budget: omnigraph::cpu_budget::installed()
                 .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),

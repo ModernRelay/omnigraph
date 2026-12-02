@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::bail;
+use omnigraph_api_types::compat::{self, Direction};
 use omnigraph_api_types::{
     ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IF_ACTOR_HEADER,
 };
@@ -228,6 +229,94 @@ pub(crate) struct ApiContractError {
     pub(crate) code: ErrorCode,
     pub(crate) http_status: Option<u16>,
     pub(crate) request_dispatched: bool,
+    /// Both sides of a contract mismatch, when the server's side was readable.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) mismatch: Option<ContractMismatch>,
+}
+
+/// What this CLI speaks and what the server declared, with the side to
+/// upgrade. The same content, in every first-party client, of a refused
+/// contract.
+#[derive(Debug, Serialize)]
+pub(crate) struct ContractMismatch {
+    pub(crate) client_speaks: Vec<&'static str>,
+    /// The contract on the server's response header, when it carried exactly one.
+    pub(crate) server_speaks: Option<String>,
+    /// The server's accepted set, from `GET /healthz`, when it was readable.
+    pub(crate) server_accepts: Option<Vec<String>>,
+    pub(crate) server_release: Option<String>,
+    pub(crate) direction: Direction,
+}
+
+/// The CLI's own contract set; every contract it can send.
+const CLIENT_SPEAKS: &[&str] = &[HTTP_API_CONTRACT];
+
+/// What `GET /healthz` says, read tolerantly: a server that predates the
+/// declaration lacks every field but `version`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ServerDeclaration {
+    version: Option<String>,
+    http_contract: Option<String>,
+    http_accepts: Option<Vec<String>>,
+}
+
+impl ContractMismatch {
+    fn new(served: Option<String>, declared: Option<ServerDeclaration>) -> Self {
+        let declared = declared.unwrap_or_default();
+        let server_speaks = served.or(declared.http_contract);
+        let direction = server_speaks.as_deref().map_or(Direction::Unknown, |server| {
+            Direction::between(HTTP_API_CONTRACT, server)
+        });
+        Self {
+            client_speaks: CLIENT_SPEAKS.to_vec(),
+            server_speaks,
+            server_accepts: declared.http_accepts,
+            server_release: declared.version,
+            direction,
+        }
+    }
+
+    /// One message with the same content in every client: both sides, the
+    /// side to upgrade, and whether the request was sent.
+    fn message(&self, request_dispatched: bool) -> String {
+        let server = match (&self.server_speaks, &self.server_release) {
+            (Some(contract), Some(release)) => {
+                format!("This server speaks Omnigraph HTTP contract {contract} (release {release})")
+            }
+            (Some(contract), None) => {
+                format!("This server speaks Omnigraph HTTP contract {contract}")
+            }
+            (None, _) => "This server did not state an Omnigraph HTTP contract".to_string(),
+        };
+        let accepts = self
+            .server_accepts
+            .as_ref()
+            .filter(|accepted| accepted.len() > 1)
+            .map_or(String::new(), |accepted| {
+                format!(" and accepts {}", accepted.join(", "))
+            });
+        let remedy = match self.direction {
+            Direction::ClientNewer => format!(
+                "server is older than this CLI: upgrade the server to a release that speaks {HTTP_API_CONTRACT}, or use an older omnigraph CLI"
+            ),
+            Direction::ClientOlder => format!(
+                "CLI is older than the server: upgrade omnigraph to a release that speaks {}",
+                self.server_speaks.as_deref().unwrap_or("its contract")
+            ),
+            Direction::Unknown => {
+                "compare the two contracts and upgrade the older side".to_string()
+            }
+        };
+        let sent = if request_dispatched {
+            "This request's effects are unknown; do not retry automatically."
+        } else {
+            "No request was sent."
+        };
+        format!(
+            "{server}{accepts}; this omnigraph CLI {} speaks {HTTP_API_CONTRACT}. The {remedy}. {sent}",
+            omnigraph_api_types::build::reported_version(env!("CARGO_PKG_VERSION")),
+        )
+    }
 }
 
 impl ApiContractError {
@@ -239,6 +328,7 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: status.map(|status| status.as_u16()),
             request_dispatched: false,
+            mismatch: None,
         }
     }
 
@@ -265,6 +355,18 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: error.status().map(|status| status.as_u16()),
             request_dispatched: false,
+            mismatch: None,
+        }
+    }
+
+    /// The server answered with a contract this CLI does not speak.
+    fn mismatched(status: StatusCode, mismatch: ContractMismatch, request_dispatched: bool) -> Self {
+        Self {
+            error: mismatch.message(request_dispatched),
+            code: ErrorCode::ApiContractMismatch,
+            http_status: Some(status.as_u16()),
+            request_dispatched,
+            mismatch: Some(mismatch),
         }
     }
 
@@ -276,6 +378,7 @@ impl ApiContractError {
             code: ErrorCode::ApiContractMismatch,
             http_status: Some(status.as_u16()),
             request_dispatched: true,
+            mismatch: None,
         }
     }
 }
@@ -507,8 +610,22 @@ impl GraphHttpClient {
         crate::command_outcome::dispatched(request.method());
         let mut response = self.client.execute(request).await?;
         crate::command_outcome::response(response.status(), response.headers(), bearer.as_deref());
-        if !has_contract(&response) {
-            return Err(ApiContractError::response(response.status()).into());
+        match served_contract(&response) {
+            Served::Contract(value) if value != HTTP_API_CONTRACT => {
+                // The server's accepted set is learned by a probe that is not
+                // part of this request: no effects are claimed of it.
+                let declared = self.declared().await;
+                if !declared_accepts(declared.as_ref(), CLIENT_SPEAKS) {
+                    return Err(ApiContractError::mismatched(
+                        response.status(),
+                        ContractMismatch::new(Some(value), declared),
+                        true,
+                    )
+                    .into());
+                }
+            }
+            Served::Contract(_) => {}
+            Served::Absent => return Err(ApiContractError::response(response.status()).into()),
         }
         if response.status() == StatusCode::UNAUTHORIZED
             && bearer.is_none()
@@ -579,15 +696,73 @@ impl GraphHttpClient {
             .send()
             .await
             .map_err(|error| ApiContractError::discovery_transport(error, &self.transport))?;
-        if !discovery.status().is_success() || !has_contract(&discovery) {
+        if !discovery.status().is_success() {
             return Err(ApiContractError::discovery(Some(discovery.status())).into());
+        }
+        match served_contract(&discovery) {
+            Served::Contract(value) if value == HTTP_API_CONTRACT => {}
+            Served::Contract(value) => {
+                // Membership, not equality: a server that speaks a newer
+                // contract may still accept this CLI's. Only its declaration
+                // says so.
+                let declared = self.declared().await;
+                if !declared_accepts(declared.as_ref(), CLIENT_SPEAKS) {
+                    return Err(ApiContractError::mismatched(
+                        discovery.status(),
+                        ContractMismatch::new(Some(value), declared),
+                        false,
+                    )
+                    .into());
+                }
+            }
+            Served::Absent => {
+                return Err(ApiContractError::discovery(Some(discovery.status())).into());
+            }
         }
         Ok(request)
     }
+
+    /// The server's declaration from `GET /healthz`, which is public and
+    /// credential-free; `None` when it cannot be read in the discovery bound.
+    async fn declared(&self) -> Option<ServerDeclaration> {
+        let response = self
+            .client
+            .get(self.health_url.clone())
+            .timeout(DISCOVERY_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = response.bytes().await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
 }
 
-fn has_contract(response: &Response) -> bool {
+/// Whether a server's declaration admits one of `speaks`.
+fn declared_accepts(declared: Option<&ServerDeclaration>, speaks: &[&str]) -> bool {
+    declared
+        .and_then(|declared| declared.http_accepts.as_deref())
+        .is_some_and(|accepts| compat::negotiated(speaks, accepts).is_some())
+}
+
+enum Served {
+    /// Exactly one contract header, with this value.
+    Contract(String),
+    /// No header, a repeated one, or one that is not text.
+    Absent,
+}
+
+fn served_contract(response: &Response) -> Served {
     let mut values = response.headers().get_all(HTTP_API_CONTRACT_HEADER).iter();
-    matches!(values.next(), Some(value) if value.as_bytes() == HTTP_API_CONTRACT.as_bytes())
-        && values.next().is_none()
+    match (values.next(), values.next()) {
+        (Some(value), None) => match value.to_str() {
+            Ok(value) if compat::is_contract_identifier(value) => {
+                Served::Contract(value.to_string())
+            }
+            _ => Served::Absent,
+        },
+        _ => Served::Absent,
+    }
 }

@@ -11,7 +11,10 @@ use utoipa::openapi::schema::{Object, Type};
 use utoipa::openapi::{Content, Ref, RefOr};
 
 use crate::ApiError;
-use crate::api::{ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IF_ACTOR_HEADER};
+use crate::api::compat::{HTTP_ACCEPTS, HTTP_CONTRACT};
+use crate::api::{
+    ApiContractOutput, ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IF_ACTOR_HEADER,
+};
 
 /// The Title-Case spelling the published description and messages give a
 /// header. HTTP header names are case-insensitive; the constants stay
@@ -29,10 +32,14 @@ pub(crate) fn display_header_name(name: &str) -> String {
 }
 
 fn mismatch_message() -> String {
-    format!(
-        "exactly one {} header with value {HTTP_API_CONTRACT} is required",
-        display_header_name(HTTP_API_CONTRACT_HEADER)
-    )
+    let header = display_header_name(HTTP_API_CONTRACT_HEADER);
+    match HTTP_ACCEPTS {
+        [only] => format!("exactly one {header} header with value {only} is required"),
+        accepted => format!(
+            "exactly one {header} header with one of the values {} is required",
+            accepted.join(", ")
+        ),
+    }
 }
 
 /// The error body a path's refusals carry: the change routes' projection, or
@@ -87,13 +94,21 @@ fn retry_after_header() -> Header {
 
 pub(crate) async fn require_contract(request: Request, next: Next) -> Result<Response, ApiError> {
     let mut values = request.headers().get_all(HTTP_API_CONTRACT_HEADER).iter();
-    if !matches!(values.next(), Some(value) if value.as_bytes() == HTTP_API_CONTRACT.as_bytes())
-        || values.next().is_some()
-    {
+    let admitted = matches!(
+        values.next(),
+        Some(value) if HTTP_ACCEPTS.iter().any(|accepted| accepted.as_bytes() == value.as_bytes())
+    ) && values.next().is_none();
+    if !admitted {
+        // Exact and stateless. The body names this server's side and never
+        // echoes the received value.
         return Err(ApiError::new(
             ErrorCode::ApiContractMismatch,
             mismatch_message(),
-        ));
+        )
+        .with_details(crate::ApiErrorDetails::ApiContract(ApiContractOutput {
+            served: HTTP_CONTRACT.to_string(),
+            accepts: HTTP_ACCEPTS.iter().map(|value| value.to_string()).collect(),
+        })));
     }
     Ok(next.run(request).await)
 }
@@ -123,7 +138,7 @@ const CHALLENGE_DESCRIPTION: &str = "Bearer challenge (RFC 6750 §3). It carries
 
 pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
     let mut schema = Object::with_type(Type::String);
-    schema.enum_values = Some(vec![HTTP_API_CONTRACT.into()]);
+    schema.enum_values = Some(HTTP_ACCEPTS.iter().map(|value| (*value).into()).collect());
     let contract_header = display_header_name(HTTP_API_CONTRACT_HEADER);
     let if_actor_header = display_header_name(IF_ACTOR_HEADER);
     for (path, item) in &mut doc.paths.paths {

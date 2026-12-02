@@ -197,11 +197,16 @@ def link_destination(repo: Repository, revision: str | None, source: str, destin
     return quote(posixpath.relpath(path, "docs/releases"), safe="/.-") + suffix
 
 
+# The machine-read trailer of a breaking note (docs/dev/ci.md, "Compatibility
+# declaration"); scripts/check-compat-fragments.py owns it, the note never carries it.
+COMPAT_TRAILER = re.compile(r"^<!-- compat:[^\n]*-->[ \t]*\n", re.MULTILINE)
+
+
 def note_text(path: str, raw: bytes) -> tuple[str, str]:
     match = NOTE_NAME.fullmatch(path)
     if not match or match.group(1) not in CATEGORIES:
         raise NotesError(f"{path}: expected changelog.d/<slug>.<category>.md; categories: {', '.join(CATEGORIES)}")
-    text = canonical(raw).decode("utf-8")
+    text = COMPAT_TRAILER.sub("", canonical(raw).decode("utf-8"))
     if not text.startswith("- ") or not text[2:].strip() or not text.endswith("\n"):
         raise NotesError(f"{path}: write a nonempty Markdown bullet ending with a newline")
     return match.group(1), text

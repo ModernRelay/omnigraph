@@ -396,6 +396,49 @@ Repository metadata gates also check:
 
 Container entrypoint and Azure deployment-validation jobs test argument composition, non-destructive Bicep validation, bootstrap readiness/admission modes, and non-root image ownership. They and the container/package binary-set and admission-direction guards run when engine input or a deployment file changed (the classifier's `run_deployment`).
 
+## Compatibility declaration
+
+The server declares what it speaks in one table,
+`crates/omnigraph-api-types/src/compat.rs`: the HTTP contract, the contract
+set it accepts, the GQ language, the storage range and a sorted list of
+capabilities. Two reporting checks in `compat.yml` (not required contexts)
+keep the table, the `openapi.json` and the release notes telling one story.
+
+**`Compatibility Fragments`** (`scripts/check-compat-fragments.py`, replayed by
+`--self-test`). Every `changelog.d/*.breaking.md` fragment a pull request adds
+or changes ends with one trailer, an HTML comment that rendering hides:
+
+```markdown
+<!-- compat: surface=cli contract=unchanged capabilities=+cli.direct_write.requires_actor -->
+```
+
+- `surface` is one of `http`, `cli`, `gq`, `pg`, `cluster_yaml`, `policy`,
+  `storage_format`.
+- `contract` is `unchanged`, `bump` or `reset`.
+- `capabilities` is `none:<reason>` for a change with no client-visible rule,
+  or a comma-separated delta of `+name` and `-name`.
+
+The union of the fragments' deltas must equal the table's base-to-head
+difference exactly: a claimed `+x` the table did not gain, or a table change no
+fragment declares, fails. `HTTP_CONTRACT` moves exactly when a fragment says
+`bump` or `reset`; `reset` is the one-time baseline declaration and is accepted
+only while the base has no table.
+
+**`OpenAPI Classification`** (`openapi_classify`). `oasdiff changelog` compares
+the base and head `openapi.json`, pinned by version and archive checksum in
+`compat.yml`, with the severities in `.github/oasdiff-severity.txt` (that file
+format has no comments). Following the tolerant-reader rules, a new value in a
+response enum is INFO, while a removed or retyped property, a removed
+parameter, a newly required request element and a removed operation are ERR;
+oasdiff cannot express "removed after one released minor of deprecation", so
+such a removal reads as ERR and needs `contract=bump`.
+`scripts/classify-openapi.py` turns the result into one sticky pull-request
+comment (found by the `<!-- openapi-classify -->` marker; a read-only fork
+token degrades to the job summary). It fails when an ERR-level change leaves
+`HTTP_CONTRACT` unchanged, and when the contract moved without an ERR-level
+change or the baseline reset. An added operation or parameter with an empty
+capability diff is a note only: add a capability if clients must detect it.
+
 ## Full correctness graphs
 
 The workspace suite (`Test Workspace`) runs on every pull request, merge-queue entry and push to `main` that changes engine input, on release tags, and by manual dispatch. GQT has its own configured owner above. The `main`, tag, and dispatch form (a pull request and a merge-queue entry drop `--no-fail-fast`):

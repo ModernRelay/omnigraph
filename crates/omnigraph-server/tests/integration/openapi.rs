@@ -1178,12 +1178,54 @@ fn access_output_uses_actor_id() {
 #[test]
 fn health_output_schema_has_expected_fields() {
     let doc = openapi_json();
-    let schema = &doc["components"]["schemas"]["HealthOutput"];
-    let props = schema["properties"].as_object().unwrap();
+    // The declaration is flattened in, so the schema is an `allOf` of the
+    // declaration and the health fields.
+    let schemas = &doc["components"]["schemas"];
+    let mut props = serde_json::Map::new();
+    for part in schemas["HealthOutput"]["allOf"].as_array().unwrap() {
+        let part = match part["$ref"].as_str() {
+            Some(reference) => &schemas[reference.rsplit('/').next().unwrap()],
+            None => part,
+        };
+        props.extend(part["properties"].as_object().unwrap().clone());
+    }
     assert!(props.contains_key("status"));
     assert!(props.contains_key("version"));
     assert!(props.contains_key("internal_schema_version"));
     assert!(props.contains_key("source_version"));
+    // The declaration is flattened into the body.
+    for declared in [
+        "http_contract",
+        "http_accepts",
+        "internal_schema",
+        "capabilities",
+    ] {
+        assert!(props.contains_key(declared), "{declared}");
+    }
+}
+
+#[test]
+fn contract_header_enum_is_the_accepted_set() {
+    let doc = openapi_json();
+    let accepted: Vec<&str> = omnigraph_server::api::compat::HTTP_ACCEPTS.to_vec();
+    let mut checked = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            for parameter in operation["parameters"].as_array().into_iter().flatten() {
+                if parameter["name"] == "Omnigraph-Http-Api" {
+                    let values: Vec<&str> = parameter["schema"]["enum"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{method} {path}"))
+                        .iter()
+                        .map(|value| value.as_str().unwrap())
+                        .collect();
+                    assert_eq!(values, accepted, "{method} {path}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
 }
 
 #[test]

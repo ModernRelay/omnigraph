@@ -443,26 +443,46 @@ points are refused
 
 ## Wire compatibility
 
-The HTTP boundary requires `Omnigraph-Http-Api: 0.18` exactly once on
-protected graph and registry requests. Authentication precedes contract admission;
-missing, duplicate or unsupported values return typed 400 `api_contract_mismatch`
-before graph resolution or body execution. Ordinary responses carry the same
-header. Public health, readiness and OpenAPI routes remain accessible without it.
-MCP and OAuth metadata retain their separate standard protocols.
+The server declares, the client decides, CI proves
+([RFC](../rfcs/2026-12-02-declared-client-contract.md)). One table in
+`omnigraph-api-types` (`compat.rs`) declares the HTTP contract the server
+speaks (`0.18`) and the set it accepts, the GQ language, the storage range and
+the sorted capability names. `GET /healthz`, `omnigraph version --json`, the
+response header and the `openapi.json` header enum derive from it; see the
+[declaration](../user/operations/http-contract.md#the-server-declaration).
 
-The CLI checks the configured server's `HEAD /healthz` before each data request,
-without credentials and with a five-second discovery bound, then validates the
-actual response header before consuming its body. Discovery failure means that
-request was not sent; a response mismatch after dispatch leaves effects unknown.
-Graph HTTP requests follow no redirects and retry nothing automatically. See the
+Admission stays exact and stateless. The HTTP boundary requires
+`Omnigraph-Http-Api` exactly once on protected graph and registry requests, with
+a value in the accepted set (today only `0.18`). Authentication precedes
+contract admission; missing, duplicate or unsupported values return typed 400
+`api_contract_mismatch`, carrying `api_contract: {served, accepts}`, before
+graph resolution or body execution. Ordinary responses carry the speaking
+contract. Public health, readiness and OpenAPI routes remain accessible without
+it. MCP and OAuth metadata retain their separate standard protocols.
+
+A client decides by set membership: its contract is in the server's
+`http_accepts`, and every capability it requires is in `capabilities`. The CLI
+probes `HEAD /healthz` before each data request, without credentials and with a
+five-second discovery bound. A header equal to its own contract proceeds; a
+different one makes it read the `GET /healthz` declaration, and it proceeds only
+when `http_accepts` contains its contract. Otherwise it fails with one typed
+`api_contract_mismatch` that names both contracts, the server release and the
+side to upgrade. Discovery failure means that request was not sent; a response
+mismatch after dispatch leaves effects unknown. Graph HTTP requests follow no
+redirects and retry nothing automatically. See the
 [HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
 [operator guidance](../user/operations/server.md).
 
-Upgrade CLI, server and integrations together. The shared contract identifier is
-independent of package and graph-storage versions; it establishes neither support
-for another server increment nor permission to replay a write. No old-client
-fallback or negotiation framework is supported. New wire changes update shared
-DTOs, the contract decision, OpenAPI and transport qualification together.
+The contract identifier moves only for a wire-shape break that CI classifies,
+and once for the 0.18 baseline reset. A behaviour change that a client must see
+adds or removes a capability instead, and every breaking changelog fragment
+names its surface and capability delta, which CI checks against the table. No
+old-client fallback is supported, and the server serves exactly one wire shape;
+widening `http_accepts` to two contracts is deferred until a managed-fleet skew
+that exact admission cannot serve is measured. The shared identifier is
+independent of package and graph-storage versions and grants no permission to
+replay a write. New wire changes update shared DTOs, the declaration, OpenAPI
+and transport qualification together.
 
 The [HTTP API guide](http-api.md#compatibility-and-coverage) owns the field and
 SDK-name changes. The CLI access-report protocol is 2. MCP keeps its own

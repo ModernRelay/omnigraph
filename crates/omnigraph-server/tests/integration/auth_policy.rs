@@ -667,6 +667,15 @@ async fn healthz_succeeds_after_startup() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["status"], "ok");
+    // The declaration derives from the one table, and `/healthz` serves it whole.
+    let declared = omnigraph_server::api::compat::Declaration::current();
+    assert_eq!(body["http_contract"], HTTP_API_CONTRACT);
+    assert_eq!(body["http_accepts"], serde_json::json!(declared.http_accepts));
+    assert_eq!(body["capabilities"], serde_json::json!(declared.capabilities));
+    assert_eq!(
+        body["internal_schema"]["writes"].as_u64().unwrap(),
+        u64::from(declared.internal_schema.writes)
+    );
     assert_eq!(
         body["version"],
         omnigraph_server::api::build::reported_version(env!("CARGO_PKG_VERSION"))
@@ -789,6 +798,9 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
             Some(omnigraph_server::api::ErrorCode::ApiContractMismatch)
         );
         assert_eq!(error.error, expected_message);
+        let contract = error.api_contract.expect("refusal names the server's side");
+        assert_eq!(contract.served, HTTP_API_CONTRACT);
+        assert_eq!(contract.accepts, [HTTP_API_CONTRACT]);
         assert_eq!(
             polls.load(Ordering::SeqCst),
             0,

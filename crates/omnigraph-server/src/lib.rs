@@ -546,6 +546,7 @@ enum ApiErrorDetails {
     WriterFenced(api::WriterFencedOutput),
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
+    ApiContract(api::ApiContractOutput),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
     RecoveryRequired(api::RecoveryRequiredOutput),
@@ -590,6 +591,7 @@ impl ApiErrorDetails {
             | Self::BlobPreconditionFailure(_)
             | Self::BranchStartRefusal(_)
             | Self::Diagnostic(_)
+            | Self::ApiContract(_)
             | Self::Unauthenticated(_) => DetailClass::Refusal,
             Self::RecoveryRequired(_)
             | Self::FullTextIndexRebuildRequired(_)
@@ -2193,6 +2195,7 @@ impl ApiError {
                 ApiErrorDetails::WriterFenced(value) => output.writer_fenced = Some(value),
                 ApiErrorDetails::KeyConflict(value) => output.key_conflict = Some(value),
                 ApiErrorDetails::ResourceLimit(value) => output.resource_limit = Some(value),
+                ApiErrorDetails::ApiContract(value) => output.api_contract = Some(value),
                 ApiErrorDetails::BlobRange(value) => output.blob_range = Some(value),
                 ApiErrorDetails::ExternalBlobSource(value) => {
                     output.external_blob_source = Some(value)

@@ -6,11 +6,14 @@ rules are in [the server guide](server.md#http-contract)
 
 ## Contract 0.18
 
-Contract 0.18 is the first change of the header since 0.14. The 0.15 to 0.17.1
-releases and the work after them shipped breaking changes while the header still
-read `0.14`, so a `0.14` peer cannot be told from any of those builds and 0.18
-refuses it. The value follows the release minor: it ships with 0.18 together
-with the GQ 3 query language, so clients meet one break.
+Contract 0.18 is a one-time **baseline reset**, shipped with the first server
+declaration (below). The net `openapi.json` shape between `0.14` and 0.17.1
+only grew: no operation, property or parameter was removed, retyped or newly
+required. The 0.15 to 0.17.1 releases still shipped breaking *behaviour*
+changes under the value `0.14`, so a `0.14` peer cannot be told from any of
+those builds. 0.18 makes every client built before the declaration refuse
+rather than run unverified. It does not wait for the GQ 3 language, which is
+declared as `gq_language`, and it is not a shape break.
 
 Breaking changes since 0.14 that this value declares:
 
@@ -35,3 +38,31 @@ Breaking changes since 0.14 that this value declares:
 - Logs: an unknown publication's graph commit is its own field (#1124).
 
 Upgrade the CLI, server, Studio, `omnigraph-ts` and `omnigraph-python` together.
+
+## The server declaration
+
+A server declares what it speaks; a client decides whether it can use it. The
+declaration is one table in `omnigraph-api-types` (`compat.rs`). `GET /healthz`,
+`omnigraph version --json`, the response header and the header enum in
+`openapi.json` derive from it. It describes the build, never its configuration.
+
+| Field | Meaning |
+|---|---|
+| `http_contract` | The contract this build speaks and stamps on every response. |
+| `http_accepts` | The contracts a protected request may name. Today one element; the server admits exactly. |
+| `gq_language` | The GQ language this build compiles. Absent means GQ 2. |
+| `internal_schema` | `writes`, and `serves` as `[lowest, highest]`: the storage stamps. |
+| `capabilities` | Sorted names of client-visible rules the build holds. |
+
+A client checks two things, both as set membership: its contract is in
+`http_accepts`, and every capability it requires is in `capabilities`. It never
+compares version strings. When the first fails it raises one error that names
+both sides and the side to upgrade. The refusing server's 400
+`api_contract_mismatch` body carries `api_contract: {served, accepts}`; it never
+echoes the received value.
+
+A capability's name states a rule and never changes meaning. An incompatible
+change removes the name and adds another, so removal is the signal a client
+that required it refuses on. The contract identifier moves only for a shape
+break CI classifies, or for the 0.18 reset; see
+[Compatibility declaration](../../dev/ci.md#compatibility-declaration).

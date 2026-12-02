@@ -27,6 +27,7 @@ use utoipa::{IntoParams, ToSchema};
 /// re-exported so a wire consumer needs no second dependency for it.
 pub use omnigraph_compiler::settings;
 
+pub mod compat;
 pub mod operations;
 
 /// The single request/response discriminator for the HTTP contract.
@@ -2408,6 +2409,11 @@ pub struct HealthOutput {
     pub internal_schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_version: Option<String>,
+    /// What this build declares: its HTTP contract and accepted set, GQ
+    /// language, served storage range and capabilities. It describes the
+    /// build, never its configuration.
+    #[serde(flatten)]
+    pub declaration: compat::Declaration,
 }
 
 /// The process CPU budget a process reports: the `cpu_threads` setting, the
@@ -3086,6 +3092,15 @@ pub enum DispositionAction {
     Reconcile,
 }
 
+/// The contract a refusing server speaks, carried by `api_contract_mismatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiContractOutput {
+    /// The contract this server speaks.
+    pub served: String,
+    /// The contracts a protected request may name.
+    pub accepts: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ErrorOutput {
     pub error: String,
@@ -3122,6 +3137,11 @@ pub struct ErrorOutput {
     /// rejected attempt has no durable effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_limit: Option<ResourceLimitOutput>,
+    /// Set with HTTP 400 and `api_contract_mismatch`: the contract this server
+    /// speaks and the set it accepts, so a refused client can name both sides.
+    /// It never echoes the received header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_contract: Option<ApiContractOutput>,
     /// Set with HTTP 416 for a valid but unsatisfiable managed Blob byte range.
     /// `start..end` is half-open and `length` is the selected Blob length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3198,6 +3218,7 @@ impl ErrorOutput {
             writer_fenced: None,
             key_conflict: None,
             resource_limit: None,
+            api_contract: None,
             blob_range: None,
             external_blob_source: None,
             recovery_required: None,
