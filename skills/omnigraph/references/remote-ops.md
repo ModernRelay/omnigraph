@@ -115,6 +115,10 @@ route.
 - `key_conflict`: an `insert` statement or load found an existing id. Decide
   whether that entity is the intended one; a retried job should have used
   `upsert` or `replace`, but do not switch silently.
+- `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
+  write that stalled between staging and publishing for about seven days, or
+  whose staged file the store no longer holds, was refused before it published.
+  Send the same request again; it stages fresh files.
 - `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
   admission?, current_admission?}`): the branch's writer epoch refused the
   writing process, because another process claimed the branch or the serving
