@@ -1,1 +1,1 @@
-- Full-text analysis is unchanged by the move to Lance 15. Lance 15's default English stop list keeps negation (`not`, `no`, `nor`), but no analyzer profile uses Lance's default list: `english_v1` passes its own list, which still removes those words, so existing full-text indexes keep qualifying and need no rebuild.
+- Full-text analysis is unchanged on Lance 15: `english_v1` still removes `not`, `no` and `nor`, so existing indexes keep qualifying and need no rebuild.

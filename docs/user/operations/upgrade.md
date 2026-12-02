@@ -6,11 +6,7 @@ stamps an existing graph v17, v18 or v19, or converts a standalone graph at v8 o
 0.11.x) or at v13 in place. A graph at any other format, and every cluster-managed graph below
 v14, is refused and takes the [export/import rebuild](#rebuild) with the binary that wrote the graph.
 
-Lance 15 needs a native ref to open a named tree. Use the originating binary to
-[export](#rebuild) branches created or adopted without refs by 0.17.x. An older
-source with a retired tree that has only an archive also refuses offline upgrade
-before writing. Run cleanup with the source binary and check again, or export
-if a branch, merge base or tag still needs the tree.
+Lance 15 needs a native ref to open a named tree. Use the originating binary to [export](#rebuild) branches created or adopted without refs by 0.17.x. An older source with a retired tree that has only an archive also refuses offline upgrade before writing. Run cleanup with the source binary and check again, or export if a branch, merge base or tag still needs the tree.
 
 When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
 Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
@@ -39,14 +35,7 @@ unattached branch` refuses a branch still at v14 or v15. A standalone graph can 
 offline command before using those features. Cluster graphs must first have an ordinary
 0.14 publication on the affected branch; `upgrade` cannot stamp cluster graphs.
 
-A v16 graph, written by 0.14.x or 0.15.0, and a v17 graph, written by 0.16.0, open as they are and
-their branches stay at their format: no publication stamps a branch v17, v18 or v19. Only `omnigraph
-upgrade` does, with every process on the graph stopped. A binary that serves up to v18 then refuses
-the graph, so upgrade every binary first. A graph this binary creates is born at v20 and can publish
-durable cleanup releases; the in-place upgrade stops at v19, so to use the release protocol with
-existing data, export it to a fresh graph. Cluster serving requires a main branch at v19 or later. A
-cluster graph created by an earlier binary stays at its format, since `upgrade` cannot stamp cluster
-graphs.
+A v16 graph, written by 0.14.x or 0.15.0, and a v17 graph, written by 0.16.0, open as they are and their branches stay at their format: no publication stamps a branch v17, v18 or v19. Only `omnigraph upgrade` does, with every process on the graph stopped. A binary that serves up to v18 then refuses the graph, so upgrade every binary first. A graph this binary creates is born at v20 and can publish durable cleanup releases; the in-place upgrade stops at v19, so to use the release protocol with existing data, export it to a fresh graph. Cluster serving requires a main branch at v19 or later. A cluster graph created by an earlier binary stays at its format, since `upgrade` cannot stamp cluster graphs.
 
 The explicit `omnigraph upgrade` command is offline, and it cannot verify that itself:
 
