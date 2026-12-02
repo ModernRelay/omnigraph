@@ -21,7 +21,7 @@ confirmed against is below.
 ```sh
 npm install -g everystate@0.4.6
 docs/dev/tla/check.sh           # every configuration, compared with its expected exit status
-docs/dev/tla/check.sh --full    # also the large ones (WriterFence_3procs: 66M states)
+docs/dev/tla/check.sh --full    # also the large ones (WriterFence_3procs: 70M states)
 everystate -workers auto -config WriterFence_main.cfg WriterFence.tla   # one configuration
 ```
 
