@@ -2,7 +2,7 @@
 //! Moved verbatim from tests/server.rs in the modularization.
 
 use omnigraph_cluster::test_support::applied_graph_path;
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use std::fs;
 use std::path::Path;
 
@@ -81,7 +81,7 @@ async fn deployment_routes_refuse_with_the_error_body() {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("content-type", content_type);
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
@@ -852,7 +852,7 @@ mod multi_graph_startup {
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                        .header(API_VERSION_HEADER, API_VERSION)
                         .method(Method::GET)
                         .uri(format!("/graphs/{id}/snapshot?branch=main"))
                         .body(Body::empty())
@@ -876,7 +876,7 @@ mod multi_graph_startup {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs/nonexistent/snapshot?branch=main")
                     .body(Body::empty())
@@ -942,7 +942,7 @@ mod multi_graph_startup {
                 .map(|s| Body::from(s.to_string()))
                 .unwrap_or_else(Body::empty);
             let req = Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .method(method.clone())
                 .uri(*path)
                 .header("content-type", "application/json")
@@ -1004,7 +1004,7 @@ mod multi_graph_startup {
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::POST)
                     .uri("/graphs/alpha/branches")
                     .header("content-type", "application/json")
@@ -1027,7 +1027,7 @@ mod multi_graph_startup {
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::DELETE)
                     .uri("/graphs/alpha/branches/feature")
                     .body(Body::empty())
@@ -1054,7 +1054,7 @@ mod multi_graph_startup {
         let commit_resp = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs/alpha/commits/0000000000000000")
                     .body(Body::empty())
@@ -1084,7 +1084,7 @@ mod multi_graph_startup {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/snapshot?branch=main")
                     .body(Body::empty())
@@ -1175,7 +1175,7 @@ mod multi_graph_startup {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs")
                     .body(Body::empty())
@@ -1221,7 +1221,7 @@ mod multi_graph_startup {
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs")
                     .body(Body::empty())
@@ -1236,7 +1236,7 @@ mod multi_graph_startup {
         let resp_authed = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs")
                     .header("authorization", "Bearer secret-token")
@@ -1316,7 +1316,7 @@ rules:
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs")
                     .header("authorization", "Bearer andrew-token")
@@ -1345,7 +1345,7 @@ rules:
         let resp_viewer = app
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .method(Method::GET)
                     .uri("/graphs")
                     .header("authorization", "Bearer bruno-token")
@@ -1697,7 +1697,7 @@ mod owned_shutdown {
         })
         .to_string();
         write!(socket,
-            "POST /graphs/owned/mutate HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n{HTTP_API_CONTRACT_HEADER}: {HTTP_API_CONTRACT}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            "POST /graphs/owned/mutate HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n{API_VERSION_HEADER}: {API_VERSION}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
         ).unwrap();
         socket.flush().unwrap();
         socket
@@ -2059,7 +2059,7 @@ mod owned_shutdown {
             assert!(readiness.get("graphs").is_none());
             let inventory = client
                 .get(format!("http://{address}/graphs"))
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .send()
                 .await
                 .unwrap();
@@ -2074,7 +2074,7 @@ mod owned_shutdown {
             assert!(owned.get("failure").is_none());
             let response = client
                 .get(format!("http://{address}/graphs/owned/snapshot"))
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .send()
                 .await
                 .unwrap();
@@ -2083,7 +2083,7 @@ mod owned_shutdown {
             assert_eq!(response.headers()["retry-after"], "60");
             let unknown = client
                 .get(format!("http://{address}/graphs/unknown/snapshot"))
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .send()
                 .await
                 .unwrap();
@@ -2091,7 +2091,7 @@ mod owned_shutdown {
             if matches!(mode, "startup-progress" | "startup-strict") {
                 let sibling = client
                     .get(format!("http://{address}/graphs/sibling/snapshot"))
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .send()
                     .await
                     .unwrap();
@@ -2472,7 +2472,7 @@ mod owned_shutdown {
             .unwrap();
         let body = body.to_string();
         write!(socket,
-            "POST /graphs/knowledge/{route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n{HTTP_API_CONTRACT_HEADER}: {HTTP_API_CONTRACT}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            "POST /graphs/knowledge/{route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n{API_VERSION_HEADER}: {API_VERSION}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
         ).unwrap();
         socket.flush().unwrap();
         socket
@@ -2668,7 +2668,7 @@ async fn live_deployment_fixture(mode: &str) {
 
     fn submit(id: &str, deployment: &CapturedDeployment, token: &str) -> Request<Body> {
         Request::post("/cluster/deployments")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
             .body(Body::from(
@@ -2847,7 +2847,7 @@ async fn live_deployment_fixture(mode: &str) {
     if mode.starts_with("superseded_") {
         let post = |path: &str, body: Value| {
             Request::post(path)
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .header("authorization", "Bearer operator-token")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&body).unwrap()))
@@ -2999,7 +2999,7 @@ async fn live_deployment_fixture(mode: &str) {
                     "{change}: {token}: {body}"
                 );
                 let request = Request::post("/graphs/og_catalog/query")
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"query":"query catalogue() { match { $e: @Engine } return { $e.version } }"}"#))
@@ -3066,7 +3066,7 @@ async fn live_deployment_fixture(mode: &str) {
             .await
             .unwrap();
         let merge_request = Request::post("/graphs/knowledge/branches/merge")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer operator-token")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"source":"feature","delete_branch":true}"#))
@@ -3126,7 +3126,7 @@ async fn live_deployment_fixture(mode: &str) {
         };
         let owners_before_plan = settled_owners().await;
         let plan_request = Request::post("/cluster/plan")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer operator-token")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -3306,7 +3306,7 @@ async fn live_deployment_fixture(mode: &str) {
         }
         let plan_request = |token: &str| {
             Request::post("/cluster/plan")
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(
@@ -3501,7 +3501,7 @@ async fn live_deployment_fixture(mode: &str) {
         fs::write(temp.path().join("peer.pg"), schema).unwrap();
         let restored = omnigraph_cluster::capture_deployment(temp.path()).unwrap();
         let plan_request = Request::post("/cluster/plan")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer operator-token")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -3641,7 +3641,7 @@ async fn live_deployment_fixture(mode: &str) {
         ))
     }));
     let request = Request::post("/graphs/knowledge/queries/find_person")
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .header("authorization", "Bearer operator-token")
         .header("content-type", "application/json")
         .body(body)
@@ -3833,7 +3833,7 @@ async fn live_deployment_fixture(mode: &str) {
 
     fn change(body: Body) -> Request<Body> {
         Request::post("/graphs/knowledge/mutate")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer reader-token")
             .header("content-type", "application/json")
             .body(body)
@@ -4005,7 +4005,7 @@ async fn live_deployment_fixture(mode: &str) {
         ))
     }));
     let request = Request::post("/graphs/peer/query")
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .header("authorization", "Bearer operator-token")
         .header("content-type", "application/json")
         .body(held_body)

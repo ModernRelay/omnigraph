@@ -51,11 +51,11 @@ export and correlation with incoming W3C trace context.
 ## HTTP contract
 
 Refresh the CLI, server and HTTP integrations together ([release notes](../../releases/)). Every protected
-request requires exactly one `Omnigraph-Http-Api: 0.18`: graph, registry and
+request requires exactly one `Omnigraph-Api` header whose integer value is in the server's range (today `1`): graph, registry and
 cluster-deployment calls, including `/graphs/discovery`, JSON, streams and Blob GET/HEAD. Missing,
 duplicate, combined or unsupported values return `400 api_contract_mismatch`
 after authentication but before graph lookup, body decoding or execution. This HTTP identifier is
-separate from package/storage versions and grants no permission. The contract moves with the release minor; [HTTP contract history](http-contract.md) lists what each value declares. A server and client of different contracts refuse each other, so refresh components together and regenerate SDKs.
+separate from package/storage versions and grants no permission. The envelope version is an integer decoupled from releases and covers only headers, authentication, error shape and framing; behaviour is a named capability in the [discovery document](http-contract.md#the-server-declaration). The server admits any version in its range and answers in the one asked for. [HTTP contract history](http-contract.md) lists the envelope moves.
 
 Ordinary responses, including errors and streams, carry the same header. Check
 it before decoding or emitting the body. A missing/incompatible response header
@@ -248,7 +248,7 @@ parameter; see [Session settings](../queries/index.md#session-settings).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/query \
-  -H 'Omnigraph-Http-Api: 0.18' \
+  -H 'Omnigraph-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
@@ -267,7 +267,7 @@ writes go to `/mutate` and may select a target `branch`.
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
-  -H 'Omnigraph-Http-Api: 0.18' \
+  -H 'Omnigraph-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{"params":{"name":"Ada"}}'
@@ -284,7 +284,7 @@ acting on:
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
-  -H 'Omnigraph-Http-Api: 0.18' \
+  -H 'Omnigraph-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \

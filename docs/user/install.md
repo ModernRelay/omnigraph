@@ -104,11 +104,11 @@ is the public pull channel. See [container verification](#verify).
 
 Read the build's release description before pointing it at a graph that a
 stable release must still read. It lists the storage format the build writes
-and the HTTP contract it speaks next to the latest stable release's. A branch
+and the HTTP envelope versions it admits next to the latest stable release's. A branch
 the build writes to is left at the build's storage format, and a stable binary
 refuses a format newer than its own, so test on a copy of the graph or back it
-up first ([upgrades](operations/upgrade.md)). A client and a server must speak
-the same HTTP contract.
+up first ([upgrades](operations/upgrade.md)). A client and a server must share an
+envelope version, and a client checks the capabilities it needs.
 
 Install a specific stable tag with `VERSION=v0.16.0` on macOS/Linux or
 `-Version v0.16.0` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
@@ -122,21 +122,20 @@ binary. Check `omnigraph version` and the [release notes](../releases/).
 
 ## Client compatibility
 
-Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.18 requires
-HTTP contract `0.18`; clients built for an earlier contract, such as the npm
+Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.18 admits
+HTTP envelope version `1`; clients built for the earlier `Omnigraph-Http-Api` header, such as the npm
 `0.14.0` packages, are refused and must be upgraded. Install
 `@modernrelay/omnigraph` and `@modernrelay/omnigraph-mcp` at the version that
-speaks `0.18` alongside the 0.18 server; see the
+speaks envelope `1` alongside the 0.18 server; see the
 [SDK releases](https://github.com/ModernRelay/omnigraph-ts/releases).
 An existing 0.13 deployment also follows the
 [0.13 → 0.14 checklist](operations/upgrade-0.14.md), including configuration
 and command replacements.
 
 The Python client is [`omnigraph`](https://pypi.org/project/omnigraph/) on
-PyPI ([source](https://github.com/ModernRelay/omnigraph-python)). Its
-major.minor is the HTTP contract it speaks, and it refuses any other; its patch
-number is its own and does not track the server's. For the 0.18 server, install
-it with `pip install "omnigraph>=0.18,<0.19"`.
+PyPI ([source](https://github.com/ModernRelay/omnigraph-python)). Check
+its release notes for the envelope versions it speaks; a client refuses a server whose
+range excludes them. For the 0.18 server, install the release that speaks envelope `1`.
 
 You can use the released CLI, the [HTTP API](operations/server.md), or the
 server's built-in [MCP endpoint and CLI stdio bridge](operations/mcp.md)
@@ -193,7 +192,7 @@ prints:
 ```text
 omnigraph 0.16.0
 internal-schema 17 (serves v14 to v17)
-http-contract 0.18
+api 1
 commit 00b8cca842f2bf009bebeefcf765672b5ff64b26
 ```
 
@@ -207,7 +206,10 @@ CLI and a server can be compared before either connects to the other.
   "version": "0.16.0",
   "channel": "stable",
   "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
-  "http_contract": "0.18",
+  "api": { "min": 1, "max": 1, "deprecated": [] },
+  "gq_languages": ["2"],
+  "capabilities": ["cli.direct_write.requires_actor_under_policy", "schema.unique.scalars_only"],
+  "capabilities_digest": "0123456789abcdef",
   "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 17,
@@ -237,9 +239,9 @@ accepts. A graph it opens keeps its own format, apart from the v14 and v15
 stamps described in [upgrading](operations/upgrade.md). `snapshot --json`
 reports a graph's own stamp as `internal_schema_version`.
 
-`http_contract` is the `Omnigraph-Http-Api` value the CLI sends. A server
-accepts only an exact match and returns its own value on every response,
-including `HEAD /healthz` ([HTTP contract](operations/server.md#http-contract)).
+`api` is the range of `Omnigraph-Api` envelope versions the CLI speaks. A server
+accepts any version in its own range, answers in the one the request named and stamps
+every response with it, including `HEAD /healthz` ([HTTP contract](operations/server.md#http-contract)).
 When several CLIs are installed, for example one in `~/.local/bin` and an
 older one from Homebrew, choose by this field, not by the package version.
 `protocols.target` and `protocols.credential` identify compatible generations of

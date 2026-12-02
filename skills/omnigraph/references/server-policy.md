@@ -60,7 +60,7 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /graphs/{graph_id}/access` | The caller's actor and allowed actions (`?branch=`, `&target_branch=`); check before a write instead of learning from a 403 |
 
 Every request to a graph, registry or deployment route must carry exactly one
-`Omnigraph-Http-Api: 0.18` header; a missing, repeated or other value is
+`Omnigraph-Api: 1` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry
 the same header. `/healthz`, `/readyz` and `/openapi.json` need none. Upgrade
 the CLI, server and HTTP clients together.
@@ -136,7 +136,7 @@ route under the caller's actor and that route's Cedar action: narrow an
 agent's policy to keep it read-only. The `query` tool takes GQ source or a
 stored read's `name`. No server flag narrows the tool list; policy alone
 decides. List every non-loopback `Host` with `--mcp-allowed-host`. `/mcp`
-needs no `Omnigraph-Http-Api` header. A successful MCP read over the fixed 96 KiB
+needs no `Omnigraph-Api` header. A successful MCP read over the fixed 96 KiB
 read budget is refused with `result_too_large`, naming it: narrow the read with
 filters, a lower `limit` or fewer properties. `--mcp-setup-url` returns a
 `setup` link with a successful, empty `graphs` list.

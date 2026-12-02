@@ -1210,8 +1210,8 @@ fn assert_slow_export_and_baseline_complete(p: &Parity) {
         let request = r#"{"branch":"main"}"#;
         write!(socket,
             "POST /graphs/parity/{route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer parity-tok\r\n{}: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}",
-            omnigraph_api_types::HTTP_API_CONTRACT_HEADER,
-            omnigraph_api_types::HTTP_API_CONTRACT,
+            omnigraph_api_types::API_VERSION_HEADER,
+            omnigraph_api_types::API_VERSION,
             request.len(),
         ).unwrap();
         let mut first = [0; 4096];

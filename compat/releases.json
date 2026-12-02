@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "first_declaring": "0.18.0",
+  "releases": [
+    {
+      "release": "0.12.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.12",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-10-05T00:53:11Z"
+    },
+    {
+      "release": "0.13.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.13",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-10-07T13:33:37Z"
+    },
+    {
+      "release": "0.14.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.14",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-10-22T15:33:41Z"
+    },
+    {
+      "release": "0.15.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.14",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-11-09T06:34:56Z"
+    },
+    {
+      "release": "0.16.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.14",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-11-19T22:47:39Z"
+    },
+    {
+      "release": "0.17.0",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.14",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-11-26T02:36:23Z"
+    },
+    {
+      "release": "0.17.1",
+      "channel": "stable",
+      "declared": false,
+      "http_contract": "0.14",
+      "api": null,
+      "capabilities": [],
+      "capabilities_digest": null,
+      "released": "2026-11-26T15:41:15Z"
+    }
+  ]
+}

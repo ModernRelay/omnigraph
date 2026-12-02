@@ -6,10 +6,10 @@ performs. A graph in any other storage format is rebuilt by export and load
 with the binary that wrote it; the
 [upgrade guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md) owns that procedure.
 
-Current HTTP integrations must use exactly `Omnigraph-Http-Api: 0.18`, including
-the current routes, shapes and credentials. A peer that sends any other value is refused before data
+Current HTTP integrations must send `Omnigraph-Api: 1` (an integer envelope version in the server's declared range), including
+the current routes, shapes and credentials. The `Omnigraph-Http-Api: 0.x` header is retired: a peer that sends it, or no envelope header, is refused before data
 dispatch or graph access, which includes every 0.14 to 0.17 build: they all
-sent `0.14` while their behavior changed, so only `0.18` is a known shape.
+sent `0.14` while their behavior changed.
 Refresh clients, server and integrations together. See [server policy](server-policy.md).
 
 ## Upgrade to the 0.14 HTTP API
@@ -132,4 +132,4 @@ source brings these with it:
 The [upgrade guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md#storage-upgrade)
 owns the findings table, the limits and the recovery actions. Upgrade the CLI,
 server and HTTP integrations together: every protected request needs the
-`Omnigraph-Http-Api: 0.18` header described at the top of this page.
+`Omnigraph-Api: 1` header described at the top of this page.

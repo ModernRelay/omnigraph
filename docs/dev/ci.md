@@ -398,23 +398,25 @@ Container entrypoint and Azure deployment-validation jobs test argument composit
 
 ## Compatibility declaration
 
-The server declares what it speaks in one registry,
-`crates/omnigraph-api-types/src/compat.rs`, and one contract literal,
-`HTTP_API_CONTRACT` in `crates/omnigraph-api-types/src/lib.rs`: the HTTP
-contract, the contract set it accepts, the GQ language, the storage range and
-the capabilities. Two jobs in `ci.yml` keep the registry, `openapi.json` and the
-changelog fragments telling one story. Both are in the `CI Gate` `needs:` list
-and run on every event, so they block `main`; the base is the pull request's,
-the merge queue's or the push's previous commit.
+The server declares what it speaks in one table,
+`crates/omnigraph-api-types/src/compat.rs`: the envelope version range
+(`API_MIN`, `API_MAX`, `API_DEPRECATED`), the GQ language versions, the storage
+range and the capability registry. The envelope version is a small integer that
+covers only what every request depends on (headers, authentication, error shape,
+framing). Behaviour is a capability; the two never overlap. Jobs in `ci.yml` keep
+the table, `openapi.json`, the changelog fragments and the release manifest
+telling one story. All are in the `CI Gate` `needs:` list and run on every
+event, so they block `main`; the base is the pull request's, the merge queue's or
+the push's previous commit.
 
 **What these checks prove, and what they do not.** They prove bookkeeping
 consistency and that evidence exists: a decision was recorded, the record
-agrees with the registry and with the contract literal, and each advertised
-promise names a conformance test that exists. They cannot tell that a change
-altered behaviour; a reviewer does. The compat owner in `.github/CODEOWNERS`
-(advisory, like every entry there) is asked to review the registry, the
-policy files, `openapi.json` and every `capabilities=none` claim, and the check
-prints a `notice:` line for each such claim.
+agrees with the table, and each advertised promise names a conformance test that
+exists. They cannot tell that a change altered behaviour; a reviewer does. The
+compat owner in `.github/CODEOWNERS` (advisory, like every entry there) is asked
+to review the table, the policy files, the release manifest, `openapi.json` and
+every `capabilities=none` claim, and the check prints a `notice:` line for each
+such claim.
 
 ### `Compatibility Fragments`
 
@@ -427,38 +429,48 @@ part, so neither can waive it. Rules:
    rendering hides (`scripts/release_notes.py` strips it from the note):
 
    ```markdown
-   <!-- compat: surface=cli contract=unchanged capabilities=+cli.direct_write.requires_actor -->
+   <!-- compat: surface=cli api=unchanged capabilities=+cli.direct_write.requires_actor_under_policy -->
    ```
 
    `surface` is a comma-separated list of distinct names from `http`, `cli`,
-   `gq`, `pg`, `cluster_yaml`, `policy`, `storage_format`. `contract` is
-   `unchanged`, `bump` or `reset`. `capabilities` is `none:<reason>` or a
+   `gq`, `pg`, `cluster_yaml`, `policy`, `storage_format`. `api` is `unchanged`,
+   `add`, `retire` or `reset` (rule 6). `capabilities` is `none:<reason>` or a
    comma-separated delta of `+name` and `-name`. Notes of other categories may
-   carry a trailer, which is then validated.
-2. **A decision is required.** A pull request that changes `openapi.json`, the
-   registry or the contract literal adds or changes some fragment, of any
-   category, whose trailer records the decision.
-3. **Delta, surface and contract action.** The union of the deltas equals the
+   carry a trailer, which is then validated. The earlier field `contract=` is
+   refused with a pointer to `api=`.
+2. **A decision is required.** A pull request that changes `openapi.json` or the
+   table adds or changes some fragment, of any category, whose trailer records
+   the decision.
+3. **Delta, surface and envelope action.** The union of the deltas equals the
    registry's base-to-head change of active names. Each delta item's registry
    surface must be among the fragment's surfaces. `none:` is allowed only with
-   `contract=unchanged`. `bump` and `reset` name `http` among their surfaces.
-4. **Durable identity.** Each registry row is `name`, `surface`, `status`
-   (`Active` or `Retired`), `summary` (the promise) and `test`. Per name, the
-   surface and the promise never change. A row is never deleted: retiring
-   a capability sets `Status::Retired`, so the name is never freed; a retired
-   name returns only with the identical promise, which is how a revert restores
-   it. Names follow one grammar, `[a-z][a-z0-9_]*(.[a-z][a-z0-9_]*)+`, in the
-   check and in the Rust unit test. Rows are sorted. The check parses whole
+   `api=unchanged`. `add`, `retire` and `reset` name `http` among their surfaces.
+4. **Durable identity.** Each registry row is `name`, `surface`, `holder`,
+   `status` (`Active` or `Retired`), `summary` (the promise) and `test`. Per
+   name, the surface and the promise never change. A row is never deleted:
+   retiring a capability sets `Status::Retired`, so the name is never freed; a
+   retired name returns only with the identical promise, which is how a revert
+   restores it. Names follow one grammar, `[a-z][a-z0-9_]*(.[a-z][a-z0-9_]*)+`,
+   in the check and in the Rust unit test. Rows are sorted. The check parses whole
    `Capability { .. }` literals, not every `name:` in the file.
 5. **Evidence.** An active row's `test` is `path/to/file.rs::fn_name`; the file
    must exist and contain `fn fn_name`. CI runs that test with the rest of the
    suite; this check proves only that it exists.
-6. **The contract literal.** It moves exactly when a fragment says `bump` or
-   `reset`. `reset` is the one fixed transition `0.14` to `0.18` (judged on the
-   base's literal, so it cannot repeat). A `bump` must rise and must exceed the
-   newest released minor, read from the stable `vMAJOR.MINOR.PATCH` tags
-   (`--released 0.17,0.18` overrides them in tests). A second break inside a
-   minor that has not been released needs no new value.
+6. **The envelope range.** The trailer's `api=` must equal the move the diff
+   makes, and the range moves only up:
+   - `add` raises `API_MAX` and keeps the lower versions. The new version must
+     exceed the newest envelope version a declared stable release serves
+     (`compat/releases.json` at the base; `--released-api-max N` overrides it in
+     tests).
+   - `retire` raises `API_MIN`. Each removed version must have been listed in
+     `API_DEPRECATED`, and the first stable release whose table listed it (read
+     from the release tags) must be at least two released minors and 60 days
+     behind. This is the deprecation window of the RFC.
+   - `reset` is the one fixed move from the legacy `HTTP_API_CONTRACT` `"0.14"`
+     to the range `1..1`, judged on the base's literal, so it cannot repeat.
+   - Listing a version in `API_DEPRECATED` needs a `*.deprecated.md` fragment.
+   - Adding and retiring in one change, an empty range, or a deprecated version
+     outside the range fails.
 
 ### `OpenAPI Classification`
 
@@ -479,13 +491,18 @@ the policy is explained here:
 comment (the `<!-- openapi-classify -->` marker; a read-only fork token degrades
 to the job summary) and fails when:
 
-- the `Omnigraph-Http-Api` header enum changes are counted. They are the
-  admission identifier, derived from the accepted set; they are reported
-  separately and never count as the shape break that justifies a contract
-  move. A (non-reset) bump therefore needs a wire ERR change;
-- a wire ERR change leaves the contract at or below the newest released minor.
-  A second break in an unreleased minor needs no new value;
-- the contract moved without a wire ERR change, other than the fixed reset;
+- the `Omnigraph-Api` header parameter changes are counted. They are the
+  admission identifier, derived from the envelope range (the retired
+  `Omnigraph-Http-Api` parameter is classed the same way); they are reported
+  separately and never justify an envelope move. An `api=add` therefore needs a
+  wire ERR change;
+- a wire ERR change leaves the envelope range unchanged while the newest
+  envelope version is one a stable release already serves. A break inside a
+  released version adds the next version (`api=add`) and keeps the old one
+  through its deprecation window. A second break inside an unreleased version
+  needs no new value;
+- `API_MAX` rose without a wire ERR change. `api=reset` and `api=retire` need
+  none;
 - any WARN, or any response enum addition off `.github/oasdiff-extensible-enums.txt`
   (the properties whose supported consumers decode unknown values and prove it
   in a test; empty today, because the Rust `ErrorCode` and `AccessAction` are
@@ -503,9 +520,51 @@ capability if clients must detect it before sending.
 binary and the checked-in policy for each class above: an optional response
 field removed (the reverted discovery change), response enum narrowing and
 widening, request narrowing, a retyped field, a removed status, a changed media
-type, removal after deprecation, the self-justifying bump and the reset. The
-`OpenAPI Classification` job installs the binary and runs it with
-`OASDIFF_REQUIRED=1`; without a binary the replay cases skip locally.
+type, removal after deprecation, an added and a retired envelope version
+(admission only) and the reset (the header swap). The `OpenAPI Classification`
+job installs the binary and runs it with `OASDIFF_REQUIRED=1`; without a binary
+the replay cases skip locally.
+
+### Release manifest
+
+`compat/releases.json` lists the servers a client can face: every stable release
+and the rolling `edge` build, one row each, from the first release before the
+declaration to now. `scripts/release-manifest.py` owns it (`--self-test`):
+
+- `validate` runs in the `Compatibility Fragments` job. It checks the format;
+  that stable rows are unique and ascending with `edge` last; that no declared
+  row precedes `first_declaring` and every row from it on declares; that a
+  declared row has a legal `api` range, `gq_languages`, `internal_schema`,
+  sorted capability names of the one grammar, and a `capabilities_digest` equal
+  to the first 16 hex characters of the SHA-256 of the sorted names joined by a
+  newline (the digest every response carries in `Omnigraph-Capabilities`); and
+  that an undeclared row records only the legacy `http_contract` it sent. The
+  rows for v0.12.0 to v0.17.1 are seeded `declared: false` from each tag's
+  `HTTP_API_CONTRACT`.
+- `matrix --speaks 1[,2] [--last N]` prints the rows a client that sends those
+  envelope versions runs its live suite against: the newest `N` (default 3)
+  declared stable releases whose range intersects, the `edge` row, and a
+  `managed-pin` slot the control plane resolves. Undeclared rows are never in
+  it: they cannot serve the envelope. First-party clients read this output
+  instead of typing a server list in a workflow.
+- `generate` builds one row from `omnigraph version --json` and the table at
+  the built commit (the CLI reports the capabilities the CLI holds; the digest
+  covers the ones the server holds, which the table's `holder` column names).
+  `add` replaces a row and re-validates.
+
+`build-release-archives.yml` runs `generate` on the Linux x86-64 archive when
+the source declares an API range, and uploads the row as the artifact
+`compat-manifest-row-<channel>`, outside the archive set `verify` checks.
+`release.yml` attaches the stable row to the GitHub release as
+`release-manifest-row.json`. A maintainer then runs `release-manifest.py add`
+and commits `compat/releases.json`; CI validates the result. Nothing commits
+the file automatically.
+
+**Limits.** The release-workflow steps have run only through YAML and action-pin
+checks, not on a real release. The edge row is refreshed by hand from the edge
+workflow's artifact. The manifest cannot say whether a release's capabilities
+behave as promised: the clients' live suites against the rows are the check for
+undeclared drift, and they run in each client's repository, not here.
 
 ## Full correctness graphs
 

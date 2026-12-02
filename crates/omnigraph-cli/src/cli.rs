@@ -271,7 +271,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SkillCommand,
     },
-    /// Print the CLI version, the HTTP contract it speaks, and the storage
+    /// Print the CLI version, the API envelope versions it speaks, and the storage
     /// formats it writes and serves.
     Version {
         /// Emit the same facts as one JSON object.

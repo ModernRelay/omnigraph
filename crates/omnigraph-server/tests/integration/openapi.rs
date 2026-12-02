@@ -1,4 +1,4 @@
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -114,7 +114,7 @@ fn assert_commit_field(doc: &Value, schema_name: &str, required_on_wire: bool) {
 async fn openapi_endpoint_returns_200_with_valid_json() {
     let (_temp, app) = app_for_loaded_graph().await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -128,7 +128,7 @@ async fn openapi_endpoint_returns_200_with_valid_json() {
 async fn openapi_endpoint_returns_openapi_31_version() {
     let (_temp, app) = app_for_loaded_graph().await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -154,7 +154,7 @@ async fn openapi_endpoint_does_not_require_auth() {
     let app = build_app(state);
 
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -1187,31 +1187,36 @@ fn health_output_schema_has_expected_fields() {
     // The declaration's fields are spelled out: one flat object, no `allOf`.
     assert!(schema.get("allOf").is_none());
     for declared in [
-        "http_contract",
-        "http_accepts",
+        "api",
+        "gq_languages",
         "internal_schema",
         "capabilities",
+        "capabilities_digest",
     ] {
         assert!(props.contains_key(declared), "{declared}");
     }
 }
 
 #[test]
-fn contract_header_enum_is_the_accepted_set() {
+fn envelope_header_enum_is_the_admitted_range() {
     let doc = openapi_json();
-    let accepted: Vec<&str> = omnigraph_server::api::compat::HTTP_ACCEPTS.to_vec();
+    let admitted: Vec<u64> = (omnigraph_server::api::compat::API_MIN
+        ..=omnigraph_server::api::compat::API_MAX)
+        .map(u64::from)
+        .collect();
     let mut checked = 0;
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (method, operation) in item.as_object().unwrap() {
             for parameter in operation["parameters"].as_array().into_iter().flatten() {
-                if parameter["name"] == "Omnigraph-Http-Api" {
-                    let values: Vec<&str> = parameter["schema"]["enum"]
+                if parameter["name"] == "Omnigraph-Api" {
+                    assert_eq!(parameter["schema"]["type"], "integer", "{method} {path}");
+                    let values: Vec<u64> = parameter["schema"]["enum"]
                         .as_array()
                         .unwrap_or_else(|| panic!("{method} {path}"))
                         .iter()
-                        .map(|value| value.as_str().unwrap())
+                        .map(|value| value.as_u64().unwrap())
                         .collect();
-                    assert_eq!(values, accepted, "{method} {path}");
+                    assert_eq!(values, admitted, "{method} {path}");
                     checked += 1;
                 }
             }
@@ -2296,7 +2301,7 @@ fn openapi_spec_round_trips_through_json() {
 async fn open_mode_spec_has_no_security_schemes() {
     let (_temp, app) = app_for_loaded_graph().await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2313,7 +2318,7 @@ async fn open_mode_spec_has_no_security_schemes() {
 async fn open_mode_spec_has_no_operation_security() {
     let (_temp, app) = app_for_loaded_graph().await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2335,7 +2340,7 @@ async fn open_mode_spec_has_no_operation_security() {
 async fn auth_mode_spec_includes_bearer_token_security_scheme() {
     let (_temp, app) = app_for_loaded_graph_with_auth("secret").await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2350,7 +2355,7 @@ async fn auth_mode_spec_includes_bearer_token_security_scheme() {
 async fn auth_mode_spec_has_security_on_protected_operations() {
     let (_temp, app) = app_for_loaded_graph_with_auth("secret").await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2384,7 +2389,7 @@ async fn auth_mode_spec_has_security_on_protected_operations() {
 async fn auth_mode_healthz_still_has_no_security() {
     let (_temp, app) = app_for_loaded_graph_with_auth("secret").await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2497,7 +2502,7 @@ async fn app_for_multi_mode(graph_ids: &[&str]) -> (Vec<tempfile::TempDir>, Rout
 async fn multi_mode_openapi_lists_cluster_paths() {
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2519,7 +2524,7 @@ async fn multi_mode_openapi_lists_cluster_paths() {
 async fn multi_mode_openapi_drops_flat_protected_paths() {
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2557,7 +2562,7 @@ async fn multi_mode_openapi_drops_flat_protected_paths() {
 async fn multi_mode_openapi_keeps_management_paths_flat() {
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2590,7 +2595,7 @@ async fn multi_mode_openapi_keeps_management_paths_flat() {
 async fn multi_mode_openapi_uses_inventory_operation_ids() {
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2611,7 +2616,7 @@ async fn multi_mode_openapi_uses_inventory_operation_ids() {
 async fn multi_mode_openapi_declares_graph_id_path_parameter() {
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2684,7 +2689,7 @@ async fn multi_mode_operation_ids_are_unique() {
     // Canonical graph names and pinned flat ids share one unique namespace.
     let (_dirs, app) = app_for_multi_mode(&["alpha"]).await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2712,7 +2717,7 @@ async fn served_spec_always_nests_under_cluster_prefix() {
     // nested cluster surface and never the flat protected routes.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .method(Method::GET)
         .uri("/openapi.json")
         .body(Body::empty())
@@ -2797,7 +2802,7 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
             );
             let contract_parameters: Vec<_> = parameters
                 .iter()
-                .filter(|parameter| parameter["name"] == "Omnigraph-Http-Api")
+                .filter(|parameter| parameter["name"] == "Omnigraph-Api")
                 .collect();
             let oauth = path.starts_with("/.well-known/oauth-protected-resource");
             let protected =
@@ -2805,7 +2810,7 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
             if protected {
                 assert_eq!(contract_parameters.len(), 1, "{method} {path}");
                 assert_eq!(
-                    HTTP_API_CONTRACT_HEADER,
+                    API_VERSION_HEADER,
                     contract_parameters[0]["name"]
                         .as_str()
                         .unwrap()
@@ -2847,7 +2852,11 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
                 assert_eq!(parameter["required"], true);
                 assert_eq!(
                     parameter["schema"]["enum"],
-                    serde_json::json!([HTTP_API_CONTRACT])
+                    serde_json::json!(
+                        (omnigraph_server::api::compat::API_MIN
+                            ..=omnigraph_server::api::compat::API_MAX)
+                            .collect::<Vec<_>>()
+                    )
                 );
                 assert!(
                     operation["responses"]["400"]["description"]
@@ -2882,13 +2891,17 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
                         "HEAD {path} {status} must not promise a response body"
                     );
                 }
-                let contract = &response["headers"]["Omnigraph-Http-Api"];
+                let contract = &response["headers"]["Omnigraph-Api"];
                 if oauth {
                     assert!(contract.is_null(), "{method} {path} {status}");
                 } else {
                     assert_eq!(
                         contract["schema"]["enum"],
-                        serde_json::json!([HTTP_API_CONTRACT]),
+                        serde_json::json!(
+                            (omnigraph_server::api::compat::API_MIN
+                                ..=omnigraph_server::api::compat::API_MAX)
+                                .collect::<Vec<_>>()
+                        ),
                         "{method} {path} {status}"
                     );
                 }

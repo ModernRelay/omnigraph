@@ -5,9 +5,7 @@ use std::fs;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use omnigraph::db::{Omnigraph, ReadTarget};
-use omnigraph_server::api::{
-    ErrorOutput, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, SchemaOutput,
-};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER, ErrorOutput, SchemaOutput};
 use omnigraph_server::{AppState, build_app};
 use serde_json::json;
 use tower::ServiceExt;
@@ -26,7 +24,7 @@ async fn schema_apply_route_is_absent_without_graph_effects() {
     let response = app
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .method(Method::POST)
                 .uri(g("/schema/apply"))
                 .header("content-type", "application/json")
@@ -61,7 +59,7 @@ async fn schema_route_returns_current_source() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/schema"))
             .method(Method::GET)
             .body(Body::empty())
@@ -81,7 +79,7 @@ async fn schema_route_requires_bearer_token_when_auth_configured() {
     let (missing_status, missing_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/schema"))
             .method(Method::GET)
             .body(Body::empty())
@@ -98,7 +96,7 @@ async fn schema_route_requires_bearer_token_when_auth_configured() {
     let (ok_status, ok_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/schema"))
             .method(Method::GET)
             .header("authorization", "Bearer demo-token")
@@ -130,7 +128,7 @@ async fn schema_route_denied_when_actor_lacks_read_permission() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/schema"))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")

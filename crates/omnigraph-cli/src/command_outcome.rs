@@ -383,12 +383,10 @@ impl Failure {
             output.code = Some(contract.code);
             // The server's side survives this projection; the full typed
             // diagnostic (kind, direction) is the CLI's own JSON error.
-            output.api_contract = contract.mismatch.as_ref().and_then(|mismatch| {
-                Some(omnigraph_api_types::ApiContractOutput {
-                    served: mismatch.server_speaks.clone()?,
-                    accepts: mismatch.server_accepts.clone()?,
-                })
-            });
+            output.api_contract = contract
+                .mismatch
+                .as_ref()
+                .and_then(|mismatch| mismatch.server_api.clone());
             output
         } else {
             match error.downcast::<EngineWriteError>() {

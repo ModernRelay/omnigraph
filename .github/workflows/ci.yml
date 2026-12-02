@@ -1734,7 +1734,13 @@ jobs:
       - name: Self-test the checks
         run: |
           python3 scripts/check-compat-fragments.py --self-test
+          python3 scripts/release-manifest.py validate --self-test
           python3 scripts/test_classify_openapi.py
+
+      # The release manifest is the one list of the servers a client runs its
+      # live suite against (docs/dev/ci.md, "Release manifest").
+      - name: Validate the release manifest
+        run: python3 scripts/release-manifest.py validate
 
       - name: Check the registry, the fragments and the contract literal
         env:

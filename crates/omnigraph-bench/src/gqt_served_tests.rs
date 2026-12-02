@@ -833,9 +833,7 @@ mod measured_http {
     use std::time::Duration;
 
     const TOKEN: &str = "served-token-must-not-be-retained";
-    use omnigraph_api_types::{
-        HTTP_API_CONTRACT as CONTRACT, HTTP_API_CONTRACT_HEADER as CONTRACT_HEADER,
-    };
+    use omnigraph_api_types::{API_VERSION as CONTRACT, API_VERSION_HEADER as CONTRACT_HEADER};
     type Events = Arc<Mutex<Vec<String>>>;
 
     #[derive(Clone, Copy)]

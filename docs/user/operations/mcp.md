@@ -44,7 +44,7 @@ reconnecting. Its output matches the [HTTP access report](policy.md#learn-your-a
 Since 0.15 `queries` lists stored mutations too, marked `mutation: true`, and
 `mutate` no longer requires `query`.
 
-MCP does not use the `Omnigraph-Http-Api` header, so an old MCP client is not
+MCP does not use the `Omnigraph-Api` header, so an old MCP client is not
 automatically refused.
 MCP protocol negotiation is unchanged, and the old field has no alias.
 

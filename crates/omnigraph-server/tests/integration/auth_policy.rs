@@ -1,7 +1,7 @@
 //! Bearer auth, actor resolution, Cedar policy decisions, admission.
 //! Moved verbatim from tests/server.rs in the modularization.
 
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use std::env;
 use std::fs;
 use std::sync::Arc;
@@ -198,7 +198,7 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
         // The same admitted identity can name this graph in either case.
         // A data request reaches the parser only with a grant on the graph.
         let request = Request::post(g("/query"))
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header(AUTHORIZATION, format!("Bearer {identity}"))
             .header("content-type", "application/json")
             .body(Body::from(json!({"query":"not gq at all"}).to_string()))
@@ -252,7 +252,7 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
         .unwrap();
     let request = || {
         Request::builder().uri(g("/mutate")).method(Method::POST)
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .header("authorization",format!("Bearer {read}"))
         .header("x-actor-id","breakglass")
         .extension(omnigraph_server::ResolvedActor {
@@ -417,7 +417,7 @@ fn signed_load_request(token: &str, fork: bool) -> Request<Body> {
         "/load/ndjson?branch=load_review&mode=merge"
     };
     Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .uri(g(path))
         .method(Method::POST)
         .header("authorization", format!("Bearer {token}"))
@@ -505,7 +505,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
             Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}"))
         }));
         let request = Request::post(g("/load"))
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header(AUTHORIZATION, format!("Bearer {load_token}"))
             .header("content-type", "application/json")
             .body(body)
@@ -561,7 +561,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
                 .clone()
                 .oneshot(
                     Request::builder()
-                        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                        .header(API_VERSION_HEADER, API_VERSION)
                         .method(method.clone())
                         .uri(g(path))
                         .header("authorization", format!("Bearer {rejected}"))
@@ -623,7 +623,7 @@ async fn signed_merge_requires_separate_policy_permission_to_delete_source() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .method(Method::POST)
             .uri(g("/branches/merge"))
             .header("authorization", format!("Bearer {token}"))
@@ -649,6 +649,70 @@ async fn signed_merge_requires_separate_policy_permission_to_delete_source() {
     );
 }
 
+/// Every envelope version in the admitted range is served, and each answer is
+/// stamped with the version the request named, the build and the digest. A
+/// widened range must pass this for each of its versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_admitted_envelope_version_is_served_and_stamped() {
+    use omnigraph_server::api::compat::{API_MAX, API_MIN, Declaration};
+    let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
+    let digest = Declaration::server().capabilities_digest;
+    for version in API_MIN..=API_MAX {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(g("/snapshot?branch=main"))
+                    .header("authorization", "Bearer demo-token")
+                    .header(API_VERSION_HEADER, version.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "version {version}");
+        assert_eq!(
+            response.headers()[API_VERSION_HEADER],
+            version.to_string().as_str()
+        );
+        assert_eq!(
+            response.headers()[omnigraph_server::api::CAPABILITIES_HEADER],
+            digest.as_str()
+        );
+        assert!(
+            response
+                .headers()
+                .contains_key(omnigraph_server::api::BUILD_HEADER)
+        );
+    }
+    // Outside the range, or not the canonical spelling: refused, and the
+    // refusal is stamped in the server's highest version.
+    for refused in [
+        (API_MAX + 1).to_string(),
+        format!("0{API_MAX}"),
+        format!("+{API_MAX}"),
+        "0".to_string(),
+        "x".to_string(),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(g("/snapshot?branch=main"))
+                    .header("authorization", "Bearer demo-token")
+                    .header(API_VERSION_HEADER, refused.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(
+            response.headers()[API_VERSION_HEADER],
+            API_MAX.to_string().as_str(),
+            "{refused}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn healthz_succeeds_after_startup() {
     let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
@@ -659,24 +723,33 @@ async fn healthz_succeeds_after_startup() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
     assert_eq!(response.headers()["cache-control"], "no-store");
+    let response_headers = response.headers().clone();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["status"], "ok");
     // The declaration derives from the one table, and `/healthz` serves it whole.
     let declared = omnigraph_server::api::compat::Declaration::server();
-    assert_eq!(body["http_contract"], HTTP_API_CONTRACT);
+    assert_eq!(body["api"]["min"], declared.api.min);
+    assert_eq!(body["api"]["max"], declared.api.max);
     assert_eq!(
-        body["http_accepts"],
-        serde_json::json!(declared.http_accepts)
+        body["gq_languages"],
+        serde_json::json!(declared.gq_languages)
     );
     assert_eq!(
         body["capabilities"],
         serde_json::json!(declared.capabilities)
+    );
+    assert_eq!(body["capabilities_digest"], declared.capabilities_digest);
+    // Every response says which build answered and what that build holds.
+    assert_eq!(
+        response_headers[omnigraph_server::api::CAPABILITIES_HEADER],
+        declared.capabilities_digest.as_str()
+    );
+    assert_eq!(
+        response_headers[omnigraph_server::api::BUILD_HEADER],
+        omnigraph_server::api::build::reported_version(env!("CARGO_PKG_VERSION")).as_str()
     );
     assert_eq!(
         body["internal_schema"]["writes"].as_u64().unwrap(),
@@ -709,10 +782,7 @@ async fn healthz_succeeds_after_startup() {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
-            assert_eq!(
-                response.headers()[HTTP_API_CONTRACT_HEADER],
-                HTTP_API_CONTRACT
-            );
+            assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
             if path == "/healthz" {
                 assert_eq!(response.headers()["cache-control"], "no-store");
             }
@@ -729,17 +799,14 @@ async fn healthz_succeeds_after_startup() {
     let response = app
         .oneshot(
             Request::head("/healthz")
-                .header(HTTP_API_CONTRACT_HEADER, "unsupported")
+                .header(API_VERSION_HEADER, "unsupported")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -756,17 +823,17 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
     })
     .to_string();
     let expected_message =
-        format!("exactly one Omnigraph-Http-Api header with value {HTTP_API_CONTRACT} is required");
+        format!("exactly one Omnigraph-Api header with value {API_VERSION} is required");
     let cases = [
         Vec::new(),
         vec![HeaderValue::from_static("0.11")],
         vec![HeaderValue::from_static("0.12")],
         vec![HeaderValue::from_static("0.13")],
         vec![HeaderValue::from_static("0.15")],
-        vec![HeaderValue::from_str(&format!("{HTTP_API_CONTRACT}, {HTTP_API_CONTRACT}")).unwrap()],
+        vec![HeaderValue::from_str(&format!("{API_VERSION}, {API_VERSION}")).unwrap()],
         vec![
-            HeaderValue::from_static(HTTP_API_CONTRACT),
-            HeaderValue::from_static(HTTP_API_CONTRACT),
+            HeaderValue::from_static(API_VERSION),
+            HeaderValue::from_static(API_VERSION),
         ],
         vec![HeaderValue::from_static("")],
         vec![HeaderValue::from_bytes(&[0xff]).unwrap()],
@@ -784,7 +851,7 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
             .header("authorization", "Bearer demo-token")
             .header("content-type", "application/json");
         for value in values {
-            request = request.header(HTTP_API_CONTRACT_HEADER, value);
+            request = request.header(API_VERSION_HEADER, value);
         }
         let response = app
             .clone()
@@ -792,10 +859,7 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.headers()[HTTP_API_CONTRACT_HEADER],
-            HTTP_API_CONTRACT
-        );
+        assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
         let error: ErrorOutput =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
@@ -804,9 +868,16 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
             Some(omnigraph_server::api::ErrorCode::ApiContractMismatch)
         );
         assert_eq!(error.error, expected_message);
-        let contract = error.api_contract.expect("refusal names the server's side");
-        assert_eq!(contract.served, HTTP_API_CONTRACT);
-        assert_eq!(contract.accepts, [HTTP_API_CONTRACT]);
+        let range = error
+            .api_contract
+            .expect("refusal names the server's range");
+        assert_eq!(
+            (range.min, range.max),
+            (
+                omnigraph_server::api::compat::API_MIN,
+                omnigraph_server::api::compat::API_MAX
+            )
+        );
         assert_eq!(
             polls.load(Ordering::SeqCst),
             0,
@@ -838,10 +909,7 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
     assert!(
         to_bytes(response.into_body(), usize::MAX)
             .await
@@ -864,16 +932,13 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         StatusCode::UNAUTHORIZED,
         "authentication runs first"
     );
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
 
     let response = app
         .clone()
         .oneshot(
             Request::post(g("/mutate"))
-                .header("Omnigraph-Http-Api", HTTP_API_CONTRACT)
+                .header("Omnigraph-Api", API_VERSION)
                 .header("authorization", "Bearer demo-token")
                 .header("content-type", "application/json")
                 .body(Body::from(payload))
@@ -882,15 +947,12 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
     assert!(manifest_dataset_version(&graph).await > before);
 
     for request in [
         Request::post(g("/mutate"))
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer demo-token")
             .header("content-type", "application/json")
             .body(Body::from("{"))
@@ -899,10 +961,7 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
     ] {
         let response = app.clone().oneshot(request).await.unwrap();
         assert!(response.status().is_client_error());
-        assert_eq!(
-            response.headers()[HTTP_API_CONTRACT_HEADER],
-            HTTP_API_CONTRACT
-        );
+        assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
     }
 }
 
@@ -922,7 +981,7 @@ async fn malformed_and_unrouted_requests_answer_the_error_body() {
         Request::builder()
             .method(method)
             .uri(path)
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("authorization", "Bearer demo-token")
             .header("content-type", "application/json")
             .body(Body::from(body))
@@ -1008,8 +1067,8 @@ async fn malformed_and_unrouted_requests_answer_the_error_body() {
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), status, "{what}");
         assert_eq!(
-            response.headers()[HTTP_API_CONTRACT_HEADER],
-            HTTP_API_CONTRACT,
+            response.headers()[API_VERSION_HEADER],
+            API_VERSION,
             "{what}"
         );
         if status == StatusCode::METHOD_NOT_ALLOWED {
@@ -1067,7 +1126,7 @@ async fn an_unserved_method_on_a_protected_route_answers_after_every_guard() {
         let mut request = expecting(method.clone(), &path, Some("demo-token"), &[], None);
         request
             .headers_mut()
-            .insert(HTTP_API_CONTRACT_HEADER, HeaderValue::from_static("0.11"));
+            .insert(API_VERSION_HEADER, HeaderValue::from_static("0.11"));
         let (status, body) = json_response(&app, request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
         assert_code(body, ErrorCode::ApiContractMismatch, &what);
@@ -1121,7 +1180,7 @@ async fn protected_routes_require_bearer_token() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::GET)
             .body(Body::empty())
@@ -1290,7 +1349,7 @@ async fn issue_1020_every_401_carries_the_one_bearer_challenge() {
                 let mut request = Request::builder()
                     .method(Method::from_bytes(method.as_bytes()).unwrap())
                     .uri(uri)
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .header("content-type", "application/json");
                 for value in values {
                     request = request.header(AUTHORIZATION, *value);
@@ -1337,7 +1396,7 @@ async fn issue_1020_every_401_carries_the_one_bearer_challenge() {
         ] {
             let request = Request::builder()
                 .uri("/graphs/default/branches")
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .header(AUTHORIZATION, value)
                 .body(Body::empty())
                 .unwrap();
@@ -1368,7 +1427,7 @@ async fn issue_1020_every_401_carries_the_one_bearer_challenge() {
     let response = open_app
         .oneshot(
             Request::get("/graphs/discovery")
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1403,7 +1462,7 @@ async fn issue_1172_an_unadmitted_subject_is_refused_without_a_sign_in_challenge
         let request = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).unwrap())
             .uri(uri)
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .header("host", "localhost")
@@ -1467,7 +1526,7 @@ async fn protected_routes_accept_valid_bearer_token_while_healthz_stays_open() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri("/healthz")
                 .method(Method::GET)
                 .body(Body::empty())
@@ -1480,7 +1539,7 @@ async fn protected_routes_accept_valid_bearer_token_while_healthz_stays_open() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::GET)
             .header("authorization", "Bearer demo-token")
@@ -1504,7 +1563,7 @@ async fn protected_routes_accept_any_configured_team_bearer_token() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::GET)
             .header("authorization", "Bearer token-two")
@@ -1555,7 +1614,7 @@ rules:
     let (ok_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-a")
@@ -1570,7 +1629,7 @@ rules:
     let (denied_status, denied_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-b")
@@ -1589,7 +1648,7 @@ rules:
     let (bad_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer wrong-token")
@@ -1645,7 +1704,7 @@ rules:
     let (spoof_up_status, spoof_up_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-b")
@@ -1671,7 +1730,7 @@ rules:
     let (spoof_down_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-a")
@@ -1692,7 +1751,7 @@ rules:
     let (empty_spoof_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-b")
@@ -1719,7 +1778,7 @@ async fn policy_allows_read_but_distinguishes_401_from_403() {
     let (missing_status, missing_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .body(Body::empty())
@@ -1736,7 +1795,7 @@ async fn policy_allows_read_but_distinguishes_401_from_403() {
     let (snapshot_status, snapshot_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/snapshot?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -1754,7 +1813,7 @@ async fn policy_allows_read_but_distinguishes_401_from_403() {
     let (forbidden_status, forbidden_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/export"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -1774,7 +1833,7 @@ async fn policy_allows_read_but_distinguishes_401_from_403() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(g("/export"))
                 .method(Method::POST)
                 .header("authorization", "Bearer admin-token")
@@ -1828,7 +1887,7 @@ async fn policy_uses_resolved_branch_for_snapshot_reads() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/query"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -1854,7 +1913,7 @@ async fn policy_uses_resolved_branch_for_snapshot_reads() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(&blob_uri)
                 .method(Method::GET)
                 .body(Body::empty())
@@ -1868,7 +1927,7 @@ async fn policy_uses_resolved_branch_for_snapshot_reads() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(&blob_uri)
                 .method(Method::GET)
                 .header("authorization", "Bearer denied-token")
@@ -1883,7 +1942,7 @@ async fn policy_uses_resolved_branch_for_snapshot_reads() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(&blob_uri)
                 .method(Method::GET)
                 .header("authorization", "Bearer team-token")
@@ -1926,7 +1985,7 @@ async fn policy_authorizes_omitted_commit_list_branch_as_main() {
     let (explicit_status, explicit_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/commits?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -1939,7 +1998,7 @@ async fn policy_authorizes_omitted_commit_list_branch_as_main() {
     let (omitted_status, omitted_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/commits"))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -2000,7 +2059,7 @@ async fn policy_commit_publish_and_drop_denials_are_indistinguishable_from_unkno
     let unknown_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let control = |method: Method, path: String| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(&path))
             .method(method)
             .header("authorization", "Bearer writer-token")
@@ -2130,7 +2189,7 @@ async fn policy_unattached_child_writes_authorize_on_the_recorded_target() {
             body["branch"] = json!(branch);
         }
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header("authorization", format!("Bearer {token}"))
@@ -2240,7 +2299,7 @@ async fn policy_unattached_child_writes_authorize_on_the_recorded_target() {
 
     let read_snapshot = |token: &str, snapshot: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/query"))
             .method(Method::POST)
             .header("authorization", format!("Bearer {token}"))
@@ -2329,7 +2388,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
     let (forbidden_status, forbidden_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(&format!("/commits/{feature_commit}/changes")))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -2342,7 +2401,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
     let (unknown_status, unknown_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(&format!("/commits/{unknown_id}/changes")))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -2369,7 +2428,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
     // as a side that names nothing.
     let get = |uri: String| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(&uri))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -2501,7 +2560,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -2550,7 +2609,7 @@ async fn policy_merge_dry_run_needs_read_and_not_branch_merge() {
     );
     let merge = |dry_run: bool| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -2640,7 +2699,7 @@ async fn policy_branch_review_needs_read_on_the_target() {
     );
     let get = |uri: &str, token: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(uri))
             .method(Method::GET)
             .header("authorization", format!("Bearer {token}"))
@@ -2803,7 +2862,7 @@ async fn policy_diff_continuation_follows_a_moved_inherited_head() {
     );
     let get = |uri: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(uri))
             .method(Method::GET)
             .header("authorization", "Bearer agent-token")
@@ -2885,7 +2944,7 @@ async fn policy_blocks_change_on_protected_main_but_allows_unprotected_branch() 
     let (main_status, main_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -2911,7 +2970,7 @@ async fn policy_blocks_change_on_protected_main_but_allows_unprotected_branch() 
     let (feature_status, feature_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -2941,7 +3000,7 @@ async fn policy_blocks_change_on_protected_main_but_allows_unprotected_branch() 
         let (status, output) = json_response(
             &app,
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(g(&format!(
                     "/blob?entity=node&type=Person&id=Alice&property=avatar&branch={branch}"
                 )))
@@ -3010,7 +3069,7 @@ async fn policy_blocks_non_admin_merge_to_main_and_allows_admin() {
     let (deny_status, deny_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -3029,7 +3088,7 @@ async fn policy_blocks_non_admin_merge_to_main_and_allows_admin() {
     let (allow_status, allow_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer admin-token")
@@ -3063,7 +3122,7 @@ rules:
 
 fn statement_request(path: &str, token: &str, source: &str) -> Request<Body> {
     Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .uri(g(path))
         .method(Method::POST)
         .header("authorization", format!("Bearer {token}"))
@@ -3104,7 +3163,7 @@ async fn branch_statements_take_their_routes_policy_decision() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::POST)
             .header("authorization", "Bearer reader-token")
@@ -3141,7 +3200,7 @@ async fn branch_statements_take_their_routes_policy_decision() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::POST)
             .header("authorization", "Bearer reader-token")
@@ -3224,7 +3283,7 @@ async fn branch_list_is_denied_by_a_branch_scoped_read_rule_as_the_route_is() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/query"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -3407,7 +3466,7 @@ async fn authenticated_change_stamps_actor_on_commits() {
     let (change_status, change_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header("authorization", "Bearer token-one")
@@ -3422,7 +3481,7 @@ async fn authenticated_change_stamps_actor_on_commits() {
     let (commits_status, commits_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/commits?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-one")
@@ -3455,7 +3514,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
     let (create_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches"))
             .method(Method::POST)
             .header("authorization", "Bearer token-one")
@@ -3476,7 +3535,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
     let (change_status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header("authorization", "Bearer token-one")
@@ -3498,7 +3557,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
     let (merge_status, merge_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer token-two")
@@ -3513,7 +3572,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
     let (commit_status, commit_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/commits?branch=main"))
             .method(Method::GET)
             .header("authorization", "Bearer token-two")
@@ -3572,7 +3631,7 @@ async fn branch_merge_delete_branch_policy_denial_is_non_fatal() {
     let (merge_status, merge_body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/branches/merge"))
             .method(Method::POST)
             .header("authorization", "Bearer token-admin")
@@ -3693,7 +3752,7 @@ async fn oversized_request_body_returns_payload_too_large() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(g("/query"))
                 .method(Method::POST)
                 .header("content-type", "application/json")
@@ -3714,7 +3773,7 @@ async fn default_deny_mode_refuses_read_unless_the_operator_opts_in() {
     let schema = fs::read_to_string(fixture("test.pg")).unwrap();
     let read = |path: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(path))
             .method(Method::GET)
             .header(AUTHORIZATION, "Bearer demo-token")
@@ -3736,7 +3795,7 @@ async fn default_deny_mode_refuses_read_unless_the_operator_opts_in() {
         let (status, body) = json_response(
             &app,
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(g("/query"))
                 .method(Method::POST)
                 .header(AUTHORIZATION, "Bearer demo-token")
@@ -3767,7 +3826,7 @@ async fn default_deny_mode_rejects_change_with_forbidden() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/mutate"))
             .method(Method::POST)
             .header(AUTHORIZATION, "Bearer demo-token")
@@ -3856,7 +3915,7 @@ async fn change_routes_enforce_bearer_and_policy() {
         (g("/changes/baseline"), Method::POST),
     ] {
         let request = Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(uri)
             .method(method)
             .header("content-type", "application/json")
@@ -3870,7 +3929,7 @@ async fn change_routes_enforce_bearer_and_policy() {
     let (status, feed) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/changes?start=beginning"))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -3892,7 +3951,7 @@ async fn change_routes_enforce_bearer_and_policy() {
     let (status, _) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(&format!("/commits/{commit_id}/changes")))
             .method(Method::GET)
             .header("authorization", "Bearer team-token")
@@ -3906,7 +3965,7 @@ async fn change_routes_enforce_bearer_and_policy() {
     let (status, forbidden) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g("/changes/baseline"))
             .method(Method::POST)
             .header("authorization", "Bearer team-token")
@@ -3926,7 +3985,7 @@ async fn change_routes_enforce_bearer_and_policy() {
         .clone()
         .oneshot(
             Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .uri(g("/changes/baseline"))
                 .method(Method::POST)
                 .header("authorization", "Bearer admin-token")
@@ -3985,7 +4044,7 @@ rules:
     let app = build_app(state);
     let post = |path: &str, body: Value| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(path))
             .method(Method::POST)
             .header("authorization", "Bearer token-a")
@@ -3995,7 +4054,7 @@ rules:
     };
     let get = |path: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(path))
             .method(Method::GET)
             .header("authorization", "Bearer token-a")
@@ -4202,7 +4261,7 @@ async fn policy_commit_list_continuation_stays_on_a_readable_branch() {
     );
     let get_as = |uri: &str, token: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri(g(uri))
             .method(Method::GET)
             .header("authorization", format!("Bearer {token}"))
@@ -4322,7 +4381,7 @@ fn expecting(
     body: Option<Value>,
 ) -> Request<Body> {
     let mut request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .uri(uri)
         .method(method);
     if let Some(token) = token {
@@ -4453,7 +4512,7 @@ async fn expected_actor_header_narrows_a_request_and_never_supplies_an_actor() {
         &["act-ragnor"],
         None,
     );
-    no_contract.headers_mut().remove(HTTP_API_CONTRACT_HEADER);
+    no_contract.headers_mut().remove(API_VERSION_HEADER);
     let (status, body) = json_response(&app, no_contract).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_code(body, ErrorCode::ApiContractMismatch, "contract first");
@@ -4497,7 +4556,7 @@ async fn expected_actor_header_narrows_a_request_and_never_supplies_an_actor() {
 
 async fn access(app: &axum::Router, query: &str, token: Option<&str>) -> (StatusCode, Value) {
     let mut request = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .uri(g(&format!("/access{query}")))
         .method(Method::GET);
     if let Some(token) = token {

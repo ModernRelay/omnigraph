@@ -643,8 +643,8 @@ fn a_source_this_cli_cannot_parse_is_sent_to_the_server_verbatim() {
         assert_eq!(requests[1].path, route);
         assert_eq!(requests[1].body[source_field], SOURCE);
         assert_eq!(
-            requests[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
-            omnigraph_api_types::HTTP_API_CONTRACT
+            requests[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+            omnigraph_api_types::API_VERSION
         );
         server.assert_complete();
     }

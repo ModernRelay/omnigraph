@@ -14,6 +14,7 @@ omnigraph-compiler = { path = "../omnigraph-compiler", version = "0.17.2" }
 omnigraph-policy = { path = "../omnigraph-policy", version = "0.17.2" }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
 utoipa = { workspace = true }
 
 [dev-dependencies]

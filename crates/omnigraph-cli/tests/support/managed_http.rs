@@ -441,8 +441,8 @@ impl IntentApiFixture {
                                 .get(format!("{upstream}/cluster/deployments/{id}"))
                                 .timeout(Duration::from_secs(2))
                                 .header(
-                                    omnigraph_api_types::HTTP_API_CONTRACT_HEADER,
-                                    omnigraph_api_types::HTTP_API_CONTRACT,
+                                    omnigraph_api_types::API_VERSION_HEADER,
+                                    omnigraph_api_types::API_VERSION,
                                 );
                             if let Some(token) = request.headers.get("authorization") {
                                 status = status.header("authorization", token);
@@ -597,12 +597,26 @@ impl IntentApiFixture {
                 if graph
                     && forwarding.is_none()
                     && !reply.headers.iter().any(|(name, _)| {
-                        name.eq_ignore_ascii_case(omnigraph_api_types::HTTP_API_CONTRACT_HEADER)
+                        name.eq_ignore_ascii_case(omnigraph_api_types::API_VERSION_HEADER)
                     })
                 {
                     reply.headers.push((
-                        omnigraph_api_types::HTTP_API_CONTRACT_HEADER.into(),
-                        omnigraph_api_types::HTTP_API_CONTRACT.into(),
+                        omnigraph_api_types::API_VERSION_HEADER.into(),
+                        omnigraph_api_types::API_VERSION.into(),
+                    ));
+                }
+                // A server stamps the capability digest of its build on every
+                // response; a graph fixture is a server that declares everything
+                // the CLI may require.
+                if graph
+                    && forwarding.is_none()
+                    && !reply.headers.iter().any(|(name, _)| {
+                        name.eq_ignore_ascii_case(omnigraph_api_types::CAPABILITIES_HEADER)
+                    })
+                {
+                    reply.headers.push((
+                        omnigraph_api_types::CAPABILITIES_HEADER.into(),
+                        omnigraph_api_types::compat::Declaration::server().capabilities_digest,
                     ));
                 }
                 let mut response = format!(

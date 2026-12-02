@@ -7,8 +7,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use omnigraph_server::api::{
-    ErrorOutput, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, QueryRequest, ReadOutput,
-    SchemaOutput,
+    API_VERSION, API_VERSION_HEADER, ErrorOutput, QueryRequest, ReadOutput, SchemaOutput,
 };
 use omnigraph_server::{AppState, build_app};
 use serde_json::Value;
@@ -21,7 +20,7 @@ const OPERATORS: &str =
 
 fn catalogue_query(token: Option<&str>, request: &QueryRequest) -> Request<Body> {
     let mut builder = Request::builder()
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .uri("/graphs/og_catalog/query")
         .method(Method::POST)
         .header("content-type", "application/json");
@@ -120,7 +119,7 @@ async fn catalogue_scope_serves_reads_and_refuses_everything_else() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs/og_catalog/mutate")
             .method(Method::POST)
             .header("authorization", "Bearer token-a")

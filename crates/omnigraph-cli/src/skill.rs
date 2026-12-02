@@ -198,7 +198,7 @@ pub(crate) fn export(dir: &Path, force: bool) -> Result<SkillExportOutput> {
         skill: omnigraph_skill::NAME.to_string(),
         skill_version: skill_version.clone(),
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
-        http_contract: omnigraph_api_types::HTTP_API_CONTRACT.to_string(),
+        http_contract: omnigraph_api_types::API_VERSION.to_string(),
         files: digests,
     };
     let mut bytes = serde_json::to_vec_pretty(&record)?;
@@ -213,7 +213,7 @@ pub(crate) fn export(dir: &Path, force: bool) -> Result<SkillExportOutput> {
         skill: omnigraph_skill::NAME,
         skill_version,
         cli_version: env!("CARGO_PKG_VERSION"),
-        http_contract: omnigraph_api_types::HTTP_API_CONTRACT,
+        http_contract: omnigraph_api_types::API_VERSION,
         files: current.into_iter().collect(),
         record: RECORD,
         removed,

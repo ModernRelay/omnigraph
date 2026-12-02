@@ -2,18 +2,20 @@
 """Classify an `openapi.json` change for the `openapi-classify` job.
 
 Reads `oasdiff changelog --format json` output (run with `--flatten-allof` and
-the policy in `.github/oasdiff-severity.txt`), the base and head contract
-literal, and the pull request's compat trailers; prints the markdown for the
+the policy in `.github/oasdiff-severity.txt`), the base and head envelope
+range, and the pull request's compat trailers; prints the markdown for the
 sticky pull-request comment and exits 1 when the change is unacceptable
 (docs/dev/ci.md, "Compatibility declaration"):
 
-- The `Omnigraph-Http-Api` header enum is the admission identifier. Its changes
-  are reported separately and never count as the shape break that justifies a
-  contract move.
-- A shape break (an ERR-level wire change) must leave the contract above the
-  newest released minor: a second break inside an unreleased minor needs no
-  new value, a break after the minor shipped needs the next one.
-- A moved contract needs a wire ERR, except the fixed reset 0.14 to 0.18.
+- The `Omnigraph-Api` header parameter (and the retired `Omnigraph-Http-Api`
+  one) is the admission identifier. Its changes are reported separately and
+  never count as the shape break that justifies an envelope move.
+- A shape break (an ERR-level wire change) inside an envelope version that a
+  stable release already serves is refused: add the next version (`api=add`),
+  keeping the old one through its deprecation window. Inside an unreleased
+  version a second break needs no new value.
+- `api=add` needs a wire ERR; `api=reset` (the one move from the legacy
+  contract) and `api=retire` need none.
 - No WARN is ignored: each is listed and needs the pull request's compat
   trailer to acknowledge it.
 - A new response enum value is INFO only for properties listed in
@@ -40,10 +42,9 @@ MARKER = "<!-- openapi-classify -->"
 ERR, WARN = 3, 2
 ADDITIVE = {"new-endpoint", "endpoint-added", "new-optional-request-parameter", "new-optional-request-property",
             "new-request-path-parameter", "api-path-added"}
-ADMISSION_HEADER = "`Omnigraph-Http-Api`"
+ADMISSION_HEADERS = ("`Omnigraph-Api`", "`Omnigraph-Http-Api`")
 ENUM_ADDED = "response-property-enum-value-added"
 WITH_DEPRECATION = re.compile(r".*-removed-with-deprecation$")
-RESET_FROM, RESET_TO = "0.14", "0.18"
 FLOOR_DAYS = 14
 
 _SPEC = importlib.util.spec_from_file_location("check_compat_fragments", Path(__file__).with_name("check-compat-fragments.py"))
@@ -54,8 +55,10 @@ _SPEC.loader.exec_module(compat)
 
 
 def is_admission(change: dict) -> bool:
-    """A change to the header parameter that carries the admission identifier."""
-    return change.get("id", "").startswith("request-parameter-enum-value-") and ADMISSION_HEADER in change.get("text", "")
+    """A change to the header parameter that carries the admission identifier (the
+    envelope version, or the legacy contract it replaced)."""
+    text = change.get("text", "")
+    return "parameter" in change.get("id", "") and any(header in text for header in ADMISSION_HEADERS)
 
 
 def enum_property(change: dict) -> str | None:
@@ -69,15 +72,17 @@ def load_allowlist(text: str) -> frozenset[str]:
     return frozenset(line for line in lines if line)
 
 
-def classify(changes: list[dict], base_contract: str | None, head_contract: str | None,
-             base_table: str | None, head_table: str | None, *, released: set[tuple[int, int]] | None = None,
+def classify(changes: list[dict], base_api: dict | None, head_api: dict | None,
+             base_table: str | None, head_table: str | None, *, released_api_max: int | None = None,
              extensible: frozenset[str] = frozenset(), acknowledged: bool = False,
              floors: dict[str, str] | None = None) -> tuple[str, bool]:
     """(markdown comment, whether the change is acceptable).
 
-    `acknowledged` says the pull request carries a compat trailer; `floors`
-    maps a with-deprecation removal's `operation path` to a reason it fails
-    the deprecation floor (absent when the floor is met or unverifiable)."""
+    `released_api_max` is the newest envelope version a declared stable release
+    serves (`compat/releases.json` at the base). `acknowledged` says the pull
+    request carries a compat trailer; `floors` maps a with-deprecation
+    removal's `operation path` to a reason it fails the deprecation floor
+    (absent when the floor is met or unverifiable)."""
     admission = [c for c in changes if is_admission(c)]
     wire = [c for c in changes if not is_admission(c)]
     errs = [c for c in wire if c.get("level") == ERR]
@@ -88,26 +93,22 @@ def classify(changes: list[dict], base_contract: str | None, head_contract: str 
     added = [c for c in wire if c.get("id") in ADDITIVE]
     base_caps, _ = compat.parse_table(base_table)
     head_caps, _ = compat.parse_table(head_table)
-    moved = base_contract != head_contract
-    reset = (base_contract, head_contract) == (RESET_FROM, RESET_TO)
-    newest = max(released) if released else None
-    head_tuple = compat.contract_tuple(head_contract)
+    kind, reason = compat.api_kind(base_api, head_api)
     problems, notes = [], []
-    if errs and not moved:
-        if newest is not None and head_tuple is not None and head_tuple <= newest:
-            problems.append(f"{len(errs)} wire ERR change(s) while the contract `{head_contract}` is already "
-                            f"released (newest released minor {newest[0]}.{newest[1]}): a break after a release "
-                            "moves the contract to the next minor.")
+    if reason:
+        problems.append(f"the envelope range: {reason}.")
+    served = head_api["max"] if head_api and head_api.get("max") is not None else None
+    if errs and kind == "unchanged":
+        if released_api_max is not None and served is not None and served <= released_api_max:
+            problems.append(f"{len(errs)} wire ERR change(s) inside envelope version {served}, which a stable "
+                            f"release already serves (newest released: {released_api_max}): add version "
+                            f"{released_api_max + 1} (`api=add`) and keep {served} through its deprecation window.")
         else:
-            notes.append(f"{len(errs)} wire ERR change(s) inside the unreleased contract `{head_contract}`: "
-                         "a second break in the same minor needs no new value.")
-    if moved and not reset and not errs:
-        problems.append(f"`HTTP_API_CONTRACT` moved `{base_contract}` -> `{head_contract}` with no wire ERR change: "
-                        "the contract moves only for a shape break (header-enum changes do not count, and the "
-                        f"only baseline reset is {RESET_FROM} -> {RESET_TO}).")
-    if moved and not reset and newest is not None and head_tuple is not None and head_tuple <= newest:
-        problems.append(f"the new contract `{head_contract}` is not above the newest released minor "
-                        f"{newest[0]}.{newest[1]}.")
+            notes.append(f"{len(errs)} wire ERR change(s) inside the unreleased envelope version {served}: "
+                         "a second break in the same version needs no new value.")
+    if kind == "add" and not errs:
+        problems.append(f"`API_MAX` rose to {served} with no wire ERR change: a version is added only for a "
+                        "shape break (header changes do not count).")
     if (warns or reviews) and not acknowledged:
         problems.append(f"{len(warns)} WARN and {len(reviews)} review-required change(s) need the pull request's "
                         "compat trailer (a changelog.d fragment) to acknowledge them.")
@@ -120,8 +121,9 @@ def classify(changes: list[dict], base_contract: str | None, head_contract: str 
     if added and base_caps == head_caps:
         notes.append(f"{len(added)} added operation(s) or parameter(s) with an empty capability diff: "
                      "add a capability if a client must detect them before sending.")
+    span = lambda api: "none" if not api else (api["legacy"] and f"legacy {api['legacy']}") or f"{api['min']}..{api['max']}"  # noqa: E731
     lines = [MARKER, "### OpenAPI classification", "",
-             f"Contract `{base_contract}` -> `{head_contract}`; {len(wire)} wire change(s) "
+             f"Envelope `{span(base_api)}` -> `{span(head_api)}` ({kind or 'invalid'}); {len(wire)} wire change(s) "
              f"({len(errs)} ERR, {len(warns)} WARN, {len(reviews)} review-required enum addition(s), "
              f"{len(deprecated)} removal(s) after deprecation, {len(added)} additive operation/parameter), "
              f"{len(admission)} admission-identifier change(s) reported separately."]
@@ -132,8 +134,8 @@ def classify(changes: list[dict], base_contract: str | None, head_contract: str 
         if len(group) > 20:
             lines.append(f"- ... and {len(group) - 20} more {label} change(s)")
     if admission:
-        lines.append(f"- Admission: {len(admission)} change(s) to the `Omnigraph-Http-Api` enum "
-                     "(derived from the accepted set; never a justification for a contract move).")
+        lines.append(f"- Admission: {len(admission)} change(s) to the `Omnigraph-Api` header parameter "
+                     "(derived from the envelope range; never a justification for an envelope move).")
     return "\n".join(lines) + "\n", not problems
 
 
@@ -193,6 +195,7 @@ def main() -> int:
     parser.add_argument("--base", help="base commit")
     parser.add_argument("--out", help="write the markdown here")
     parser.add_argument("--released", help="comma-separated released minors, for tests")
+    parser.add_argument("--released-api-max", type=int, help="newest released envelope version, for tests")
     parser.add_argument("--extensible", default=".github/oasdiff-extensible-enums.txt")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -206,12 +209,15 @@ def main() -> int:
     base_table, base_lib = show(args.base, table), show(args.base, lib)
     changes = json.loads(Path(args.changelog).read_text() or "[]") or []
     released = compat.released_minors(args.released)
+    released_api_max = args.released_api_max
+    if released_api_max is None:
+        released_api_max = compat.released_api_max_of(show(args.base, compat.MANIFEST))
     fragments = {p: Path(p).read_text() for p in compat.changed_fragments(args.base) if Path(p).is_file()}
     acknowledged = any(compat.TRAILER.match(line) for text in fragments.values() for line in text.splitlines())
     allow = Path(args.extensible)
     markdown, ok = classify(
-        changes, compat.contract_of(base_table, base_lib), compat.contract_of(head_table, head_lib), base_table, head_table,
-        released=released, extensible=load_allowlist(allow.read_text()) if allow.is_file() else frozenset(),
+        changes, compat.parse_api(base_table, base_lib), compat.parse_api(head_table, head_lib), base_table, head_table,
+        released_api_max=released_api_max, extensible=load_allowlist(allow.read_text()) if allow.is_file() else frozenset(),
         acknowledged=acknowledged, floors=deprecation_floors(changes, released, datetime.datetime.now(datetime.timezone.utc)))
     Path(args.out).write_text(markdown)
     print(markdown)

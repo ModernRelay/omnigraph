@@ -92,8 +92,8 @@ pub fn graph_http_client() -> Client {
     Client::builder()
         .add_root_certificate(tls_gateway::certificate())
         .default_headers(reqwest::header::HeaderMap::from_iter([(
-            reqwest::header::HeaderName::from_static(omnigraph_api_types::HTTP_API_CONTRACT_HEADER),
-            reqwest::header::HeaderValue::from_static(omnigraph_api_types::HTTP_API_CONTRACT),
+            reqwest::header::HeaderName::from_static(omnigraph_api_types::API_VERSION_HEADER),
+            reqwest::header::HeaderValue::from_static(omnigraph_api_types::API_VERSION),
         )]))
         .build()
         .unwrap()

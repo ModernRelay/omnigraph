@@ -1,39 +1,68 @@
 //! The declaration: every fact a server states about what it speaks, in one
-//! table. `GET /healthz`, `omnigraph version --json`, the contract header, the
-//! header enum in `openapi.json` and the docs all derive from it.
+//! table. `GET /healthz` (the discovery document), `omnigraph version --json`,
+//! the `Omnigraph-Api` envelope range in `openapi.json`, the stamp on every
+//! response and the docs all derive from it.
 //!
 //! A server declares; a client decides; CI proves
 //! ([the RFC](../../../docs/rfcs/2026-12-02-declared-client-contract.md)).
-//! Declaration is descriptive: the server still admits a request statelessly,
-//! by exact membership in [`HTTP_ACCEPTS`].
+//! Declaration is descriptive; admission is exact, stateless and by range.
+//!
+//! Two primitives that never overlap:
+//!
+//! - the **envelope version**, a small integer covering only what every
+//!   request depends on (headers, authentication, error shape, framing),
+//!   decoupled from release numbers; and
+//! - **capabilities**, named promises a client can choose to depend on.
+//!
+//! Everything behavioural is a capability. Any other behaviour change stays
+//! compatible or bumps the envelope.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
-/// The HTTP contract this build speaks: the release minor that first served
-/// this wire shape. The literal lives in [`crate::HTTP_API_CONTRACT`], where
-/// release tooling and the docs check already read it; this is the table's
-/// name for it. It moves only for a shape break that CI classifies, or
-/// once as the declared baseline reset of 0.18; never for behaviour (a
-/// [`Capability`]), GQ language, or storage.
-pub const HTTP_CONTRACT: &str = crate::HTTP_API_CONTRACT;
+/// The lowest envelope version this build admits.
+pub const API_MIN: u32 = 1;
 
-/// The contracts a protected request may name. Today one element, so
-/// admission is exact; widening it is a server change that every client
-/// already reads as set membership.
-pub const HTTP_ACCEPTS: &[&str] = &[HTTP_CONTRACT];
+/// The highest envelope version this build admits; the one it answers in when
+/// a request names none.
+pub const API_MAX: u32 = 1;
 
-// The singleton is the only supported case: `accepts == [served]`. Widening it
-// needs, per added contract, one implemented request/response codec, explicit
-// response stamping on success and refusal, and a real-server matrix test (the
-// RFC's Admission section). Until then the build refuses to compile a wider set.
+/// Envelope versions inside the range that are announced for removal. A
+/// version stays listed here for at least two released minors and 60 days
+/// before `API_MIN` rises past it.
+pub const API_DEPRECATED: &[u32] = &[];
+
+/// The GQ language versions this build compiles, lowest first.
+pub const GQ_LANGUAGES: &[&str] = &["2"];
+
 const _: () = {
-    assert!(HTTP_ACCEPTS.len() == 1);
-    assert!(is_contract_bytes(HTTP_CONTRACT.as_bytes()));
+    assert!(API_MIN >= 1 && API_MIN <= API_MAX);
+    let mut index = 0;
+    while index < API_DEPRECATED.len() {
+        assert!(API_DEPRECATED[index] >= API_MIN && API_DEPRECATED[index] <= API_MAX);
+        index += 1;
+    }
+    assert!(!GQ_LANGUAGES.is_empty());
 };
 
-/// The GQ language this build compiles, or `None` for GQ 2.
-pub const GQ_LANGUAGE: Option<&str> = None;
+/// The decimal text of `value`, the one spelling admission accepts.
+pub fn version_text(value: u32) -> String {
+    value.to_string()
+}
+
+/// The envelope version a header value names, or `None` when it is not the
+/// canonical spelling: ASCII digits, no sign, no spaces, no leading zero.
+/// Admission compares nothing else, so `+1` and `01` are not `1`.
+pub fn parse_version(value: &[u8]) -> Option<u32> {
+    let canonical = !value.is_empty()
+        && value.iter().all(u8::is_ascii_digit)
+        && (value.len() == 1 || value[0] != b'0');
+    if !canonical {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
 
 /// The surface a change or capability belongs to. The same names tag
 /// changelog fragments (`<!-- compat: surface=... -->`).
@@ -158,22 +187,64 @@ pub struct InternalSchemaDeclaration {
     pub serves: [u32; 2],
 }
 
-/// What a build declares. One struct, serialized by `/healthz` (flattened into
-/// its body) and by `omnigraph version --json`.
+/// The envelope versions a build admits. A server accepts any version in
+/// `min..=max` and answers in the one the client asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiRange {
+    /// The lowest version admitted.
+    pub min: u32,
+    /// The highest version admitted.
+    pub max: u32,
+    /// Versions in the range that are announced for removal.
+    #[serde(default)]
+    pub deprecated: Vec<u32>,
+}
+
+impl ApiRange {
+    /// The range of this build.
+    pub fn current() -> Self {
+        Self {
+            min: API_MIN,
+            max: API_MAX,
+            deprecated: API_DEPRECATED.to_vec(),
+        }
+    }
+
+    /// Whether `version` is admitted.
+    pub fn admits(&self, version: u32) -> bool {
+        (self.min..=self.max).contains(&version)
+    }
+}
+
+/// The discovery document: what a build declares. One struct, served by
+/// `GET /healthz` (its fields spelled out in `HealthOutput`, one flat schema)
+/// and by `omnigraph version --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Declaration {
-    /// The HTTP contract this build speaks and stamps on every response.
-    pub http_contract: String,
-    /// The contracts a protected request may name; a client checks that its
-    /// own contract is a member.
-    pub http_accepts: Vec<String>,
-    /// The GQ language this build compiles; absent means GQ 2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gq_language: Option<String>,
+    /// The envelope versions this build admits.
+    pub api: ApiRange,
+    /// The GQ language versions this build compiles, lowest first.
+    pub gq_languages: Vec<String>,
     /// The storage-format stamps this build writes and serves.
     pub internal_schema: InternalSchemaDeclaration,
-    /// Sorted names of the client-visible rules this build holds.
+    /// Sorted names of the client-visible promises this build holds.
     pub capabilities: Vec<String>,
+    /// The digest every response carries in `omnigraph-capabilities`, so a
+    /// client can tell after the fact that the build that answered holds the
+    /// capability set it discovered.
+    pub capabilities_digest: String,
+}
+
+/// The first 16 hex characters of the SHA-256 of the sorted capability names
+/// joined by newlines.
+pub fn capabilities_digest(names: &[impl AsRef<str>]) -> String {
+    let mut sorted: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    sorted.sort_unstable();
+    let digest = Sha256::digest(sorted.join("\n").as_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Declaration {
@@ -188,130 +259,62 @@ impl Declaration {
     }
 
     fn of(declares: impl Fn(Holder) -> bool) -> Self {
+        let capabilities: Vec<String> = CAPABILITIES
+            .iter()
+            .filter(|capability| capability.status == Status::Active && declares(capability.holder))
+            .map(|capability| capability.name.to_string())
+            .collect();
         Self {
-            http_contract: HTTP_CONTRACT.to_string(),
-            http_accepts: HTTP_ACCEPTS.iter().map(|value| value.to_string()).collect(),
-            gq_language: GQ_LANGUAGE.map(str::to_string),
+            api: ApiRange::current(),
+            gq_languages: GQ_LANGUAGES.iter().map(|value| value.to_string()).collect(),
             internal_schema: InternalSchemaDeclaration {
                 writes: crate::build::INTERNAL_SCHEMA_WRITES,
                 serves: crate::build::INTERNAL_SCHEMA_SERVES,
             },
-            capabilities: CAPABILITIES
-                .iter()
-                .filter(|capability| {
-                    capability.status == Status::Active && declares(capability.holder)
-                })
-                .map(|capability| capability.name.to_string())
-                .collect(),
+            capabilities_digest: capabilities_digest(&capabilities),
+            capabilities,
         }
     }
 }
 
-/// How a client's contract relates to a server's, by numeric order of
-/// `(major, minor)`: the side to upgrade.
+/// How a client's envelope versions relate to a server's range: the side to
+/// upgrade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
-    /// The client speaks a newer contract than the server: upgrade the server.
+    /// Every version the client speaks is above the server's range: upgrade the
+    /// server.
     ClientNewer,
-    /// The client speaks an older contract than the server: upgrade the client.
+    /// Every version the client speaks is below the server's range: upgrade the
+    /// client.
     ClientOlder,
-    /// An identifier did not parse, so no order exists.
+    /// The sets interleave or one is unknown: there is no single older side.
     Unknown,
 }
 
-/// The one grammar of a contract identifier: `<major>.<minor>`, each a
-/// decimal without sign, spaces or leading zeros (`0` alone is fine). Admission
-/// compares bytes; this keeps `+0.18` and `00.18` from parsing to the same
-/// order as `0.18`.
-const fn is_contract_bytes(value: &[u8]) -> bool {
-    let mut dots = 0;
-    let mut digits = 0;
-    let mut leading_zero = false;
-    let mut index = 0;
-    while index < value.len() {
-        let byte = value[index];
-        if byte == b'.' {
-            if digits == 0 || dots == 1 {
-                return false;
-            }
-            dots += 1;
-            digits = 0;
-            leading_zero = false;
-        } else if byte.is_ascii_digit() {
-            if leading_zero {
-                return false;
-            }
-            leading_zero = digits == 0 && byte == b'0';
-            digits += 1;
-        } else {
-            return false;
-        }
-        index += 1;
-    }
-    dots == 1 && digits > 0
-}
-
-fn parse_contract(value: &str) -> Option<(u64, u64)> {
-    if !is_contract_bytes(value.as_bytes()) {
-        return None;
-    }
-    let (major, minor) = value.split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
-}
-
-/// Whether `value` has the form of a contract identifier, `<major>.<minor>`.
-pub fn is_contract_identifier(value: &str) -> bool {
-    parse_contract(value).is_some()
-}
-
 impl Direction {
-    /// The side to upgrade when no contract of the client is in the server's
-    /// accepted set. Defined only when the two sets are wholly ordered: every
-    /// client contract below every accepted one (`ClientOlder`), or every client
-    /// contract above (`ClientNewer`). Interleaved or disjoint-but-mixed sets,
-    /// and any identifier that does not parse, give `Unknown`: there is no
-    /// single older side, and the advice comes from the accepted contracts.
-    pub fn between_sets(
-        client_speaks: &[impl AsRef<str>],
-        server_accepts: &[impl AsRef<str>],
-    ) -> Self {
-        let parse = |values: &[_]| -> Option<Vec<(u64, u64)>> {
-            let parsed: Option<Vec<_>> = values.iter().map(|v: &&str| parse_contract(v)).collect();
-            parsed.filter(|parsed| !parsed.is_empty())
-        };
-        let client: Vec<&str> = client_speaks.iter().map(AsRef::as_ref).collect();
-        let server: Vec<&str> = server_accepts.iter().map(AsRef::as_ref).collect();
-        let (Some(client), Some(server)) = (parse(&client), parse(&server)) else {
-            return Self::Unknown;
-        };
-        let (client_max, client_min) = (client.iter().max(), client.iter().min());
-        let (server_max, server_min) = (server.iter().max(), server.iter().min());
-        match (client_max, client_min, server_max, server_min) {
-            (Some(cmax), _, _, Some(smin)) if cmax < smin => Self::ClientOlder,
-            (_, Some(cmin), Some(smax), _) if cmin > smax => Self::ClientNewer,
+    /// The side to upgrade when no version the client speaks is in `server`'s
+    /// range. Defined only when the two are wholly ordered.
+    pub fn between(client_speaks: &[u32], server: &ApiRange) -> Self {
+        match (client_speaks.iter().max(), client_speaks.iter().min()) {
+            (Some(&highest), _) if highest < server.min => Self::ClientOlder,
+            (_, Some(&lowest)) if lowest > server.max => Self::ClientNewer,
             _ => Self::Unknown,
         }
     }
-
-    /// The direction of one client contract against one server contract.
-    pub fn between(client: &str, server: &str) -> Self {
-        Self::between_sets(&[client], &[server])
-    }
 }
 
-/// Whether a client that speaks `speaks` may use a server that accepts
-/// `accepts`: the highest contract in both, if any. The one rule every client
-/// applies.
-pub fn negotiated<'a>(speaks: &[&'a str], accepts: &[impl AsRef<str>]) -> Option<&'a str> {
+/// The highest version a client that speaks `speaks` may use against `server`:
+/// the highest in both. The one rule every client applies.
+pub fn negotiated(speaks: &[u32], server: &ApiRange) -> Option<u32> {
     speaks
         .iter()
         .copied()
-        .filter(|value| accepts.iter().any(|accepted| accepted.as_ref() == *value))
-        .max_by_key(|value| parse_contract(value))
+        .filter(|version| server.admits(*version))
+        .max()
 }
 
-/// The names in `required` the server's declared `capabilities` lack.
+/// The names in `required` that `capabilities` lacks.
 pub fn missing_capabilities<'a>(
     required: &[&'a str],
     capabilities: &[impl AsRef<str>],
@@ -390,76 +393,81 @@ mod tests {
     }
 
     #[test]
-    fn the_contract_is_in_its_own_accepted_set() {
-        assert!(HTTP_ACCEPTS.contains(&HTTP_CONTRACT));
-        assert!(parse_contract(HTTP_CONTRACT).is_some());
-    }
-
-    #[test]
-    fn declaration_serializes_the_documented_keys() {
+    fn the_declaration_serializes_the_documented_keys() {
         let value = serde_json::to_value(Declaration::server()).unwrap();
         let object = value.as_object().unwrap();
         for key in [
-            "http_contract",
-            "http_accepts",
+            "api",
+            "gq_languages",
             "internal_schema",
             "capabilities",
+            "capabilities_digest",
         ] {
             assert!(object.contains_key(key), "{key}");
         }
-        assert!(!object.contains_key("gq_language"), "absent means GQ 2");
+        assert_eq!(value["api"]["min"], API_MIN);
+        assert_eq!(value["api"]["max"], API_MAX);
     }
 
     #[test]
-    fn direction_orders_numerically() {
-        assert_eq!(Direction::between("0.18", "0.14"), Direction::ClientNewer);
-        assert_eq!(Direction::between("0.9", "0.18"), Direction::ClientOlder);
-        assert_eq!(Direction::between("0.18", "0.18"), Direction::Unknown);
-        assert_eq!(Direction::between("x", "0.18"), Direction::Unknown);
-        // Disjoint but interleaved sets have no single older side.
-        assert_eq!(
-            Direction::between_sets(&["0.18", "0.20"], &["0.19"]),
-            Direction::Unknown
-        );
-        assert_eq!(
-            Direction::between_sets(&["0.18", "0.19"], &["0.20", "0.21"]),
-            Direction::ClientOlder
-        );
-        assert_eq!(
-            Direction::between_sets(&["0.20"], &["0.17", "0.18"]),
-            Direction::ClientNewer
-        );
-    }
-
-    #[test]
-    fn identifiers_have_one_spelling() {
-        for good in ["0.18", "0.0", "1.10", "10.2"] {
-            assert!(is_contract_identifier(good), "{good}");
-        }
+    fn versions_have_one_spelling() {
+        assert_eq!(parse_version(b"1"), Some(1));
+        assert_eq!(parse_version(b"10"), Some(10));
         for bad in [
-            "+0.18",
-            "00.18",
-            "0.018",
-            "0.18.1",
-            "0.",
-            ".18",
-            "0.18 ",
-            "0.18, 0.18",
-            "",
-            "x.y",
+            &b"+1"[..],
+            b"01",
+            b"0.18",
+            b"1 ",
+            b" 1",
+            b"1,1",
+            b"",
+            b"x",
+            b"-1",
+            b"4294967296",
         ] {
-            assert!(!is_contract_identifier(bad), "{bad:?}");
+            assert_eq!(parse_version(bad), None, "{bad:?}");
         }
+        assert_eq!(
+            version_text(API_MAX).as_bytes(),
+            crate::API_VERSION.as_bytes()
+        );
     }
 
     #[test]
-    fn negotiation_is_set_membership() {
-        assert_eq!(negotiated(&["0.18"], &["0.18"]), Some("0.18"));
-        assert_eq!(negotiated(&["0.18"], &["0.14"]), None);
+    fn admission_is_membership_in_the_range() {
+        let range = ApiRange {
+            min: 2,
+            max: 4,
+            deprecated: vec![2],
+        };
+        assert!(!range.admits(1));
+        assert!(range.admits(2) && range.admits(4));
+        assert!(!range.admits(5));
+        assert_eq!(negotiated(&[1, 3, 9], &range), Some(3));
+        assert_eq!(negotiated(&[1], &range), None);
+    }
+
+    #[test]
+    fn direction_exists_only_for_wholly_ordered_sets() {
+        let server = ApiRange {
+            min: 3,
+            max: 4,
+            deprecated: vec![],
+        };
+        assert_eq!(Direction::between(&[1, 2], &server), Direction::ClientOlder);
+        assert_eq!(Direction::between(&[5, 6], &server), Direction::ClientNewer);
+        assert_eq!(Direction::between(&[2, 5], &server), Direction::Unknown);
+        assert_eq!(Direction::between(&[], &server), Direction::Unknown);
+    }
+
+    #[test]
+    fn the_digest_is_stable_and_order_independent() {
         assert_eq!(
-            negotiated(&["0.17", "0.18"], &["0.17", "0.18", "0.19"]),
-            Some("0.18")
+            capabilities_digest(&["b.x", "a.y"]),
+            capabilities_digest(&["a.y", "b.x"])
         );
+        assert_ne!(capabilities_digest(&["a.y"]), capabilities_digest(&["a.z"]));
+        assert_eq!(capabilities_digest(&["a.y"]).len(), 16);
         assert_eq!(missing_capabilities(&["a.b", "c.d"], &["a.b"]), vec!["c.d"]);
     }
 }

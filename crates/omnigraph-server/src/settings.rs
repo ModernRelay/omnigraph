@@ -780,7 +780,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial]
     async fn s3_bootstrap_handoff_serves_empty_then_deploys_first_graph() {
-        use crate::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+        use crate::api::{API_VERSION, API_VERSION_HEADER};
         use axum::body::{Body, to_bytes};
         use axum::http::{Request, StatusCode};
         use serde_json::{Value, json};
@@ -803,7 +803,7 @@ mod tests {
                     Request::builder()
                         .method(method)
                         .uri(path)
-                        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                        .header(API_VERSION_HEADER, API_VERSION)
                         .header("authorization", "Bearer bootstrap-secret")
                         .header("content-type", "application/json")
                         .body(Body::from(body.to_string()))

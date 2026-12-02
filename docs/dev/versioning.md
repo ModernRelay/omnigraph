@@ -444,51 +444,63 @@ points are refused
 ## Wire compatibility
 
 The server declares, the client decides, CI proves
-([RFC](../rfcs/2026-12-02-declared-client-contract.md)). One table in
-`omnigraph-api-types` (`compat.rs`) declares the HTTP contract the server
-speaks (`0.18`) and the set it accepts, the GQ language, the storage range and
-the sorted capability names. `GET /healthz`, `omnigraph version --json`, the
-response header and the `openapi.json` header enum derive from it; see the
+([RFC](../rfcs/2026-12-02-declared-client-contract.md)). Two primitives never
+overlap. The **envelope version**, an integer in `Omnigraph-Api`, covers only
+what every request depends on (headers, authentication, error shape, framing)
+and is decoupled from release numbers. A **capability** is a named promise a
+client can choose to depend on; everything behavioural is one. Any other
+behaviour change stays compatible or bumps the envelope.
+
+One table in `omnigraph-api-types` (`compat.rs`) declares the envelope range
+`[API_MIN, API_MAX]`, the deprecated versions, the GQ language versions, the
+storage range and the capability registry. `GET /healthz` (the discovery
+document), `omnigraph version --json`, the `openapi.json` header parameter and
+the stamp on every response derive from it; see the
 [declaration](../user/operations/http-contract.md#the-server-declaration).
 
-Admission stays exact and stateless. The HTTP boundary requires
-`Omnigraph-Http-Api` exactly once on protected graph and registry requests, with
-a value in the accepted set (today only `0.18`). Authentication precedes
-contract admission; missing, duplicate or unsupported values return typed 400
-`api_contract_mismatch`, carrying `api_contract: {served, accepts}`, before
-graph resolution or body execution. Ordinary responses carry the speaking
-contract. Public health, readiness and OpenAPI routes remain accessible without
-it. MCP and OAuth metadata retain their separate standard protocols.
+Admission is exact, stateless and by range. The HTTP boundary requires
+`Omnigraph-Api` exactly once on protected graph and registry requests, as a
+canonical integer in the range (today only `1`). Authentication precedes
+admission; missing, duplicate, non-canonical or out-of-range values return
+typed 400 `api_contract_mismatch`, carrying `api_contract: {min, max,
+deprecated}`, before graph resolution or body execution. Every response except
+MCP and OAuth metadata carries `omnigraph-api` (the version it was answered
+in, the one the request named), `omnigraph-build` and `omnigraph-capabilities`.
+Public health, readiness and OpenAPI routes remain accessible without the
+request header.
 
-A client decides by set membership: its contract is in the server's
-`http_accepts`, and every capability it requires is in `capabilities`. The CLI
-probes `HEAD /healthz` before each data request, without credentials and with a
+A client decides by set membership: a version it speaks is in the server's
+range, and every capability it requires is in `capabilities`. The CLI probes
+`HEAD /healthz` before each data request, without credentials and with a
 five-second discovery bound. For an operation that requires no capability, a
-header equal to its own contract proceeds. Otherwise it reads the `GET
+probe naming a version the CLI speaks proceeds. Otherwise it reads the `GET
 /healthz` declaration (one read, bounded in size and time, checked against the
-probe's identity and against itself) and proceeds only when `http_accepts`
-contains its contract and every required capability is declared. The failure
-is one typed `api_contract_mismatch` in one of three CLI cases
-(`discovery_failed`, `missing_capabilities`, `unknown_outcome`) or the server's
-own refusal body; see [the failures a client
-reports](../user/operations/http-contract.md#failures-a-client-reports). Discovery
-failure means that request was not sent; a response mismatch after dispatch
-leaves effects unknown and is not read as a refusal. Graph HTTP requests follow no
-redirects and retry nothing automatically. See the
+probe's version, its own digest header and itself) and proceeds only when the
+range holds a version it speaks and every required capability is declared. After
+dispatch it verifies the response stamp. The failure is one typed
+`api_contract_mismatch` in one of three CLI cases (`discovery_failed`,
+`missing_capabilities`, `unknown_outcome`) or the server's own refusal body; see
+[the failures a client reports](../user/operations/http-contract.md#failures-a-client-reports).
+Discovery failure means that request was not sent; a response in another
+version or from a build with another capability set leaves effects unknown and
+is not read as a refusal. Graph HTTP requests follow no redirects and retry
+nothing automatically. See the
 [HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
 [operator guidance](../user/operations/server.md).
 
-The contract identifier moves only for a wire-shape break that CI classifies,
-and once for the 0.18 baseline reset. A behaviour change that a client must see
-adds or removes a capability instead, and every breaking changelog fragment
-names its surface and capability delta, which CI checks against the table. No
-old-client fallback is supported, and the server serves exactly one wire shape;
-`http_accepts` is a singleton, enforced at compile time. Widening it needs, per
-added contract, one implemented request/response codec, explicit response
-stamping on success and refusal, and a real-server matrix test. The shared identifier is
-independent of package and graph-storage versions and grants no permission to
-replay a write. New wire changes update shared DTOs, the declaration, OpenAPI
-and transport qualification together.
+The envelope moves only for a break CI classifies in what every request
+depends on or in the wire shape, and once for the 0.18 baseline reset. Adding a
+version keeps the previous one served. A version is removed only after it has
+been listed in `api.deprecated` for at least two released minors and 60 days,
+announced by a `deprecation` changelog fragment. A behaviour change a client
+must see adds or retires a capability instead, and every compat-bearing
+changelog fragment names its surface and capability delta, which CI checks
+against the registry. The server serves every version in its range, so
+widening the range needs, per added version, one implemented request/response
+codec and a real-server matrix test. The envelope is independent of package and
+graph-storage versions and grants no permission to replay a write. New wire
+changes update shared DTOs, the declaration, OpenAPI and transport
+qualification together.
 
 The [HTTP API guide](http-api.md#compatibility-and-coverage) owns the field and
 SDK-name changes. The CLI access-report protocol is 2. MCP keeps its own

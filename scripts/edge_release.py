@@ -54,6 +54,9 @@ class Facts:
     writes: int
     serves: tuple[int, int]
     http_contract: str | None
+    # The envelope version range of a build that declares one (`api` in
+    # `omnigraph version --json`); a release before it has only `http_contract`.
+    api: tuple[int, int] | None = None
 
 
 def parse_facts(raw: str) -> Facts:
@@ -70,6 +73,7 @@ def parse_facts(raw: str) -> Facts:
                 writes=int(data["internal_schema"]["writes"]),
                 serves=(int(serves[0]), int(serves[1])),
                 http_contract=data.get("http_contract"),
+                api=(int(data["api"]["min"]), int(data["api"]["max"])) if isinstance(data.get("api"), dict) else None,
             )
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise BodyError(f"unexpected `omnigraph version --json` output: {error}") from error
@@ -80,12 +84,23 @@ def parse_facts(raw: str) -> Facts:
     if schema is None:
         raise BodyError("`omnigraph version` output has no internal-schema line")
     contract = next((line.removeprefix("http-contract ") for line in lines if line.startswith("http-contract ")), None)
+    envelope = next((line.removeprefix("api ") for line in lines if re.fullmatch(r"api [0-9]+(?: to [0-9]+)?", line)), None)
+    span = re.fullmatch(r"([0-9]+)(?: to ([0-9]+))?", envelope or "")
     return Facts(
         version=lines[0].removeprefix("omnigraph "),
         writes=int(schema.group(1)),
         serves=(int(schema.group(2)), int(schema.group(3))),
         http_contract=contract,
+        api=(int(span.group(1)), int(span.group(2) or span.group(1))) if span else None,
     )
+
+
+def describe_api(facts: Facts) -> str:
+    """How a build's HTTP contract reads in the release text."""
+    if facts.api is not None:
+        low, high = facts.api
+        return f"API version {low}" if low == high else f"API versions {low} to {high}"
+    return facts.http_contract or "not reported"
 
 
 def with_source_contract(facts: Facts, source: str) -> Facts:
@@ -137,7 +152,7 @@ def compatibility(build: Facts, stable_tag: str | None, stable: Facts | None, up
             ("Version", f"`{build.version}`", f"`{stable.version}`"),
             ("Storage format written", str(build.writes), str(stable.writes)),
             ("Storage formats served", served(build), served(stable)),
-            ("HTTP contract", build.http_contract or "not reported", stable.http_contract or "not reported"),
+            ("HTTP contract", describe_api(build), describe_api(stable)),
         ]
         parts.append(f"| | This build | {stable_tag} |\n|---|---|---|\n")
         parts.extend(f"| {name} | {ours} | {theirs} |\n" for name, ours, theirs in rows)
@@ -161,7 +176,20 @@ def compatibility(build: Facts, stable_tag: str | None, stable: Facts | None, up
                 else f"This build writes storage format {build.writes} and serves {served(build)}."
             )
         parts.append("**Storage.** " + " ".join(storage) + "\n\n")
-        if build.http_contract and stable.http_contract and build.http_contract != stable.http_contract:
+        ours, theirs = describe_api(build), describe_api(stable)
+        if build.api and stable.api:
+            overlap = max(build.api[0], stable.api[0]) <= min(build.api[1], stable.api[1])
+            if overlap:
+                parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} serves {theirs}: they share an "
+                             "API version, which a client and a server must both send.\n\n")
+            else:
+                parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} serves {theirs}, with no version "
+                             "in common: upgrade the CLI, the server and every HTTP integration together.\n\n")
+        elif build.api or stable.api:
+            parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} serves {theirs}. A release before "
+                         "the API version speaks a contract number that the new header refuses: upgrade the CLI, "
+                         "the server and every HTTP integration together.\n\n")
+        elif build.http_contract and stable.http_contract and build.http_contract != stable.http_contract:
             parts.append(
                 f"**HTTP.** A client and a server must send the same HTTP contract. This build speaks "
                 f"{build.http_contract} and {stable_tag} speaks {stable.http_contract}: upgrade the CLI, "
@@ -177,8 +205,8 @@ def compatibility(build: Facts, stable_tag: str | None, stable: Facts | None, up
     else:
         parts.append(
             f"No stable release is published to compare with. This build is `{build.version}`, writes "
-            f"storage format {build.writes}, serves {served(build)} and speaks HTTP contract "
-            f"{build.http_contract or 'not reported'}.\n\n"
+            f"storage format {build.writes}, serves {served(build)} and speaks "
+            f"{describe_api(build) if build.api or build.http_contract else 'an HTTP contract that it does not report'}.\n\n"
         )
     return "".join(parts)
 

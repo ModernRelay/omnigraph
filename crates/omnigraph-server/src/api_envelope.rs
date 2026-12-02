@@ -1,5 +1,7 @@
-//! Admission for the single supported OmniGraph HTTP API contract.
-//! Authentication runs first; this check precedes graph resolution and body work.
+//! Admission by envelope-version range, and the stamp on every response.
+//! Authentication runs first; admission precedes graph resolution and body work.
+//! The envelope covers only what every request depends on (headers, auth, error
+//! shape, framing); behaviour is a capability (`omnigraph_api_types::compat`).
 
 use axum::extract::Request;
 use axum::http::HeaderValue;
@@ -11,9 +13,9 @@ use utoipa::openapi::schema::{Object, Type};
 use utoipa::openapi::{Content, Ref, RefOr};
 
 use crate::ApiError;
-use crate::api::compat::{HTTP_ACCEPTS, HTTP_CONTRACT};
+use crate::api::compat::{self, API_MAX, API_MIN, ApiRange, Declaration};
 use crate::api::{
-    ApiContractOutput, ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IF_ACTOR_HEADER,
+    API_VERSION_HEADER, BUILD_HEADER, CAPABILITIES_HEADER, ErrorCode, IF_ACTOR_HEADER,
 };
 
 /// The Title-Case spelling the published description and messages give a
@@ -32,14 +34,26 @@ pub(crate) fn display_header_name(name: &str) -> String {
 }
 
 fn mismatch_message() -> String {
-    let header = display_header_name(HTTP_API_CONTRACT_HEADER);
-    match HTTP_ACCEPTS {
-        [only] => format!("exactly one {header} header with value {only} is required"),
-        accepted => format!(
-            "exactly one {header} header with one of the values {} is required",
-            accepted.join(", ")
-        ),
+    let header = display_header_name(API_VERSION_HEADER);
+    if API_MIN == API_MAX {
+        format!("exactly one {header} header with value {API_MAX} is required")
+    } else {
+        format!("exactly one {header} header with a value from {API_MIN} to {API_MAX} is required")
     }
+}
+
+/// The envelope version a request asked for, when it asked for exactly one
+/// canonical, admitted value.
+fn requested_version(request: &Request) -> Option<u32> {
+    let mut values = request.headers().get_all(API_VERSION_HEADER).iter();
+    let version = compat::parse_version(values.next()?.as_bytes())?;
+    (values.next().is_none() && ApiRange::current().admits(version)).then_some(version)
+}
+
+/// The capability digest of this build, computed once.
+fn capabilities_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| Declaration::server().capabilities_digest)
 }
 
 /// The error body a path's refusals carry: the change routes' projection, or
@@ -92,40 +106,47 @@ fn retry_after_header() -> Header {
     header
 }
 
-pub(crate) async fn require_contract(request: Request, next: Next) -> Result<Response, ApiError> {
-    let mut values = request.headers().get_all(HTTP_API_CONTRACT_HEADER).iter();
-    let admitted = matches!(
-        values.next(),
-        Some(value) if HTTP_ACCEPTS.iter().any(|accepted| accepted.as_bytes() == value.as_bytes())
-    ) && values.next().is_none();
-    if !admitted {
-        // Exact and stateless. The body names this server's side and never
-        // echoes the received value.
+pub(crate) async fn require_api_version(
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if requested_version(&request).is_none() {
+        // Exact and stateless: one canonical integer in the range. The body
+        // names this server's range and never echoes the received value.
         return Err(
-            ApiError::new(ErrorCode::ApiContractMismatch, mismatch_message()).with_details(
-                crate::ApiErrorDetails::ApiContract(ApiContractOutput {
-                    served: HTTP_CONTRACT.to_string(),
-                    accepts: HTTP_ACCEPTS.iter().map(|value| value.to_string()).collect(),
-                }),
-            ),
+            ApiError::new(ErrorCode::ApiContractMismatch, mismatch_message())
+                .with_details(crate::ApiErrorDetails::ApiContract(ApiRange::current())),
         );
     }
     Ok(next.run(request).await)
 }
 
+/// Stamp every response with the envelope version it was answered in (the one
+/// the request asked for, or this build's highest when it asked for none or was
+/// refused), the build that served it and the digest of its capability set, so
+/// a client can verify after the fact which build answered and in what shape.
 pub(crate) async fn identify_response(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if path == "/mcp" || crate::mcp::is_resource_metadata_path(path) {
         return next.run(request).await;
     }
     let discovery = path == "/healthz";
+    let version = requested_version(&request).unwrap_or(API_MAX);
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        HTTP_API_CONTRACT_HEADER,
-        HeaderValue::from_static(HTTP_API_CONTRACT),
-    );
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&compat::version_text(version)) {
+        headers.insert(API_VERSION_HEADER, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&crate::api::build::reported_version(env!(
+        "CARGO_PKG_VERSION"
+    ))) {
+        headers.insert(BUILD_HEADER, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(capabilities_digest()) {
+        headers.insert(CAPABILITIES_HEADER, value);
+    }
     if discovery {
-        response.headers_mut().insert(
+        headers.insert(
             axum::http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         );
@@ -137,9 +158,10 @@ pub(crate) async fn identify_response(request: Request, next: Next) -> Response 
 const CHALLENGE_DESCRIPTION: &str = "Bearer challenge (RFC 6750 §3). It carries error=\"invalid_token\" when a presented bearer credential was refused, and resource_metadata naming the OAuth protected-resource metadata when the server has an OIDC resource identity.";
 
 pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
-    let mut schema = Object::with_type(Type::String);
-    schema.enum_values = Some(HTTP_ACCEPTS.iter().map(|value| (*value).into()).collect());
-    let contract_header = display_header_name(HTTP_API_CONTRACT_HEADER);
+    // An integer, one of the envelope versions this build admits.
+    let mut schema = Object::with_type(Type::Integer);
+    schema.enum_values = Some((API_MIN..=API_MAX).map(|version| version.into()).collect());
+    let contract_header = display_header_name(API_VERSION_HEADER);
     let if_actor_header = display_header_name(IF_ACTOR_HEADER);
     for (path, item) in &mut doc.paths.paths {
         // OAuth resource metadata follows its standard protocol, as does MCP.
@@ -256,8 +278,24 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
             for response in operation.responses.responses.values_mut() {
                 if let RefOr::T(response) = response {
                     let mut header = Header::new(schema.clone());
-                    header.description = Some("Supported Omnigraph HTTP API contract.".into());
+                    header.description = Some(
+                        "The envelope version the response was answered in: the one the request named, or the server's highest."
+                            .into(),
+                    );
                     response.headers.insert(contract_header.clone(), header);
+                    let mut build = Header::new(Object::with_type(Type::String));
+                    build.description = Some("The build that served the response.".into());
+                    response
+                        .headers
+                        .insert(display_header_name(BUILD_HEADER), build);
+                    let mut digest = Header::new(Object::with_type(Type::String));
+                    digest.description = Some(
+                        "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
+                            .into(),
+                    );
+                    response
+                        .headers
+                        .insert(display_header_name(CAPABILITIES_HEADER), digest);
                     if path == "/healthz" {
                         let mut cache_schema = Object::with_type(Type::String);
                         cache_schema.enum_values = Some(vec!["no-store".into()]);

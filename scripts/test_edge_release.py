@@ -97,6 +97,25 @@ class EdgeReleaseBodyTests(unittest.TestCase):
             with unittest.mock.patch("sys.stderr"):
                 self.assertEqual(body.main(arguments + ["--stable-source", str(root / "lib.rs")]), 1)
 
+    def test_reads_the_envelope_range_a_build_declares(self):
+        raw = json.dumps({"version": "0.18.0", "api": {"min": 1, "max": 2, "deprecated": []},
+                          "internal_schema": {"writes": 16, "serves": [14, 16]}})
+        self.assertEqual(body.parse_facts(raw).api, (1, 2))
+        self.assertIsNone(body.parse_facts(json.dumps({"version": "0.14.0", "http_contract": "0.14",
+                                                       "internal_schema": {"writes": 16, "serves": [14, 16]}})).api)
+        self.assertEqual(body.describe_api(body.Facts("v", 1, (1, 1), None, (1, 1))), "API version 1")
+        self.assertEqual(body.describe_api(body.Facts("v", 1, (1, 1), None, (1, 2))), "API versions 1 to 2")
+
+    def test_compares_envelope_ranges_by_overlap(self):
+        build = body.Facts("0.19.0-edge+9c2b367", 18, (17, 18), None, (1, 2))
+        shared = compose(build=build, stable_tag="v0.18.0", stable=body.Facts("0.18.0", 16, (14, 16), None, (1, 1)))
+        self.assertIn("share an API version", shared)
+        apart = compose(build=body.Facts("0.20.0-edge+9c2b367", 18, (17, 18), None, (2, 2)), stable_tag="v0.18.0",
+                        stable=body.Facts("0.18.0", 16, (14, 16), None, (1, 1)))
+        self.assertIn("no version in common", apart)
+        legacy = compose(build=build, stable_tag="v0.17.1", stable=body.Facts("0.17.1", 16, (14, 16), "0.14"))
+        self.assertIn("before the API version", legacy)
+
     def test_warns_when_stable_cannot_open_what_the_build_writes(self):
         text = compose()
         self.assertIn("| Storage format written | 16 | 14 |", text)

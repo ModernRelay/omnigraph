@@ -909,8 +909,8 @@ fn answer_one(mut stream: TcpStream, state: &EndpointState) {
         let _ = write!(
             stream,
             "HTTP/1.1 200 OK\r\n{}: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-            omnigraph_api_types::HTTP_API_CONTRACT_HEADER,
-            omnigraph_api_types::HTTP_API_CONTRACT
+            omnigraph_api_types::API_VERSION_HEADER,
+            omnigraph_api_types::API_VERSION
         );
         return;
     }

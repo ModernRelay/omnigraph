@@ -1,25 +1,32 @@
 # HTTP contract history
 
 **Audience:** operators and client maintainers
-**Authority:** what each `Omnigraph-Http-Api` value declares; the admission
+**Authority:** the envelope version and the server declaration; the admission
 rules are in [the server guide](server.md#http-contract)
 
-## Contract 0.18
+## Envelope version 1 (release 0.18)
 
-Contract 0.18 is a one-time **baseline reset**, the fixed transition `0.14` to
-`0.18`, shipped with the first server declaration (below). It is not a shape
-break. For the elements that existed at `0.14`, the net `openapi.json` shape
-between `0.14` and 0.17.1 only grew: nothing was removed, retyped or newly
-required. The 0.15 to 0.17.1 releases still shipped breaking *behaviour*
-changes under the value `0.14`, so a `0.14` peer cannot be told from any of
-those builds. 0.18 makes every client built before the declaration refuse
-rather than run unverified. It does not wait for the GQ 3 language, which is
-declared as `gq_language`.
+Before 0.18 the `Omnigraph-Http-Api` header carried a dotted value that tracked
+the release minor. Release 0.18 retires it for `Omnigraph-Api`, a small integer
+**envelope version** decoupled from release numbers. The move from `0.14` to
+envelope `1` is a one-time **baseline reset**, not a shape break. For the
+elements that existed at `0.14`, the net `openapi.json` shape between `0.14` and
+0.17.1 only grew: nothing was removed, retyped or newly required. The 0.15 to
+0.17.1 releases still shipped breaking *behaviour* changes under the value
+`0.14`, so a `0.14` peer cannot be told from any of those builds. Envelope `1`
+makes every client built before the declaration refuse rather than run
+unverified. It does not wait for the GQ 3 language, which is declared in
+`gq_languages`.
 
-The reset is a coordinated cutover with no overlap: a server that speaks 0.18
-refuses a `0.14` client, and the reverse. Upgrade the clients first or
-together, as the notes below say, and do not run old and new servers behind one
-route; see [Deployment](#deployment).
+The envelope covers only what every request depends on: headers,
+authentication, the error shape and framing. Everything behavioural is a named
+**capability** in the discovery document. The two never overlap, and any other
+behaviour change stays compatible or bumps the envelope.
+
+The reset is a coordinated cutover with no overlap: a server that speaks
+envelope `1` refuses a `0.14` client, and the reverse. Upgrade the clients first
+or together, as the notes below say, and do not run old and new servers behind
+one route; see [Deployment](#deployment).
 
 Breaking changes since 0.14 that this value declares:
 
@@ -48,29 +55,39 @@ Upgrade the CLI, server, Studio, `omnigraph-ts` and `omnigraph-python` together.
 ## The server declaration
 
 A server declares what it speaks; a client decides whether it can use it. The
-declaration is one table in `omnigraph-api-types` (`compat.rs`). `GET /healthz`,
-`omnigraph version --json`, the response header and the header enum in
-`openapi.json` derive from it. It describes the build, never its configuration.
+declaration is one table in `omnigraph-api-types` (`compat.rs`). `GET /healthz`
+(the discovery document), `omnigraph version --json`, the header parameter in
+`openapi.json` and the stamp on every response derive from it. It describes the
+build, never its configuration.
 
 | Field | Meaning |
 |---|---|
-| `http_contract` | The contract this build speaks and stamps on every response. |
-| `http_accepts` | The contracts a protected request may name. Today one element; the server admits exactly. |
-| `gq_language` | The GQ language this build compiles. Absent means GQ 2. |
+| `api` | `min` and `max`: the envelope versions admitted; `deprecated`: versions in the range announced for removal. |
+| `gq_languages` | The GQ language versions this build compiles. |
 | `internal_schema` | `writes`, and `serves` as `[lowest, highest]`: the storage stamps. |
-| `capabilities` | Sorted names of client-visible rules the build holds. |
+| `capabilities` | Sorted names of promises a client can choose to depend on. |
+| `capabilities_digest` | The first 16 hex digits of the SHA-256 of the sorted names joined by newlines. |
 
-A client checks two things, both as set membership: its contract is in
-`http_accepts`, and every capability it requires is in `capabilities`. It never
-compares version strings. When the first fails it raises one error that names
-both sides and the side to upgrade. The refusing server's 400
-`api_contract_mismatch` body carries `api_contract: {served, accepts}`; it never
-echoes the received value.
+A server admits any envelope version in `api.min..=api.max`, in the canonical
+spelling, and answers in the one the client asked for. Today the range holds
+one value. A removal is announced by listing the version in `api.deprecated`
+for at least two released minors and 60 days before `min` rises.
 
-A capability's name states a rule and never changes meaning. An incompatible
-change removes the name and adds another, so removal is the signal a client
-that required it refuses on. The contract identifier moves only for a shape
-break CI classifies, or for the 0.18 reset; see
+Every response (except MCP and OAuth metadata, which keep their own protocols)
+carries three headers: `omnigraph-api` (the version it was answered in),
+`omnigraph-build` (the build that served it) and `omnigraph-capabilities` (the
+digest). A client checks them after the fact: a response in another version, or
+from a build whose digest differs from the one the client discovered, is an
+unknown outcome, and a write is settled from history, never resent.
+
+A client checks two things, both as set membership: a version it speaks is in
+the server's range, and every capability it requires is in `capabilities`. It
+never compares version strings. The 400 `api_contract_mismatch` body carries
+`api_contract: {min, max, deprecated}`; it never echoes the received value.
+
+A capability's name states a promise and never changes meaning. An incompatible
+change retires the name and registers another, so removal is the signal a
+client that required it refuses on; see
 [Compatibility declaration](../../dev/ci.md#compatibility-declaration).
 
 ## Failures a client reports
@@ -81,21 +98,21 @@ A client names one of four distinct cases, never one generic error:
 |---|---|---|
 | Discovery failed (`kind: discovery_failed`) | The data request was not sent. | The CLI, from the probe. |
 | Refused (400 `api_contract_mismatch` with `api_contract`) | None: the server refused before graph work. | The server's own body. |
-| Unknown outcome (`kind: unknown_outcome`) | Unknown: the response after dispatch carried no trustworthy contract. A write is settled from history, never resent. | The CLI. |
+| Unknown outcome (`kind: unknown_outcome`) | Unknown: the response after dispatch carried another version, another build's digest or no stamp. A write is settled from history, never resent. | The CLI. |
 | Missing capability (`kind: missing_capabilities`) | None: the request was not sent. | The CLI, from the declaration. |
 
-`direction` (`client_older`, `client_newer`) exists only when the client's
-contracts and the server's accepted set are wholly ordered; otherwise it is
-`unknown` and the advice comes from the accepted contracts.
+`direction` (`client_older`, `client_newer`) exists only when the versions the
+client speaks and the server's range are wholly ordered; otherwise it is
+`unknown`.
 
 ## Deployment
 
 A client reads the declaration from one request and sends the next to a server.
 Those two must reach the same compatibility profile. Route a client by build:
 during a rollout or a rollback, do not serve one client route from replicas
-that declare different capabilities or accept different contracts. An
+that declare different capabilities or ranges. The response stamp turns a
+violation into a detectable unknown outcome rather than a silent one. An
 operation that depends on a capability (today `--as` on a served write, which
 needs `http.if_actor_header`) reads the declaration before every request; the
 server does not check capabilities on requests. A rollback after new-format
-writes is a separate storage operation; see
-[upgrade](upgrade.md).
+writes is a separate storage operation; see [upgrade](upgrade.md).

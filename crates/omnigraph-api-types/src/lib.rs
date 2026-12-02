@@ -30,17 +30,30 @@ pub use omnigraph_compiler::settings;
 pub mod compat;
 pub mod operations;
 
-/// The single request/response discriminator for the HTTP contract.
-/// This is independent of the package version and graph-storage stamp.
-pub const HTTP_API_CONTRACT_HEADER: &str = "omnigraph-http-api";
-/// Exact header value; consumers must reject missing or repeated values.
-pub const HTTP_API_CONTRACT: &str = "0.18";
+/// The request header that names the envelope version a request speaks, and
+/// the response header that names the version it was answered in. The
+/// envelope covers only what every request depends on (headers,
+/// authentication, error shape, framing); behaviour is a
+/// [`compat::Capability`]. Decoupled from release numbers.
+pub const API_VERSION_HEADER: &str = "omnigraph-api";
+/// The response header naming the build that served it.
+pub const BUILD_HEADER: &str = "omnigraph-build";
+/// The response header carrying the digest of the capability set of the build
+/// that served it ([`compat::capabilities_digest`]).
+pub const CAPABILITIES_HEADER: &str = "omnigraph-capabilities";
+/// The text of [`compat::API_MAX`], the version a build answers in when a
+/// request names none. A compile-time assertion ties the two.
+pub const API_VERSION: &str = "1";
+const _: () = {
+    let text = API_VERSION.as_bytes();
+    assert!(text.len() == 1 && (text[0] - b'0') as u32 == compat::API_MAX);
+};
 /// An optional request header naming the actor the caller expects its
 /// credential to resolve to. The server refuses a mismatch with
 /// [`ErrorCode::ActorMismatch`] before graph lookup or effects; a matching
 /// value changes nothing, so the header can only narrow a request. Contract
-/// 0.14 introduced it, so a server that speaks [`HTTP_API_CONTRACT`] enforces
-/// it and an older one refuses the request before reading the header.
+/// An envelope-1 server enforces it; a server before the envelope refused the
+/// request before reading the header.
 pub const IF_ACTOR_HEADER: &str = "omnigraph-if-actor";
 
 /// How a binary identifies its build: the one derivation the CLI's
@@ -147,18 +160,28 @@ pub mod build {
         format!("internal-schema {INTERNAL_SCHEMA_WRITES} (serves v{lowest} to v{highest})")
     }
 
+    /// The envelope versions of [`version_report`]: `1`, or `1 to 2`.
+    pub fn api_line() -> String {
+        let (min, max) = (super::compat::API_MIN, super::compat::API_MAX);
+        if min == max {
+            min.to_string()
+        } else {
+            format!("{min} to {max}")
+        }
+    }
+
     /// What a binary of `package` prints after its own name to report its
     /// build, one fact per line: the version it reports, the internal-schema
-    /// stamps it writes and serves, the HTTP contract it speaks and, for a
+    /// stamps it writes and serves, the API envelope versions it admits and, for a
     /// packaged build, its commit. `omnigraph version` and
     /// `omnigraph-server --version` both print it, so a CLI and a server can
     /// be compared without a request.
     pub fn version_report(package: &str) -> String {
         let mut report = format!(
-            "{}\n{}\nhttp-contract {}",
+            "{}\n{}\napi {}",
             reported_version(package),
             internal_schema_line(),
-            super::HTTP_API_CONTRACT
+            api_line()
         );
         if let Some(commit) = SOURCE_COMMIT {
             report.push_str("\ncommit ");
@@ -1487,7 +1510,7 @@ pub struct ChangeErrorOutput {
     /// Set with HTTP 400 and `api_contract_mismatch`, as on [`ErrorOutput`]:
     /// contract admission refuses before a change route runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_contract: Option<ApiContractOutput>,
+    pub api_contract: Option<compat::ApiRange>,
     /// Set when a requested limit exceeds a public ceiling, or a single change
     /// exceeds the poll's own byte ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2417,18 +2440,17 @@ pub struct HealthOutput {
     // (a flattened struct renders as `allOf`, which generators and `oasdiff`
     // read as a different shape). [`HealthOutput::new`] fills them from
     // [`compat::Declaration`], the one source; a test pins the two together.
-    /// The HTTP contract this build speaks and stamps on every response.
-    pub http_contract: String,
-    /// The contracts a protected request may name.
-    pub http_accepts: Vec<String>,
-    /// The GQ language this build compiles; absent means GQ 2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gq_language: Option<String>,
+    /// The envelope versions this build admits.
+    pub api: compat::ApiRange,
+    /// The GQ language versions this build compiles, lowest first.
+    pub gq_languages: Vec<String>,
     /// The storage-format stamps this build writes and serves.
     pub internal_schema: compat::InternalSchemaDeclaration,
-    /// Sorted names of the client-visible rules this build holds. It describes
-    /// the build, never its configuration.
+    /// Sorted names of the client-visible promises this build holds. It
+    /// describes the build, never its configuration.
     pub capabilities: Vec<String>,
+    /// The digest every response carries in `omnigraph-capabilities`.
+    pub capabilities_digest: String,
 }
 
 impl HealthOutput {
@@ -2443,22 +2465,22 @@ impl HealthOutput {
             version,
             internal_schema_version: declaration.internal_schema.writes,
             source_version,
-            http_contract: declaration.http_contract,
-            http_accepts: declaration.http_accepts,
-            gq_language: declaration.gq_language,
+            api: declaration.api,
+            gq_languages: declaration.gq_languages,
             internal_schema: declaration.internal_schema,
             capabilities: declaration.capabilities,
+            capabilities_digest: declaration.capabilities_digest,
         }
     }
 
     /// The declaration this body states.
     pub fn declaration(&self) -> compat::Declaration {
         compat::Declaration {
-            http_contract: self.http_contract.clone(),
-            http_accepts: self.http_accepts.clone(),
-            gq_language: self.gq_language.clone(),
+            api: self.api.clone(),
+            gq_languages: self.gq_languages.clone(),
             internal_schema: self.internal_schema,
             capabilities: self.capabilities.clone(),
+            capabilities_digest: self.capabilities_digest.clone(),
         }
     }
 }
@@ -2605,7 +2627,7 @@ error_codes! {
     /// parameter or header that does not decode, a query the compiler
     /// refuses (see `diagnostic`), or a value refused before any effect.
     BadRequest = "bad_request", [400];
-    /// The request lacks exactly one `Omnigraph-Http-Api` header naming the
+    /// The request lacks exactly one `Omnigraph-Api` header naming the
     /// contract this server speaks. Authentication and this check precede
     /// graph access and effects.
     ApiContractMismatch = "api_contract_mismatch", [400];
@@ -3139,15 +3161,6 @@ pub enum DispositionAction {
     Reconcile,
 }
 
-/// The contract a refusing server speaks, carried by `api_contract_mismatch`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct ApiContractOutput {
-    /// The contract this server speaks.
-    pub served: String,
-    /// The contracts a protected request may name.
-    pub accepts: Vec<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ErrorOutput {
     pub error: String,
@@ -3184,11 +3197,11 @@ pub struct ErrorOutput {
     /// rejected attempt has no durable effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_limit: Option<ResourceLimitOutput>,
-    /// Set with HTTP 400 and `api_contract_mismatch`: the contract this server
-    /// speaks and the set it accepts, so a refused client can name both sides.
-    /// It never echoes the received header value.
+    /// Set with HTTP 400 and `api_contract_mismatch`: the envelope versions
+    /// this server admits, so a refused client can name both sides. It never
+    /// echoes the received header value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_contract: Option<ApiContractOutput>,
+    pub api_contract: Option<compat::ApiRange>,
     /// Set with HTTP 416 for a valid but unsatisfiable managed Blob byte range.
     /// `start..end` is half-open and `length` is the selected Blob length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4663,17 +4676,12 @@ mod tests {
         );
     }
 
-    /// The contract value has one source, `HTTP_API_CONTRACT`. Every place a
-    /// guide or the skill spells it as the value a client sends or a binary
-    /// reports must equal it, so a bump that misses one fails here.
+    /// The envelope range has one source, `compat::API_MIN..=API_MAX`. Every
+    /// place a guide or the skill spells a version as the value a client sends
+    /// must be inside it, so a change of range that misses one fails here.
     #[test]
-    fn documented_contract_values_equal_the_constant() {
-        const MARKERS: [&str; 4] = [
-            "Omnigraph-Http-Api: ",
-            "\"http_contract\": \"",
-            "http-contract ",
-            "using HTTP contract ",
-        ];
+    fn documented_envelope_versions_are_in_the_range() {
+        const MARKERS: [&str; 1] = ["Omnigraph-Api: "];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -4699,23 +4707,20 @@ mod tests {
             for marker in MARKERS {
                 for (at, _) in text.match_indices(marker) {
                     let rest = &text[at + marker.len()..];
-                    let value: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit() || *c == '.')
-                        .collect();
+                    let value: String = rest.chars().take_while(char::is_ascii_digit).collect();
                     if value.is_empty() {
                         continue;
                     }
                     seen += 1;
-                    assert_eq!(
-                        value.trim_end_matches('.'),
-                        super::HTTP_API_CONTRACT,
-                        "{} spells contract {value:?} after {marker:?}",
+                    let version: u32 = value.parse().unwrap();
+                    assert!(
+                        (super::compat::API_MIN..=super::compat::API_MAX).contains(&version),
+                        "{} spells envelope version {value:?} after {marker:?}",
                         file.display()
                     );
                 }
             }
         }
-        assert!(seen > 10, "the scan found only {seen} spellings");
+        assert!(seen > 5, "the scan found only {seen} spellings");
     }
 }

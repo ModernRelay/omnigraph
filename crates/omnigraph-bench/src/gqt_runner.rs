@@ -2286,10 +2286,18 @@ pub fn inspect_product(
         writes: u32,
     }
     #[derive(Deserialize)]
+    struct Api {
+        min: u32,
+        max: u32,
+    }
+    #[derive(Deserialize)]
     struct Version {
         version: String,
         commit: Option<String>,
-        http_contract: String,
+        /// A binary before the envelope reports a dotted contract.
+        http_contract: Option<String>,
+        /// A binary with the envelope reports the range it admits.
+        api: Option<Api>,
         internal_schema: InternalSchema,
     }
     let version: Version = serde_json::from_slice(&output.stdout).map_err(|e| {
@@ -2328,7 +2336,12 @@ pub fn inspect_product(
     Ok(ProductBinary {
         path,
         package_version: version.version,
-        http_contract: version.http_contract,
+        http_contract: match (version.api, version.http_contract) {
+            (Some(api), _) if api.min == api.max => format!("api:{}", api.max),
+            (Some(api), _) => format!("api:{}-{}", api.min, api.max),
+            (None, Some(legacy)) => legacy,
+            (None, None) => "unknown".to_string(),
+        },
         internal_schema_writes: version.internal_schema.writes,
         executable_sha256,
         source_commit: version.commit,

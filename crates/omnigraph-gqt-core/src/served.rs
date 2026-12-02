@@ -8,9 +8,9 @@ use futures::FutureExt as _;
 use omnigraph::db::MergeOutcome;
 use omnigraph::loader::LoadMode;
 use omnigraph_api_types::{
-    BranchMergeOutcome, BranchOutcomeOutput, ChangeOutput, ChangeRequest, EntityKind,
-    HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IngestRequest, QueryRequest, ReadOutput,
-    SchemaOutput, SnapshotOutput,
+    API_VERSION, API_VERSION_HEADER, BranchMergeOutcome, BranchOutcomeOutput, ChangeOutput,
+    ChangeRequest, EntityKind, IngestRequest, QueryRequest, ReadOutput, SchemaOutput,
+    SnapshotOutput,
 };
 use omnigraph_compiler::query::ast::{BranchCreateFrom, show_statement_name};
 use serde::de::DeserializeOwned;
@@ -370,7 +370,7 @@ impl ServerClient {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<Result<Res, Refusal>, String> {
-        let builder = builder.header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
+        let builder = builder.header(API_VERSION_HEADER, API_VERSION);
         let builder = match &self.token {
             Some(token) => builder.bearer_auth(token),
             None => builder,

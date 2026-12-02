@@ -70,13 +70,13 @@ starts again.
 
 ```bash
 curl -X POST "$SERVER/graphs/knowledge/operations/optimize" \
-  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Http-Api: 0.18' \
+  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Api: 1' \
   -H 'Content-Type: application/json' \
   -d '{"operation_id": "01JC0000000000000000000000", "max_gate_hold_ms": 30000}'
 curl "$SERVER/graphs/knowledge/operations/01JC0000000000000000000000" \
-  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Http-Api: 0.18'
+  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Api: 1'
 curl -X POST "$SERVER/graphs/knowledge/operations/01JC0000000000000000000000/cancel" \
-  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Http-Api: 0.18'
+  -H "Authorization: Bearer $TOKEN" -H 'Omnigraph-Api: 1'
 ```
 
 `operation_id` is a canonical ULID the caller generates. The body also takes

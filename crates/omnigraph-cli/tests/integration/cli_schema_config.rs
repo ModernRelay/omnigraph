@@ -19,7 +19,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     use omnigraph::db::manifest::{
         INTERNAL_MANIFEST_SCHEMA_VERSION as WRITES, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION as LOWEST,
     };
-    use omnigraph_api_types::HTTP_API_CONTRACT;
+    use omnigraph_api_types::API_VERSION;
 
     // The release workflows stamp both at compile time; the test binary is
     // built with whatever this build was given, normally neither.
@@ -39,7 +39,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     let mut expected = vec![
         format!("omnigraph {version}"),
         format!("internal-schema {WRITES} (serves v{LOWEST} to v{WRITES})"),
-        format!("http-contract {HTTP_API_CONTRACT}"),
+        format!("api {API_VERSION}"),
     ];
     expected.extend(commit.map(|commit| format!("commit {commit}")));
     assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
@@ -64,9 +64,10 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "version": version,
             "channel": channel,
             "commit": commit,
-            "http_contract": HTTP_API_CONTRACT,
-            "http_accepts": [HTTP_API_CONTRACT],
+            "api": {"min": omnigraph_api_types::compat::API_MIN, "max": omnigraph_api_types::compat::API_MAX, "deprecated": []},
+            "gq_languages": omnigraph_api_types::compat::Declaration::cli().gq_languages,
             "capabilities": omnigraph_api_types::compat::Declaration::cli().capabilities,
+            "capabilities_digest": omnigraph_api_types::compat::Declaration::cli().capabilities_digest,
             "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
@@ -300,10 +301,7 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
     assert_eq!(report["directory"], dir.display().to_string());
     assert_eq!(report["skill"], "omnigraph");
     assert_eq!(report["cli_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        report["http_contract"],
-        omnigraph_api_types::HTTP_API_CONTRACT
-    );
+    assert_eq!(report["http_contract"], omnigraph_api_types::API_VERSION);
     let skill_md = String::from_utf8(source["SKILL.md"].clone()).unwrap();
     let version_line = format!(
         "  version: \"{}\"",

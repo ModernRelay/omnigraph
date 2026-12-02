@@ -1235,7 +1235,7 @@ fn remote_deployment_delivery_loss_preserves_owned_completion() {
             let mut socket = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
-            write!(socket, "POST /graphs/{GRAPH_ID}/query HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", &url[url::Position::BeforeHost..url::Position::AfterPort], omnigraph_api_types::HTTP_API_CONTRACT_HEADER, omnigraph_api_types::HTTP_API_CONTRACT).unwrap();
+            write!(socket, "POST /graphs/{GRAPH_ID}/query HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", &url[url::Position::BeforeHost..url::Position::AfterPort], omnigraph_api_types::API_VERSION_HEADER, omnigraph_api_types::API_VERSION).unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();

@@ -5306,6 +5306,7 @@ dependencies = [
  "omnigraph-policy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "utoipa",
 ]
 

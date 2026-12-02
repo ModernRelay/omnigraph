@@ -12,7 +12,7 @@ pub(crate) static PACKAGE_VERSION: std::sync::LazyLock<String> = std::sync::Lazy
 });
 
 /// What this binary speaks, learned without contacting a server: the
-/// `omnigraph-http-api` value a server must match exactly, and the storage
+/// `omnigraph-api` value a server must match exactly, and the storage
 /// formats it writes and serves.
 #[derive(Debug, Serialize)]
 pub(crate) struct VersionOutput {
@@ -21,7 +21,7 @@ pub(crate) struct VersionOutput {
     pub(crate) channel: Option<&'static str>,
     /// The full commit a packaged build was compiled from; null otherwise.
     pub(crate) commit: Option<&'static str>,
-    /// The declaration `/healthz` serves: HTTP contract and accepted set, GQ
+    /// The declaration `/healthz` serves: API envelope range, GQ
     /// language, storage range and capabilities, from one table.
     #[serde(flatten)]
     pub(crate) declaration: omnigraph_api_types::compat::Declaration,

@@ -165,7 +165,7 @@ mod tests {
                 "internal-schema {} (serves v{lowest} to v{highest})",
                 build::INTERNAL_SCHEMA_WRITES
             ),
-            format!("http-contract {}", omnigraph_server::api::HTTP_API_CONTRACT),
+            format!("http-contract {}", omnigraph_server::api::API_VERSION),
         ];
         expected.extend(build::SOURCE_COMMIT.map(|commit| format!("commit {commit}")));
         let rendered = long.to_string();

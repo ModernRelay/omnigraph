@@ -8,7 +8,7 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use futures::{StreamExt as _, TryStreamExt as _};
 use omnigraph_server::AppState;
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -163,7 +163,7 @@ async fn call(app: &Router, token: &str, tool: &str, arguments: Value) -> Value 
         .unwrap();
     let status = response.status();
     assert!(!response.headers().contains_key("mcp-session-id"));
-    assert!(!response.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!response.headers().contains_key(API_VERSION_HEADER));
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -178,7 +178,7 @@ async fn oidc_mcp_reuses_discovery_cedar_and_stored_read_handlers_without_mutati
     let response=app.clone().oneshot(rpc(Some(&alice),"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}))).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!response.headers().contains_key("mcp-session-id"));
-    assert!(!response.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!response.headers().contains_key(API_VERSION_HEADER));
     // `mcp_tool_list_describes_every_tool` owns the listing.
     let key = omnigraph_server::GraphKey::cluster(
         omnigraph_server::GraphId::try_from("default").unwrap(),
@@ -381,7 +381,7 @@ async fn mcp_authenticates_every_request_and_enforces_resource_and_http_bounds()
         0,
         "authentication must precede collection"
     );
-    assert!(!response.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!response.headers().contains_key(API_VERSION_HEADER));
     assert_eq!(
         response.headers()["www-authenticate"],
         "Bearer resource_metadata=\"https://data.example/.well-known/oauth-protected-resource/clusters/A/incarnations/one\""
@@ -396,7 +396,7 @@ async fn mcp_authenticates_every_request_and_enforces_resource_and_http_bounds()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(!response.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!response.headers().contains_key(API_VERSION_HEADER));
     let metadata: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(metadata["resource"], RESOURCE);
@@ -411,7 +411,7 @@ async fn mcp_authenticates_every_request_and_enforces_resource_and_http_bounds()
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
-    assert!(!response.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!response.headers().contains_key(API_VERSION_HEADER));
     let at_path: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(at_path, metadata);
@@ -436,10 +436,7 @@ async fn mcp_authenticates_every_request_and_enforces_resource_and_http_bounds()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        response.headers()[HTTP_API_CONTRACT_HEADER],
-        HTTP_API_CONTRACT
-    );
+    assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
 
     let alice = token("alice", RESOURCE);
     // A valid token for a subject the admission file does not name is refused
@@ -568,7 +565,7 @@ async fn mcp_shares_response_lifetimes_closed_admission_and_the_status_lane() {
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(!refused.headers().contains_key(HTTP_API_CONTRACT_HEADER));
+    assert!(!refused.headers().contains_key(API_VERSION_HEADER));
     let (status, ready) =
         json_response(&app, Request::get("/readyz").body(Body::empty()).unwrap()).await;
     assert_eq!(
@@ -812,7 +809,7 @@ async fn mcp_schema_and_adhoc_read_reuse_their_routes_and_policy() {
         let mut body = arguments.clone();
         body.as_object_mut().unwrap().remove("graph");
         let request = Request::post("/graphs/default/query")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {alice}"))
             .body(Body::from(body.to_string()))
@@ -858,7 +855,7 @@ async fn mcp_schema_and_adhoc_read_reuse_their_routes_and_policy() {
             "{refused}"
         );
         let request = Request::post("/graphs/default/query")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {bearer}"))
             .body(Body::from(json!({"query":explain_load}).to_string()))
@@ -1830,7 +1827,7 @@ fn http_request(
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .header("authorization", format!("Bearer {token}"));
     for (name, value) in headers {
         builder = builder.header(*name, *value);

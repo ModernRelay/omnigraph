@@ -2029,8 +2029,8 @@ fn bindings_external_redirect(server: &TestServer, uri: &str) {
     let response = client
         .get(format!("{}/graphs/bindings/blob", server.base_url))
         .header(
-            omnigraph_api_types::HTTP_API_CONTRACT_HEADER,
-            omnigraph_api_types::HTTP_API_CONTRACT,
+            omnigraph_api_types::API_VERSION_HEADER,
+            omnigraph_api_types::API_VERSION,
         )
         .bearer_auth("live-deployment-token")
         .query(&[

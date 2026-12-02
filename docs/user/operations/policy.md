@@ -199,7 +199,7 @@ on a graph, so a client can show only the actions it is allowed instead of
 learning them from a refusal:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Http-Api: 0.18" \
+curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Api: 1" \
   "https://graph.example/graphs/knowledge/access?branch=feature&target_branch=main"
 ```
 

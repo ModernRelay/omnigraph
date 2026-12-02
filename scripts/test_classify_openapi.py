@@ -30,7 +30,8 @@ sys.modules[_SPEC.name] = classify
 _SPEC.loader.exec_module(classify)
 
 POLICY = HERE.parent / ".github" / "oasdiff-severity.txt"
-HEADER = "Omnigraph-Http-Api"
+HEADER = "Omnigraph-Api"
+LEGACY_HEADER = "Omnigraph-Http-Api"
 
 
 def find_oasdiff() -> str | None:
@@ -40,7 +41,21 @@ def find_oasdiff() -> str | None:
     return None
 
 
-def spec(contract: str = "0.18") -> dict:
+def api(low: int = 1, high: int | None = None) -> dict:
+    return {"min": low, "max": high or low, "deprecated": [], "legacy": None}
+
+
+LEGACY = {"min": None, "max": None, "deprecated": [], "legacy": "0.14"}
+
+
+def spec(versions: int | tuple[int, ...] = 1, legacy: str | None = None) -> dict:
+    """A small spec; the admission header lists the envelope `versions`, or is
+    the retired string header of the legacy contract `legacy`."""
+    if legacy is not None:
+        header = {"name": LEGACY_HEADER, "in": "header", "required": True, "schema": {"type": "string", "enum": [legacy]}}
+    else:
+        values = [versions] if isinstance(versions, int) else list(versions)
+        header = {"name": HEADER, "in": "header", "required": True, "schema": {"type": "integer", "enum": values}}
     error = {"type": "object", "required": ["error"], "properties": {"error": {"type": "string"}}}
     return {
         "openapi": "3.0.3", "info": {"title": "t", "version": "1"},
@@ -48,7 +63,7 @@ def spec(contract: str = "0.18") -> dict:
             "/things": {"get": {
                 "operationId": "list_things",
                 "parameters": [
-                    {"name": HEADER, "in": "header", "required": True, "schema": {"type": "string", "enum": [contract]}},
+                    header,
                     {"name": "q", "in": "query", "required": False, "schema": {"type": "string"}},
                 ],
                 "responses": {
@@ -73,14 +88,14 @@ def out(doc: dict) -> dict:
     return doc["components"]["schemas"]["Out"]["properties"]
 
 
-def mutate(fn, contract: str = "0.18") -> dict:
-    doc = spec(contract)
+def mutate(fn, versions: int | tuple[int, ...] = 1) -> dict:
+    doc = spec(versions)
     fn(doc)
     return doc
 
 
-def table(contract: str) -> str:
-    return f'pub const HTTP_API_CONTRACT: &str = "{contract}";\npub const CAPABILITIES: &[Capability] = &[];\n'
+def table(*_) -> str:
+    return "pub const CAPABILITIES: &[Capability] = &[];\n"
 
 
 class Unit(unittest.TestCase):
@@ -89,34 +104,46 @@ class Unit(unittest.TestCase):
     ENUM = {"id": "response-property-enum-value-added", "level": 2, "operation": "GET", "path": "/things",
             "text": "added the new `z` enum value to the `kind` response property for the response status `200`"}
     HEADER = {"id": "request-parameter-enum-value-removed", "level": 3, "operation": "GET", "path": "/things",
-              "text": "removed the enum value `0.14` from the `header` request parameter `Omnigraph-Http-Api`"}
+              "text": "removed the enum value `1` from the `header` request parameter `Omnigraph-Api`"}
+    LEGACY_REMOVED = {"id": "request-parameter-removed", "level": 3, "operation": "GET", "path": "/things",
+                      "text": "deleted the `header` request parameter `Omnigraph-Http-Api`"}
+    NEW_HEADER = {"id": "new-required-request-parameter", "level": 3, "operation": "GET", "path": "/things",
+                  "text": "added the new required `header` request parameter `Omnigraph-Api` to the endpoint"}
     ADD = {"id": "endpoint-added", "level": 1, "operation": "GET", "path": "/new", "text": "added"}
 
-    def run_classify(self, changes, base="0.18", head="0.18", released=frozenset(), **kw):
-        return classify.classify(changes, base, head, table(base), table(head), released=set(released), **kw)
+    def run_classify(self, changes, base=api(1), head=api(1), released_api_max=None, **kw):
+        return classify.classify(changes, base, head, table(), table(), released_api_max=released_api_max, **kw)
 
-    def test_admission_changes_are_separate_and_never_justify_a_bump(self):
-        markdown, ok = self.run_classify([self.HEADER], "0.18", "0.19", {(0, 18)})
+    def test_admission_changes_are_separate_and_never_justify_an_added_version(self):
+        markdown, ok = self.run_classify([self.HEADER], api(1), api(1, 2), 1)
         self.assertFalse(ok)
         self.assertIn("no wire ERR", markdown)
         self.assertIn("reported separately", markdown)
-        self.assertTrue(self.run_classify([self.HEADER, self.ERR], "0.18", "0.19", {(0, 18)})[1])
+        self.assertTrue(self.run_classify([self.HEADER, self.ERR], api(1), api(1, 2), 1)[1])
 
-    def test_the_reset_is_the_one_baseline_without_a_wire_err(self):
-        self.assertTrue(self.run_classify([self.HEADER], "0.14", "0.18", {(0, 17)})[1])
-        self.assertFalse(self.run_classify([self.HEADER], "0.15", "0.18", {(0, 17)})[1])
+    def test_the_reset_is_the_one_move_without_a_wire_err(self):
+        # The legacy header goes, the envelope header arrives: both are admission.
+        self.assertTrue(self.run_classify([self.LEGACY_REMOVED, self.NEW_HEADER], LEGACY, api(1))[1])
+        self.assertFalse(self.run_classify([self.NEW_HEADER], {**LEGACY, "legacy": "0.15"}, api(1))[1])
+        self.assertFalse(self.run_classify([], LEGACY, api(1, 2))[1])
 
-    def test_a_break_after_the_release_needs_the_next_minor(self):
-        self.assertFalse(self.run_classify([self.ERR], "0.18", "0.18", {(0, 18)})[1])
-        self.assertTrue(self.run_classify([self.ERR], "0.18", "0.19", {(0, 18)})[1])
+    def test_a_break_in_a_released_version_needs_the_next_version(self):
+        self.assertFalse(self.run_classify([self.ERR], api(1), api(1), 1)[1])
+        self.assertTrue(self.run_classify([self.ERR], api(1), api(1, 2), 1)[1])
 
-    def test_a_second_break_inside_an_unreleased_minor_needs_no_new_value(self):
-        markdown, ok = self.run_classify([self.ERR], "0.18", "0.18", {(0, 17)})
-        self.assertTrue(ok)
-        self.assertIn("second break", markdown)
+    def test_a_second_break_inside_an_unreleased_version_needs_no_new_value(self):
+        for released in (None, 0):
+            markdown, ok = self.run_classify([self.ERR], api(1), api(1), released)
+            self.assertTrue(ok)
+            self.assertIn("second break", markdown)
 
-    def test_a_bump_must_exceed_the_newest_released_minor(self):
-        self.assertFalse(self.run_classify([self.ERR], "0.17", "0.18", {(0, 18)})[1])
+    def test_retiring_a_version_needs_no_wire_err(self):
+        self.assertTrue(self.run_classify([self.HEADER], api(1, 2), api(2), 2)[1])
+
+    def test_an_illegal_range_move_fails(self):
+        markdown, ok = self.run_classify([], api(1, 2), api(1))
+        self.assertFalse(ok)
+        self.assertIn("only moves up", markdown)
 
     def test_warns_are_never_ignored(self):
         markdown, ok = self.run_classify([self.WARN])
@@ -173,10 +200,10 @@ class Replay(unittest.TestCase):
                                      "--format", "json"], capture_output=True, text=True, check=True)
         return json.loads(result.stdout or "[]") or []
 
-    def verdict(self, head, *, base_contract="0.18", head_contract="0.18", released=frozenset({(0, 18)}), **kw):
-        changes = self.changes(head, spec(base_contract))
-        return changes, classify.classify(changes, base_contract, head_contract, table(base_contract), table(head_contract),
-                                          released=set(released), **kw)
+    def verdict(self, head, *, base_api=api(1), head_api=api(1), released_api_max=1, base=None, **kw):
+        changes = self.changes(head, base or spec(1))
+        return changes, classify.classify(changes, base_api, head_api, table(), table(),
+                                          released_api_max=released_api_max, **kw)
 
     def ids(self, changes):
         return {c["id"] for c in changes}
@@ -230,8 +257,14 @@ class Replay(unittest.TestCase):
         self.assertIn("response-media-type-removed", self.ids(changes))
         self.assertFalse(ok)
 
-    def test_a_break_inside_an_unreleased_minor_needs_no_new_value(self):
-        self.assertTrue(self.verdict(mutate(lambda d: out(d).pop("b")), released=frozenset({(0, 17)}))[1][1])
+    def test_a_break_inside_an_unreleased_version_needs_no_new_value(self):
+        self.assertTrue(self.verdict(mutate(lambda d: out(d).pop("b")), released_api_max=None)[1][1])
+
+    def test_a_break_in_a_released_version_adds_the_next(self):
+        head = mutate(lambda d: out(d).pop("b"), (1, 2))
+        self.assertFalse(self.verdict(mutate(lambda d: out(d).pop("b")))[1][1])
+        changes, (_, ok) = self.verdict(head, head_api=api(1, 2))
+        self.assertTrue(ok, changes)
 
     def test_widening_a_response_with_a_new_optional_field_is_info(self):
         changes, (_, ok) = self.verdict(mutate(lambda d: out(d).update(c={"type": "string"})))
@@ -244,17 +277,23 @@ class Replay(unittest.TestCase):
         self.assertFalse(ok)  # needs the pull request's compat trailer
         self.assertTrue(self.verdict(mutate(lambda d: d["paths"].pop("/old")), acknowledged=True)[1][1])
 
-    def test_the_bump_cannot_justify_itself(self):
-        # Only the admission enum changes, as a derived header always does at a bump.
-        head = spec("0.19")
-        changes = self.changes(head, spec("0.18"))
-        self.assertTrue(all(classify.is_admission(c) for c in changes), changes)
-        _, ok = classify.classify(changes, "0.18", "0.19", table("0.18"), table("0.19"), released={(0, 18)})
+    def test_adding_a_version_cannot_justify_itself(self):
+        # Only the admission enum changes, as a derived header always does when a version is added.
+        changes = self.changes(spec((1, 2)), spec(1))
+        self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
+        _, ok = classify.classify(changes, api(1), api(1, 2), table(), table(), released_api_max=1)
         self.assertFalse(ok)
 
-    def test_the_reset_passes_on_the_admission_change_alone(self):
-        changes = self.changes(spec("0.18"), spec("0.14"))
-        _, ok = classify.classify(changes, "0.14", "0.18", table("0.14"), table("0.18"), released={(0, 17)})
+    def test_retiring_a_version_passes_on_the_admission_change_alone(self):
+        changes = self.changes(spec(2), spec((1, 2)))
+        self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
+        _, ok = classify.classify(changes, api(1, 2), api(2), table(), table(), released_api_max=2)
+        self.assertTrue(ok)
+
+    def test_the_reset_passes_on_the_header_swap_alone(self):
+        changes = self.changes(spec(1), spec(legacy="0.14"))
+        self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
+        _, ok = classify.classify(changes, LEGACY, api(1), table(), table(), released_api_max=None)
         self.assertTrue(ok)
 
     def test_a_flattened_allof_is_not_a_removal(self):

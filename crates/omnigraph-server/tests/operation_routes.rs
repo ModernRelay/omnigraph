@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use omnigraph::seams::{Behavior, Decide, Decision, Hold};
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use omnigraph_server::{AppState, OperationSettings, build_app};
 use serde_json::{Value, json};
 
@@ -52,7 +52,7 @@ rules:
 
 fn post(uri: &str, token: &str, body: Value) -> Request<Body> {
     Request::post(uri)
-        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header(API_VERSION_HEADER, API_VERSION)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
@@ -265,7 +265,7 @@ struct Client {
 impl Client {
     async fn send(&self, request: reqwest::RequestBuilder) -> (u16, Value) {
         let response = request
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .send()
             .await
             .unwrap();

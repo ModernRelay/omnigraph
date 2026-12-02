@@ -38,7 +38,7 @@ use crate::blob_cli::{
 use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
-use crate::graph_http::ApiContractError;
+use crate::graph_http::{ApiContractError, ContractFailure};
 use crate::graph_http::{GraphHttpClient, RequestDeadline};
 use crate::helpers::{
     ContradictoryReply, PreconditionFailedCli, apply_bearer_token, branch_statement_change_request,
@@ -3226,8 +3226,8 @@ mod tests {
     fn contract_reply(status: u16, body: Value) -> IntentReply {
         let mut reply = IntentReply::json(status, body);
         reply.headers.push((
-            omnigraph_api_types::HTTP_API_CONTRACT_HEADER.into(),
-            omnigraph_api_types::HTTP_API_CONTRACT.into(),
+            omnigraph_api_types::API_VERSION_HEADER.into(),
+            omnigraph_api_types::API_VERSION.into(),
         ));
         reply
     }
@@ -3409,20 +3409,20 @@ mod tests {
 
     #[tokio::test]
     async fn graph_http_discovery_refuses_before_data_dispatch() {
-        use omnigraph_api_types::{
-            HTTP_API_CONTRACT as CONTRACT, HTTP_API_CONTRACT_HEADER as HEADER,
-        };
+        use omnigraph_api_types::{API_VERSION as CONTRACT, API_VERSION_HEADER as HEADER};
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            // Cases 1 to 4 carry one contract-shaped value that is not ours.
-            let differs = |case: usize| (1..=4).contains(&case);
+            // Case 4 carries a canonical version that is not ours: the CLI then
+            // reads the declaration. Cases 1 to 3 are not envelope versions (the
+            // retired dotted form, an alias), so there is no declaration to read.
+            let differs = |case: usize| case == 4;
             let cases: [(u16, Vec<(String, String)>); 10] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
-                (200, vec![(HEADER.into(), "0.12".into())]),
-                (200, vec![(HEADER.into(), "0.13".into())]),
-                (200, vec![(HEADER.into(), "0.15".into())]),
+                (200, vec![(HEADER.into(), "0.18".into())]),
+                (200, vec![(HEADER.into(), "01".into())]),
+                (200, vec![(HEADER.into(), "2".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -3535,25 +3535,38 @@ mod tests {
         .await;
     }
 
-    /// A header that differs from the CLI's contract is not yet a refusal:
-    /// the server's declaration decides, by set membership.
+    /// A probe that names a version other than the CLI's is not yet a refusal:
+    /// the server's declared range decides, by membership.
     #[tokio::test]
-    async fn graph_http_discovery_decides_by_the_servers_accepted_set() {
-        use omnigraph_api_types::HTTP_API_CONTRACT as CONTRACT;
-        use omnigraph_api_types::HTTP_API_CONTRACT_HEADER as HEADER;
+    async fn graph_http_discovery_decides_by_the_servers_declared_range() {
+        use omnigraph_api_types::compat::capabilities_digest;
+        use omnigraph_api_types::{
+            API_VERSION as VERSION, API_VERSION_HEADER as HEADER, CAPABILITIES_HEADER,
+        };
 
-        let head = |contract: &str| IntentReply {
+        let head = |version: &str| IntentReply {
             status: 200,
-            headers: vec![(HEADER.into(), contract.into())],
+            headers: vec![(HEADER.into(), version.into())],
             body: Vec::new(),
         };
-        // The declaration is stamped with the contract its server speaks.
-        let get_at = |contract: &str, body: Value| IntentReply {
-            status: 200,
-            headers: vec![(HEADER.into(), contract.into())],
-            body: serde_json::to_vec(&body).unwrap(),
+        // A declaration stamped as its server stamps it: its highest version and
+        // the digest of the capabilities it lists.
+        let declaration = |served: &str, body: Value| {
+            let digest = body["capabilities_digest"].as_str().map(str::to_string);
+            let mut headers = vec![(HEADER.into(), served.to_string())];
+            if let Some(digest) = digest {
+                headers.push((CAPABILITIES_HEADER.into(), digest));
+            }
+            IntentReply {
+                status: 200,
+                headers,
+                body: serde_json::to_vec(&body).unwrap(),
+            }
         };
-        let get = |body: Value| get_at("0.99", body);
+        let document = |min: u32, max: u32, release: &str| {
+            json!({"version": release, "api": {"min": min, "max": max, "deprecated": []},
+                   "capabilities": [], "capabilities_digest": capabilities_digest(&Vec::<String>::new())})
+        };
         let send = |http: GraphHttpClient, origin: String| async move {
             remote_json_bounded::<Value>(
                 &http,
@@ -3566,20 +3579,20 @@ mod tests {
             )
             .await
         };
+        let answer = |version: &str| IntentReply {
+            status: 200,
+            headers: vec![(HEADER.into(), version.into())],
+            body: br#"{"graphs":[]}"#.to_vec(),
+        };
 
-        // Client-side membership only: no server serves two contracts yet
-        // (`compat::HTTP_ACCEPTS` is a compile-time singleton), so this reply is
-        // handcrafted. Widening needs a real-server matrix, per the RFC.
-        // A server that speaks a newer contract and still accepts ours is used.
+        // Client-side membership only: no server serves two versions yet
+        // (the range is [1, 1]), so this reply is handcrafted. Widening needs a
+        // real-server matrix, per the RFC. A server whose highest version is
+        // newer and whose range still holds ours is used, in our version.
         let server = IntentApiFixture::new(vec![
-            head("0.99"),
-            get(json!({"version": "0.99.0", "http_contract": "0.99",
-                       "http_accepts": [CONTRACT, "0.99"]})),
-            IntentReply {
-                status: 200,
-                headers: vec![(HEADER.into(), CONTRACT.into())],
-                body: br#"{"graphs":[]}"#.to_vec(),
-            },
+            head("2"),
+            declaration("2", document(1, 2, "0.99.0")),
+            answer(VERSION),
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
             let http = GraphHttpClient::new(&server.origin).unwrap();
@@ -3592,74 +3605,91 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["HEAD", "GET", "GET"]
             );
+            // The request names the version negotiated, not the server's highest.
+            assert_eq!(requests[2].headers[HEADER], VERSION);
         })
         .await;
 
-        // A declaration that contradicts the probe's identity, or exceeds the
-        // read limit, is not used: the refusal carries no accepted set.
+        // A declaration that contradicts the probe's version, lies about its
+        // digest, or exceeds the read limit is not used: the refusal carries no range.
+        let lying_digest = json!({"version": "0.99.0", "api": {"min": 1, "max": 2, "deprecated": []},
+                                  "capabilities": ["a.b"], "capabilities_digest": "0000000000000000"});
         for body in [
-            json!({"version": "0.99.0", "http_contract": "0.98", "http_accepts": [CONTRACT]}),
-            json!({"version": "0.99.0", "http_contract": "0.99", "http_accepts": ["+0.18", "0.99"]}),
-            json!({"version": "x".repeat(70 * 1024), "http_accepts": [CONTRACT, "0.99"]}),
+            document(3, 4, "0.99.0"), // does not hold the probe's 2
+            lying_digest,
+            json!({"version": "x".repeat(70 * 1024), "api": {"min": 1, "max": 2, "deprecated": []}}),
         ] {
-            let server = IntentApiFixture::new(vec![head("0.99"), get(body)]);
+            let server = IntentApiFixture::new(vec![head("2"), declaration("2", body)]);
             crate::operator_routing::test_transport_scope(&[&server.origin], async {
                 let http = GraphHttpClient::new(&server.origin).unwrap();
                 let error = send(http, server.origin.clone()).await.unwrap_err();
                 let contract = error.downcast_ref::<ApiContractError>().unwrap();
                 assert!(!contract.request_dispatched);
                 let mismatch = contract.mismatch.as_ref().unwrap();
-                assert_eq!(mismatch.server_accepts, None, "{}", contract.error);
+                assert!(mismatch.server_api.is_none(), "{}", contract.error);
                 assert_eq!(server.requests().len(), 2);
             })
             .await;
         }
 
-        // A header that is not an identifier (an alias of 0.18 by number) is
-        // not discovery: it is the generic discovery failure, with no read.
-        let server = IntentApiFixture::new(vec![head("+0.18")]);
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let error = send(http, server.origin.clone()).await.unwrap_err();
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(contract.mismatch.is_none());
-            assert_eq!(server.requests().len(), 1);
-        })
-        .await;
+        // A header that is not a canonical integer is not discovery: it is the
+        // generic discovery failure, with no read.
+        for alias in ["+1", "01", "0.18", "1, 1"] {
+            let server = IntentApiFixture::new(vec![head(alias)]);
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let http = GraphHttpClient::new(&server.origin).unwrap();
+                let error = send(http, server.origin.clone()).await.unwrap_err();
+                let contract = error.downcast_ref::<ApiContractError>().unwrap();
+                assert!(contract.mismatch.is_none(), "{alias}");
+                assert_eq!(server.requests().len(), 1, "{alias}");
+            })
+            .await;
+        }
 
-        // An older server is refused with both sides named, before any dispatch.
-        let server = IntentApiFixture::new(vec![
-            head("0.14"),
-            get_at(
-                "0.14",
-                json!({"version": "0.17.1", "internal_schema_version": 19}),
-            ),
-        ]);
+        // An older server (a range above ours here) is refused with both sides
+        // named, before any dispatch.
+        let server =
+            IntentApiFixture::new(vec![head("3"), declaration("3", document(2, 3, "0.30.0"))]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
             let http = GraphHttpClient::new(&server.origin).unwrap();
             let error = send(http, server.origin.clone()).await.unwrap_err();
             let contract = error.downcast_ref::<ApiContractError>().unwrap();
             assert!(!contract.request_dispatched);
             let mismatch = contract.mismatch.as_ref().unwrap();
-            assert_eq!(mismatch.server_speaks.as_deref(), Some("0.14"));
-            assert_eq!(mismatch.server_release.as_deref(), Some("0.17.1"));
-            assert_eq!(mismatch.server_accepts, None);
+            assert_eq!(
+                mismatch.server_api.as_ref().map(|api| (api.min, api.max)),
+                Some((2, 3))
+            );
+            assert_eq!(mismatch.server_release.as_deref(), Some("0.30.0"));
             assert_eq!(
                 mismatch.direction,
-                omnigraph_api_types::compat::Direction::ClientNewer
+                omnigraph_api_types::compat::Direction::ClientOlder
             );
             for expected in [
-                "contract 0.14 (release 0.17.1)",
-                CONTRACT,
-                "server is older than this CLI",
+                "envelope versions 2 to 3 (release 0.30.0)",
+                "speaks 1",
+                "CLI is older than the server",
                 "No request was sent",
             ] {
                 assert!(contract.error.contains(expected), "{}", contract.error);
             }
             let serialized = serde_json::to_value(contract).unwrap();
             assert_eq!(serialized["kind"], "discovery_failed");
-            assert_eq!(serialized["direction"], "client_newer");
+            assert_eq!(serialized["direction"], "client_older");
             assert_eq!(serialized["code"], "api_contract_mismatch");
+        })
+        .await;
+
+        // A response stamped with another version than the request named is an
+        // unknown outcome: the request is already sent.
+        let server = IntentApiFixture::new(vec![head(VERSION), answer("2")]);
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let http = GraphHttpClient::new(&server.origin).unwrap();
+            let error = send(http, server.origin.clone()).await.unwrap_err();
+            let contract = error.downcast_ref::<ApiContractError>().unwrap();
+            assert!(contract.request_dispatched);
+            assert_eq!(contract.kind, ContractFailure::UnknownOutcome);
+            assert_eq!(server.requests().len(), 2);
         })
         .await;
     }
@@ -3702,8 +3732,8 @@ mod tests {
                 );
                 assert_eq!(pair[1].headers["authorization"], "Bearer data-bearer");
                 assert_eq!(
-                    pair[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
-                    omnigraph_api_types::HTTP_API_CONTRACT
+                    pair[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+                    omnigraph_api_types::API_VERSION
                 );
             }
             server.assert_complete();
@@ -3777,12 +3807,7 @@ mod tests {
             assert!(
                 contract
                     .error
-                    .contains(omnigraph_api_types::HTTP_API_CONTRACT_HEADER)
-            );
-            assert!(
-                contract
-                    .error
-                    .contains(omnigraph_api_types::HTTP_API_CONTRACT)
+                    .contains(omnigraph_api_types::API_VERSION_HEADER)
             );
             assert!(!format!("{error:?}").contains("secret"));
             assert!(!serde_json::to_string(contract).unwrap().contains("secret"));
@@ -3827,8 +3852,8 @@ mod tests {
             assert_eq!(requests[1].headers["host"], "localhost");
             assert_eq!(requests[1].headers["authorization"], "Bearer data-bearer");
             assert_eq!(
-                requests[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
-                omnigraph_api_types::HTTP_API_CONTRACT
+                requests[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+                omnigraph_api_types::API_VERSION
             );
             assert_eq!(gateway.connections(), 2, "both requests used the socket");
             server.assert_complete();

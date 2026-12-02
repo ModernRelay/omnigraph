@@ -2,7 +2,7 @@
 //! Moved verbatim from tests/server.rs in the modularization.
 
 use omnigraph_cluster::test_support::applied_graph_path;
-use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_server::api::{API_VERSION, API_VERSION_HEADER};
 use std::fs;
 
 use axum::body::{Body, to_bytes};
@@ -249,7 +249,7 @@ async fn concurrent_branch_ops_morphological_matrix() {
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .uri(g("/branches"))
                     .method(Method::GET)
                     .body(Body::empty())
@@ -371,7 +371,7 @@ async fn concurrent_branch_ops_morphological_matrix() {
             .clone()
             .oneshot(
                 Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header(API_VERSION_HEADER, API_VERSION)
                     .uri(g("/snapshot?branch=main"))
                     .method(Method::GET)
                     .body(Body::empty())
@@ -434,7 +434,7 @@ async fn cluster_boot_serves_applied_state() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs")
             .body(Body::empty())
             .unwrap(),
@@ -445,7 +445,7 @@ async fn cluster_boot_serves_applied_state() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs/knowledge/queries")
             .body(Body::empty())
             .unwrap(),
@@ -464,7 +464,7 @@ async fn cluster_boot_serves_applied_state() {
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .method(Method::POST)
             .uri("/graphs/knowledge/queries/find_person")
             .header("content-type", "application/json")
@@ -509,7 +509,7 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
     let app = build_app(state);
     let request = |graph_id: &str| {
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .method(Method::POST)
             .uri(format!("/graphs/{graph_id}/export"))
             .header("content-type", "application/json")
@@ -669,7 +669,7 @@ rules:
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs")
             .header("authorization", "Bearer admin-token")
             .body(Body::empty())
@@ -690,7 +690,7 @@ rules:
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs/broken/queries")
             .header("authorization", "Bearer admin-token")
             .body(Body::empty())
@@ -704,7 +704,7 @@ rules:
         .clone()
         .oneshot(
             Request::post("/graphs/broken/mutate")
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .header("authorization", "Bearer admin-token")
                 .header("content-type", "application/json")
                 .body(Body::from_stream(futures::stream::poll_fn(
@@ -723,7 +723,7 @@ rules:
         let (status, body) = json_response(
             &app,
             Request::get(format!("/graphs/{id}/snapshot"))
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(API_VERSION_HEADER, API_VERSION)
                 .header("authorization", "Bearer admin-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -850,7 +850,7 @@ graphs:
     let (status, body) = json_response(
         &app,
         Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(API_VERSION_HEADER, API_VERSION)
             .uri("/graphs/knowledge/query")
             .method(Method::POST)
             .header("content-type", "application/json")

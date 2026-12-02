@@ -2,13 +2,13 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+mod api_envelope;
 mod blob_transport;
 mod challenge;
 mod deployment;
 mod export_transport;
 mod extract;
 mod handlers;
-mod http_contract;
 mod http_operations;
 mod ingress;
 pub mod process_runtime;
@@ -195,7 +195,7 @@ pub struct ApiDoc;
 pub fn served_openapi() -> utoipa::openapi::OpenApi {
     let mut doc = ApiDoc::openapi();
     handlers::nest_paths_under_cluster_prefix(&mut doc);
-    http_contract::describe_contract(&mut doc);
+    api_envelope::describe_contract(&mut doc);
     doc
 }
 
@@ -543,7 +543,7 @@ enum ApiErrorDetails {
     WriterFenced(api::WriterFencedOutput),
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
-    ApiContract(api::ApiContractOutput),
+    ApiContract(api::compat::ApiRange),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
     RecoveryRequired(api::RecoveryRequiredOutput),
@@ -4054,10 +4054,7 @@ mod log_filter_tests {
         let response = super::build_app(state)
             .oneshot(
                 axum::http::Request::post("/graphs/default/queries/docs")
-                    .header(
-                        super::api::HTTP_API_CONTRACT_HEADER,
-                        super::api::HTTP_API_CONTRACT,
-                    )
+                    .header(super::api::API_VERSION_HEADER, super::api::API_VERSION)
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from("{}"))
                     .unwrap(),
@@ -4203,7 +4200,7 @@ pub fn build_app(state: AppState) -> Router {
     // header.
     app.fallback(unrouted)
         .method_not_allowed_fallback(method_not_served)
-        .layer(middleware::from_fn(http_contract::identify_response))
+        .layer(middleware::from_fn(api_envelope::identify_response))
         .layer(middleware::from_fn_with_state(challenge, challenge::answer))
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn(telemetry::http_request))
@@ -4227,7 +4224,7 @@ fn guarded(
 ) -> Router<AppState> {
     inner(routes.method_not_allowed_fallback(method_not_served))
         .route_layer(middleware::from_fn(require_expected_actor))
-        .route_layer(middleware::from_fn(http_contract::require_contract))
+        .route_layer(middleware::from_fn(api_envelope::require_api_version))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,

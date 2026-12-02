@@ -3587,22 +3587,16 @@ fn remote_if_commit_fails_closed_against_an_older_server() {
         (
             200,
             vec![(
-                omnigraph_api_types::HTTP_API_CONTRACT_HEADER.into(),
+                omnigraph_api_types::API_VERSION_HEADER.into(),
                 "0.12".into(),
             )],
         ),
     ] {
-        // A differing contract makes the CLI read the server's declaration.
-        let reads_declaration = !headers.is_empty();
-        let mut replies = vec![IntentReply {
+        let server = IntentApiFixture::new(vec![IntentReply {
             status,
             headers,
             body: br#"{"error":"untrusted body"}"#.to_vec(),
-        }];
-        if reads_declaration {
-            replies.push(IntentReply::json(404, serde_json::json!({})));
-        }
-        let server = IntentApiFixture::new(replies);
+        }]);
 
         let output = cli()
             .arg("mutate")
@@ -3633,11 +3627,11 @@ fn remote_if_commit_fails_closed_against_an_older_server() {
         let requests = server.requests();
         assert_eq!(
             requests.len(),
-            if reads_declaration { 2 } else { 1 },
+            1,
             "the CLI must not send any data request to an older server"
         );
         assert_eq!(requests[0].method, "HEAD");
-        assert!(requests.iter().all(|request| request.path == "/healthz"));
+        assert_eq!(requests[0].path, "/healthz");
         server.assert_complete();
     }
 }
@@ -4372,14 +4366,14 @@ fn a_dry_run_merge_whose_answer_is_lost_has_no_effects_issue_1447() {
 #[test]
 fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
-    use omnigraph_api_types::{HTTP_API_CONTRACT as CONTRACT, HTTP_API_CONTRACT_HEADER as HEADER};
+    use omnigraph_api_types::{API_VERSION as CONTRACT, API_VERSION_HEADER as HEADER};
 
     let mut matrix = Vec::new();
     for (status, headers) in [
         (200, vec![]),
         (403, vec![(HEADER.into(), "0.11".into())]),
         (200, vec![(HEADER.into(), "0.12".into())]),
-        (200, vec![(HEADER.into(), "0.13".into())]),
+        (200, vec![(HEADER.into(), "2".into())]),
         (
             503,
             vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -4966,7 +4960,7 @@ fn server_scope_refuses_a_non_server_scheme_issue_979() {
 fn as_on_a_served_write_asserts_the_actor() {
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
     use omnigraph_api_types::{
-        HTTP_API_CONTRACT as CONTRACT, HTTP_API_CONTRACT_HEADER as HEADER, IF_ACTOR_HEADER,
+        API_VERSION as CONTRACT, API_VERSION_HEADER as HEADER, IF_ACTOR_HEADER,
     };
 
     // A served write resolves its actor from the bearer token. `--as` rides
@@ -4984,17 +4978,26 @@ fn as_on_a_served_write_asserts_the_actor() {
         &["commit", "drop", "some-commit", "--yes"],
     ];
     // What a server that enforces the header declares, and one that does not.
-    let declaration = |capabilities: &[&str]| IntentReply {
-        status: 200,
-        headers: vec![(HEADER.into(), CONTRACT.into())],
-        body: serde_json::to_vec(&json!({
-            "status": "ok",
-            "version": "0.18.0",
-            "http_contract": CONTRACT,
-            "http_accepts": [CONTRACT],
-            "capabilities": capabilities,
-        }))
-        .unwrap(),
+    let declaration = |capabilities: &[&str]| {
+        let digest = omnigraph_api_types::compat::capabilities_digest(capabilities);
+        IntentReply {
+            status: 200,
+            headers: vec![
+                (HEADER.into(), CONTRACT.into()),
+                (
+                    omnigraph_api_types::CAPABILITIES_HEADER.into(),
+                    digest.clone(),
+                ),
+            ],
+            body: serde_json::to_vec(&json!({
+                "status": "ok",
+                "version": "0.18.0",
+                "api": {"min": 1, "max": 1, "deprecated": []},
+                "capabilities": capabilities,
+                "capabilities_digest": digest,
+            }))
+            .unwrap(),
+        }
     };
     for write in writes {
         // A same-contract server that does not declare the capability: the
@@ -5037,7 +5040,13 @@ fn as_on_a_served_write_asserts_the_actor() {
             declaration(&["http.if_actor_header"]),
             IntentReply {
                 status: 412,
-                headers: vec![(HEADER.into(), CONTRACT.into())],
+                headers: vec![
+                    (HEADER.into(), CONTRACT.into()),
+                    (
+                        omnigraph_api_types::CAPABILITIES_HEADER.into(),
+                        omnigraph_api_types::compat::capabilities_digest(&["http.if_actor_header"]),
+                    ),
+                ],
                 body: br#"{"error":"the credential resolves to actor 'act-real', not the expected 'act-nope'","code":"actor_mismatch"}"#.to_vec(),
             },
         ]);
@@ -5072,16 +5081,11 @@ fn as_on_a_served_write_asserts_the_actor() {
         // A server on the contract before the header would ignore it and run
         // the write as the credential's actor; discovery refuses its contract,
         // so nothing is sent.
-        // The CLI then reads the server's declaration, which a server on that
-        // contract does not have; the answer is not a declaration it can use.
-        let older = IntentApiFixture::new(vec![
-            IntentReply {
-                status: 200,
-                headers: vec![(HEADER.into(), "0.13".into())],
-                body: vec![],
-            },
-            IntentReply::json(404, json!({})),
-        ]);
+        let older = IntentApiFixture::new(vec![IntentReply {
+            status: 200,
+            headers: vec![(HEADER.into(), "0.13".into())],
+            body: vec![],
+        }]);
         let output = cli()
             .args(write)
             .args(["--target"])
@@ -5095,11 +5099,7 @@ fn as_on_a_served_write_asserts_the_actor() {
         assert_eq!(error["code"], "api_contract_mismatch", "{write:?}: {error}");
         assert_eq!(error["request_dispatched"], false, "{write:?}: {error}");
         let requests = older.requests();
-        assert_eq!(requests.len(), 2, "{write:?}: only discovery: {requests:?}");
-        assert!(
-            requests.iter().all(|request| request.path == "/healthz"),
-            "{write:?}: {requests:?}"
-        );
+        assert_eq!(requests.len(), 1, "{write:?}: only discovery: {requests:?}");
         older.assert_complete();
     }
 }
@@ -7720,11 +7720,8 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
         Some(&format!("Bearer {}", tokens[0]))
     );
     assert_eq!(
-        requests[0]
-            .headers
-            .get("omnigraph-http-api")
-            .map(String::as_str),
-        Some(omnigraph_api_types::HTTP_API_CONTRACT)
+        requests[0].headers.get("omnigraph-api").map(String::as_str),
+        Some(omnigraph_api_types::API_VERSION)
     );
     assert!(!stdout_string(&output).contains(&tokens[0]));
     api.assert_complete();

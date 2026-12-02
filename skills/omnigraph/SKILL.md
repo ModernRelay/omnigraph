@@ -2,7 +2,7 @@
 name: omnigraph
 description: Operate Omnigraph graphs and deployments. Use for first-time setup and onboarding, `.pg` schemas, `.gq` queries, Omnigraph CLI commands, `file://`/`s3://`/`az://`/`gs://` graph URIs, `cluster.yaml`, operator config, bearer-authenticated servers, graph-backed knowledge or memory, Blob values, embeddings, branches, commits, and change feeds. Apply especially before schema changes, bulk loads, and retries after uncertain remote outcomes.
 license: MIT (see LICENSE at repo root)
-compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.18. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open.
+compatibility: "Covers the current Omnigraph CLI and server, using HTTP envelope version 1 (`Omnigraph-Api: 1`). Check `omnigraph version --json` for the envelope range and capabilities a binary declares; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open."
 metadata:
   author: ModernRelay
   version: "0.17.2"
@@ -15,9 +15,9 @@ This skill captures the operational rules for working with a locally or remotely
 
 Check `omnigraph version` and the command's `--help` before using these
 instructions. This skill tracks the current CLI/server contract, including
-`Omnigraph-Http-Api: 0.18`; older HTTP contracts are unsupported, and a
-request across contracts is refused with `api_contract_mismatch` before any
-effect. The engine
+`Omnigraph-Api: 1`, an integer envelope version; the retired `Omnigraph-Http-Api` header is unsupported, and a
+request outside the server's range is refused with `api_contract_mismatch` before any
+effect. Behaviour that a client may depend on is a named capability in `GET /healthz`, never a version. The engine
 reports `internal-schema 19 (serves v14 to v19)`: the storage format of a
 graph it creates, then the range it serves. A v14 or v15 branch is served as
 it is and stamped v16 by its first publication; no publication stamps a

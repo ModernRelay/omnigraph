@@ -503,30 +503,64 @@ def check_skill_version(errors: list[str]) -> None:
             f"{version.group(1)!r} != omnigraph-cli {cli_version.group(1)!r}"
         )
 
-    # The CLI reports its HTTP contract beside the skill it exports, so the
-    # skill's declared contract must be the one the binary speaks.
-    api_types = ROOT / "crates" / "omnigraph-api-types" / "src" / "lib.rs"
-    contract = re.search(
-        r'(?m)^pub const HTTP_API_CONTRACT: &str = "([^"]+)";',
-        api_types.read_text(encoding="utf-8"),
-    )
+    # The CLI reports its envelope version range beside the skill it exports,
+    # so the skill's declared `Omnigraph-Api` value must be one the binary speaks.
+    low_high = api_range(errors)
     compatibility = re.search(r"(?m)^compatibility:\s*(.*)$", text[4:end])
     declared = (
-        re.search(r"\bHTTP contract (\S+?)[.,;]?(?:\s|$)", compatibility.group(1))
+        re.search(r"`?Omnigraph-Api: (\d+)`?", compatibility.group(1))
         if compatibility
         else None
     )
-    if contract is None:
-        errors.append(f"{api_types.relative_to(ROOT)}: HTTP_API_CONTRACT is required")
-    elif declared is None:
+    if low_high is None:
+        return
+    if declared is None:
         errors.append(
-            "skills/omnigraph/SKILL.md: compatibility must name the 'HTTP contract' it covers"
+            "skills/omnigraph/SKILL.md: compatibility must name the envelope version it covers "
+            "as `Omnigraph-Api: N`"
         )
-    elif declared.group(1) != contract.group(1):
+    elif not low_high[0] <= int(declared.group(1)) <= low_high[1]:
         errors.append(
-            "skills/omnigraph/SKILL.md: compatibility names HTTP contract "
-            f"{declared.group(1)!r} != omnigraph-api-types {contract.group(1)!r}"
+            "skills/omnigraph/SKILL.md: compatibility names `Omnigraph-Api: "
+            f"{declared.group(1)}`, outside the range {low_high[0]}..{low_high[1]} in "
+            "omnigraph-api-types compat.rs"
         )
+
+
+API_TABLE = ROOT / "crates" / "omnigraph-api-types" / "src" / "compat.rs"
+# History keeps the values it was written with: the contract history, the
+# decision records and the release notes.
+ENVELOPE_HISTORY = ("docs/rfcs/", "docs/releases/", "changelog.d/")
+
+
+def api_range(errors: list[str]) -> tuple[int, int] | None:
+    """The envelope range the build speaks: `API_MIN` and `API_MAX` of `compat.rs`."""
+    text = API_TABLE.read_text(encoding="utf-8")
+    low = re.search(r"(?m)^pub const API_MIN: u32 = (\d+);", text)
+    high = re.search(r"(?m)^pub const API_MAX: u32 = (\d+);", text)
+    if low is None or high is None:
+        errors.append(f"{API_TABLE.relative_to(ROOT)}: API_MIN and API_MAX are required")
+        return None
+    return int(low.group(1)), int(high.group(1))
+
+
+def check_envelope_mentions(files: list[Path], errors: list[str]) -> None:
+    """Any `Omnigraph-Api: N` a document states must be an envelope version the
+    build serves, so no page documents a value the server refuses."""
+    bounds = api_range(errors)
+    if bounds is None:
+        return
+    for path in files:
+        relative = path.relative_to(ROOT).as_posix()
+        if relative.startswith(ENVELOPE_HISTORY):
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for value in re.findall(r"Omnigraph-Api:\s*`?(\d+)", line):
+                if not bounds[0] <= int(value) <= bounds[1]:
+                    errors.append(
+                        f"{relative}:{number}: `Omnigraph-Api: {value}` is outside the envelope range "
+                        f"{bounds[0]}..{bounds[1]} that compat.rs declares"
+                    )
 
 
 def main() -> int:
@@ -547,6 +581,7 @@ def main() -> int:
     check_conflict_markers(files, errors)
     check_user_boundary(files, errors)
     check_skill_version(errors)
+    check_envelope_mentions(files, errors)
     check_working_notes(ROOT, errors)
 
     if errors:
