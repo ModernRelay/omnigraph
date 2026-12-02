@@ -233,9 +233,12 @@ impl PairBuffer {
         self.pending.hold(&kept)?;
         self.pending.entries::<RecordBatch>(1)?;
         self.kept_rows += kept.num_rows();
-        self.kept_bytes =
-            self.kept_bytes
-                .saturating_add(self.pending.slice_bytes(&kept, 0, kept.num_rows())?);
+        // What holding the kept batch charged, its buffers' bookkeeping
+        // included: a kept batch of a few pairs charges more for that than
+        // for its values, and the budget bounds what the buffer holds.
+        self.kept_bytes = self
+            .kept_bytes
+            .saturating_add(super::memory::held_bytes(&kept));
         self.kept.push(kept);
         drop(work);
         if self.kept_rows >= self.size || self.kept_bytes >= self.budget {

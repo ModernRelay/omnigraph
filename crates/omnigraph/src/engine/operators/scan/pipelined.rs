@@ -197,11 +197,16 @@ impl Gathered {
     }
 
     /// Hold `batch` and add it; `true` once the gathered rows reach the row
-    /// target or their bytes the byte target.
+    /// target or what holding them charges reaches the byte target
+    /// (`held_bytes`: a part of a few rows charges more for its buffers'
+    /// bookkeeping than for its values, which Lance's small decodes make
+    /// the common case).
     fn push(&mut self, batch: RecordBatch) -> DfResult<bool> {
         self.work.hold(&batch)?;
         self.rows += batch.num_rows();
-        self.bytes = self.bytes.saturating_add(batch.get_array_memory_size());
+        self.bytes = self
+            .bytes
+            .saturating_add(crate::engine::operators::memory::held_bytes(&batch));
         self.batches.push(batch);
         Ok(self.rows >= self.row_target || self.bytes >= self.byte_target)
     }

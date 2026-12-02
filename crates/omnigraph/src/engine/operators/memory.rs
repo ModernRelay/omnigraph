@@ -173,6 +173,34 @@ fn charged_size(buffer: &Buffer) -> usize {
         .saturating_add(std::mem::size_of::<BufferCharge>() + 32)
 }
 
+/// The buffers, null bitmaps and child buffers of `batch`, each counted.
+fn buffer_count(batch: &RecordBatch) -> usize {
+    fn buffers(data: &ArrayData) -> usize {
+        data.buffers().len()
+            + usize::from(data.nulls().is_some())
+            + data.child_data().iter().map(buffers).sum::<usize>()
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|column| buffers(&column.to_data()))
+        .sum()
+}
+
+/// The handle metadata a lease of `buffers` buffers holds.
+fn handle_bytes(buffers: usize) -> usize {
+    buffers.saturating_add(1).saturating_mul(64)
+}
+
+/// What holding `batch` charges, at most: its Arrow bytes (`batch_bytes`,
+/// which counts a buffer the holder already holds again) and its lease's
+/// handle metadata. A holder that gathers batches up to a byte target
+/// measures them by this, since for a batch of few rows the metadata and
+/// the per-buffer charges outweigh the values.
+pub(in crate::engine) fn held_bytes(batch: &RecordBatch) -> usize {
+    batch_bytes(batch).saturating_add(handle_bytes(buffer_count(batch)))
+}
+
 /// The Arrow bytes `hold` registers for `batch`: every buffer, null bitmap
 /// and child buffer at its charged size, shared buffers counted once each
 /// time they appear; what a copy of the batch costs its holder.
@@ -280,17 +308,8 @@ impl QueryResources {
     }
 
     fn batch(&self, batch: &RecordBatch, share: Option<&LoadShare>) -> DfResult<BatchLease> {
-        fn buffers(data: &ArrayData) -> usize {
-            data.buffers().len()
-                + usize::from(data.nulls().is_some())
-                + data.child_data().iter().map(buffers).sum::<usize>()
-        }
-        let count: usize = batch
-            .columns()
-            .iter()
-            .map(|column| buffers(&column.to_data()))
-            .sum();
-        let metadata = self.handles(count.saturating_add(1).saturating_mul(64), share.is_some())?;
+        let count = buffer_count(batch);
+        let metadata = self.handles(handle_bytes(count), share.is_some())?;
         let mut leases = Vec::with_capacity(count);
         let mut registry = locked(&self.buffers);
         registry.sweep();
@@ -1457,6 +1476,56 @@ mod tests {
         assert_eq!(work.used.load(Ordering::Relaxed), 3);
         work.charge(4).unwrap();
         assert!(work.charge(1).is_err());
+    }
+
+    /// `held_bytes` bounds what holding a batch charges, the buffers'
+    /// bookkeeping included, so a holder gathering many small batches up to
+    /// a byte target holds no more than the target: 64 one-row batches of
+    /// their own allocations reserve at most their `held_bytes` beside the
+    /// buffer registry's own memory, and the bookkeeping outweighs the
+    /// values.
+    #[test]
+    fn held_bytes_bounds_what_holding_small_batches_charges() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batches: Vec<RecordBatch> = (0..64)
+            .map(|row| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(vec![row as i64])),
+                        Arc::new(arrow_array::StringArray::from(vec![Some(format!(
+                            "k{row:05}"
+                        ))])),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let limit = 64 * 1024 * 1024;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let resources = Arc::new(QueryResources::new(Arc::clone(&pool), limit as u64));
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::clone(&resources))),
+        );
+        let holder = WorkMemory::new(Arc::clone(&ctx), "test holder").unwrap();
+        for batch in &batches {
+            holder.hold(batch).unwrap();
+        }
+        let held: usize = batches.iter().map(held_bytes).sum();
+        let values: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let registry = resources.registry_memory.size();
+        assert!(
+            pool.reserved() <= held + registry,
+            "reserved {} over held {held} and registry {registry}",
+            pool.reserved()
+        );
+        assert!(held > values, "bookkeeping {held} over values {values}");
+        drop(holder);
+        drop(ctx);
     }
 
     /// Reads the pool's reserved bytes between two holds; a case sees rows and errors only.

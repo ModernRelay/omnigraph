@@ -388,7 +388,10 @@ mod identity_key_tests {
     fn identity_keys_round_trip_and_keep_signed_zeros_apart() {
         let floats: ArrayRef = Arc::new(Float64Array::from(vec![Some(-0.0), Some(0.0), None]));
         let key = FloatIdentityKey::map(&floats, &DataType::Int64).unwrap();
-        let bits = key.as_any().downcast_ref::<arrow_array::Int64Array>().unwrap();
+        let bits = key
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
         assert_ne!(bits.value(0), bits.value(1));
         assert!(bits.is_null(2));
         let back = FloatIdentityKey::map(&key, &DataType::Float64).unwrap();
