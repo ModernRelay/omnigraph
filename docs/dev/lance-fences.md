@@ -89,9 +89,11 @@ writers, including the supported upgrade sources, select V2_2.
 
 A `nearest` scan sets `maximum_nprobes` per index delta and widens it from
 Lance's execution summary (`partitions_searched` / `partitions_ranked`, read
-through `scan_stats_callback`); a prefilter admitting fewer rows than `k` makes
-Lance emit the unreached rows at `_distance = +inf`, which the engine resolves
-with a flat exact rescan (`use_index(false)`); `count_rows(None)` is the live
+through `scan_stats_callback`). Lance 15 can cover a small IVF index in its
+initial probe. If a later probe would be needed and the prefilter admits fewer
+than `k` rows, Lance can return the remaining admitted rows at
+`_distance = +inf`. The engine detects that marker and reruns the scan as flat
+exact kNN (`use_index(false)`). `count_rows(None)` is the live
 row count (deletions excluded), read for the ladder's exhaustion stop and as the
 overfetch loop's exact-pass `k`. A renamed counter or marker turns the ladder
 fail-closed. The factor and both fallbacks are the plan's declared
@@ -111,7 +113,8 @@ partition of such an IVF_FLAT index, or that carries neither counter (Lance's
 flat kNN), ranked exactly; one counter alone does not.
 
 **Owners:** `lance_surface_guards.rs`, `search.rs`
-(`nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
+(`issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order`,
+`nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
 `nearest_stays_exact_over_a_quantized_index_issue_1297`),
 `integration/maintenance.rs::index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
 `omnigraph-dst` storage-cost rows `VectorIndexRefreshEmptied` beside
