@@ -3247,7 +3247,7 @@ fn refuses_a_process_setting_anywhere_in_a_case_body() {
 /// whole case. Issue 1608.
 #[test]
 fn refuses_a_start_only_setting_in_a_case_body_issue_1608() {
-    for name in ["cpu_threads", "compute_inflight_max"] {
+    for name in ["cpu_threads", "compute_inflight_max", "bulk_compute_max"] {
         let text = format!("{HDR}{SCHEMA}{SEED}--- mutate\nset {name} = 2;\n--- expect ok\n");
         let reason = refusal("x", &text);
         assert!(

@@ -7,7 +7,7 @@ use lance::io::WrappingObjectStore;
 use lance::session::Session;
 use lance_core::deepsize::DeepSizeOf;
 use lance_io::object_store::ChainedWrappingObjectStore;
-use tokio::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::error::Result;
 
@@ -38,6 +38,15 @@ where
         if self.entries.contains_key(key) {
             self.touch(key.clone());
             self.entries.get(key)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.entries.contains_key(key) {
+            self.touch(key.clone());
+            self.entries.get_mut(key)
         } else {
             None
         }
@@ -177,7 +186,36 @@ struct TableHandleCacheInner {
 struct HeldHandle {
     dataset: Dataset,
     /// `DeepSizeOf` of the dataset's manifest, measured once on admission.
+    /// The byte budget weighs this alone: derived values are not counted, so a
+    /// derived type must stay small (the facts held today are O(indexes +
+    /// columns)), or the budget must learn to weigh it.
     manifest_bytes: usize,
+    /// State derived from this pinned version alone, one slot per type (see
+    /// [`TableHandleCache::derived`]). It lives and dies with the handle, so
+    /// it is exactly as fresh as the pin the key names.
+    derived: DerivedSlots,
+}
+
+/// Values computed from one pinned dataset version, one per type. Reached
+/// only through the cache's lock, so it needs none of its own.
+#[derive(Default)]
+struct DerivedSlots(Vec<(std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>)>);
+
+impl DerivedSlots {
+    fn get<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let id = std::any::TypeId::of::<T>();
+        self.0
+            .iter()
+            .find(|(slot, _)| *slot == id)
+            .and_then(|(_, value)| Arc::clone(value).downcast::<T>().ok())
+    }
+
+    fn set<T: std::any::Any + Send + Sync>(&mut self, value: Arc<T>) {
+        let id = std::any::TypeId::of::<T>();
+        if !self.0.iter().any(|(slot, _)| *slot == id) {
+            self.0.push((id, value));
+        }
+    }
 }
 
 /// What the held handles occupy: the count and the decoded manifest bytes the
@@ -191,11 +229,22 @@ pub struct HandleCacheOccupancy {
 }
 
 impl TableHandleCache {
+    /// The held handles. Every critical section is synchronous (a lookup, an
+    /// insert, an eviction): the lock is never held across an await, so a
+    /// std mutex serves, and a contended read parks its thread for the few
+    /// microseconds of the holder instead of queueing a task behind a fair
+    /// async lock that hands the permit over through the scheduler.
+    fn lock(&self) -> MutexGuard<'_, TableHandleCacheInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Drop all held handles. Correctness never requires this (version-in-key);
     /// it is memory hygiene, called from the same hooks that clear the graph
     /// index cache (branch switch / refresh).
     pub async fn invalidate_all(&self) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         inner.entries.invalidate_all();
     }
 
@@ -218,7 +267,7 @@ impl TableHandleCache {
     ) -> Result<Dataset> {
         let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
         {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.lock();
             if let Some(held) = inner.entries.get(&key) {
                 return Ok(held.dataset.clone());
             }
@@ -253,7 +302,7 @@ impl TableHandleCache {
         }
         // O(fragments), like the decode this miss already paid.
         let manifest_bytes = ds.manifest().deep_size_of();
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         if let Some(existing) = inner.entries.get(&key) {
             return Ok(existing.dataset.clone());
         }
@@ -262,9 +311,32 @@ impl TableHandleCache {
             HeldHandle {
                 dataset: ds.clone(),
                 manifest_bytes,
+                derived: DerivedSlots::default(),
             },
         );
         Ok(ds)
+    }
+
+    /// The `T` derived from the pinned version `key` names, when its handle is
+    /// held and one was stored. A derived value is a pure function of that
+    /// immutable version (a statistic of its fragments, its index list), so
+    /// the key is its whole freshness: a write, a branch switch or a schema
+    /// apply names another key and never reads this one.
+    pub fn derived<T: std::any::Any + Send + Sync>(&self, key: &TableHandleKey) -> Option<Arc<T>> {
+        let mut inner = self.lock();
+        inner
+            .entries
+            .get(key)
+            .and_then(|held| held.derived.get::<T>())
+    }
+
+    /// Store `value` as the `T` derived from the pin `key` names; nothing when
+    /// its handle is no longer held, or a `T` is already stored.
+    pub fn set_derived<T: std::any::Any + Send + Sync>(&self, key: &TableHandleKey, value: Arc<T>) {
+        let mut inner = self.lock();
+        if let Some(held) = inner.entries.get_mut(key) {
+            held.derived.set(value);
+        }
     }
 
     /// A held handle for this pin, without opening on a miss (RFC 0067: a
@@ -278,7 +350,7 @@ impl TableHandleCache {
         e_tag: Option<&str>,
     ) -> Option<Dataset> {
         let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         inner.entries.get(&key).map(|held| held.dataset.clone())
     }
 
@@ -286,14 +358,14 @@ impl TableHandleCache {
     /// it for the pin it staged on once its publication names a newer one.
     /// A reader or fork that opens the pin again promotes it back.
     pub async fn demote(&self, key: &TableHandleKey) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         inner.entries.demote(key);
     }
 
     /// The held handles' count, fragment entries and weighed manifest bytes.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn occupancy(&self) -> HandleCacheOccupancy {
-        let inner = self.inner.lock().await;
+        let inner = self.lock();
         inner
             .entries
             .values()
@@ -318,7 +390,7 @@ impl TableHandleCache {
     /// The keys held, least recently used first.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn held_keys(&self) -> Vec<TableHandleKey> {
-        let inner = self.inner.lock().await;
+        let inner = self.lock();
         inner.entries.keys_by_recency()
     }
 
@@ -337,12 +409,13 @@ impl TableHandleCache {
     ) {
         let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
         let manifest_bytes = dataset.manifest().deep_size_of();
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.lock();
         inner.insert(
             key,
             HeldHandle {
                 dataset,
                 manifest_bytes,
+                derived: DerivedSlots::default(),
             },
         );
     }
@@ -553,6 +626,48 @@ mod tests {
             held.iter().map(|key| key.version).collect::<Vec<_>>(),
             [3, 2, 4],
             "the promoted pin stayed; the oldest live pin went"
+        );
+    }
+
+    /// A derived value belongs to one pinned version: another pin's key never
+    /// reads it, and it goes with its handle when the handle is dropped.
+    #[tokio::test]
+    async fn derived_value_follows_its_pin_and_its_handle() {
+        struct Facts(u64);
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t.lance");
+        let uri = uri.to_str().unwrap();
+        appended_table(uri, 3).await;
+
+        let cache = TableHandleCache::default();
+        let key = |version| TableHandleKey::new("t", None, version, None, None);
+        open(&cache, uri, 2).await;
+        open(&cache, uri, 3).await;
+        assert!(cache.derived::<Facts>(&key(2)).is_none());
+
+        cache.set_derived(&key(2), Arc::new(Facts(2)));
+        assert_eq!(cache.derived::<Facts>(&key(2)).unwrap().0, 2);
+        assert!(
+            cache.derived::<Facts>(&key(3)).is_none(),
+            "a newer pin starts with no derived value"
+        );
+        assert!(
+            cache.derived::<Facts>(&key(1)).is_none(),
+            "a pin that is not held has none"
+        );
+        cache.set_derived(&key(2), Arc::new(Facts(99)));
+        assert_eq!(
+            cache.derived::<Facts>(&key(2)).unwrap().0,
+            2,
+            "the first stored value stays: it is a function of the pin"
+        );
+
+        cache.invalidate_all().await;
+        assert!(cache.derived::<Facts>(&key(2)).is_none());
+        open(&cache, uri, 2).await;
+        assert!(
+            cache.derived::<Facts>(&key(2)).is_none(),
+            "a reopened handle recomputes rather than inheriting"
         );
     }
 }

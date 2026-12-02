@@ -4847,11 +4847,11 @@ fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A tree no row names whose directory is an ancestor of a live branch's tree
-/// (a pre-namespace layout, or a create that crashed before its row) loses
-/// its own layout directories alone: the live descendant reads as before.
+/// A bare prefix has no v20 lifetime. Its layout directories can contain a
+/// live branch created after authorization. Only the retired sibling's
+/// incarnation belongs to the sweep.
 #[tokio::test]
-async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
+async fn cleanup_reclaims_a_retired_sibling_and_preserves_an_unowned_manifest_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
@@ -4864,13 +4864,27 @@ async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
         .unwrap();
     let tree_root = dir.path().join("__manifest/tree");
     let child_tree = tree_root.join(&child_native);
+    db.branch_create("feature/retired").await.unwrap();
+    let retired_native = helpers::native_ref_for(&manifest, "feature/retired")
+        .await
+        .unwrap();
+    let retired_tree = tree_root.join(&retired_native);
+    db.branch_delete("feature/retired").await.unwrap();
+    assert!(retired_tree.join("_versions").is_dir());
+
     let orphan = tree_root.join("feature");
     assert!(
         child_tree.starts_with(&orphan),
         "test setup: the orphan is an ancestor directory"
     );
     copy_dir_all(&child_tree, &orphan);
-    assert!(orphan.join("_versions").is_dir());
+    let foreign_manifest = std::fs::read_dir(orphan.join("_versions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let foreign_bytes = std::fs::read(&foreign_manifest).unwrap();
 
     let rows = db
         .cleanup_as(
@@ -4888,23 +4902,22 @@ async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
         .find(|row| row.type_key == "__manifest")
         .unwrap();
     assert_eq!(manifest_row.manifest_trees_removed, 1);
-    assert_eq!(manifest_row.branch_entries_removed, 0);
+    assert_eq!(manifest_row.branch_entries_removed, 1);
     assert!(
-        !orphan.join("_versions").exists(),
-        "the orphan's layout directories are gone"
+        !retired_tree.exists(),
+        "the retired lifetime is reclaimable"
     );
-    assert!(
-        orphan.is_dir(),
-        "the directory above a live child's tree stays"
-    );
+    assert_eq!(std::fs::read(&foreign_manifest).unwrap(), foreign_bytes);
     assert!(child_tree.join("_versions").is_dir());
     assert_eq!(
         count_rows_branch(&db, "feature/child", "node:Person").await,
         4
     );
-    db.branch_create("feature/new-child").await.unwrap();
+    db.branch_create("feature/_versions/new-child")
+        .await
+        .unwrap();
     assert_eq!(
-        count_rows_branch(&db, "feature/new-child", "node:Person").await,
+        count_rows_branch(&db, "feature/_versions/new-child", "node:Person").await,
         4
     );
 }

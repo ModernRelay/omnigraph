@@ -40,7 +40,7 @@ branch, for the actor the bearer token resolves to.
 A per-table ceiling is checked before any of that table's work starts. The
 fragment, row, byte and blob ceilings are measured from the table's compaction
 plan; `_MAX_INDEX_ROWS` counts the table's live rows, and only when the table
-has index work. A table over one is `deferred` with reason `resource_limit`:
+has index work. This includes remapping a covered address-based index such as a BTREE when compaction moves its rows. A table over one is `deferred` with reason `resource_limit`:
 the run does not compact it, rebuild its lagging indexes or rewrite its dropped
 properties, and goes on to the next table. This does not move the resume
 position (`resume_at`), so every later run defers that table again until a
@@ -116,6 +116,20 @@ record without a stamp stays in place. Recorded operations refuse with
 | The routes are off, the server is draining, the graph is closing for a deployment, a storage read of the cluster state file, its lock or the operation record failed temporarily or for an unknown reason (message prefix `[state_read_error]`, `[state_lock_read_error]` or `[operation_record_read_error]`; send the same request again), or the record write was refused and nothing was accepted (`effects: none`). A refusal that names an earlier request of unknown outcome clears once a read sees the record change; for an unconditional write, or a create whose record never appeared, it holds until the server restarts | 503 `service_unavailable` |
 | A record write without a definite answer | 500 `outcome_unknown`; look the id up |
 | A storage read of the cluster state file, its lock or the operation record failed in a way that repeats on every read: bytes that are not text, an object over its size bound, or access the store denies (same message prefixes; `effects: none`, nothing changed). Sending the same request again fails the same way until the object or the storage configuration is repaired | 500 `internal` |
+
+## Waiting for compute weight
+
+A run is [bulk compute work](compute-admission.md). When the server limits
+compute weight (`compute_inflight_max`), an accepted run takes its weight
+before it starts, waits for it at most 10 seconds in first-in first-out order,
+and the record says `accepted` while it waits. `timings.queued_ms` includes that
+wait and `timings.compute_ms` does not. A run that does not get its weight in
+time ends `failed`, with a reason that starts `[bulk_compute_unavailable]` and
+ends `the operation did not start`: nothing ran and nothing was published, and
+the same request under a new operation id can be submitted again. A budget of
+one (`compute_inflight_max=1`) derives a bulk capacity of zero and refuses every
+run at once, with the reason code `[bulk_compute_disabled]` instead: no retry
+helps until the operator sets `bulk_compute_max`; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
 
 ## From the CLI
 

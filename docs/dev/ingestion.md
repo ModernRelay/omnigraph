@@ -35,7 +35,7 @@ The engine `ingest*` methods are deprecated parser/default shims over the same l
 
 ## Transaction contract
 
-A third input, the `load csv` statement, reads an external object under the Blob policy ([blob.md](blob.md)), bounded by `load_source_max_bytes`, and never forks a branch. All surfaces converge on the same writer:
+A third input, the `load csv` statement, reads an external object under the Blob policy ([blob.md](blob.md)), bounded by `load_source_max_bytes`, and never forks a branch. The JSONL inputs are bounded by the same setting through `omnigraph::loader::check_load_source_len`, called with a length before any read or parse (`read_load_source_file` from file metadata for the CLI, the server from `Content-Length` and the collected total or the `data` string's length); the embedded `load_as` (bulk-replacement contract) and `load_graph_batch_as` (own parse accounting) apply no source bound; `OmniError::load_source_over_budget` is the one refusal, and `resource_limit_origin` in `omnigraph-core` is the one table that says where a limit comes from. All surfaces converge on the same writer:
 
 1. Resolve the target branch and optionally fork it from an explicit base.
 2. Capture one accepted catalog and branch snapshot.

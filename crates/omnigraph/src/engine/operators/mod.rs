@@ -25,6 +25,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
 
+// Graph operators with only Omnigraph IR or column slots have no DataFusion
+// expression roots for the physical-plan visitor.
+macro_rules! no_physical_expressions {
+    () => {
+        fn apply_expressions(
+            &self,
+            _visit: &mut dyn FnMut(
+                &std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::common::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+    };
+}
+
 mod anti_join;
 mod catalogue;
 mod contains_join;
