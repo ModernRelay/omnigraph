@@ -115,6 +115,19 @@ pub(crate) async fn server_ready(
     let blocked_graph_count = served_graph_count - ready_graph_count - loading_graph_count;
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
+    // Answer the last index-coverage figure without waiting; a stale or
+    // missing one is refreshed in the background for the next request.
+    let (coverage, ticket) = state.index_coverage.observe();
+    if let Some(ticket) = ticket {
+        let engines = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                GraphEntry::Ready(view) => Some(Arc::clone(&view.handle().engine)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        tokio::spawn(ticket.run(engines));
+    }
     // One snapshot, so the three held figures describe the same instant.
     let compute = state.workload.snapshot();
     let output = ReadinessOutput {
@@ -139,6 +152,7 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        index_counts: coverage,
         compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
         bulk_compute_max: state
             .workload
@@ -890,6 +904,50 @@ pub(crate) fn authorize_request(
         Authz::Allowed => Ok(()),
         Authz::Denied(message) => Err(ApiError::forbidden(message)),
     }
+}
+
+#[utoipa::path(
+    get,
+    path = "/index-status",
+    tag = "indexes",
+    params(IndexStatusQuery),
+    responses(
+        (status = 200, description = "State of every declared index of the branch", body = api::IndexStatusReportOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden", body = ErrorOutput),
+        (status = 404, description = "Unknown branch", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Report the state of every declared index of a branch.
+///
+/// Each index is `current`, `missing`, `lagging`, `incompatible` or
+/// `unbuildable`, with a reason and the entities it covers and does not, read
+/// from one pinned snapshot. A load builds no index, so a freshly loaded type
+/// reports `missing` until `index build` or a served `optimize` runs. A read:
+/// it builds nothing, and is gated like every graph read. Defaults to `main`.
+pub(crate) async fn server_index_status(
+    Extension(handle): Extension<GraphRequest>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiQuery(query): ApiQuery<IndexStatusQuery>,
+) -> std::result::Result<Json<api::IndexStatusReportOutput>, ApiError> {
+    let branch = query.branch.unwrap_or_else(|| "main".to_string());
+    authorize_request(
+        actor.as_ref().map(|Extension(actor)| actor),
+        handle.policy.as_deref(),
+        PolicyRequest {
+            action: PolicyAction::Read,
+            branch: Some(branch.clone()),
+            target_branch: None,
+        },
+    )?;
+    let report = handle
+        .engine
+        .index_status(&branch, None)
+        .await
+        .map_err(ApiError::from_omni)?;
+    Ok(Json(api::index_status_report_output(&report)))
 }
 
 #[utoipa::path(
@@ -1967,6 +2025,8 @@ pub(crate) async fn run_mutate(
             commit: receipt.commit.as_ref().map(api::commit_output),
             outcome: None,
             executed: None,
+            indexes_not_current: None,
+            index_check_error: None,
         })
     })
     .await

@@ -210,7 +210,7 @@ then dated RFCs by date.
 | [0043](0043-full-text-index-compatibility.md) | Full-text index compatibility and explicit rebuild | maintainer | accepted | complete |
 | [0044](0044-edge-keys.md) | Edge keys: derived edge identity | maintainer | draft | in-progress |
 | [0045](0045-gq-logic-tests.md) | GQ logic tests | maintainer | draft | partial |
-| [0046](0046-index-status.md) | Read-only index status | maintainer | draft | not-started |
+| [0046](0046-index-status.md) | Read-only index status | maintainer | draft | partial |
 | [0047](0047-search-plan-truth.md) | Search plan validation and result guarantees | public | draft | in-progress |
 | [0049](0049-control-plane-seams.md) | Control-plane seams: observe, readiness witness, bounded shutdown | maintainer | accepted | partial |
 | [0051](0051-json-output-via-arrow.md) | JSON output via Arrow | maintainer | draft | partial |

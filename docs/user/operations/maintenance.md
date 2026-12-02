@@ -137,7 +137,7 @@ On any branch, `index build` builds every declared index a table lacks, such as
 those of a type whose first rows were loaded there, and rebuilds whole each
 BTREE or vector index that leaves rows uncovered. Every table publishes in one
 graph commit on that branch; other branches and snapshots keep their indexes,
-and a branch with nothing to do publishes nothing. The default branch is `main`.
+and a branch with nothing to do publishes nothing. The default branch is `main`. [Index status](index-status.md) says which indexes are missing, lagging or incompatible.
 As with optimize, a write that lands on a table while its batch is staged fails
 the run with a read-set conflict; run the command again. A vector property with
 no vectors yet and full-text coverage stay pending: only `index rebuild --kind
@@ -147,7 +147,7 @@ property with nothing to train on; a rebuild that fails for any other reason,
 a storage failure for one, fails the command.
 
 JSON reports `branch`, `graph_commit_id` (null for a no-op), `indexes` with each
-`type_key`, `property` (the indexed column, `__id` for the identity index),
+`type_key`, `property` (the indexed property; `@id`, `@src` or `@dst` for the identity and endpoint indexes),
 `kind` (`btree`, `full_text` or `vector`) and `action` (`built` or `refreshed`),
 and `pending_indexes` with each `type_key`, `property` and `reason`.
 
