@@ -1502,6 +1502,8 @@ pub fn scrub_volatile(value: &mut serde_json::Value) {
         "committed_at",
         "created_at",
         "timestamp",
+        // load report phase durations
+        "timings",
         // transport / location
         "uri",
         "path",
