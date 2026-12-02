@@ -222,9 +222,7 @@ async fn overwrite_probed(
         initial_bases: None,
     };
     let mut transaction = TransactionBuilder::new(dataset.version().version, operation).build();
-    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe)
-        .await
-        .map_err(OmniError::storage)?;
+    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe);
     let builder = match properties {
         None => crate::lance_commit::commit_builder(dataset).with_max_retries(0),
         Some(properties) => {

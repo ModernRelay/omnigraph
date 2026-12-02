@@ -652,8 +652,9 @@ with the captured binding's provider options. Its existence probe still runs
 outside the graph's storage I/O scope, so a graph below format 18 on a
 simulated bucket cannot create a branch. At or above format 18 the accepted
 catalog registration owns the choice of source, and the engine installs the
-matching ref and clones on the source session. Revisit the bound clone when
-Lance's native clone passes that session.
+matching ref and clones with the source dataset’s session, store and installed
+commit handler. Revisit the bound clone when Lance’s native clone preserves
+that binding.
 
 **Owners:**
 `lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session`
@@ -704,7 +705,7 @@ triggers Lance auto-cleanup: `auto_cleanup_hook` runs only from
 ### Catalog publication
 
 Every `__manifest` publish is an `Operation::Overwrite` committed through
-`CommitBuilder::with_max_retries(0)`. Lance 13 treats that as a strict
+`CommitBuilder::with_max_retries(0)`. Lance 15 treats that as a strict
 overwrite: it skips conflict resolution and writes
 `_versions/{read_version + 1}.manifest` only if absent, so a concurrent commit
 fails the publish with `CommitConflict` instead of being rebased over; the
@@ -719,7 +720,7 @@ mapping)
 
 ### Manifest request resolution
 
-Lance 13 writes a version's manifest with one put-if-absent through the
+Lance 15 writes a version's manifest with one put-if-absent through the
 dataset's `CommitHandler` (`ConditionalPutCommitHandler` on local Unix, S3,
 Azure and Google Cloud Storage roots; on GCS the put-if-absent is
 `x-goog-if-generation-match: 0`, whose 412 `object_store` reports as "already
@@ -740,21 +741,23 @@ recorded unresolved, not held: S3 answers 409, which `object_store` reports as
 "already exists", while the earlier copy is still in flight, so a missing
 version on read-back proves nothing. The first copy's conflict stays held; a
 direct writer's retrying Lance client can repeat that copy itself, which this
-handler cannot see. Lance deletes the attempt's transaction file only when the
-handler calls a missing version definitive (`is_version_not_found_definitive`,
-read nowhere else), so only the commit's own request record answers it: the
-catalog's per-commit handler answers from its probe and keeps the inner answer
-unless the request may still land, and a dataset's shared handler, which holds
-no record of the attempt Lance reads back, never calls a missing version
-definitive. Lance then returns `CommitStatusUnknown` and keeps the file a late
-manifest would name; a table's orphaned transaction file goes to the collector's
-orphan sweep. The catalog publisher reads the record: no request sent, or one
+handler cannot see. A conflict followed by a missing version therefore keeps
+the transaction available for the earlier copy. When the attempted version
+is missing, Lance consults
+`is_version_not_found_definitive` before deleting the transaction file.
+The catalog observes the dataset’s installed handler for the duration of
+that commit. Without evidence that this attempt could not have published,
+the transaction file must survive verification so a late manifest can read
+it. The collector reclaims orphaned table transaction files. The catalog
+publisher reads the record: no request sent, or one
 the store refused outright, is `Unpublished`; a request that may have applied is
-read back. A generic local-filesystem error is ambiguous too: the Windows rename
-handler can create the destination before temporary-file cleanup fails. Drop the
-re-issue at the bump whose commit path settles an ambiguous manifest put itself,
-and keep the record while Lance's errors do not say whether the manifest was
-sent.
+read back. On Windows local storage, the rename handler publishes before it
+reads the destination's ETag. That read can return `NotFound` after the
+rename succeeded. A failed read there or a failure cleaning up the temporary
+file can leave a durable manifest. An exact-version readback can confirm the
+transaction. If verification stays unavailable, the outcome remains unknown.
+Revisit re-issuing when Lance can settle an ambiguous manifest put itself.
+Keep the record while its errors leave the manifest request’s outcome open.
 
 **Owners:** in-source
 `lance_clone::tests::manifest_request_is_re_issued_until_the_store_answers_issue_1067`,
@@ -763,6 +766,8 @@ sent.
 `transaction_file_failure_before_the_manifest_is_unpublished_issue_1067`,
 `unresolved_manifest_create_keeps_its_transaction_file_issue_1067`,
 `lost_manifest_acknowledgement_resolves_by_re_issue_issue_1067`,
+`manifest_create_by_rename_survives_a_missing_final_head_issue_1067`,
+`first_manifest_create_conflict_preserves_the_pending_transaction_issue_1067`,
 `abandoned_manifest_create_that_lands_late_publishes_once_issue_1067`,
 `manifest_create_without_a_definite_answer_stays_in_doubt_issue_1067`
 
