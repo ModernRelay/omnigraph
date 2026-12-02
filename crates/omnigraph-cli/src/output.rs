@@ -2656,6 +2656,7 @@ mod tests {
             kind: "btree".to_string(),
             state: omnigraph_api_types::IndexState::Missing,
             reason: Some("not_built".to_string()),
+            remedy: Some("index_build".to_string()),
             message: None,
             entities_indexed: Some(0),
             entities_unindexed: Some(2),

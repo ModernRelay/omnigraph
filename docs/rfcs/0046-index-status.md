@@ -84,7 +84,7 @@ a state-set change only by amendment):
   `--snapshot` addressing, `name` and `updated_at`, and the `optimize` repair of
   `None`-bitmap indexes (a `lagging/coverage_unknown` row stays until the
   full-text rebuild, or for a BTREE or vector index until that repair exists). The reasons that need no new probe (`composite_unsupported`,
-  `type_unindexable`, `no_trainable_vectors`) are reported.
+  `type_unindexable`, `no_trainable_vectors`) are reported, plus `edge_index_unsupported` for an `@index` on an edge property. Identity and endpoint indexes are named `@id`, `@src`, `@dst`; every row carries a `remedy` token. The composite entry a multi-property `@key` implies is not a declared index.
 
 ## Motivation
 

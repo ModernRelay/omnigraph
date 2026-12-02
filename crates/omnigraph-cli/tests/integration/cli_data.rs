@@ -1657,8 +1657,8 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     assert_eq!(
         built["indexes"],
         serde_json::json!([
-            {"type_key": "node:Person", "property": "__id", "kind": "btree", "action": "refreshed"},
-            {"type_key": "node:Tag", "property": "__id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "rank", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "slug", "kind": "full_text", "action": "built"},
         ])

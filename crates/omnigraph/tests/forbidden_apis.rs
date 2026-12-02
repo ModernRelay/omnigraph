@@ -354,6 +354,9 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     // The state of each declared index of a branch: a read through the pinned
     // handle cache, no write.
     ("db/omnigraph.rs", "index_status"),
+    // The same read without the trainability probe.
+    ("db/omnigraph.rs", "index_status_unprobed"),
+    ("db/omnigraph.rs", "index_status_unprobed_at_commit"),
     ("db/omnigraph.rs", "get_commit"),
     ("db/omnigraph.rs", "commit_target_branch"),
     ("db/omnigraph.rs", "list_commits"),
@@ -1240,7 +1243,7 @@ durable_calls! {
     ("exec/merge.rs", "TableStore::append_or_create_batch(", 1, WriteProtocol::EphemeralScratch),
     // Index metadata reads: the full-text rebuild's inventory, node and edge
     // coverage lag, and deferred full-text coverage.
-    ("db/omnigraph/table_ops.rs", ".dataset()", 6, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/table_ops.rs", ".dataset()", 8, WriteProtocol::ReadOnlyAccess),
     // Two pinned entity row scans and one schema read for system-role resolution.
     ("db/omnigraph/export.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Blob live-branch recheck: lists the table's refs to prove a vanished

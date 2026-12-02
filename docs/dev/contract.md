@@ -210,7 +210,7 @@ Operation names are those of the shared inventory in
 
 | Kind | Operations |
 |---|---|
-| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
+| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
 | `write` | `mutate`, `query invoke` of a stored mutation, `load`, `blob put`, `blob clear`, `commit publish`; a mutation written `as commit` or `as unattached branch` stores its commit on no branch |
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
@@ -559,18 +559,27 @@ Full rules: [schema](../user/schema/index.md).
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
 
-4. `maintain:4` Each declared index is in one state, `current`, `missing`,
-   `lagging`, `incompatible`, `unbuildable` or `unsupported`, with the entities
-   it covers, and a read reports it from one commit (`index status`), from the
+4. `maintain:4` Each declared index of a node or edge type is in one state,
+   `current`, `missing`, `lagging`, `incompatible`, `unbuildable` or
+   `unsupported`, with the entities it covers, and a read reports it from one
+   commit (`index status`, a `read` gated by `E6` like any other), from the
    list `index build` builds from and, for `incompatible`, by the verifier a
-   search uses. A declaration no index is built for is `unsupported`, a standing
-   fact no command clears. A load's answer lists the indexes of the types it
-   touched whose state asks for action, or says its check failed. A server's readiness
-   answer counts them by state across its ready graphs' `main`, within a
-   bounded age, and names nothing. None of these reports changes an answer
-   (`E7`), starts maintenance (`maintain:1`) or is a precondition of any
-   operation; an `incompatible` full-text index refuses a search until it is
-   rebuilt.
+   search uses. The identity and endpoint indexes every table has are named
+   `@id`, `@src` and `@dst`. A declaration no index is built for (an edge
+   property `@index`, a multi-property `@index`, a property type with no index
+   kind) is `unsupported`, a standing fact no command clears; the composite
+   entry a multi-property `@key` implies is not a declaration. A load's answer
+   lists the indexes of the types it touched whose state asks for action, read
+   at the load's own commit, or says its check failed. A server's
+   readiness answer counts the states across its ready graphs' `main` and
+   names nothing (it is unauthenticated, `E6`); it serves no figure older than
+   a fixed bound, and a refresh that exceeds its deadline is a failed attempt.
+   None of these reports changes an answer (`E7`), starts maintenance
+   (`maintain:1`) or is a precondition of any operation; an `incompatible`
+   full-text index refuses a search until it is rebuilt. Cost: a handle open
+   and an index list per touched type, for the loads of Acquire and Sync in
+   [the work](workload.md#what-an-agent-does), and never a scan except in an
+   explicit `index status`.
 
 ### reclaim
 

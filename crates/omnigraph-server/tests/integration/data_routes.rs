@@ -4971,6 +4971,13 @@ async fn index_status_route_reports_declared_index_states_issue_1607() {
     assert!(report["graph_manifest_version"].as_u64().unwrap() > 0);
     let indexes = report["indexes"].as_array().unwrap();
     assert!(!indexes.is_empty(), "{report}");
+    for index in indexes {
+        let property = index["property"].as_str().unwrap();
+        assert!(
+            !property.starts_with("__") && property != "id",
+            "{property}"
+        );
+    }
     let person_key = indexes
         .iter()
         .find(|index| index["type_key"] == "node:Person")

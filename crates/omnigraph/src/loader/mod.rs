@@ -658,7 +658,9 @@ impl Omnigraph {
         receipt.result.branch = requested.unwrap_or_else(|| "main".to_string());
         receipt.result.base_branch = base_branch;
         receipt.result.branch_created = branch_created;
-        receipt.index_status = self.load_index_status(&receipt.result).await;
+        receipt.index_status = self
+            .load_index_status(&receipt.result, &receipt.commit.graph_commit_id)
+            .await;
         Ok(receipt)
     }
 }
@@ -668,7 +670,7 @@ impl Omnigraph {
     /// action, on the branch it landed on. The load is already published, so a
     /// failed check is logged and reported as [`LoadIndexStatus::Failed`],
     /// never as a failed load.
-    async fn load_index_status(&self, loaded: &LoadResult) -> LoadIndexStatus {
+    async fn load_index_status(&self, loaded: &LoadResult, commit_id: &str) -> LoadIndexStatus {
         let touched: std::collections::BTreeSet<String> = loaded
             .nodes_loaded
             .keys()
@@ -680,7 +682,13 @@ impl Omnigraph {
                     .map(|name| format!("edge:{name}")),
             )
             .collect();
-        match self.index_status(&loaded.branch, Some(&touched)).await {
+        // Unprobed: this runs after every load, so it stays a metadata read.
+        // At the load's own commit: a commit that lands afterwards (an index
+        // build, another load) is not this load's state.
+        match self
+            .index_status_unprobed_at_commit(&loaded.branch, commit_id, Some(&touched))
+            .await
+        {
             Ok(report) => LoadIndexStatus::Checked(report.needing_attention().cloned().collect()),
             Err(error) => {
                 tracing::warn!(

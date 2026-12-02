@@ -981,8 +981,10 @@ pub enum IndexState {
 pub struct IndexStatusOutput {
     /// The type: `node:<Type>` or `edge:<Type>`.
     pub type_key: String,
-    /// The indexed property: a declared property, or the identity (`id`) or
-    /// endpoint property every type indexes by default.
+    /// The indexed property: a declared property (several, comma-joined, for a
+    /// composite), or `@id`, `@src` or `@dst` for the identity and endpoint
+    /// indexes every type has. Always these logical names, however the graph
+    /// was created.
     pub property: String,
     /// `btree`, `full_text` or `vector`.
     pub kind: String,
@@ -990,9 +992,17 @@ pub struct IndexStatusOutput {
     /// A machine-readable cause of a state other than `current`; an open set
     /// of tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,
     /// `multiple_segments`, `full_text_index_rebuild_required`,
-    /// `no_trainable_vectors`, `composite_unsupported`, `type_unindexable`).
+    /// `no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,
+    /// `edge_index_unsupported`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What clears the state, as a closed token: `index_build`,
+    /// `full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no
+    /// command repairs it yet). Absent for `current`. A key's full-text index
+    /// reads `lagging` with `full_text_rebuild` after every later load, because
+    /// an ordinary build never folds full-text: that is its steady state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
     /// The reason in words, with its remedy where there is one. For people,
     /// not for scripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1056,6 +1066,7 @@ pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOut
             Engine::Unsupported => IndexState::Unsupported,
         },
         reason: index.reason.map(str::to_string),
+        remedy: index.remedy.map(|remedy| remedy.as_str().to_string()),
         message: index.message.clone(),
         entities_indexed: index.entities_indexed,
         entities_unindexed: index.entities_unindexed,

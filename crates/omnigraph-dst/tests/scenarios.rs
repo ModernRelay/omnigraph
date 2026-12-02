@@ -3585,7 +3585,7 @@ query patch($v: Vector(4)) {
             };
             let mut expected = vec![refreshed("v", BuiltIndexKind::Vector)];
             if !self.emptied {
-                expected.insert(0, refreshed("__id", BuiltIndexKind::Btree));
+                expected.insert(0, refreshed("@id", BuiltIndexKind::Btree));
             }
             assert_eq!(built.indexes, expected, "{label}");
             assert!(

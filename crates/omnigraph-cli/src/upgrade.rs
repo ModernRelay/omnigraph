@@ -76,7 +76,7 @@ async fn index_check(
         names.insert(0, "main".to_owned());
         let mut branches = Vec::new();
         for name in names {
-            branches.push(match session.index_status(&name, None).await {
+            branches.push(match session.index_status_unprobed(&name, None).await {
                 Err(error) => serde_json::json!({
                     "branch": name,
                     "checked": false,

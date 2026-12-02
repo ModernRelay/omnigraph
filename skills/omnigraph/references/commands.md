@@ -371,8 +371,7 @@ A read: it builds nothing. Each declared index of a branch is `current`, `missin
 index is split, or coverage is unknown), `incompatible` (a full-text index this binary must refuse
 until `index rebuild --kind full-text`, decided by the verifier a search uses), `unbuildable` (a
 vector property with no vectors yet) or `unsupported` (a multi-property `@index` or a list
-property: a standing declaration fact no command clears), with a `reason` token, a `message`
-naming the remedy, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
+property: a standing declaration fact no command clears), with a `reason` token, a `remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`, `schema_change`, `none`), a `message`, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
 loaded type reports `missing` until `index build` (a served cluster: its `optimize` operation,
 which builds missing declared indexes). The same state is reported by a load receipt (`load
 --json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as

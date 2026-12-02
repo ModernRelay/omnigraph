@@ -23,11 +23,21 @@ use omnigraph_api_types::IndexStateCountsOutput;
 /// The least time between two refresh attempts, successful or not.
 pub(crate) const REFRESH_AFTER: Duration = Duration::from_secs(60);
 
+/// The longest a refresh may run before it counts as a failed attempt: a
+/// stalled store read must not hold the claim, or the figure, forever.
+pub(crate) const REFRESH_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The oldest figure `/readyz` serves: three intervals. Past it the figure is
+/// dropped, not served stale, so the readiness answer's "within a bounded age"
+/// holds even while a refresh hangs or keeps failing.
+pub(crate) const MAX_FIGURE_AGE: Duration = Duration::from_secs(180);
+
 #[derive(Default)]
 struct State {
-    /// The last complete figure; `None` until a refresh completes, and after
-    /// an attempt that could not read every graph (unknown, never low).
-    figure: Option<IndexStateCountsOutput>,
+    /// The last complete figure and when it was computed; `None` until a
+    /// refresh completes, and after an attempt that could not read every graph
+    /// (unknown, never low).
+    figure: Option<(Instant, IndexStateCountsOutput)>,
     /// When the last attempt finished, however it ended.
     last_attempt: Option<Instant>,
     refreshing: bool,
@@ -36,11 +46,13 @@ struct State {
 pub(crate) struct IndexCoverageView {
     state: Mutex<State>,
     interval: Duration,
+    deadline: Duration,
+    max_age: Duration,
 }
 
 impl Default for IndexCoverageView {
     fn default() -> Self {
-        Self::with_interval(REFRESH_AFTER)
+        Self::with_bounds(REFRESH_AFTER, REFRESH_DEADLINE, MAX_FIGURE_AGE)
     }
 }
 
@@ -60,7 +72,13 @@ impl RefreshTicket {
 
     /// Record what `probe` returns; `None` is a failed attempt.
     async fn run_probe(mut self, probe: impl Future<Output = Option<IndexStateCounts>>) {
-        let figure = probe.await;
+        // A refresh that outlives its deadline is a failed attempt.
+        let figure = tokio::time::timeout(self.view.deadline, probe)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("readyz: the index status refresh timed out");
+                None
+            });
         self.view.finish(figure);
         self.finished = true;
     }
@@ -75,11 +93,18 @@ impl Drop for RefreshTicket {
 }
 
 impl IndexCoverageView {
-    fn with_interval(interval: Duration) -> Self {
+    fn with_bounds(interval: Duration, deadline: Duration, max_age: Duration) -> Self {
         Self {
             state: Mutex::default(),
             interval,
+            deadline,
+            max_age,
         }
+    }
+
+    #[cfg(test)]
+    fn with_interval(interval: Duration) -> Self {
+        Self::with_bounds(interval, REFRESH_DEADLINE, MAX_FIGURE_AGE)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -95,7 +120,10 @@ impl IndexCoverageView {
         self: &Arc<Self>,
     ) -> (Option<IndexStateCountsOutput>, Option<RefreshTicket>) {
         let mut state = self.lock();
-        let figure = state.figure;
+        let figure = state
+            .figure
+            .filter(|(computed, _)| computed.elapsed() < self.max_age)
+            .map(|(_, figure)| figure);
         let due = state
             .last_attempt
             .is_none_or(|attempt| attempt.elapsed() >= self.interval);
@@ -114,8 +142,9 @@ impl IndexCoverageView {
 
     fn finish(&self, figure: Option<IndexStateCounts>) {
         let mut state = self.lock();
-        state.figure = figure.map(IndexStateCountsOutput::from);
-        state.last_attempt = Some(Instant::now());
+        let now = Instant::now();
+        state.figure = figure.map(|figure| (now, IndexStateCountsOutput::from(figure)));
+        state.last_attempt = Some(now);
         state.refreshing = false;
     }
 }
@@ -126,7 +155,8 @@ async fn probe(engines: Vec<Arc<Omnigraph>>) -> Option<IndexStateCounts> {
     let mut counts = IndexStateCounts::default();
     let mut complete = true;
     for engine in &engines {
-        match engine.index_status("main", None).await {
+        // Unprobed: a metadata read, outside compute admission.
+        match engine.index_status_unprobed("main", None).await {
             Ok(report) => counts.add(report.counts()),
             Err(error) => {
                 complete = false;
@@ -186,6 +216,53 @@ mod tests {
         // A later failed attempt makes the figure unknown, never stale-low.
         ticket.unwrap().run_probe(async { None }).await;
         assert_eq!(view.observe().0, None);
+    }
+
+    // A refresh that hangs is bounded by its deadline: its claim comes back.
+    #[tokio::test]
+    async fn a_hung_refresh_times_out_and_releases_the_view() {
+        let view = Arc::new(IndexCoverageView::with_bounds(
+            Duration::ZERO,
+            Duration::from_millis(20),
+            MAX_FIGURE_AGE,
+        ));
+        let ticket = view.observe().1.unwrap();
+        ticket.run_probe(std::future::pending()).await;
+        assert!(
+            view.observe().1.is_some(),
+            "the hung refresh gave the claim back"
+        );
+    }
+
+    // A figure older than the bound is not served, whatever happened since.
+    #[tokio::test]
+    async fn a_figure_older_than_the_bound_is_not_served() {
+        let view = Arc::new(IndexCoverageView::with_bounds(
+            Duration::from_secs(3600),
+            REFRESH_DEADLINE,
+            Duration::ZERO,
+        ));
+        view.observe()
+            .1
+            .unwrap()
+            .run_probe(async { Some(counts(1)) })
+            .await;
+        assert_eq!(
+            view.observe().0,
+            None,
+            "past its age bound the figure is dropped"
+        );
+        let view = Arc::new(IndexCoverageView::with_bounds(
+            Duration::from_secs(3600),
+            REFRESH_DEADLINE,
+            Duration::from_secs(3600),
+        ));
+        view.observe()
+            .1
+            .unwrap()
+            .run_probe(async { Some(counts(1)) })
+            .await;
+        assert_eq!(view.observe().0.map(|figure| figure.current), Some(1));
     }
 
     // A ticket dropped unfinished (cancelled, never polled) gives the claim

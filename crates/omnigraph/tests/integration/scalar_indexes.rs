@@ -369,6 +369,7 @@ async fn index_status_reports_each_state_issue_1607() {
     let rank = find(&listed, "rank");
     assert_eq!(rank.state, IndexState::Lagging);
     assert_eq!(rank.reason, Some("uncovered_entities"));
+    assert_eq!(rank.remedy, Some(omnigraph::db::IndexRemedy::IndexBuild));
     assert_eq!(
         (rank.entities_indexed, rank.entities_unindexed),
         (Some(3), Some(1))
@@ -379,6 +380,11 @@ async fn index_status_reports_each_state_issue_1607() {
     let report = db.index_status("main", None).await.unwrap();
     assert_eq!(find(&report.indexes, "rank").state, IndexState::Current);
     assert_eq!(find(&report.indexes, "title").state, IndexState::Lagging);
+    // The steady state of a full-text index after later loads, with a token a caller can act on.
+    assert_eq!(
+        find(&report.indexes, "title").remedy,
+        Some(omnigraph::db::IndexRemedy::FullTextRebuild)
+    );
     db.rebuild_full_text_indices_on_as("main", None)
         .await
         .unwrap();
@@ -478,12 +484,14 @@ node Doc {
     @index(a, b)
 }
 node Plain { name: String @key }
+node Pair { a: String b: I32 @key(a, b) }
 edge Link: Doc -> Doc { weight: I32? @index }
 "#;
 
 const ALL_KINDS_DATA: &str = r#"{"type":"Doc","data":{"slug":"x","body":"alpha","rank":1,"embedding":[0.1,0.2,0.3,0.4],"tags":["t"],"a":"p","b":1}}
 {"type":"Doc","data":{"slug":"y","body":"beta","rank":2,"embedding":[0.4,0.3,0.2,0.1],"tags":["u"],"a":"q","b":2}}
 {"type":"Plain","data":{"name":"n"}}
+{"type":"Pair","data":{"a":"k","b":1}}
 {"edge":"Link","from":"x","to":"y","data":{"weight":3}}"#;
 
 fn certificates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -551,7 +559,36 @@ async fn index_status_agrees_with_index_build_issue_1607() {
         BTreeSet::from([
             ("node:Doc", "a,b", "composite_unsupported"),
             ("node:Doc", "tags", "type_unindexable"),
+            ("edge:Link", "weight", "edge_index_unsupported"),
         ])
+    );
+    // The key a multi-property `@key` implies is not a declared index.
+    assert!(
+        !report
+            .indexes
+            .iter()
+            .any(|index| index.type_key == "node:Pair" && index.property == "a,b"),
+        "{:?}",
+        report.indexes
+    );
+    // Logical names for the identity and endpoint indexes, never the physical columns.
+    let names = |table: &str| -> Vec<&str> {
+        report
+            .indexes
+            .iter()
+            .filter(|index| index.type_key == table && index.property.starts_with('@'))
+            .map(|index| index.property.as_str())
+            .collect()
+    };
+    assert_eq!(names("node:Doc"), ["@id"]);
+    assert_eq!(names("edge:Link"), ["@id", "@src", "@dst"]);
+    assert!(
+        report
+            .indexes
+            .iter()
+            .all(|index| !index.property.starts_with("__")),
+        "{:?}",
+        report.indexes
     );
     let missing: BTreeSet<(String, String, &str)> = report
         .indexes
@@ -599,10 +636,14 @@ async fn index_status_agrees_with_index_build_issue_1607() {
 
     let report = db.index_status("main", None).await.unwrap();
     for index in &report.indexes {
-        let expected = if index
-            .reason
-            .is_some_and(|reason| ["composite_unsupported", "type_unindexable"].contains(&reason))
-        {
+        let expected = if index.reason.is_some_and(|reason| {
+            [
+                "composite_unsupported",
+                "type_unindexable",
+                "edge_index_unsupported",
+            ]
+            .contains(&reason)
+        }) {
             IndexState::Unsupported
         } else {
             IndexState::Current
@@ -612,7 +653,7 @@ async fn index_status_agrees_with_index_build_issue_1607() {
     let counts = report.counts();
     assert_eq!(
         (counts.unsupported, counts.current),
-        (2, report.indexes.len() as u64 - 2)
+        (3, report.indexes.len() as u64 - 3)
     );
     assert!(
         db.ensure_indices_on_as("main", None)
