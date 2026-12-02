@@ -343,7 +343,7 @@ impl<'n> NodeRead<'n> {
         Box::pin(async move {
             let (plan, filter) = built.await?;
             if let Some(key) = key {
-                planned.put(key, Arc::clone(&plan));
+                planned.keep(key, Arc::clone(&plan));
             }
             Ok((plan, filter))
         })

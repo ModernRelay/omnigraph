@@ -37,7 +37,7 @@ pub(crate) struct ScanPlanKey {
 pub(crate) struct PlannedScans(Arc<Mutex<HashMap<ScanPlanKey, Arc<dyn ExecutionPlan>>>>);
 
 impl PlannedScans {
-    pub(super) fn put(&self, key: ScanPlanKey, plan: Arc<dyn ExecutionPlan>) {
+    pub(super) fn keep(&self, key: ScanPlanKey, plan: Arc<dyn ExecutionPlan>) {
         self.map().insert(key, plan);
     }
 
@@ -79,7 +79,7 @@ mod tests {
     #[test]
     fn a_plan_is_handed_out_once() {
         let planned = PlannedScans::default();
-        planned.put(key(), plan());
+        planned.keep(key(), plan());
         assert!(planned.take(&key()).is_some());
         assert!(planned.take(&key()).is_none(), "a taken plan is gone");
     }
@@ -100,7 +100,7 @@ mod tests {
         ];
         for vary in variants {
             let planned = PlannedScans::default();
-            planned.put(key(), plan());
+            planned.keep(key(), plan());
             let mut other = key();
             vary(&mut other);
             assert_ne!(other, key());
