@@ -9261,6 +9261,298 @@
         ]
       }
     },
+    "/graphs/{graph_id}/index-status": {
+      "get": {
+        "tags": [
+          "indexes"
+        ],
+        "summary": "Report the state of every declared index of a branch.",
+        "description": "Each index is `current`, `missing`, `lagging`, `incompatible` or\n`unbuildable`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
+        "operationId": "indexStatus",
+        "parameters": [
+          {
+            "name": "graph_id",
+            "in": "path",
+            "description": "Graph id to route the request to. The `og_` prefix is reserved for system graphs. `og_catalog` is the built-in, storage-free catalogue: it serves only POST /query and GET /schema with their ordinary response bodies. Its query refuses `branch` and `snapshot`; every other route under /graphs/og_catalog returns 405 `method_not_allowed` before effects.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "description": "Branch whose indexes to report. Defaults to `main`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Omnigraph-Http-Api",
+            "in": "header",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0.14"
+              ]
+            }
+          },
+          {
+            "name": "Omnigraph-If-Actor",
+            "in": "header",
+            "description": "The actor the caller expects its credential to resolve to. A mismatch is refused with 412 actor_mismatch before graph lookup or effects; a match changes nothing.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "State of every declared index of the branch",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexStatusReportOutput"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized; unauthorized when no bearer credential is presented or the server refuses it",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Bearer challenge (RFC 6750 §3). It carries error=\"invalid_token\" when a presented bearer credential was refused, and resource_metadata naming the OAuth protected-resource metadata when the server has an OIDC resource identity."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "method_not_allowed when the path is served, but not with this method",
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The methods the path serves."
+              },
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Minimum delay before a caller-bounded retry of this refused request; not a scheduled server retry."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure (code `internal`) before a successful response",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "graph_unavailable for a known graph that is not served, or service_unavailable when server operation admission is closed; honor Retry-After, and reconcile any earlier write before retrying",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Minimum delay before a caller-bounded retry of this refused request; not a scheduled server retry."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/graphs/{graph_id}/load": {
       "post": {
         "tags": [
@@ -15054,6 +15346,23 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+          },
           "outcome": {
             "oneOf": [
               {
@@ -16033,6 +16342,23 @@
               }
             ]
           },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+          },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
           },
@@ -16180,6 +16506,154 @@
           }
         }
       },
+      "IndexState": {
+        "type": "string",
+        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt; `unsupported` is a declaration no\nindex is built for.",
+        "enum": [
+          "current",
+          "missing",
+          "lagging",
+          "incompatible",
+          "unbuildable",
+          "unsupported"
+        ]
+      },
+      "IndexStateCountsOutput": {
+        "type": "object",
+        "description": "How many declared indexes are in each state, over the ready graphs' `main`\n(`GET /readyz`): counts only, with no graph, type or property name.",
+        "required": [
+          "current",
+          "missing",
+          "lagging",
+          "incompatible",
+          "unbuildable",
+          "unsupported"
+        ],
+        "properties": {
+          "current": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "incompatible": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lagging": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unbuildable": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unsupported": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
+            "minimum": 0
+          }
+        }
+      },
+      "IndexStatusOutput": {
+        "type": "object",
+        "description": "One declared index of one type and what a read finds of it.",
+        "required": [
+          "type_key",
+          "property",
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "entities_indexed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Entities the index covers; absent when coverage is unknown.",
+            "minimum": 0
+          },
+          "entities_unindexed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Entities the index does not cover; absent when coverage is unknown.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`btree`, `full_text` or `vector`."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reason in words, with its remedy where there is one. For people,\nnot for scripts."
+          },
+          "property": {
+            "type": "string",
+            "description": "The indexed property: a declared property (several, comma-joined, for a\ncomposite), or `@id`, `@src` or `@dst` for the identity and endpoint\nindexes every type has. Always these logical names, however the graph\nwas created."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,\n`edge_index_unsupported`)."
+          },
+          "remedy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
+          },
+          "state": {
+            "$ref": "#/components/schemas/IndexState"
+          },
+          "type_key": {
+            "type": "string",
+            "description": "The type: `node:<Type>` or `edge:<Type>`."
+          }
+        }
+      },
+      "IndexStatusReportOutput": {
+        "type": "object",
+        "description": "The status of every declared index of a branch, from one pinned snapshot\n(`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).",
+        "required": [
+          "graph_branch",
+          "graph_manifest_version",
+          "indexes"
+        ],
+        "properties": {
+          "graph_branch": {
+            "type": "string"
+          },
+          "graph_manifest_version": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            }
+          }
+        }
+      },
       "IngestOutput": {
         "type": "object",
         "required": [
@@ -16239,6 +16713,23 @@
                 "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
               }
             ]
+          },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
@@ -17119,6 +17610,17 @@
               }
             ]
           },
+          "index_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IndexStateCountsOutput",
+                "description": "How many declared indexes of the ready graphs' `main` are in each\nstate (a load builds none, so freshly loaded types count as `missing`):\nthe figure the last background probe found, at most about a minute old.\nAbsent until the first probe finishes, and when a graph could not be\nprobed. Counts only: a load's receipt and `GET .../index-status` name\nthe indexes."
+              }
+            ]
+          },
           "loading_graph_count": {
             "type": "integer",
             "description": "Registered graphs waiting for their initial startup admission.",
@@ -17546,6 +18048,10 @@
     {
       "name": "health",
       "description": "Process health and readiness probes"
+    },
+    {
+      "name": "indexes",
+      "description": "Read-only state of each declared index"
     },
     {
       "name": "operations",

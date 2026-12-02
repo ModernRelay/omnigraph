@@ -3,11 +3,11 @@ rfc: "2026-11-29-server-state-transitions-and-recovery"
 title: "Server state transitions and recovery"
 track: maintainer
 status: accepted
-implementation: in-progress
+implementation: complete
 authors:
   - aaltshuler
 created: 2026-11-29
-updated: 2026-12-01
+updated: 2026-12-02
 discussion: https://github.com/ModernRelay/omnigraph/issues/1589
 supersedes: []
 superseded_by: []
@@ -901,11 +901,13 @@ observation and confirmed absence. The serving role uses these conditional
 | `operations.json` | On confirmed absence, create with `If-None-Match: *`. Stamp a valid existing record with `If-Match` on its ETag. Both writes are boot requirements even when no recorded operation is requested. |
 
 Lease maintenance also uses `s3:DeleteObject` under `__cluster/lease/*`.
-After acknowledging beat `n`, the owner prunes beat `n−2` when it exists.
+After acknowledging beat `n`, the owner advances its deadline and tries to
+prune beat `n−2` when it exists. The next renewal takes priority when due.
+Failed or interrupted pruning can leave an old beat until clean release.
 On clean shutdown it stops renewal, lists and deletes its lease directory's
-contents, then issues a delete for the exact `lease/<lock-id>` key. A
-returned pruning error leaves the beat acknowledged. A returned directory
-cleanup error is logged and the checked release of `lock.json` still runs.
+contents, then issues a delete for the exact `lease/<lock-id>` key. If
+directory cleanup returns an error, the owner logs it and proceeds to the
+checked release of `lock.json`.
 Repeated pruning failures grow the live owner's directory. A successor
 lists the whole directory on each observation. Beats left after a clean
 release are inert. Takeover intentionally retains the predecessor's
@@ -941,18 +943,33 @@ qualification with the deployed serving role. It qualifies clean boot even
 with recorded operations disabled and qualifies takeover before enabling
 it. Omnigraph owns the native request contracts and their AWS tests.
 
-**Manual release qualification.** The implementation must add one
-explicitly invoked, ignored test named `native_aws_s3_takeover` in the
-[CLI real-server journey](../../crates/omnigraph-cli/tests/integration/cli_cluster_e2e.rs),
-using the [cluster S3 suite](../../crates/omnigraph-cluster/tests/s3_cluster.rs)
-for storage assertions. Before publishing the first release that qualifies
-AWS takeover, and when its lock, stamp or claim protocol changes, the
-release maintainer runs it from the candidate commit on a Unix host with a
-real AWS S3 test bucket in `OMNIGRAPH_S3_TEST_BUCKET` and roles provisioned
-for the permission trials. Once the proposed test lands, the command is
+**Manual release qualification.** Before publishing AWS takeover support
+for the first time, and whenever its lock, stamp or claim protocol changes,
+the release maintainer runs the ignored
+[CLI real-server test](../../crates/omnigraph-cli/tests/integration/cli_cluster_e2e.rs)
+from a clean checkout of the candidate on Unix. It needs Python 3.9 or
+later, AWS CLI v2, and temporary access through a profile or another AWS
+credential provider that can assume these five distinct roles.
+
+| Set this environment variable | Role for the disposable test prefix |
+|---|---|
+| `OMNIGRAPH_S3_TEST_ADMIN_ROLE_ARN` | Bootstrap a fresh cluster, inspect its objects and perform exact-ID recovery after the writers have stopped. |
+| `OMNIGRAPH_S3_TEST_SERVE_ROLE_ARN` | Use the graph, conditional writes and lease cleanup described above. |
+| `OMNIGRAPH_S3_TEST_DENY_LEASE_DELETE_ROLE_ARN` | Same as the serving role with deletion denied under `__cluster/lease/*`. |
+| `OMNIGRAPH_S3_TEST_DENY_SUPERSEDE_ROLE_ARN` | Same as the serving role with creation of `__cluster/lease/*/superseded.json` denied. |
+| `OMNIGRAPH_S3_TEST_DENY_OPERATION_STAMP_ROLE_ARN` | Same as the serving role with the conditional replacement of an existing `__cluster/operations.json` denied. |
+
+Set `AWS_REGION`, `OMNIGRAPH_S3_TEST_BUCKET` (a regional general-purpose
+bucket) and `OMNIGRAPH_S3_TEST_PREFIX` (a disposable prefix). The admin
+role's account is the expected bucket owner. For a cross-account bucket,
+set `OMNIGRAPH_S3_TEST_BUCKET_OWNER` to its 12-digit account ID. Use a
+bucket lifecycle rule for cleanup. Each invocation creates a unique
+prefix and leaves the objects available for inspection.
 
 ```bash
 set -euo pipefail
+export OMNIGRAPH_RELEASE_CHANNEL=edge
+export OMNIGRAPH_SOURCE_VERSION="$(git rev-parse HEAD)"
 cargo build --release --locked --target-dir target -p omnigraph-server --features aws
 env "CARGO_BIN_EXE_omnigraph-server=$PWD/target/release/omnigraph-server" \
   cargo test --release --locked --target-dir target -p omnigraph-cli --test integration \
@@ -961,12 +978,14 @@ env "CARGO_BIN_EXE_omnigraph-server=$PWD/target/release/omnigraph-server" \
 grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' native-aws-s3-takeover.log
 ```
 
-The test must assert that every permission trial and crash ordering ran
-and report each result. A missing bucket or role, a skipped case, or a
-fallback to local storage or an emulator fails qualification. Keep the log,
-verified upstream AWS endpoint and region, candidate commit, case outcomes
-and S3 request IDs with the release qualification record. The existing RustFS CI
-job exercises the emulator. [CI workflow](../../.github/workflows/ci.yml)
+Keep the log with the release qualification record. It identifies the
+candidate, verified regional AWS endpoint, prefix, individual cases and
+S3 request IDs. The test passes only when six crash orderings and four
+permission trials complete. The servers use the candidate’s default lease
+for renewal and takeover. They send signed requests through
+a loopback fixture that forwards them to the regional S3 endpoint over
+verified HTTPS. The [RustFS CI job](../../.github/workflows/ci.yml)
+exercises the emulator and runs the offline tests for the fixture.
 
 For the three crash cases, hold the outgoing conditional request in a test
 fixture outside its sender. Once the fixture has the full request, kill the
@@ -992,21 +1011,21 @@ run fails if any case skips or uses an S3-compatible emulator.
    After the documented recovery checks, reconcile D by exact ID and
    verify its retained input and result on restart. If B stamps the clean
    ledger first, S3 rejects A's PUT, D is absent and B serves.
-3. **Crash between stamps.** Start with both records stamped `(A, 1)`,
-   where A is the lock ID. Hold A's PUT adding a known operation ID to the
-   valid record and kill A. Let S3 commit B's `state.json` stamp, hold
+3. **Crash between stamps.** Start with both records stamped `(A, g)`,
+   where A is the lock ID and g is its generation after fresh bootstrap.
+   Hold A's PUT adding a known operation ID to the valid record and kill A.
+   Let S3 commit B's `state.json` stamp, hold
    its successful reply in the fixture, and kill B before it can send
    its `operations.json` stamp. Verify the fixture saw no operation PUT
    from B and read the objects directly. The ledger must contain
-   `(B, 2)` and the operation
-   record must still contain `(A, 1)`. Admit C.
+   `(B, g+1)` and the operation record must still contain `(A, g)`. Admit C.
    In one run, park C after it stamps the ledger and reads the operation
    record. Deliver A's PUT, wait for S3 to accept it, then release C.
    C's first operation stamp conflicts. C rereads and preserves the operation
    exactly once under its original ID. In the other run deliver A's PUT
    after C's stamp. S3 rejects it and the ID stays absent. Inspect the
    durable record before any status lookup can settle it. In both runs
-   assert that `state.json` and `operations.json` each contain `(C, 3)`,
+   assert that `state.json` and `operations.json` each contain `(C, g+2)`,
    the ledger's deployment history and `state_revision` survived, and C
    can serve a graph write after claiming `main`.
 
@@ -1062,10 +1081,10 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    `main`. Preparation closes admission for newly excluded snapshots. Completion
    records which exact nonces remain eligible before cleanup can delete.
 
-`implementation` moves to `in-progress` when the first of steps 1, 3 and 4
-lands, and to `complete` when all three have. Step 2 moves the writer-epoch
-RFC's field, not this one's. The support boundary in the invariants and
-`G2` change with step 4.
+Steps 1, 3 and 4 are implemented on fresh clusters and graphs. The
+writer-epoch RFC tracks step 2. The native AWS release qualification above
+still needs a passing run on the candidate before publishing AWS takeover
+support.
 
 ## Unresolved questions
 
