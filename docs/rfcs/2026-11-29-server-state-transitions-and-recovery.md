@@ -7,14 +7,13 @@ implementation: in-progress
 authors:
   - aaltshuler
 created: 2026-11-29
-updated: 2026-11-30
+updated: 2026-12-01
 discussion: https://github.com/ModernRelay/omnigraph/issues/1589
 supersedes: []
 superseded_by: []
 blocked_on:
   - "A command or route that claims a branch, and the server's claim of `main` after admission: phases 2 and 3 of 2026-11-09-writer-epoch-fence (issue 1528)."
   - "The decision, with the maintainers of 2026-11-09-writer-epoch-fence, on who claims a branch other than `main` after a restart."
-  - "A storage stamp and upgrade route for the release row, and a ledger change that records each graph's root, each with its own compatibility design."
   - "The order of a branch delete's publications, decided with the maintainers of 2026-11-19-branch-row-in-the-catalog."
 ---
 
@@ -179,8 +178,6 @@ The deployment operator remains responsible for these conditions.
 - **Recovering an outstanding deployment.** Reconciliation by exact ID
   keeps its documented stopped-writers and I/O-settlement checks
   ([Inspect and recover a deployment](../user/clusters/index.md#inspect-and-recover-a-deployment)).
-- **The first release on an existing root.** Supply evidence covering the
-  root's legacy cleanup history under [the upgrade rules](#compatibility-and-reversibility).
 - **Destructive history cleanup.** Before starting or resuming a sweep,
   quiesce long-lived Blob readers and readers of snapshots the policy
   removes. An open reader's snapshot can be absent from the durable
@@ -515,7 +512,7 @@ files. This RFC does not add one.
 
 ### Rule 3: a delete follows a published release
 
-Today `cleanup` captures its view under process-local gates, plans,
+Before format v20, `cleanup` captures its view under process-local gates, plans,
 validates that branches, heads and tags are unchanged, and deletes
 ([cleanup](../dev/lance-fences.md#cleanup)). The decision exists only in
 that process. Between its validation and its last delete nothing in storage
@@ -537,6 +534,19 @@ the lineage needed to resolve these identities across retirement and name
 reuse. A reader can distinguish a released snapshot from damage to one the
 release protects. Floors only advance. Once a completed release excludes a
 snapshot, a later release cannot add it back, even if its files still open.
+
+A release stores its proposal or completed decision on that publication's
+native Lance transaction. Main carries a descriptor with the phase, version,
+preparation identity and body digest. A preparation also names the exact
+previous completion. Reading the current decision takes at most two immutable
+publications. Ordinary versions and branch clones inherit only the descriptor.
+The graph registry at each publication identifies the live incarnations. A
+registration that appears after the release stays eligible until the next
+cleanup evaluates it. Once both publications have forgotten a retired lifetime,
+only an explicit retained base or nonce can protect its history. The release
+stores each floor under its incarnation and stores only bases outside the floor's
+range. A preparation also fingerprints the complete capture so a change to a
+covered base or to an unwritten branch restarts pin inventory.
 
 **Ordering a release with tag creation.** Each merge already creates native
 tags for its exact inputs, including a three-way merge's base. These writes
@@ -586,9 +596,8 @@ decision. It can unlink an ungranted merge-input nonce for a released
 snapshot without opening its missing pins, even if its target head is
 unchanged. A duplicate PUT after unlink remains ineligible. A missing pin
 of a granted tag, a protected base or another retained root still reports
-a table error. The first release inventories and verifies existing roots
-and tags under the upgrade conditions below. A missing legacy pin without
-release evidence is an error.
+a table error. The first release on a freshly created graph inventories its
+roots and tags. Missing pins without release evidence are errors.
 
 **Recovery and repeated cleanup.** Every invocation first reads the current
 `main` head from storage and checks its writer authority against that
@@ -600,8 +609,8 @@ epoch-zero check admits a publisher as today.
 
 An authorized successor can finish an interrupted preparation by repeating
 the inventory against the same preparation and checking its authority at
-the final CAS. It can also discard that preparation by CAS, leaving the
-previous completed release in effect. If the entire decision, including
+the final CAS. If its roots or branch inventory have changed, it replaces
+the preparation by CAS while the previous completed release remains in effect. If the entire decision, including
 exceptions, is unchanged, it publishes nothing and resumes the sweep from
 the completed release. Every replay traces current roots and their shared
 files. A completed release keeps its recorded pin exceptions until a
@@ -653,8 +662,7 @@ admission's claim.
 The contract keeps E1, E2, E4, E7, `branch:1` and `reclaim:3`.
 For `reclaim:1`, cleanup protects the selected bases of its captured live
 heads that remain eligible. A later fork can need an ancestor already
-released. Record that qualification in the contract when rule 3 ships.
-When rule 3 ships, `G2` will refuse a new sweep on a claimed root from a
+released. Under `G2`, a claimed root refuses a new sweep from a
 displaced writer while allowing an authorized sweep of a completed release
 to finish. `G5`, `G7` and `G15` keep their existing scope.
 [Contract](../dev/contract.md#gaps)
@@ -711,45 +719,12 @@ raw and older writers. A raw writer can bypass the format check.
 
 ## Compatibility and reversibility
 
-- **Storage.** The preparation and completed release use a new control-fact
-  kind. Its encoding distinguishes the two states, the predecessor decision
-  and the exact below-floor exceptions. An older loader
-  refuses an object type it does not hold, so the row lives under a storage
-  stamp raised by the stamp-only route with writers stopped. That stamp is
-  at or above the branch-row stamp: below format 18 a branch create is not a
-  publication on `main`, and nothing orders it against a release. The
-  `writer_epoch` row gains the admission generation of its claim, under the
-  same rule.
-- **First release on an existing root.** Before preparing the first release,
-  the deployment operator supplies the offline upgrade with an attestation
-  naming the exact storage root and the evidence covering its cleanup
-  history. Keep legacy writers excluded. Account for every process or
-  principal that could have issued a destructive cleanup since the namespace
-  was first used. An enforced storage policy that denied those deletes to
-  every principal throughout that time is sufficient. Where deletes were
-  possible, evidence must cover all issuers and show that every submitted
-  delete, including retries, has completed or was definitively refused. A
-  later owner's clean shutdown, an empty log or a successful read of a pin
-  cannot settle an earlier request. Even the issuing process's storage scope
-  can drain after an unanswered delete of a Lance data file.
-  [Storage request classification](../../crates/omnigraph-storage/src/scoped.rs)
-
-  Without that evidence, the upgrade refuses in-place activation
-  before preparing a release or sending a delete. After attestation, the
-  first inventory must open each retained manifest and verify the referenced
-  files, including data and managed Blob payloads. An unreadable retained
-  file blocks completion and the sweep.
-
-  Before cutting over to a fresh prefix, deny the verifier access to the
-  original prefix and verify every retained manifest and referenced file at
-  the destination against a trusted backup. A named branch can read inherited
-  data from the original prefix and pass verification while that prefix is
-  accessible. If any retained history depends on the original path, keep using
-  that root. If it is missing, stop writers, settle prior I/O and restore the
-  backup at its original path. The first release at that root still requires the
-  attestation above. If new history is acceptable, export from the readable
-  source and rebuild at a fresh prefix with new branch ancestry and snapshots.
-  [Rebuild guarantees and managed cutover](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
+- **Storage.** A graph created at the release-aware format records its
+  preparation and completed decision on `main`. During preparation the predecessor remains in force. Completion records independent roots and nonce-specific exceptions.
+  An existing root keeps its format. To use durable releases for existing
+  data, export it into a fresh graph with new history. The existing
+  in-place upgrade targets v19.
+  [Rebuild guarantees](../user/operations/upgrade.md#what-an-exportimport-rebuild-preserves)
 - **Layout.** Fresh bootstrap creates ledger v5. Each graph creation has its own
   physical root. Existing clusters use their originating build. There is no
   in-place conversion to v5.
@@ -876,8 +851,6 @@ one storage request and records its result.
 | 3 | Advance both branches around a selected merge base, run `cleanup --keep 1`, reopen, and run the real three-way merge. | The release names the below-floor base as an independent exception. The merge can tag it and publishes both branches' changes. | [Existing repeated-merge regression](../../crates/omnigraph/tests/integration/merge_cleanup.rs) |
 | 3 | Interrupt cleanup after preparation and separately after completion but before the first DELETE. Run the same policy without any graph writes, first from a displaced caller and then from the successor. | The displaced caller deletes nothing. After preparation, the successor repeats the inventory before completing. After completion it rechecks its authority, resumes the sweep and makes no redundant release publication. | Collector failpoints and DST |
 | 3 | Hold a collector's delete across shutdown. Start a build that has reverted rule 3, try a fork at the released commit, then deliver the delete. | The fork is refused by the floor the reverted build still enforces. | Engine failpoints |
-| 3 | Upgrade a legacy root whose storage policy excluded destructive cleanup from creation. Supply the root-specific attestation with all legacy writers excluded. | The first release completes after the retained manifests, data and managed Blob payloads verify. | Upgrade tests and collector failpoints |
-| 3 | Hold a legacy cleanup DELETE of a retained data file across a later owner's clean shutdown. Repeat with a managed Blob payload. Try the first release without attestation while the pin opens, then deliver the delete and account for its completion before retrying with attestation. | Without attestation the upgrade prepares no release and sends no delete. After settlement the manifest still opens, but verification identifies the missing file. No release completes and the collector issues no delete. | Upgrade tests and collector failpoints |
 
 DST checks that every pin and referenced file of every retained snapshot
 opens after any ordering of preparations, tag PUTs, completions, crashes,
@@ -1077,16 +1050,17 @@ after the ledger stamp lands and before the operation-record stamp is sent.
    test removes and recreates a graph, then delivers its predecessor's data PUT,
    manifest PUT and DELETE. The successor retains its files, rows and head and
    accepts another write.
-4. **The release and the collector as its reconciler**, at or above the
-   branch-row stamp. With step 2, a displaced collector is refused on a
+4. **The release and the collector as its reconciler**, on fresh graphs at
+   the release-aware format. With step 2, a displaced collector is refused on a
    claimed root. Without it, the release still orders the deletes against
    branch create and tags.
 
    The collector now checks its authority against a fresh read of `main`
    before inventory and again before the first sweep effect, including an empty sweep.
    A displaced handle or a handle that never held the claim is refused.
-   The next increment must order historical forks and merge pins against a
-   durable release before its completion can authorize deletes.
+   On v20, historical forks and merge pins are ordered against the release on
+   `main`. Preparation closes admission for newly excluded snapshots. Completion
+   records which exact nonces remain eligible before cleanup can delete.
 
 `implementation` moves to `in-progress` when the first of steps 1, 3 and 4
 lands, and to `complete` when all three have. Step 2 moves the writer-epoch
@@ -1110,11 +1084,9 @@ RFC's field, not this one's. The support boundary in the invariants and
 - **The order of a branch delete.** Whether the deleter claims the branch,
   publishes the retired row on `main` and only then tombstones, so that the
   delete follows a fenced decision. The branch-row RFC's maintainers decide.
-- **Encoding and cost of the release.** Choose a bounded representation on
-  `main` for per-incarnation floors, independently retained snapshots and
-  nonce-specific exceptions. Measure tag inventory and the two control
-  writes under the expected branch and merge workload before accepting the
-  storage format.
+- **Encoding and cost of the release.** The representation and byte bounds are specified in rule 3. Track the cost
+  of tag inventory and the two control writes under the expected branch and
+  merge workload in the storage-cost golden.
 - **The orphan sweep's assumption about time.** Whether to remove it, by a
   check the writer makes before its commit or by a published sweep cutoff.
 - **Late files under a retired root.** Whether to add the scan that reports

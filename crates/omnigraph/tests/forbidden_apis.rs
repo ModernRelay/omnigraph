@@ -197,6 +197,7 @@ enum WriteProtocol {
     TestOnly,
     Bootstrap,
     ReadOnlyAccess,
+    CleanupReleaseDecision,
     ReadTaskCancellation,
 }
 
@@ -211,6 +212,9 @@ impl WriteProtocol {
             Self::TestOnly => "test/failpoint-only".into(),
             Self::Bootstrap => "bootstrap".into(),
             Self::ReadOnlyAccess => "read-only raw snapshot access".into(),
+            Self::CleanupReleaseDecision => {
+                "compute and validate a cleanup release in memory".into()
+            }
             Self::ReadTaskCancellation => {
                 "cancel a queued Tokio read worker; no storage effect".into()
             }
@@ -225,6 +229,9 @@ const SCHEMA_V9: WriteProtocol =
 const SYSTEM_COLUMNS_V9: WriteProtocol =
     WriteProtocol::Exact("system-column upgrade: detached renames and schema contract in one CAS");
 const MERGE_V9: WriteProtocol = WriteProtocol::Exact("BranchMerge v9");
+const CLEANUP_RELEASE_CAS: WriteProtocol = WriteProtocol::Exact(
+    "publish the cleanup preparation or completion under the captured main version, predecessor release and writer epoch",
+);
 const INDICES_V9: WriteProtocol = WriteProtocol::Exact("EnsureIndices v9");
 const OPTIMIZE_V9: WriteProtocol =
     WriteProtocol::Exact("Optimize (RFC 0067 detached rewrite and exact pin CAS)");
@@ -691,6 +698,12 @@ const LOW_LEVEL_WRITE_SURFACES: &[(&str, &str, &str, WriteProtocol)] = &[
     (
         "db/graph_coordinator.rs",
         "GraphCoordinator",
+        "publish_cleanup_release",
+        CLEANUP_RELEASE_CAS,
+    ),
+    (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
         "init_commit_with_session",
         WriteProtocol::Bootstrap,
     ),
@@ -992,7 +1005,7 @@ gateway_surfaces! {
         "predicted_materialized_blob_batch_bytes",
         "materialize_blob_batch_bounded_with_preflight_cache", "managed_blob_payloads",
         "can_fold_index", "has_foldable_unindexed_fragments", "index_is_vector",
-        "plan_table_compaction", "managed_blob_bytes",
+        "plan_table_compaction", "compaction_remaps_index", "managed_blob_bytes",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::StageOnly => [
         "stage_create", "stage_keyed_write", "stage_proven_strict_insert", "stage_overwrite",
@@ -1118,7 +1131,7 @@ durable_calls! {
     ("omnigraph-catalog/unattached.rs", ".delete(", 1, WriteProtocol::Composed("release one candidate tag: on an acknowledged drop, descendants before their base, or by cleanup of an expired snapshot; absence is the completed outcome")),
     ("omnigraph-catalog/commit.rs", "InsertBuilder::new(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/commit.rs", ".execute_uncommitted(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
-    ("omnigraph-catalog/commit.rs", "commit_builder(", 2, WriteProtocol::Exact("lowest manifest publisher gateway: the linear version with zero retries, or a detached candidate version whose only retry is the random version id")),
+    ("omnigraph-catalog/commit.rs", "commit_builder(", 1, WriteProtocol::Exact("one manifest builder for both placements: the linear version with zero retries, or a detached candidate version whose only retry is the random version id")),
     ("omnigraph-core/instrumentation.rs", ".write_bytes(", 1, WriteProtocol::Composed("instrumented storage forwarding")),
     ("omnigraph-core/instrumentation.rs", ".write_text(", 1, WriteProtocol::Composed("instrumented storage forwarding")),
     ("omnigraph-core/instrumentation.rs", ".write_text_if_absent(", 1, WriteProtocol::Composed("instrumented storage forwarding")),
@@ -1188,7 +1201,7 @@ durable_calls! {
     ("db/omnigraph/system_column_upgrade.rs", ".commit_changes_with_intent_and_expected(", 1, SYSTEM_COLUMNS_V9),
     ("db/omnigraph/system_column_upgrade.rs", ".dataset()", 1, SYSTEM_COLUMNS_V9),
     ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached merge chain")),
-    ("exec/merge.rs", ".dataset()", 5, WriteProtocol::Exact("RFC 0067 detached merge chain, and the held source coordinates a merge `as commit` records")),
+    ("exec/merge.rs", ".dataset()", 2, WriteProtocol::Composed("record deleted IDs against the held table snapshot and bind merge-input tags to the captured manifest store")),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_create_exact(", 1, SCHEMA_V9),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("detached metadata-only schema evolution + #721 promotion fragment rewrite + incompatible original-empty-table retry")),
     ("db/omnigraph/table_ops.rs", ".commit_staged(", 1, WriteProtocol::Composed("shared merge/Optimize index tail")),
@@ -1224,12 +1237,18 @@ durable_calls! {
     ("omnigraph-core/lance_clone.rs", ".commit(", 1, WriteProtocol::Composed("Lance commit-handler publication forwarding")),
     ("omnigraph-core/lance_clone.rs", ".delete(", 1, WriteProtocol::Composed("Lance commit-handler deletion forwarding")),
     ("omnigraph-core/branch_control.rs", ".replace_metadata(", 1, WriteProtocol::NativeRefControl),
-    ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only exact retirement archive before native ref unlink")),
-    ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink a ref file and nothing else: the freshly validated retired ref after its exact archive is durable below the branch-row stamp, every ref once the upgrade's rows are the branch set")),
+    ("omnigraph-core/branch_control.rs", ".put_if_absent(", 1, WriteProtocol::Composed("installs immutable Lance branch identity from the accepted graph branch row and verifies the receipt on an ambiguous write")),
+    ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only archive of the exact legacy retirement record")),
+    ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink an unregistered, unprotected native ref after collection of its tree")),
     ("omnigraph-core/branch_control.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
-    ("omnigraph-catalog/retention.rs", ".tags(", 3, WriteProtocol::Composed("nonce-owned merge input tag creation and immutable collector tag inventories")),
+    ("omnigraph-catalog/retention.rs", ".tags(", 2, WriteProtocol::Composed("create a nonce-owned merge-input tag or list existing native tags on a pre-release graph")),
+    ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
+    ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
+    ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
+    ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
+    ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
-    ("db/omnigraph/optimize.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/optimize.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/optimize.rs", ".delete(", 1, WriteProtocol::PhysicalOnly),
     ("db/omnigraph/collector.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-core/branch_control.rs", ".force_delete_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
@@ -1256,7 +1275,7 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 23, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 26, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: freed files, then the published manifests no retained `__manifest` version pins (links before tips) and the dead stagings; an interrupted pass is re-swept by the next")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
@@ -1296,6 +1315,8 @@ const DURABLE_PRIMITIVES: &[&str] = &[
     ".commit_updates_with_actor_with_expected(",
     ".commit_updates_with_actor(",
     ".publish_with_precondition(",
+    ".publish_rows(",
+    ".cas(",
     ".publish(",
     ".write_text_if_absent(",
     ".write_text_if_match(",
@@ -2736,7 +2757,7 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "omnigraph-catalog/retention.rs",
         ".delete(",
         1,
-        "releases nonce-owned merge-input tags, never recreated",
+        "releases one attempt's unique merge-input nonce. A replayed PUT cannot restore eligibility for an ungranted released input",
     ),
     (
         "omnigraph-catalog/unattached.rs",
@@ -2802,7 +2823,7 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "omnigraph-core/branch_control.rs",
         ".delete(",
         1,
-        "unlinks the ref of a retired branch lifetime after archiving it; native names carry a ULID and are never reused",
+        "unlinks the physical ref of a collected lifetime; native names carry a ULID and are never reused",
     ),
     (
         "omnigraph-core/branch_control.rs",
@@ -3602,6 +3623,7 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::CommitGraph",
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::GraphCommit",
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::GraphCommitKind",
+    "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_REF",
     "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_ROW",
     "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_TREE",
     "db/manifest.rs: omnigraph_catalog::BRANCH_DELETE_POST_RETIRED_ROW",
@@ -4248,10 +4270,8 @@ fn snapshot_transports_read_the_stamp_from_the_snapshot_they_return() {
     );
 }
 
-/// Lance's raw `Dataset::list_branches` is safe only behind the bounded retry
-/// in `omnigraph-core/branch_control.rs`. OmniGraph's forwarding layers deliberately use
-/// distinct method names, so the ordinary structural inventory can require
-/// this to remain the sole production call.
+/// Lance's raw listing skips missing refs. Complete graph inventories must
+/// resolve the listed objects behind the bounded retry boundary.
 #[test]
 fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let src = engine_src_root();
@@ -4271,10 +4291,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     }
     sites.sort();
 
-    assert_eq!(
-        sites,
-        vec![("omnigraph-core/branch_control.rs".to_string(), 1)],
-        "raw Lance branch enumeration must remain centralized in omnigraph-core/branch_control.rs"
+    assert!(
+        sites.is_empty(),
+        "raw Lance branch listing can omit unreadable refs: {sites:?}"
     );
 
     let branch_control =
@@ -4315,9 +4334,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let mut owner_inventory = CallInventory::default();
     owner_inventory.visit_item_fn(owner);
     assert_eq!(
-        owner_inventory.counts.get("list_branches"),
+        owner_inventory.counts.get("read_branch_refs"),
         Some(&1),
-        "list_branch_contents(dataset: &Dataset) must own the one raw Lance call"
+        "list_branch_contents(dataset: &Dataset) must own the bounded inventory read"
     );
 }
 

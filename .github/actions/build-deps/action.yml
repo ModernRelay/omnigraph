@@ -1,0 +1,67 @@
+name: Install build dependencies
+description: >-
+  Install protoc, which Lance's build scripts run over its .proto files, and
+  mold, which scripts/cargo-linker.sh links with when it is on PATH, from their
+  pinned GitHub releases. Each archive is checked against the sha256 the
+  release publishes before it is unpacked. No package manager runs: the runner
+  image's apt sources are not on the build's path. The release and publish
+  workflows build a source commit that may predate this action, so they keep
+  their own install step.
+runs:
+  using: composite
+  steps:
+    - name: Install protoc and mold
+      shell: bash
+      env:
+        PROTOC_VERSION: '36.2'
+        PROTOC_SHA256_X86_64: 121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278
+        PROTOC_SHA256_AARCH64: 8b8f18bd2b30346efbc698dd5a73dd7c805f3ef8380f6dfc95c768f3f1852f6a
+        MOLD_VERSION: '2.42.1'
+        MOLD_SHA256_X86_64: 6ff270c9bf07d2bec5c98aa324eb7c4daf6a1a4d815c05ff1708049616047855
+        MOLD_SHA256_AARCH64: 16b025652d3d7456689e6025a77e1903bb2a15e7630877c26cc133f5df95b9c6
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64)
+            protoc_arch=x86_64
+            protoc_sha="$PROTOC_SHA256_X86_64"
+            mold_arch=x86_64
+            mold_sha="$MOLD_SHA256_X86_64"
+            ;;
+          aarch64)
+            protoc_arch=aarch_64
+            protoc_sha="$PROTOC_SHA256_AARCH64"
+            mold_arch=aarch64
+            mold_sha="$MOLD_SHA256_AARCH64"
+            ;;
+          *)
+            echo "::error::no pinned protoc and mold release for $(uname -m)"
+            exit 1
+            ;;
+        esac
+
+        tools="$RUNNER_TEMP/build-deps"
+        mkdir -p "$tools"
+
+        # fetch <url> <sha256> <file>: the step fails unless the archive's
+        # digest matches the one the release publishes.
+        fetch() {
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            --output "$3" "$1"
+          echo "$2  $3" | sha256sum --check --quiet
+        }
+
+        # The zip holds bin/protoc and include/google/protobuf/*.proto; protoc
+        # finds the well-known types Lance's protos import next to its own
+        # binary, so the two stay together.
+        fetch "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${protoc_arch}.zip" \
+          "$protoc_sha" "$tools/protoc.zip"
+        unzip -q -o "$tools/protoc.zip" -d "$tools/protoc"
+        echo "$tools/protoc/bin" >> "$GITHUB_PATH"
+        "$tools/protoc/bin/protoc" --version
+
+        fetch "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/mold-${MOLD_VERSION}-${mold_arch}-linux.tar.gz" \
+          "$mold_sha" "$tools/mold.tar.gz"
+        tar -xzf "$tools/mold.tar.gz" -C "$tools"
+        echo "$tools/mold-${MOLD_VERSION}-${mold_arch}-linux/bin" >> "$GITHUB_PATH"
+        "$tools/mold-${MOLD_VERSION}-${mold_arch}-linux/bin/mold" --version

@@ -632,8 +632,9 @@ async fn explained_expand(
     (expand.expect("the traversal plans an Expand"), passes)
 }
 
-/// GQT checks automatic mode and rows; frontier estimates and the harness-only
-/// traversal override require the embedded explain API.
+/// GQT checks automatic mode and rows; frontier estimates, the harness-only
+/// traversal override and the explain statement's rows, which GQT refuses,
+/// require the embedded API.
 #[tokio::test]
 #[serial]
 async fn explain_records_frontier_estimates_and_honors_the_traversal_pin() {
@@ -643,12 +644,52 @@ async fn explain_records_frontier_estimates_and_honors_the_traversal_pin() {
         let (expand, _) = explained_expand(&auto, query).await;
         assert_eq!(expand["frontier_estimate"], 4);
     }
+    let (expand, _) = explained_expand(&auto, "one_hop").await;
+    let document = auto
+        .explain_query("main", HOP_QUERIES, "one_hop", &params(&[]))
+        .await
+        .unwrap();
+    let recorded = &document["decisions"];
+    assert_eq!(recorded[0]["pass"], "expand_mode", "{recorded}");
+    assert_eq!(recorded[0]["chosen"], expand["mode"]);
+    assert_eq!(recorded[0]["frontier_rows"], expand["frontier_estimate"]);
+    assert_eq!(recorded[0]["rows_of"], expand["inputs"][0]["id"]);
+    let one_hop = "explain query one_hop() { match { $a: Person $a knows $b } return { $b.name } }";
+    let rows = query_main(&auto, one_hop, "one_hop", &params(&[]))
+        .await
+        .unwrap()
+        .concat_batches()
+        .unwrap();
+    let column = |name| {
+        let column = rows.column_by_name(name).unwrap();
+        column
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let (nodes, details) = (column("node"), column("detail"));
+    let row = (0..rows.num_rows())
+        .find(|row| nodes.value(*row) == "decisions")
+        .expect("the row form carries the document's `decisions`");
+    let listed: serde_json::Value = serde_json::from_str(details.value(row)).unwrap();
+    assert_eq!(&listed, recorded);
     let indexed = with_traversal(&auto, Traversal::Indexed);
     let (expand, passes) = explained_expand(&indexed, "two_hops").await;
     assert_eq!(expand["mode"], "indexed_scan");
     assert!(
         !passes.iter().any(|pass| pass == "expand_mode"),
         "{passes:?}"
+    );
+    let pinned = indexed
+        .explain_query("main", HOP_QUERIES, "two_hops", &params(&[]))
+        .await
+        .unwrap();
+    let mut recorded = pinned["decisions"].as_array().into_iter().flatten();
+    assert!(
+        recorded.all(|record| record["pass"] != "expand_mode"),
+        "a pinned mode is no decision: {}",
+        pinned["decisions"]
     );
     let csr = with_traversal(&auto, Traversal::Csr);
     let (expand, _) = explained_expand(&csr, "one_hop").await;
@@ -759,8 +800,8 @@ async fn explain_search_uses_vector_params_without_initializing_embeddings() {
     }
 }
 
-/// An RRF order over a cross join whose right input crosses the 8,192-row
-/// batch boundary. GQT owns the rows; it cannot observe operators or batches.
+/// RRF over a cross join fed by multiple scan batches. The scan gathers whole
+/// Lance batches, so one delivery can cross the session's target row count.
 #[tokio::test]
 #[serial]
 async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
@@ -768,10 +809,15 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
     use std::fmt::Write;
 
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    n: I64\n    text: String @index\n}\nnode Probe {\n    slug: String @key\n    n: I64\n}\n";
-    const PROBE_ROWS: usize = 8193;
-    let mut seed = String::from(
-        "{\"type\": \"Doc\", \"data\": {\"slug\": \"best\", \"n\": 8192, \"text\": \"needle needle needle needle filler\"}}\n\
-         {\"type\": \"Doc\", \"data\": {\"slug\": \"worse\", \"n\": 0, \"text\": \"needle filler\"}}\n",
+    // A scan gathers whole batches up to the 8,192-row target, including the
+    // batch that crosses it. Put a survivor at each end of two target widths.
+    const PROBE_ROWS: usize = 2 * 8192 + 1;
+    let mut seed = format!(
+        "{{\"type\": \"Doc\", \"data\": {{\"slug\": \"best\", \"n\": {}, \"text\": \"needle needle needle needle filler\"}}}}\n",
+        PROBE_ROWS - 1
+    );
+    seed.push_str(
+        "{\"type\": \"Doc\", \"data\": {\"slug\": \"worse\", \"n\": 0, \"text\": \"needle filler\"}}\n",
     );
     for n in 0..PROBE_ROWS {
         writeln!(
@@ -839,7 +885,8 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
         "the ranked query must execute its cross join"
     );
     for join in joins {
-        assert_eq!(join.values.get("input_rows"), Some(&8193));
+        assert_eq!(join.values.get("input_rows"), Some(&PROBE_ROWS));
+        assert_eq!(join.output_rows, 2, "one pair must survive from each end");
         assert!(
             join.values
                 .get("input_batches")

@@ -1418,17 +1418,11 @@ impl ApiError {
     /// request's.
     pub(crate) fn status(&self) -> StatusCode {
         let code = self.answered_code(self.disposition());
-        let status = match self.details.as_deref() {
-            Some(ApiErrorDetails::BranchStartRefusal(refusal))
-                if code == ErrorCode::BranchStartRefusal =>
-            {
-                Some(refusal.reason.http_status())
-            }
-            _ => code.http_statuses().first().copied(),
-        };
         // A code no HTTP response carries belongs to MCP results, which never
         // become a response; reaching one here is a server failure.
-        status
+        code.http_statuses()
+            .first()
+            .copied()
             .and_then(|status| StatusCode::from_u16(status).ok())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -1573,8 +1567,7 @@ impl ApiError {
         Self::conflict(message).with_details(ApiErrorDetails::ChangeDiffRefusal(details))
     }
 
-    /// HTTP 409, or 410 Gone when the commit is no longer retained: `branch
-    /// create` cannot start a branch at the commit `from` named, and nothing
+    /// HTTP 409. `branch create` cannot start at the commit `from` named, and nothing
     /// was created. The `branch_start_refusal` detail carries the reason.
     fn branch_start_refusal(message: String, details: api::BranchStartRefusalOutput) -> Self {
         Self::new(ErrorCode::BranchStartRefusal, message)
@@ -1855,6 +1848,9 @@ impl ApiError {
                     actual,
                 },
             ),
+            error @ OmniError::SnapshotReleased { .. } => {
+                Self::new(ErrorCode::SnapshotReleased, error.to_string())
+            }
             // Change paths rewrite this into a typed feed gap before it can
             // escape; anywhere else a reclaimed pinned version is an internal
             // retention surprise, not a caller error.
@@ -1912,47 +1908,28 @@ impl ApiError {
                 else {
                     unreachable!()
                 };
-                let (reason, type_name, branch) = match reason {
-                    BranchStartRefusal::NotRetained { table_key, .. } => {
-                        let Ok((_, type_name)) = api::entity_type_parts(&table_key) else {
-                            return Self::internal(
-                                "branch start refusal named invalid graph type metadata",
-                            );
-                        };
-                        (
-                            api::BranchStartRefusalReason::NotRetained,
-                            Some(type_name.to_string()),
-                            None,
-                        )
-                    }
+                let (reason, branch) = match reason {
                     BranchStartRefusal::SchemaChanged => {
-                        (api::BranchStartRefusalReason::SchemaChanged, None, None)
+                        (api::BranchStartRefusalReason::SchemaChanged, None)
                     }
-                    BranchStartRefusal::EarlierStorageFormat => (
-                        api::BranchStartRefusalReason::EarlierStorageFormat,
-                        None,
-                        None,
-                    ),
-                    BranchStartRefusal::BranchDeleted { branch } => (
-                        api::BranchStartRefusalReason::BranchDeleted,
-                        None,
-                        Some(branch),
-                    ),
+                    BranchStartRefusal::EarlierStorageFormat => {
+                        (api::BranchStartRefusalReason::EarlierStorageFormat, None)
+                    }
+                    BranchStartRefusal::BranchDeleted { branch } => {
+                        (api::BranchStartRefusalReason::BranchDeleted, Some(branch))
+                    }
                     BranchStartRefusal::UnpublishedCommit => {
-                        (api::BranchStartRefusalReason::UnpublishedCommit, None, None)
+                        (api::BranchStartRefusalReason::UnpublishedCommit, None)
                     }
-                    BranchStartRefusal::UnattachedSnapshot => (
-                        api::BranchStartRefusalReason::UnattachedSnapshot,
-                        None,
-                        None,
-                    ),
+                    BranchStartRefusal::UnattachedSnapshot => {
+                        (api::BranchStartRefusalReason::UnattachedSnapshot, None)
+                    }
                 };
                 Self::branch_start_refusal(
                     message,
                     api::BranchStartRefusalOutput {
                         reason,
                         graph_commit_id,
-                        type_name,
                         branch,
                     },
                 )
@@ -2625,6 +2602,14 @@ mod api_error_tests {
         .await;
         assert_eq!(error.code, Some(ErrorCode::BranchStartRefusal));
         assert_eq!(error.disposition, none(DispositionAction::Fix));
+        let released = ApiError::from_omni(OmniError::SnapshotReleased {
+            graph_commit_id: "01JTESTROOT".into(),
+        });
+        assert_eq!(released.status(), StatusCode::GONE);
+        let error = output_of(released.after_owned_write()).await;
+        assert_eq!(error.code, Some(ErrorCode::SnapshotReleased));
+        assert_eq!(error.disposition, none(DispositionAction::Fix));
+
         let compound = |mut error: ApiError| {
             error.compound = true;
             error
@@ -3195,48 +3180,29 @@ mod api_error_tests {
     }
 
     #[tokio::test]
-    async fn branch_start_refusal_is_typed_409_or_410() {
-        for (reason, status, wire, type_name) in [
-            (
-                BranchStartRefusal::NotRetained {
-                    table_key: "node:Person".to_string(),
-                    published_dataset_version: 7,
-                },
-                StatusCode::GONE,
-                api::BranchStartRefusalReason::NotRetained,
-                Some("Person".to_string()),
-            ),
+    async fn branch_start_refusal_is_typed_409() {
+        for (reason, wire) in [
             (
                 BranchStartRefusal::SchemaChanged,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::SchemaChanged,
-                None,
             ),
             (
                 BranchStartRefusal::EarlierStorageFormat,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::EarlierStorageFormat,
-                None,
             ),
             (
                 BranchStartRefusal::BranchDeleted {
                     branch: "gone".to_string(),
                 },
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::BranchDeleted,
-                None,
             ),
             (
                 BranchStartRefusal::UnpublishedCommit,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnpublishedCommit,
-                None,
             ),
             (
                 BranchStartRefusal::UnattachedSnapshot,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnattachedSnapshot,
-                None,
             ),
         ] {
             let error = OmniError::branch_start_refused("01JTESTROOT", reason).before_effect();
@@ -3246,7 +3212,7 @@ mod api_error_tests {
             let response = ApiError::from_omni(error)
                 .after_owned_write()
                 .into_response();
-            assert_eq!(response.status(), status);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -3263,7 +3229,6 @@ mod api_error_tests {
             let refusal = error.branch_start_refusal.expect("structured refusal");
             assert_eq!(refusal.reason, wire);
             assert_eq!(refusal.graph_commit_id, "01JTESTROOT");
-            assert_eq!(refusal.type_name, type_name);
             assert_eq!(
                 refusal.branch.as_deref(),
                 (wire == api::BranchStartRefusalReason::BranchDeleted).then_some("gone")
