@@ -3240,6 +3240,29 @@ fn refuses_a_process_setting_anywhere_in_a_case_body() {
     assert_eq!(case.items.len(), 2);
 }
 
+/// A setting read only when the process starts cannot be set by a case body
+/// either: its `set` is refused at parse time with the definition's message,
+/// before the process-scope rule, and `show` of it still parses. A case file
+/// cannot carry the refusal as an expectation, since the runner refuses the
+/// whole case. Issue 1608.
+#[test]
+fn refuses_a_start_only_setting_in_a_case_body_issue_1608() {
+    for name in ["cpu_threads", "compute_inflight_max"] {
+        let text = format!("{HDR}{SCHEMA}{SEED}--- mutate\nset {name} = 2;\n--- expect ok\n");
+        let reason = refusal("x", &text);
+        assert!(
+            reason.contains(&format!(
+                "setting `{name}` is read once when the process starts"
+            )),
+            "{reason}"
+        );
+        let show = format!(
+            "{HDR}{SCHEMA}{SEED}--- query\nshow {name};\n--- expect unordered\n{{\"name\": \"{name}\", \"value\": \"0\", \"default\": \"0\", \"source\": \"default\", \"scope\": \"process\"}}\n--- expect shape\nname: String\nvalue: String\ndefault: String\nsource: String\nscope: String\n"
+        );
+        parse_case("x", &show).unwrap();
+    }
+}
+
 #[test]
 fn settings_step_and_show_take_their_section_and_expect() {
     let text = format!("{HDR}{SCHEMA}{SEED}{SET_MERGE_OFF}{SHOW_MERGE_LINEAGE}");

@@ -9,7 +9,7 @@ use crate::operations::OwnedResult;
 use crate::redacted_cause::RedactedCause;
 use crate::registry::{GraphEntry, StartupFailure};
 use crate::serving::{GraphRequest, ServingView};
-use crate::workload::{AdmissionGuard, IngressLease};
+use crate::workload::{AdmissionGuard, COMPUTE_WEIGHT_OPERATION, IngressLease, WorkloadController};
 use futures::StreamExt;
 use omnigraph::Session;
 use omnigraph::db::{BranchCreated, MergeResult, SnapshotId};
@@ -135,6 +135,9 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
+        cpu_budget: omnigraph::cpu_budget::installed()
+            .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };
     let status = if ready {
         StatusCode::OK
@@ -1093,6 +1096,7 @@ pub(crate) async fn server_query(
         request.params.as_ref(),
         request.branch,
         request.snapshot,
+        &state.workload,
     )
     .await?
     .into_read_output()?;
@@ -1914,7 +1918,7 @@ pub(crate) async fn run_mutate(
         query.len() as u64 + params_json.map(|p| p.to_string().len() as u64).unwrap_or(0);
     let admission = state
         .workload
-        .try_admit(&actor_arc, est_bytes)
+        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
 
     let query = query.to_owned();
@@ -2018,6 +2022,7 @@ pub(crate) async fn run_query(
     params_json: Option<&Value>,
     branch: Option<String>,
     snapshot: Option<String>,
+    workload: &WorkloadController,
 ) -> std::result::Result<ReadDispatch, ApiError> {
     let file = classify(query)?;
     refuse_process_settings(&file.settings, session.baseline())?;
@@ -2116,6 +2121,10 @@ pub(crate) async fn run_query(
     let params = query_params_from_json(&query_decl.params, params_json)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
+    // The one read-execution door: a read holds a compute permit while it runs.
+    let _compute = workload
+        .try_compute(COMPUTE_WEIGHT_OPERATION)
+        .map_err(ApiError::from_workload_reject)?;
     let (result, graph_commit_id) = session
         .query_with_head(target.clone(), query, &selected_name, &params)
         .await
@@ -2525,6 +2534,7 @@ async fn invoke_stored_query(
             req.params.as_ref(),
             req.branch,
             req.snapshot,
+            &state.workload,
         )
         .await?
         .into_read_output()?;
@@ -2692,7 +2702,7 @@ async fn run_json_load(
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
-        .try_admit(&actor_arc, est_bytes)
+        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
     let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
@@ -2895,7 +2905,7 @@ pub(crate) async fn server_load_ndjson(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     let admission = state
         .workload
-        .try_admit(&actor_arc, data.len() as u64)
+        .try_admit_weighted(&actor_arc, data.len() as u64, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
 
     let session = state.session(&handle, None)?;
@@ -3538,7 +3548,7 @@ fn admit_branch_merge(
     // estimate suffices for the actor in-flight count.
     state
         .workload
-        .try_admit(&actor_arc, 256)
+        .try_admit_weighted(&actor_arc, 256, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)
 }
 

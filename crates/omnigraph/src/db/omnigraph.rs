@@ -4094,17 +4094,22 @@ impl Omnigraph {
         optimize::cleanup_all_datasets(self, options, actor).await
     }
 
-    /// The tracing collector's plan for `options`, deleting nothing and taking
-    /// no writer gate: each live branch is judged from one `__manifest`
-    /// snapshot, and a publication that lands during the run is judged by
-    /// the next one.
+    /// The tracing collector's plan for `options`, deleting nothing, writing
+    /// nothing and taking no writer gate, so read access to the graph is
+    /// enough: each live branch is judged from one `__manifest` snapshot, and
+    /// a publication that lands during the run is judged by the next one.
+    /// Unreferenced objects are dated by this host's clock, not the store's,
+    /// so the plan estimates what a sweep starting now would collect; only a
+    /// sweep (`cleanup_as`) reads the store's clock, which writes one object
+    /// per store.
     pub async fn cleanup_plan(
         &self,
         options: optimize::CleanupPolicyOptions,
     ) -> Result<collector::CollectorReport> {
         let branches = optimize::cleanup_graph_branches(self).await?;
         let cutoff = options.cutoff(crate::dst_clock::now_utc)?;
-        collector::plan_collection(self, options.keep_versions, cutoff, &branches).await
+        let mut clock = collector::OrphanClock::advisory(crate::dst_clock::now_utc());
+        collector::plan_collection(self, options.keep_versions, cutoff, &branches, &mut clock).await
     }
 
     /// The marked paths of `report` that the tables' object stores do not

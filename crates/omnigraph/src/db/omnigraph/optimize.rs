@@ -39,7 +39,7 @@ use crate::seams::{decide_seam, fail};
 /// How many datasets to optimize/cleanup concurrently. Each has separate
 /// Lance dataset so there is no shared state; the bound is there to avoid
 /// flooding the runtime and the S3 connection pool.
-const DEFAULT_MAINT_CONCURRENCY: usize = 8;
+const DEFAULT_MAINT_CONCURRENCY: usize = crate::cpu_budget::DEFAULT_MAINTENANCE_WIDTH;
 
 fn maint_concurrency() -> usize {
     std::env::var("OMNIGRAPH_MAINTENANCE_CONCURRENCY")
@@ -3318,7 +3318,8 @@ async fn reconcile_orphaned_branches_under_control_gates(
 ) -> Result<BranchReconcileStats> {
     let frozen = prepare_native_fork_reconciliation(db, before_timestamp).await?;
     let branches = cleanup_graph_branches(db).await?;
-    let plan = super::collector::plan_collection(db, Some(1), None, &branches).await?;
+    let mut clock = super::collector::OrphanClock::advisory(crate::dst_clock::now_utc());
+    let plan = super::collector::plan_collection(db, Some(1), None, &branches, &mut clock).await?;
     reconcile_frozen_native_forks(db, frozen, &plan).await
 }
 

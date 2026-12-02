@@ -93,6 +93,25 @@ pub enum ManifestConflictDetails {
         admission: Option<u64>,
         current_admission: u64,
     },
+    /// A write's detached commit names an object it staged that the store no
+    /// longer holds, or that the store dates more than the collector's
+    /// unverified-object age before the manifest naming it: a `cleanup` may
+    /// have collected it, or may still collect it, as an orphan. The write is
+    /// refused before publication and the graph is unchanged; sending the
+    /// request again stages fresh objects.
+    StagedObjectExpired(Box<StagedObjectExpiry>),
+}
+
+/// The object a [`ManifestConflictDetails::StagedObjectExpired`] write
+/// could not prove, boxed so every `OmniError` stays one small value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedObjectExpiry {
+    /// The object, as the store addresses it.
+    pub object: String,
+    /// Its store time, absent when the store no longer holds it.
+    pub written_at: Option<String>,
+    /// The store time of the detached manifest that names it.
+    pub named_at: String,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -1285,6 +1304,39 @@ impl OmniError {
             ManifestError::new(ManifestErrorKind::Conflict, message)
                 .with_details(ManifestConflictDetails::RowLevelCasContention),
         )
+    }
+
+    /// A write's staged object is gone, or older than the unverified-object
+    /// age at the time its detached manifest was written, so its publication
+    /// could name an object `cleanup` collects. Nothing was published.
+    pub fn staged_object_expired(
+        object: impl Into<String>,
+        written_at: Option<String>,
+        named_at: impl Into<String>,
+    ) -> Self {
+        let object = object.into();
+        let named_at = named_at.into();
+        let message = match &written_at {
+            None => format!(
+                "staged object '{object}' is gone before its write published; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+            Some(written_at) => format!(
+                "staged object '{object}' was written at {written_at}, more than the unverified-object \
+                 age before its manifest at {named_at}, so cleanup may collect it; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+        };
+        Self::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
+                ManifestConflictDetails::StagedObjectExpired(Box::new(StagedObjectExpiry {
+                    object,
+                    written_at,
+                    named_at,
+                })),
+            ),
+        )
+        .with_completion_evidence(CompletionEvidence::Unpublished)
     }
 
     pub fn manifest_read_set_changed(
