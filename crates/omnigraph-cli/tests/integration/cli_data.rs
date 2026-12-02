@@ -8336,3 +8336,141 @@ fn remote_catalogue_reads_preserve_optional_targets() {
         }
     }
 }
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this binary: `index status` and `upgrade --check` report the indexes `incompatible` (reason and
+/// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
+/// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
+/// certificate's recorded size still matches).
+// contract: E7, maintain:4
+#[test]
+fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let query = temp.path().join("search.gq");
+    fs::write(
+        &query,
+        "query q() { match { $d: Doc search($d.body, \"hello\") } return { $d.slug } }\n",
+    )
+    .unwrap();
+    let search = || {
+        let mut command = cli();
+        command
+            .args(["query", "--query"])
+            .arg(&query)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    output_success(&mut search());
+
+    let current = fs::read_to_string(
+        walk_files(&graph)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|n| n == "omnigraph_fts_compat.json")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        current.contains(omnigraph::FTS_ANALYZER_GENERATION),
+        "{current}"
+    );
+    let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+    assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+    let mut stamped = 0;
+    for path in walk_files(&graph) {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "omnigraph_fts_compat.json")
+        {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+            )
+            .unwrap();
+            stamped += 1;
+        }
+    }
+    assert!(stamped >= 2);
+
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let mut incompatible: Vec<_> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    incompatible.sort_by_key(|index| index["property"].as_str().unwrap().to_string());
+    assert_eq!(incompatible.len(), 2, "{report}");
+    for index in &incompatible {
+        assert_eq!(
+            index["reason"], "full_text_index_rebuild_required",
+            "{report}"
+        );
+        assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
+    }
+    let check = parse_stdout_json(&output_success(
+        cli()
+            .args(["upgrade", "--check", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let main = &check["indexes"]["branches"][0];
+    assert_eq!(main["states"]["incompatible"], 2, "{check}");
+    assert_eq!(main["incompatible"].as_array().unwrap().len(), 2, "{check}");
+    let refused = output_failure(&mut search());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("full-text"), "{text}");
+
+    output_success(
+        cli()
+            .args(["index", "rebuild", "--kind", "full-text", "--target"])
+            .arg(&graph),
+    );
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    output_success(&mut search());
+}

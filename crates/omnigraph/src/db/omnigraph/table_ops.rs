@@ -600,7 +600,10 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
 /// ([`plan_index_work_on_dataset_for_catalog`]) and `index status` reports from
 /// it, so the two cannot differ about what exists. Coverage of those segments
 /// is [`crate::dataset_index::SegmentCoverage`]'s one union, the single switch
-/// point should Lance expose fragment coverage itself.
+/// point. Lance 15's `IndexDescription::fragment_coverage()` returns fragment
+/// counts only (no covered ids, so no uncovered entity count, and a segment
+/// without a bitmap fails the description instead of reading as unknown), so
+/// it does not replace the union; adopt it here only if it grows those.
 fn declared_segments<'a>(
     dataset: &lance::Dataset,
     inventory: &'a [IndexMetadata],
