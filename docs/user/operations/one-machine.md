@@ -57,7 +57,7 @@ merge ends.
 | `LANCE_IO_THREADS` | The number of concurrent object-store requests one Lance read keeps in flight; it is a width, not a thread pool | 8 on local disk, 64 on object storage |
 | `RAYON_NUM_THREADS` | Rayon's global pool | the host's CPU count |
 
-Defaults come from the libraries (Tokio 1.53, Rayon 1.13, Lance 13.0); read the
+Defaults come from the libraries (Tokio 1.53, Rayon 1.12, Lance 15.0); read the
 library page if you pin another version. Each process sizes every pool from the
 whole host unless a budget says otherwise, and nothing coordinates two
 processes, so N processes on one host can together run N times as many threads

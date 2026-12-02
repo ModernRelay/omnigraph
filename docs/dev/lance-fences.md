@@ -46,7 +46,7 @@ high-water marks. Staged-view IDs are provisional, not committed identity.
 
 Every graph-table write keeps a fragment's `_rowid` and
 `_row_last_updated_at_version` sequences inline in the manifest
-(`RowIdMeta::Inline`, `RowDatasetVersionMeta::Inline`; Lance 13 writes them to a
+(`RowIdMeta::Inline`, `RowDatasetVersionMeta::Inline`; Lance 15 writes them to a
 file only under its spill configuration, which no graph write sets), one entry
 per physical row, the deletion vector masking the deleted ones. A merge_insert
 update keeps the row's `_rowid` and stamps it with the read manifest's version
@@ -110,7 +110,7 @@ metric (`ScanTuning::nearest` sets `distance_metric`: `l2`, `cosine` or `dot`),
 and it uses a vector index only when every vector index on the column ranks
 exactly by that distance: IVF_FLAT with that metric, as the engine builds it
 (`table_store::vector_indexes_rank_exactly`). Any other index on disk
-(quantized, HNSW, built for another distance, details with fields Lance 13 does
+(quantized, HNSW, built for another distance, details with fields Lance 15 does
 not know or no details) makes the scan flat; index facts report an IVF_FLAT
 index of any of the three metrics as a vector index and every other one
 `Unknown`; an index whose statistics name no partition count fails the fold,
@@ -177,14 +177,14 @@ and every segment is built with every `InvertedIndexParams` field set from it
 profile's stop list passed as `custom_stop_words` so Lance's language list never
 applies, folding, token length, n-gram and code flags, `with_position(false)`,
 block size 128 and posting format V2, so `LANCE_FTS_FORMAT_VERSION` cannot
-change it), relying on Lance 13 applying `max_token_length`, lowercase, stemmer,
+change it), relying on Lance 15 applying `max_token_length`, lowercase, stemmer,
 stop words and ASCII folding in that order (`InvertedIndexParams::build`); Lance
 has no Unicode normalization, so the profile's NFC is not applied to the index.
 The exact lexical scan (`engine/lexical_scan.rs`), which answers every
 `match_terms` and `bm25` and reads no segment, runs the profile analyzer
 (`fts_analysis::ProfileAnalyzer`): the same tokenizer through
 `InvertedIndexParams::build`, a value's tokens through `token_stream_for_doc`
-and a query's through `token_stream_for_search` (one filter chain in Lance 13),
+and a query's through `token_stream_for_search` (one filter chain in Lance 15),
 after its own NFC (`unicode-normalization`). Every certificate is format 2: it
 records the field's declared analyzer fingerprint (profile, stop-list digest,
 the stemmer's algorithm, scorer; never positions or an implementation version),
@@ -192,7 +192,7 @@ the native configuration's measured fingerprint over the probe corpus, and the
 native build (no normalization, block size, posting format, positions off). A
 segment qualifies only where its recorded native fingerprint equals the running
 binary's and that equals the profile analyzer's; no profile has that parity
-under Lance 13, which has no NFC step
+under Lance 15, which has no NFC step
 ([full-text compatibility](#full-text-compatibility)). A raw `contains_tokens`
 scan filter names no field analysis and refuses over any column holding a
 segment. Explicit branch rebuilds replace all segments from rows. With no
@@ -245,7 +245,7 @@ A profile has two implementations in a binary
 (`omnigraph_core::fts_analysis`): the profile analyzer the exact scan runs
 (NFC, then the profile's tokenizer and filters) and the native configuration
 an index is built with (`native_params`, whose `InvertedIndexParams::build`
-is the tokenizer Lance 13's builder runs over each document and its query
+is the tokenizer Lance 15's builder runs over each document and its query
 path over each query). The measured fingerprint of either is a SHA-256 over a
 versioned framing of the tokens it emits, document and query path, for every
 probe of the checked-in corpus `crates/omnigraph-core/fts/probe_corpus.txt`,
@@ -261,7 +261,7 @@ field's accepted fingerprint and profile) only when the certificate names that
 fingerprint, its recorded native fingerprint equals the one the running binary
 measures (a dependency change under an existing index fails here), and the
 running binary's native fingerprint equals its profile analyzer's (parity
-between index and scan). Lance 13's native configuration has no NFC step, so
+between index and scan). Lance 15's native configuration has no NFC step, so
 no profile has parity: every native configuration differs from its analyzer
 on the corpus's NFC-sensitive probes and nowhere else
 (`fts_analysis::tests::native_configurations_differ_from_their_analyzers_only_by_nfc`),
@@ -312,7 +312,7 @@ and [the operator procedure](../user/operations/upgrade.md#full-text-index-upgra
 
 ### Profile filter order
 
-A profile is a set of `InvertedIndexParams` booleans, and Lance 13's
+A profile is a set of `InvertedIndexParams` booleans, and Lance 15's
 `InvertedIndexParams::build` applies them in one order: token length, lowercase,
 stemmer, stop words, ASCII folding. `english_v1`'s stop list holds each NLTK
 stop word and its Snowball stem because the stemmer runs first, and folding
@@ -339,7 +339,7 @@ token-empty rows), in-source `engine::lexical_scan::tests`
 ### Scan-access planning
 
 A scan's access path (`id_lookup`, `index_probe <column>`, `sequential`, or
-decided at run time) is read from the physical plan Lance 13 builds for its
+decided at run time) is read from the physical plan Lance 15 builds for its
 filter (`plan_source/scan_access.rs::inspect`): a `ScalarIndexExec` or
 `MaterializeIndexExec` node names the index query, a `LanceFilterExec` a
 residual, and a `FilteredReadExec` the read. Each leaf of the recorded index
@@ -372,7 +372,7 @@ family is not folded (`TableStore::can_fold_index`).
 ### BITMAP
 
 An enum or `Bool` `@index` builds a BITMAP (`{column}_bitmap`) and no BTREE:
-Lance 13 parses it with `SargableQueryParser` without the LIKE-prefix query
+Lance 15 parses it with `SargableQueryParser` without the LIKE-prefix query
 (`bitmap.rs` `new_query_parser`), so it answers `=`, `!=` (a negated equality),
 `IN`, ranges, `IS NULL`, `IS NOT NULL` and a Boolean column test exactly and
 keeps null rows out of `!=` and `NOT`; `starts_with` on an enum takes the scan,
@@ -387,7 +387,7 @@ outside its bitmap are scanned with the whole filter.
 ### LABEL_LIST
 
 A list `@index` builds a LABEL_LIST (`{column}_label_list`; the item type must
-be non-nested, `validate_label_list_data_type`). Lance 13 answers
+be non-nested, `validate_label_list_data_type`). Lance 15 answers
 `array_has(list, value)`, the engine's pushed form of `value in $x.list`
 (`LabelListQueryParser`; DataFusion normalizes `array_contains` to it), and its
 negation exactly: a null or empty list never holds a value, a null list stays
@@ -406,7 +406,7 @@ A free-text String `@index` builds an NGRAM (`{column}_ngram`) beside its BTREE
 `PropType::index_kinds`). A free-text String's BTREE is always named, never
 Lance's default `{column}_idx`, which a full-text index an earlier build made
 for a plain `@index` may hold, so a replacing BTREE build cannot remove it.
-Lance 13 indexes each value's trigrams after lowercasing and ASCII folding
+Lance 15 indexes each value's trigrams after lowercasing and ASCII folding
 (`TEXT_PREPPER`, `NGRAM_TOKENIZER`), keeps only trigrams of ASCII alphanumerics
 (`AlphaNumOnlyFilter`), and answers `contains(text, needle)` with candidates
 (`TextQueryParser`, `needs_recheck`) that the filtered read rechecks with the
@@ -441,7 +441,7 @@ first assertion goes red at the folding bump),
 
 ### Pushed filter simplification
 
-Lance 13 prepares every scanner filter with DataFusion 54's `ExprSimplifier`
+Lance 15 prepares every scanner filter with DataFusion 55's `ExprSimplifier`
 (`Planner::optimize_expr`), whose IN-list set rules fold two `=`/`!=`/`IN` tests
 of one operand whose lists leave nothing to a bare `true` or `false`; for a null
 operand the pair is null, so under `NOT`, or in the `NOT IN … OR NOT IN …` form,
@@ -476,7 +476,7 @@ step pins the index probe),
 ### Blob v2
 
 Null, valid empty, non-empty, selector cardinality, neighboring bytes, and 3→1
-compaction are pinned on Lance 13. A filtered scan that projects Blob-v2
+compaction are pinned on Lance 15. A filtered scan that projects Blob-v2
 descriptors is pinned before and after compaction: the single-cell read shape
 (`read_blob_at`: one descriptor column, an `id` equality filter through a BTREE
 plus an unindexed tail, stable row ids) and a predicate on the Blob column
@@ -529,7 +529,7 @@ decoded row can slice a buffer of the whole read and the pool charges a buffer
 by its allocation's capacity. The engine's `ScanScheduler` caps Lance's
 read-ahead at an I/O buffer reserved in the query pool; `io_buffer_size` is a
 soft limit, since the queue always admits its head request and a logical request
-keeps moving once admitted. Lance 13 still ignores the passed scheduler for a
+keeps moving once admitted. Lance 15 still ignores the passed scheduler for a
 data file with a `base_id` (`open_current_file_reader`). Its optional
 `BaseSchedulers` cache can supply a scheduler for each base, but the current
 caller supplies none, so Lance opens a `SchedulerConfig::max_bandwidth`
@@ -559,12 +559,12 @@ and `drop_columns`); additions commit as `Operation::Merge` over the unchanged
 fragments with nullable fields whose ids exceed `Manifest::max_field_id`
 (Lance's own all-null `add_columns`). Lance 15 permits a Merge rename to a
 free sibling name and rejects an exchange of existing field IDs. Tables with
-both renames or drops and additions chain the Merge on the Project. Lance 13 reads a field that no data file of a fragment holds as null
+both renames or drops and additions chain the Merge on the Project. Lance 15 reads a field that no data file of a fragment holds as null
 (`NullReader`) and skips a data file holding no projected field; Project drops a
 data file whose every field is dropped; `retain_relevant_indices` keeps each
 index whose fields survive, with its fragment bitmap, and removes an index on a
 dropped field. Merge stamps no row version for fragments whose files are
-unchanged. Keyed writes send batches in catalog column order, and Lance 13's
+unchanged. Keyed writes send batches in catalog column order, and Lance 15's
 merge-insert matches a source to the full table schema only in the same field
 order (otherwise it takes its subschema path), so the evolved schema keeps the
 catalog order. A dropped column's values stay in the data files until optimize
@@ -591,7 +591,7 @@ schema-apply instrument (not an active test)
 A drop's `Operation::Project` keeps every data file that also holds a surviving
 column, and that file's `DataFile::fields` still lists the dropped field id. A
 Blob-v2 column is listed by its own id, never by its descriptor children's, so
-on a table without drops every listed id is a schema field id. Lance 13's
+on a table without drops every listed id is a schema field id. Lance 15's
 planner also selects a fragment when a file contains only dropped user columns
 but remains necessary for row lineage. It does not select a lone fragment solely
 because a file mixes kept and dropped columns, so those bytes still need the
@@ -621,7 +621,7 @@ erasure instrument (not an active test)
 
 ### Compaction of Blob tables
 
-Lance 13 compaction cannot binary-copy a Blob table; it rewrites through a
+Lance 15 compaction cannot binary-copy a Blob table; it rewrites through a
 scanner and materializes every managed Blob-v2 payload of one scanner batch
 (external descriptors are carried unread). A batch never crosses a fragment, so
 at the default batch size one batch can hold a whole fragment's payloads.
@@ -705,7 +705,7 @@ A fold rebuilds a lagging vector index whole under its partition count
 `stage_index_reconciliation`). It skips the column, as pending index work, only
 when the uncommitted build fails with `lance::Error::Unprocessable`, and treats
 every other failure as an error, so a storage fault during a rebuild is never
-reported as a column that cannot train. Lance 13 raises `Unprocessable` only
+reported as a column that cannot train. Lance 15 raises `Unprocessable` only
 from vector training (`train_kmeans`, the PQ trainers), when the finite,
 non-null vectors are fewer than the centroids to train: a column whose vectors
 are all null or all non-finite has none, and a column with at least one builds
@@ -737,7 +737,7 @@ its coverage. The patch uses V2_2 and carries no inserted-row filter.
 
 ### Inherited index files
 
-Lance 13 preserves inherited index bases during nested clones and resolves
+Lance 15 preserves inherited index bases during nested clones and resolves
 external fragment-reuse details at their original base, pinned by cold
 nested-clone queries. Production branch creation clones only the catalog's
 `__manifest` dataset, which has no fragment-reuse index; graph tables are not
@@ -1058,7 +1058,7 @@ A read on a warm handle learns whether its branch's `__manifest` moved by asking
 for attached versions by name (`ManifestNamingScheme::manifest_path`, V1 or V2
 paths): the held version `v` and `v + 1` in two concurrent HEADs, then `v + 2`
 when `v + 1` exists; with `v` present, the first "not found" ends the history.
-Lance 13's `latest_version_id` lists `_versions/` instead, and on a store with
+Lance 15's `latest_version_id` lists `_versions/` instead, and on a store with
 ordered listing (S3, GCS, Azure) that one request returns up to 1,000 keys, so a
 branch past 1,000 commits paid a full page on every read. The first absent name
 is the latest because Lance writes an attached version only with a put-if-absent
@@ -1082,7 +1082,7 @@ listing's `NotFound` for a removed `__manifest`); engine
 
 ### Local manifest identity
 
-`object_store` 0.14 quotes its local `inode-mtime-size` ETag, while Lance 13
+`object_store` 0.14 quotes its local `inode-mtime-size` ETag, while Lance 15
 direct discovery (`current_manifest_local`, through `object_writer::get_etag`)
 returns the same token bare. The configured native-local commit handler quotes
 only that known three-part hexadecimal representation when the store exposes
@@ -1102,7 +1102,7 @@ absent tokens and unrecognized representations are unchanged.
 Since stamp v12 the `__manifest` record fields are one `Struct` column with
 `lance-encoding:packed = true`, which Lance 2.1+ stores row-major in one column
 (`PackedStructVariablePerValueEncoder`), so a scan reads one column's pages for
-the record. Two Lance 13 limits still shape the layout: a packed struct child
+the record. Two Lance 15 limits still shape the layout: a packed struct child
 with a null is refused at write
 (`Per-value compression not yet supported for block type Nullable`, the row
 format has no per-child null bit), so every child is non-null and the `present`

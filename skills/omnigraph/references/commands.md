@@ -320,7 +320,7 @@ omnigraph optimize --target $REPO --json
 ```
 
 Compacts fragments and reconciles declared scalar/vector index coverage without
-deleting retained versions. Lance 13 supports compaction of Blob-bearing data;
+deleting retained versions. Lance 15 supports compaction of Blob-bearing data;
 null,
 valid-empty, and non-empty Blob values remain distinct. Existing full-text
 indexes are preserved and any uncovered tail is scanned; use the explicit
