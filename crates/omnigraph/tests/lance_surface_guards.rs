@@ -10158,17 +10158,15 @@ async fn ngram_maps_a_folded_capital_trigram_by_wrapping() {
 /// index. A null value never matches, and a negated `contains` is not
 /// answered by the index.
 ///
-/// The defect the engine works around: a needle of three or more characters
-/// with no alphanumeric trigram (`a-b`, `o W`) is sent to the index, which
-/// yields no token and answers "at least nothing"; Lance's filtered read then
-/// reads only that guaranteed set and returns no row of an indexed fragment,
-/// where the scan returns the matches. The engine pushes such a needle as
-/// `replace(text, needle, '') != text` (`engine::scan`), which no index parser
-/// answers and which returns the scan's rows. When the first half of the
-/// second loop goes red, Lance rechecks that result: drop the rewrite.
+/// A needle of three or more characters with no alphanumeric trigram (`a-b`,
+/// `o W`) is sent to the index, which yields no token: Lance 13's filtered
+/// read then read only the guaranteed set and returned no row of an indexed
+/// fragment, which the engine worked around by rewriting the needle. Lance 15
+/// rechecks that result, so the engine sends every needle as `contains` and
+/// this guard requires the index to return the scan's rows for it.
 #[tokio::test]
 async fn ngram_returns_a_case_folded_superset_that_lance_rechecks() {
-    use datafusion::functions::expr_fn::{contains, replace};
+    use datafusion::functions::expr_fn::contains;
     use datafusion::prelude::{col, lit};
 
     let dir = tempfile::tempdir().unwrap();
@@ -10222,21 +10220,10 @@ async fn ngram_returns_a_case_folded_superset_that_lance_rechecks() {
             plan.contains("text_ngram"),
             "contains `{needle}` reaches the index:\n{plan}"
         );
-        assert!(
-            indexed.is_empty(),
-            "Lance 13 drops every indexed row for a trigram-less needle `{needle}`; got {indexed:?}"
-        );
-        let rewritten = replace(col("text"), lit(needle), lit("")).not_eq(col("text"));
-        let (indexed, scanned, plan) = scalar_kind_select(&dataset, rewritten.clone()).await;
         assert_eq!(
             indexed,
             scalar_kind_ids(expected),
-            "{rewritten} through the index"
-        );
-        assert_eq!(scanned, indexed, "{rewritten}");
-        assert!(
-            !plan.contains("text_ngram"),
-            "{rewritten} uses no index:\n{plan}"
+            "a trigram-less needle `{needle}` through the index returns the scan's rows"
         );
     }
 }

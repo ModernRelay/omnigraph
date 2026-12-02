@@ -414,13 +414,12 @@ whole filter (`filtered_read.rs`), so a needle differing in case or accents
 never changes rows. It sends no needle of fewer than three characters
 (`min_contains_chars`) and no negated `contains` (`maybe_not` refuses a query
 that needs a recheck). A needle of three or more characters with no alphanumeric
-trigram makes `NGramIndex::search` answer "at least no row", and the filtered
-read then reads only that guaranteed set, dropping every match in an indexed
-fragment, on a read and a delete alike. The engine pushes such a needle as
-`replace(text, needle, '') != text` (`engine::scan::string_contains_to_df_expr`,
-deciding with Lance's own tokenizers), which has the same value on every row and
-which no index parser answers. Drop the rewrite at the bump whose filtered read
-rechecks that result. The prepper lowercases before it folds, so a character
+trigram makes `NGramIndex::search` answer "at least no row"; Lance 13's
+filtered read then read only that guaranteed set and dropped every match in an
+indexed fragment, which the engine worked around by rewriting the needle.
+Lance 15's filtered read rechecks that result, so the engine pushes every
+needle as `contains` and the guard requires the index's rows to equal the
+scan's for a needle with no trigram. The prepper lowercases before it folds, so a character
 that lowercases to itself and folds to capitals (`™` to `TM`) yields a trigram
 with capitals (`x™` gives `xTM`), which `ngram_to_token` maps with wrapping `u8`
 arithmetic; a release build wraps alike when it builds and when it searches, and
@@ -433,7 +432,7 @@ folds before lowercasing.
 
 **Owners:**
 `lance_surface_guards.rs::ngram_returns_a_case_folded_superset_that_lance_rechecks`
-(its trigram-less half goes red at that bump),
+(its trigram-less half requires the native recheck),
 `lance_surface_guards.rs::ngram_maps_a_folded_capital_trigram_by_wrapping` (its
 first assertion goes red at the folding bump),
 `cases/planner/scalar_index_ngram_serves_contains_with_a_recheck.gqt` (the
