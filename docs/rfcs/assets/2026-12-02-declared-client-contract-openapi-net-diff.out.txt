@@ -1,0 +1,196 @@
+# Partial net-diff inventory of openapi.json. Reproduce with:
+#   python3 docs/rfcs/assets/2026-12-02-declared-client-contract-openapi-net-diff.py <base> <head> ...
+# Inputs are immutable commit ids (tag -> commit):
+#   v0.14.0 60bfd19db780fdff3a5178f959c1204143420114
+#   v0.15.0 373834b4c1c4b29cf0ddd64bee9565f98c60cc26
+#   v0.16.0 00b8cca842f2bf009bebeefcf765672b5ff64b26
+#   v0.17.0 0b4fb96cb26fa3c62fb2fc196a6597dc31fb9fe9
+#   v0.17.1 5b40a68fc0b29c664b8bc63eae31b2757b0f0f23
+#   main    9742fbdbc990d007699523e8142459e7453f51c4  (9742fbdb, "fix(engine): refuse to publish a write whose staged files were collected (#1621)")
+#   #1544 parent 396f7e48d412df92a37ca3f6ad484fcf58ef7032, #1544 d3a354e79255760287612c0c62237f64bcd5d8a2, #1562 1bab6d2cffb323ea763d04a6b6134cd02ac64957
+# HTTP_API_CONTRACT is "0.14" at every tag above (git show <tag>:crates/omnigraph-api-types/src/lib.rs).
+# The script is a PARTIAL inventory (see its docstring); it classifies nothing. CI uses a pinned oasdiff.
+## 60bfd19db780fdff3a5178f959c1204143420114 -> 9742fbdbc990d007699523e8142459e7453f51c4
+operations removed: 0
+operations added: 3 ['GET /graphs/{graph_id}/operations/{operation_id}', 'POST /graphs/{graph_id}/operations/optimize', 'POST /graphs/{graph_id}/operations/{operation_id}/cancel']
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 1 ['GET /graphs/{graph_id}/branches query:detailed']
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 4 ['DELETE /graphs/{graph_id}/branches/{branch_name} 409', 'GET /cluster/deployments 409', 'GET /cluster/deployments/{deployment_id} 409', 'GET /cluster/deployments/{deployment_id} 500']
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 13 ['GET /graphs/{graph_id}/access 200.client_id (optional)', 'GET /graphs/{graph_id}/branches 200.details (optional)', 'GET /readyz 200.compute_inflight_max (optional)', 'GET /readyz 200.cpu_budget (optional)', 'POST /graphs/{graph_id}/query 200.ranking (optional)', 'schema AccessOutput.client_id (optional)', 'schema BranchListOutput.details (optional)', 'schema ErrorOutput.writer_fenced (optional)', 'schema LoadSliceExecutedOutput.read_ns (optional)', 'schema ReadOutput.ranking (optional)', 'schema ReadinessOutput.compute_inflight_max (optional)', 'schema ReadinessOutput.cpu_budget (optional)', 'schema SettingsRequest.change_lineage (optional)']
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 7 ['schema AccessAction:maintain', 'schema ErrorCode:branch_deleted', 'schema ErrorCode:branch_exists', 'schema ErrorCode:branch_not_ready', 'schema ErrorCode:not_admitted', 'schema ErrorCode:staged_object_expired', 'schema ErrorCode:writer_fenced']
+schemas removed: 0
+schemas added: 11 ['BranchDetailOutput', 'CpuAllowanceOutput', 'CpuBudgetOutput', 'CpuPoolOutput', 'OperationLookup', 'OperationOutput', 'RankOrder', 'RankingOutput', 'SearchFunction', 'StartOptimizeRequest', 'WriterFencedOutput']
+
+## 60bfd19db780fdff3a5178f959c1204143420114 -> 5b40a68fc0b29c664b8bc63eae31b2757b0f0f23
+operations removed: 0
+operations added: 3 ['GET /graphs/{graph_id}/operations/{operation_id}', 'POST /graphs/{graph_id}/operations/optimize', 'POST /graphs/{graph_id}/operations/{operation_id}/cancel']
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 1 ['GET /graphs/{graph_id}/branches query:detailed']
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 4 ['DELETE /graphs/{graph_id}/branches/{branch_name} 409', 'GET /cluster/deployments 409', 'GET /cluster/deployments/{deployment_id} 409', 'GET /cluster/deployments/{deployment_id} 500']
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 9 ['GET /graphs/{graph_id}/access 200.client_id (optional)', 'GET /graphs/{graph_id}/branches 200.details (optional)', 'POST /graphs/{graph_id}/query 200.ranking (optional)', 'schema AccessOutput.client_id (optional)', 'schema BranchListOutput.details (optional)', 'schema ErrorOutput.writer_fenced (optional)', 'schema LoadSliceExecutedOutput.read_ns (optional)', 'schema ReadOutput.ranking (optional)', 'schema SettingsRequest.change_lineage (optional)']
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 6 ['schema AccessAction:maintain', 'schema ErrorCode:branch_deleted', 'schema ErrorCode:branch_exists', 'schema ErrorCode:branch_not_ready', 'schema ErrorCode:not_admitted', 'schema ErrorCode:writer_fenced']
+schemas removed: 0
+schemas added: 8 ['BranchDetailOutput', 'OperationLookup', 'OperationOutput', 'RankOrder', 'RankingOutput', 'SearchFunction', 'StartOptimizeRequest', 'WriterFencedOutput']
+
+## 60bfd19db780fdff3a5178f959c1204143420114 -> 373834b4c1c4b29cf0ddd64bee9565f98c60cc26
+operations removed: 0
+operations added: 0
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 1 ['GET /graphs/{graph_id}/branches query:detailed']
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 0
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 8 ['GET /graphs/{graph_id}/access 200.client_id (optional)', 'GET /graphs/{graph_id}/branches 200.details (optional)', 'POST /graphs/{graph_id}/query 200.ranking (optional)', 'schema AccessOutput.client_id (optional)', 'schema BranchListOutput.details (optional)', 'schema LoadSliceExecutedOutput.read_ns (optional)', 'schema ReadOutput.ranking (optional)', 'schema SettingsRequest.change_lineage (optional)']
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 1 ['schema ErrorCode:not_admitted']
+schemas removed: 0
+schemas added: 4 ['BranchDetailOutput', 'RankOrder', 'RankingOutput', 'SearchFunction']
+
+## 373834b4c1c4b29cf0ddd64bee9565f98c60cc26 -> 00b8cca842f2bf009bebeefcf765672b5ff64b26
+operations removed: 0
+operations added: 3 ['GET /graphs/{graph_id}/operations/{operation_id}', 'POST /graphs/{graph_id}/operations/optimize', 'POST /graphs/{graph_id}/operations/{operation_id}/cancel']
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 0
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 3 ['GET /cluster/deployments 409', 'GET /cluster/deployments/{deployment_id} 409', 'GET /cluster/deployments/{deployment_id} 500']
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 1 ['schema ErrorOutput.writer_fenced (optional)']
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 2 ['schema AccessAction:maintain', 'schema ErrorCode:writer_fenced']
+schemas removed: 0
+schemas added: 4 ['OperationLookup', 'OperationOutput', 'StartOptimizeRequest', 'WriterFencedOutput']
+
+## 00b8cca842f2bf009bebeefcf765672b5ff64b26 -> 0b4fb96cb26fa3c62fb2fc196a6597dc31fb9fe9
+operations removed: 0
+operations added: 0
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 0
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 2 ['DELETE /graphs/{graph_id}/branches/{branch_name} 409', 'GET /graphs/discovery 500']
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 7 ['GET /graphs/discovery 200.actor_id (optional)', 'GET /graphs/discovery 200.client_id (optional)', 'GET /graphs/discovery 200.visibility (optional)', 'schema BranchDetailOutput.retirement_pending (optional)', 'schema GraphDiscoveryOutput.actor_id (optional)', 'schema GraphDiscoveryOutput.client_id (optional)', 'schema GraphDiscoveryOutput.visibility (optional)']
+properties retyped: 2 ['schema BranchDetailOutput.head', 'schema BranchDetailOutput.updated_at']
+newly required: 0
+enum values removed: 0
+enum values added: 3 ['schema ErrorCode:branch_deleted', 'schema ErrorCode:branch_exists', 'schema ErrorCode:branch_not_ready']
+schemas removed: 0
+schemas added: 1 ['GraphVisibility']
+
+## 0b4fb96cb26fa3c62fb2fc196a6597dc31fb9fe9 -> 5b40a68fc0b29c664b8bc63eae31b2757b0f0f23
+operations removed: 0
+operations added: 0
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 0
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 1 ['GET /graphs/discovery 500']
+response statuses added: 0
+response media removed: 0
+response media added: 0
+properties removed: 6 ['GET /graphs/discovery 200.actor_id (optional)', 'GET /graphs/discovery 200.client_id (optional)', 'GET /graphs/discovery 200.visibility (optional)', 'schema GraphDiscoveryOutput.actor_id (optional)', 'schema GraphDiscoveryOutput.client_id (optional)', 'schema GraphDiscoveryOutput.visibility (optional)']
+properties added: 0
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 0
+schemas removed: 1 ['GraphVisibility']
+schemas added: 0
+
+## 396f7e48d412df92a37ca3f6ad484fcf58ef7032 -> d3a354e79255760287612c0c62237f64bcd5d8a2
+operations removed: 0
+operations added: 0
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 0
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 0
+response statuses added: 1 ['GET /graphs/discovery 500']
+response media removed: 0
+response media added: 0
+properties removed: 0
+properties added: 6 ['GET /graphs/discovery 200.actor_id (optional)', 'GET /graphs/discovery 200.client_id (optional)', 'GET /graphs/discovery 200.visibility (optional)', 'schema GraphDiscoveryOutput.actor_id (optional)', 'schema GraphDiscoveryOutput.client_id (optional)', 'schema GraphDiscoveryOutput.visibility (optional)']
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 0
+schemas removed: 0
+schemas added: 1 ['GraphVisibility']
+
+## d3a354e79255760287612c0c62237f64bcd5d8a2 -> 1bab6d2cffb323ea763d04a6b6134cd02ac64957
+operations removed: 0
+operations added: 0
+operationId changed: 0
+parameters removed: 0
+parameters added (optional): 0
+parameters added (required): 0
+parameters retyped or requirement changed: 0
+request media removed: 0
+request media added: 0
+response statuses removed: 1 ['GET /graphs/discovery 500']
+response statuses added: 0
+response media removed: 0
+response media added: 0
+properties removed: 6 ['GET /graphs/discovery 200.actor_id (optional)', 'GET /graphs/discovery 200.client_id (optional)', 'GET /graphs/discovery 200.visibility (optional)', 'schema GraphDiscoveryOutput.actor_id (optional)', 'schema GraphDiscoveryOutput.client_id (optional)', 'schema GraphDiscoveryOutput.visibility (optional)']
+properties added: 0
+properties retyped: 0
+newly required: 0
+enum values removed: 0
+enum values added: 0
+schemas removed: 1 ['GraphVisibility']
+schemas added: 0
+
