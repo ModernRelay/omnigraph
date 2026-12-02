@@ -7,8 +7,9 @@
 # notes: and `$x.n < 3` probes the BTREE; `abs($x.f) = 0.0` scans and `$x.f = 0.0` probes the
 # notes: BTREE; `contains(lower($x.name), $q)` scans, since Lance's text query parser accepts
 # notes: only a bare column, and `contains($x.name, $q)` probes the NGRAM. The equality twin is
-# notes: on the key: an equality on a plain `@index` String takes the scan under Lance 13,
-# notes: whose NGRAM parser takes the column before its BTREE (`name_equality`). Every step's
+# notes: on the key. An equality on a plain `@index` String probes its BTREE under Lance 15,
+# notes: which takes the first scalar parser that matches the expression (`name_equality`;
+# notes: Lance 13's NGRAM parser took the column before its BTREE, so it scanned). Every step's
 # notes: rows equal the reference interpreter's, and the three pairs' rows an unindexed twin's,
 # notes: over an empty string, a whitespace-only string, non-ASCII letters, nulls and a
 # notes: negative zero, which equals zero under a comparison, through the index too.
@@ -193,7 +194,7 @@ query name_equality($q: String) {
 x.slug: String
 
 --- expect plan
-scan Item as $x: access sequential
+scan Item as $x: access index_probe name btree
 
 --- query
 query abs_range() {
