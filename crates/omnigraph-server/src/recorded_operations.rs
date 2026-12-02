@@ -54,7 +54,7 @@ use utoipa::ToSchema;
 use crate::extract::{ApiJson, ApiPath};
 use crate::operations::OwnedResult;
 use crate::serving::GraphRequest;
-use crate::workload::IngressLease;
+use crate::workload::{ComputeWeight, IngressLease};
 use crate::{ApiError, AppState, AuthenticatedActor, ErrorCode, PolicyAction, PolicyRequest};
 
 type Actor = Option<Extension<AuthenticatedActor>>;
@@ -1020,9 +1020,47 @@ async fn run(
     cancellation: OptimizeCancellation,
     accepted_at: Instant,
 ) -> OwnedResult<()> {
-    let started = Instant::now();
     let id = operation.operation_id.clone();
     let span = tracing::Span::current();
+
+    // The run is bulk work: it takes compute weight for the cores one heavy
+    // step can occupy (a vector or full-text build runs on every core of the
+    // budget, which `with_concurrency` does not narrow), clamped to the bulk
+    // capacity, and holds it to the end. Until it has it, the record says
+    // `accepted`: that wait is the queue time. A wait that ends in a refusal
+    // or a cancel ends the record here, with nothing started.
+    let weight = ComputeWeight::bulk(omnigraph::cpu_budget::heavy_step_cores());
+    let early_ending = |mut operation: Operation, state_after: OperationState, reason: String| {
+        operation.state = state_after;
+        operation.reason = Some(omnigraph_cluster::truncate_detail(reason));
+        operation.timings.queued_ms = Some(accepted_at.elapsed().as_millis() as u64);
+        Ending::Terminal(Box::new(operation))
+    };
+    let admitted = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(early_ending(
+            operation.clone(),
+            OperationState::Cancelled,
+            state
+                .recorded
+                .cancel_reason(&id)
+                .unwrap_or_else(|| "cancelled".to_string()),
+        )),
+        () = state.operations.wait_closed() => Err(early_ending(
+            operation.clone(),
+            OperationState::Cancelled,
+            "the server is shutting down".to_string(),
+        )),
+        granted = state.workload.compute(weight) => granted.map_err(|refusal| {
+            tracing::warn!(operation_id = %id, %refusal, "recorded operation did not start");
+            early_ending(operation.clone(), OperationState::Failed, refusal.to_string())
+        }),
+    };
+    let _compute = match admitted {
+        Ok(guard) => guard,
+        Err(ending) => return settle(&state, &owner, &id, &span, ending, None).await,
+    };
+    let started = Instant::now();
 
     // `running` in doubt: no table work starts, and the next admission or
     // lookup records the run `interrupted`.
@@ -1167,6 +1205,21 @@ async fn run(
             (ending, Some(ApiError::from_omni(error)))
         }
     };
+    settle(&state, &owner, &id, &span, ending, failure).await
+}
+
+/// Write a decided ending to the record and answer the run. The ending is
+/// decided before this: by the optimize itself, or earlier by a wait for
+/// compute weight that ended in a refusal or a cancel.
+async fn settle(
+    state: &AppState,
+    owner: &ClusterAdmission,
+    id: &str,
+    span: &tracing::Span,
+    ending: Ending,
+    failure: Option<ApiError>,
+) -> OwnedResult<()> {
+    let id = id.to_string();
     match &ending {
         Ending::Terminal(terminal) => {
             if let Some(nonce) = &terminal.nonce {
@@ -1204,7 +1257,7 @@ async fn run(
             }),
             Ending::Silent => None,
         };
-        let written = update(&state, &owner, &lock, &[], |record| {
+        let written = update(state, owner, &lock, &[], |record| {
             let changed = match &ending {
                 Ending::Terminal(terminal) => record.finish((**terminal).clone()).is_ok(),
                 Ending::Unresolved(reason) => record.defer_publication(&id, reason.clone()).is_ok(),

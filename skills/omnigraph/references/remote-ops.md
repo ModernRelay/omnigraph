@@ -96,7 +96,10 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the operation did not start, a read or a write.
+- `429 Too Many Requests`: the operation did not start, a read or a write. An `export` or a
+  change baseline waits up to 10 seconds for compute weight before it is refused; a recorded
+  `optimize` that cannot get its weight ends its record `failed` ("did not start") and is
+  submitted again under a new operation id.
   Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - Structured `read_set_conflict` means the branch was recreated or its schema

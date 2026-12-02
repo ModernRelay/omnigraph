@@ -16959,6 +16959,15 @@
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
           },
+          "bulk_compute_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most compute weight bulk operations (`optimize`, `export`, a change\nbaseline) hold at once, from the `bulk_compute_max` setting or its\nderived share; absent when unlimited.",
+            "minimum": 0
+          },
           "compute_inflight_max": {
             "type": [
               "integer",

@@ -155,7 +155,17 @@ fn spawn_server_holding(
     hold_release: Option<&Path>,
     hold_terminal: Option<&Path>,
 ) -> (ContainedChild, String) {
+    spawn_server_with_env(root, hold_release, hold_terminal, &[])
+}
+
+fn spawn_server_with_env(
+    root: &Path,
+    hold_release: Option<&Path>,
+    hold_terminal: Option<&Path>,
+    environment: &[(&str, &str)],
+) -> (ContainedChild, String) {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    command.envs(environment.iter().copied());
     if let Some(release) = hold_terminal {
         command.env(HOLD_TERMINAL, release);
     }
@@ -448,6 +458,58 @@ async fn recorded_optimize_keeps_a_record_a_caller_reads_by_id() {
     assert_eq!(record["ledger_id"], ledger["ledger_id"]);
     assert_eq!(record["terminal"][0]["operation_id"], OPERATION_ID);
     assert!(record.get("active").is_none(), "{record}");
+    drop(child);
+}
+
+/// A recorded optimize is bulk work: it takes compute weight for the cores of
+/// a heavy step, clamped to the bulk capacity, so under a one-unit budget it
+/// still runs (it is granted the whole capacity and runs alone, never refused
+/// for ever) and releases the weight, so the next run runs too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_optimize_runs_within_a_one_unit_compute_budget_and_releases_it() {
+    let temp = applied_cluster();
+    apply_cluster_fixture(temp.path()).await;
+    seed_optimize_fragments(temp.path()).await;
+    let (mut child, address) = spawn_server_with_env(
+        temp.path(),
+        None,
+        None,
+        &[("OMNIGRAPH_COMPUTE_INFLIGHT_MAX", "1")],
+    );
+    let client = Client {
+        http: reqwest::Client::new(),
+        base: format!("http://{address}"),
+    };
+    client.wait_ready(&mut child.0).await;
+    let ready: Value = client
+        .http
+        .get(format!("{}/readyz", client.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ready["compute_inflight_max"], 1, "{ready}");
+    assert_eq!(ready["bulk_compute_max"], 1, "{ready}");
+
+    for id in [OPERATION_ID, "01JC0000000000000000000002"] {
+        let (status, accepted) = client
+            .submit("op-secret", json!({ "operation_id": id }))
+            .await;
+        assert!(matches!(status, 200 | 202), "{status}: {accepted}");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let terminal = loop {
+            let (_, found) = client.lookup(id).await;
+            let state = found["operation"]["state"].as_str().unwrap().to_string();
+            if state != "accepted" && state != "running" && state != "publishing" {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "the run never finished: {found}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(terminal["operation"]["state"], "succeeded", "{terminal}");
+    }
     drop(child);
 }
 

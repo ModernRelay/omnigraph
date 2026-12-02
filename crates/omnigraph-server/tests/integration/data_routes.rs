@@ -943,6 +943,85 @@ async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue
     assert_admission_open(&operations, &workload, "weight released").await;
 }
 
+/// Bulk work (an export, a change baseline) takes compute weight from its own
+/// class: with `bulk_compute_max` spent it waits its bounded time and is then
+/// refused with 429 before it starts, reads keep the rest of the capacity, and
+/// when the weight frees the export streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(2),
+            bulk_compute_max: Some(1),
+            bulk_admission_wait: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::ComputeWeight::EXPORT)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the export waited its bound before it was refused"
+    );
+    let message = refused["error"].as_str().unwrap();
+    assert!(
+        message.contains("bulk compute operations in flight") && message.contains("did not start"),
+        "{refused}"
+    );
+    // The read class keeps its share: a read runs while bulk is spent.
+    let (status, answered) = json_response(&app, json_post("/query", &read)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let snapshot = workload.snapshot();
+    assert_eq!(
+        (
+            snapshot.compute_count,
+            snapshot.bulk_compute_count,
+            snapshot.bulk_waiting
+        ),
+        (1, 1, 0),
+        "the refused export charged nothing and left the queue"
+    );
+
+    // A waiting export is served when the weight is released in time.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    });
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let streamed = consume_export(response.into_body()).await;
+    assert!(!streamed.is_empty());
+    release.await.unwrap();
+    assert_admission_open(&operations, &workload, "export finished").await;
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every
@@ -4643,6 +4722,7 @@ async fn settings_show_all_lists_the_definition_in_order() {
             show_row("ann_nprobes", "20", "20", "default", "request"),
             show_row("cpu_threads", "0", "0", "default", "process"),
             show_row("compute_inflight_max", "0", "0", "default", "process"),
+            show_row("bulk_compute_max", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",

@@ -22,10 +22,79 @@ pub const DEFAULT_INGRESS_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_READ_INGRESS_INFLIGHT_MAX: u32 = 64;
 pub const DEFAULT_READ_INGRESS_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BODY_TIMEOUT_SECONDS: u64 = 30;
-/// The compute weight of one operation that runs a scan, a decode or a
-/// publication: a read query, a mutation, a load or a merge. A weighted unit is
-/// the general form: `optimize` and index builds can take more than one.
-pub const COMPUTE_WEIGHT_OPERATION: u32 = 1;
+/// What kind of work holds compute weight. A class is what the work is, not
+/// who asked: *serving* work is an operation a caller waits on (a read query,
+/// a mutation, a load, a merge); *bulk* work is long, large and not waited on
+/// at the speed of an agent step (`optimize` and the index builds it runs,
+/// `export`, a change baseline). The classes differ in two rows of one table,
+/// [`ComputeClass::admission_wait`] and the capacity cap each takes from the
+/// settings, and in nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComputeClass {
+    Serving,
+    Bulk,
+}
+
+/// How long a bulk operation waits for weight before it is refused. Bounded
+/// because an unbounded wait cannot be told from a hang (the research in
+/// `docs/dev/` names tower's `ConcurrencyLimit` as that failure); short
+/// because the waiter is a request whose caller holds a connection.
+pub const BULK_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+
+impl ComputeClass {
+    /// The longest an operation of this class waits for compute weight:
+    /// serving is refused at once (E5: a server over its load refuses and says
+    /// when to try again), bulk waits its turn for the given bound.
+    pub const fn admission_wait(self, bulk_wait: Duration) -> Duration {
+        match self {
+            Self::Serving => Duration::ZERO,
+            Self::Bulk => bulk_wait,
+        }
+    }
+}
+
+/// The compute weight of one operation: its class and its units. A unit is one
+/// core of the process budget, so a weight is a claim on cores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComputeWeight {
+    pub class: ComputeClass,
+    pub units: u32,
+}
+
+impl ComputeWeight {
+    /// Cheap work (a branch list, a health check, a blob read): never counted.
+    pub const NONE: Self = Self {
+        class: ComputeClass::Serving,
+        units: 0,
+    };
+    /// An operation that runs a scan, a decode or a publication: a read query,
+    /// a mutation, a load or a merge.
+    pub const OPERATION: Self = Self {
+        class: ComputeClass::Serving,
+        units: 1,
+    };
+    /// An export or a change baseline: one sequential scan and serialization,
+    /// held for as long as the caller reads the stream.
+    pub const EXPORT: Self = Self {
+        class: ComputeClass::Bulk,
+        units: 1,
+    };
+
+    /// Bulk work that can occupy `cores` cores: at least one. A request above
+    /// the class capacity is granted the capacity and runs alone (the oversize
+    /// rule of Lance's partition budget and of Postgres' parallel workers),
+    /// never refused for ever.
+    pub const fn bulk(cores: u32) -> Self {
+        Self {
+            class: ComputeClass::Bulk,
+            units: if cores == 0 { 1 } else { cores },
+        }
+    }
+}
+
+/// The weight of one operation in the units of [`ComputeWeight`], kept for the
+/// call sites that admit a plain operation.
+pub const COMPUTE_WEIGHT_OPERATION: ComputeWeight = ComputeWeight::OPERATION;
 pub const MAX_BODY_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 
 /// Immutable process-wide limits. Zero capacity deliberately refuses that lane.
@@ -50,6 +119,31 @@ pub struct WorkloadLimits {
     /// actor can hold every unit, and a write holds its unit from admission,
     /// through the wait for its branch's turn, to completion.
     pub compute_inflight_max: Option<u32>,
+    /// The `bulk_compute_max` setting: the most weight bulk operations hold at
+    /// once, `None` for the derived share ([`WorkloadLimits::bulk_cap`]).
+    pub bulk_compute_max: Option<u32>,
+    /// How long a bulk operation waits for compute weight before it is refused
+    /// ([`BULK_ADMISSION_WAIT`]); not a setting, so a test can shorten it.
+    pub bulk_admission_wait: Duration,
+}
+
+impl WorkloadLimits {
+    /// The most compute weight one class holds at once, `None` for no limit.
+    /// Serving is bounded by the total alone, so it keeps `total - bulk` units
+    /// whatever bulk does and may borrow what bulk leaves idle. Bulk takes the
+    /// explicit setting, else half the total (rounded up, at least one), and
+    /// never more than the total.
+    pub fn class_cap(&self, class: ComputeClass) -> Option<u32> {
+        match class {
+            ComputeClass::Serving => self.compute_inflight_max,
+            ComputeClass::Bulk => match (self.bulk_compute_max, self.compute_inflight_max) {
+                (Some(bulk), Some(total)) => Some(bulk.min(total)),
+                (Some(bulk), None) => Some(bulk),
+                (None, Some(total)) => Some(total.div_ceil(2).max(1)),
+                (None, None) => None,
+            },
+        }
+    }
 }
 
 impl Default for WorkloadLimits {
@@ -66,6 +160,8 @@ impl Default for WorkloadLimits {
             read_ingress_bytes_max: DEFAULT_READ_INGRESS_BYTES_MAX,
             body_timeout: Duration::from_secs(DEFAULT_BODY_TIMEOUT_SECONDS),
             compute_inflight_max: None,
+            bulk_compute_max: None,
+            bulk_admission_wait: BULK_ADMISSION_WAIT,
         }
     }
 }
@@ -106,6 +202,11 @@ pub enum RejectReason {
     },
     /// The compute weight in flight is at the `compute_inflight_max` setting.
     ComputeInFlightExceeded {
+        cap: u32,
+    },
+    /// The bulk compute weight in flight is at its class capacity, after the
+    /// bounded wait a bulk operation is allowed.
+    BulkComputeExceeded {
         cap: u32,
     },
     /// A caller attempted to grow a precollection lease using `shrink`.
@@ -153,6 +254,10 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "compute operations in flight are at the limit of {cap}; the operation did not start"
             ),
+            Self::BulkComputeExceeded { cap } => write!(
+                f,
+                "bulk compute operations in flight are at the limit of {cap}; the operation did not start"
+            ),
             Self::IngressReservationExceeded {
                 reserved,
                 attempted,
@@ -176,6 +281,12 @@ struct State {
     operation_count: u64,
     operation_bytes: u64,
     compute_count: u64,
+    /// The part of `compute_count` held by bulk work.
+    bulk_compute_count: u64,
+    /// Bulk operations waiting for weight, oldest first: only the head may
+    /// take it, so a heavy waiter is not passed by light ones.
+    bulk_queue: std::collections::VecDeque<u64>,
+    next_ticket: u64,
     write_ingress: IngressState,
     read_ingress: IngressState,
 }
@@ -205,6 +316,9 @@ impl State {
 struct Inner {
     limits: WorkloadLimits,
     state: Mutex<State>,
+    /// Woken when compute weight is released or the head of the bulk queue
+    /// changes.
+    released: tokio::sync::Notify,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -215,8 +329,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct WorkloadSnapshot {
     pub operation_count: u64,
     pub operation_bytes: u64,
-    /// Compute permits held.
+    /// Compute weight held.
     pub compute_count: u64,
+    /// The part of `compute_count` held by bulk work.
+    pub bulk_compute_count: u64,
+    /// Bulk operations waiting for weight.
+    pub bulk_waiting: usize,
     pub active_actors: usize,
     /// Retained write inputs.
     pub ingress_count: u64,
@@ -256,6 +374,7 @@ impl WorkloadController {
             inner: Arc::new(Inner {
                 limits,
                 state: Mutex::new(State::default()),
+                released: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -306,6 +425,11 @@ impl WorkloadController {
                 .ok()
                 .and_then(|(settings, _)| settings.compute_inflight_max())
                 .map(std::num::NonZeroU32::get),
+            bulk_compute_max: omnigraph::settings::from_env()
+                .ok()
+                .and_then(|(settings, _)| settings.bulk_compute_max())
+                .map(std::num::NonZeroU32::get),
+            bulk_admission_wait: BULK_ADMISSION_WAIT,
         })
     }
 
@@ -323,6 +447,8 @@ impl WorkloadController {
             operation_count: state.operation_count,
             operation_bytes: state.operation_bytes,
             compute_count: state.compute_count,
+            bulk_compute_count: state.bulk_compute_count,
+            bulk_waiting: state.bulk_queue.len(),
             active_actors: state.actors.len(),
             ingress_count: state.write_ingress.count,
             ingress_bytes: state.write_ingress.bytes,
@@ -337,51 +463,157 @@ impl WorkloadController {
         actor_id: &Arc<str>,
         est_bytes: u64,
     ) -> Result<AdmissionGuard, RejectReason> {
-        self.try_admit_with(actor_id, est_bytes, 0)
+        self.try_admit_with(actor_id, est_bytes, ComputeWeight::NONE)
     }
 
     /// [`try_admit`](Self::try_admit) with a compute weight, taken in the same
     /// step as the count and byte reservations, so no operation is half
-    /// admitted. A weight of 0 is `try_admit`.
+    /// admitted. A weight of 0 is `try_admit`. It never waits: a write that
+    /// holds a branch for its turn is serving work, refused at once.
     pub fn try_admit_weighted(
         &self,
         actor_id: &Arc<str>,
         est_bytes: u64,
-        compute_weight: u32,
+        compute: ComputeWeight,
     ) -> Result<AdmissionGuard, RejectReason> {
-        self.try_admit_with(actor_id, est_bytes, compute_weight)
+        self.try_admit_with(actor_id, est_bytes, compute)
     }
 
-    /// Compute weight alone, for a read, which has no other admission. The
-    /// weight is released when the guard drops, with the work it covers.
-    pub fn try_compute(&self, compute_weight: u32) -> Result<AdmissionGuard, RejectReason> {
+    /// Compute weight alone, for a read, which has no other admission, and
+    /// without waiting, whatever the class. The weight is released when the
+    /// guard drops, with the work it covers.
+    pub fn try_compute(&self, weight: ComputeWeight) -> Result<AdmissionGuard, RejectReason> {
         let mut state = locked(&self.inner.state);
-        self.take_compute(&mut state, compute_weight)?;
+        let granted = self.take_compute(&mut state, weight)?;
         Ok(AdmissionGuard {
             inner: Arc::clone(&self.inner),
             charge: None,
-            compute: compute_weight,
+            compute: granted,
         })
     }
 
-    fn take_compute(&self, state: &mut State, weight: u32) -> Result<(), RejectReason> {
-        if weight == 0 {
-            return Ok(());
+    /// Compute weight under the class's admission policy
+    /// ([`ComputeClass::admission_wait`]): serving is refused at once; bulk
+    /// joins a first-in first-out queue and waits at most that long for its
+    /// turn and its weight, then is refused. Dropping the future leaves the
+    /// queue. The refusal is the one the capacity that blocked it gives.
+    pub async fn compute(&self, weight: ComputeWeight) -> Result<AdmissionGuard, RejectReason> {
+        self.compute_within(
+            weight,
+            weight
+                .class
+                .admission_wait(self.limits().bulk_admission_wait),
+        )
+        .await
+    }
+
+    /// [`compute`](Self::compute) with the wait given: the one place the policy
+    /// is applied, so a test can shorten it.
+    async fn compute_within(
+        &self,
+        weight: ComputeWeight,
+        wait: Duration,
+    ) -> Result<AdmissionGuard, RejectReason> {
+        if wait.is_zero() {
+            return self.try_compute(weight);
         }
-        if let Some(cap) = self.limits().compute_inflight_max {
-            if state.compute_count + u64::from(weight) > u64::from(cap) {
-                return Err(RejectReason::ComputeInFlightExceeded { cap });
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut ticket = {
+            let mut state = locked(&self.inner.state);
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            state.bulk_queue.push_back(ticket);
+            QueueTicket {
+                inner: Arc::clone(&self.inner),
+                ticket,
+                queued: true,
+            }
+        };
+        loop {
+            let notified = self.inner.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let refusal = {
+                let mut state = locked(&self.inner.state);
+                if state.bulk_queue.front() == Some(&ticket.ticket) {
+                    match self.take_compute(&mut state, weight) {
+                        Ok(granted) => {
+                            state.bulk_queue.pop_front();
+                            drop(state);
+                            // The next waiter is now the head.
+                            self.inner.released.notify_waiters();
+                            ticket.queued = false;
+                            return Ok(AdmissionGuard {
+                                inner: Arc::clone(&self.inner),
+                                charge: None,
+                                compute: granted,
+                            });
+                        }
+                        Err(refusal) => refusal,
+                    }
+                } else {
+                    self.refusal_for(weight)
+                }
+            };
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(refusal);
             }
         }
-        state.compute_count += u64::from(weight);
-        Ok(())
+    }
+
+    /// The refusal a weight that does not fit gives, for the queue's head
+    /// being another operation: the one its own class capacity would give.
+    fn refusal_for(&self, weight: ComputeWeight) -> RejectReason {
+        let cap = self.limits().class_cap(weight.class).unwrap_or(u32::MAX);
+        match weight.class {
+            ComputeClass::Serving => RejectReason::ComputeInFlightExceeded { cap },
+            ComputeClass::Bulk => RejectReason::BulkComputeExceeded { cap },
+        }
+    }
+
+    /// Take `weight` if it fits and return what was granted. A bulk weight
+    /// above its class capacity is granted the capacity (it runs alone);
+    /// serving weight is never reduced. A weight of 0 takes nothing.
+    fn take_compute(
+        &self,
+        state: &mut State,
+        weight: ComputeWeight,
+    ) -> Result<ComputeWeight, RejectReason> {
+        if weight.units == 0 {
+            return Ok(weight);
+        }
+        let limits = self.limits();
+        let mut units = weight.units;
+        if weight.class == ComputeClass::Bulk {
+            if let Some(cap) = limits.class_cap(ComputeClass::Bulk) {
+                units = units.min(cap);
+                if state.bulk_compute_count + u64::from(units) > u64::from(cap) {
+                    return Err(RejectReason::BulkComputeExceeded { cap });
+                }
+            }
+        }
+        if let Some(cap) = limits.compute_inflight_max {
+            if state.compute_count + u64::from(units) > u64::from(cap) {
+                return Err(match weight.class {
+                    ComputeClass::Serving => RejectReason::ComputeInFlightExceeded { cap },
+                    ComputeClass::Bulk => RejectReason::BulkComputeExceeded {
+                        cap: limits.class_cap(ComputeClass::Bulk).unwrap_or(cap),
+                    },
+                });
+            }
+        }
+        state.compute_count += u64::from(units);
+        if weight.class == ComputeClass::Bulk {
+            state.bulk_compute_count += u64::from(units);
+        }
+        Ok(ComputeWeight { units, ..weight })
     }
 
     fn try_admit_with(
         &self,
         actor_id: &Arc<str>,
         est_bytes: u64,
-        compute: u32,
+        compute: ComputeWeight,
     ) -> Result<AdmissionGuard, RejectReason> {
         let limits = self.limits();
         let mut state = locked(&self.inner.state);
@@ -417,7 +649,7 @@ impl WorkloadController {
                 cap: limits.active_actor_max,
             });
         }
-        self.take_compute(&mut state, compute)?;
+        let compute = self.take_compute(&mut state, compute)?;
         state.operation_count += 1;
         state.operation_bytes = next_global_bytes.expect("checked operation bytes");
         let actor = state.actors.entry(Arc::clone(actor_id)).or_default();
@@ -500,7 +732,28 @@ pub struct AdmissionGuard {
     inner: Arc<Inner>,
     /// The per-actor and global count and byte reservations; a read holds none.
     charge: Option<ActorCharge>,
-    compute: u32,
+    /// What was granted, which for bulk work can be less than was asked.
+    compute: ComputeWeight,
+}
+
+/// A bulk operation's place in the queue, removed with it however the wait ends.
+struct QueueTicket {
+    inner: Arc<Inner>,
+    ticket: u64,
+    /// Cleared once the ticket left the queue by being served.
+    queued: bool,
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        if !self.queued {
+            return;
+        }
+        locked(&self.inner.state)
+            .bulk_queue
+            .retain(|queued| *queued != self.ticket);
+        self.inner.released.notify_waiters();
+    }
 }
 
 #[derive(Debug)]
@@ -512,8 +765,12 @@ struct ActorCharge {
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         let mut state = locked(&self.inner.state);
-        state.compute_count -= u64::from(self.compute);
+        state.compute_count -= u64::from(self.compute.units);
+        if self.compute.class == ComputeClass::Bulk {
+            state.bulk_compute_count -= u64::from(self.compute.units);
+        }
         let Some(charge) = &self.charge else {
+            self.inner.released.notify_waiters();
             return;
         };
         let actor = state
@@ -528,6 +785,7 @@ impl Drop for AdmissionGuard {
         }
         state.operation_count -= 1;
         state.operation_bytes -= charge.est_bytes;
+        self.inner.released.notify_waiters();
     }
 }
 
@@ -717,7 +975,22 @@ mod tests {
         })
     }
 
-    const ONE: u32 = COMPUTE_WEIGHT_OPERATION;
+    const ONE: ComputeWeight = COMPUTE_WEIGHT_OPERATION;
+
+    const fn serving(units: u32) -> ComputeWeight {
+        ComputeWeight {
+            class: ComputeClass::Serving,
+            units,
+        }
+    }
+
+    fn classed(total: Option<u32>, bulk: Option<u32>) -> WorkloadController {
+        WorkloadController::with_limits(WorkloadLimits {
+            compute_inflight_max: total,
+            bulk_compute_max: bulk,
+            ..WorkloadLimits::default()
+        })
+    }
 
     /// A read holds one unit of compute weight while it runs; the unit after
     /// the last is refused at once, with no queue, and a dropped guard frees it.
@@ -741,21 +1014,21 @@ mod tests {
     #[test]
     fn weight_counts_units_and_zero_is_never_refused() {
         let controller = compute_limited(Some(3));
-        let heavy = controller.try_compute(2).unwrap();
+        let heavy = controller.try_compute(serving(2)).unwrap();
         assert_eq!(
-            controller.try_compute(2).unwrap_err(),
+            controller.try_compute(serving(2)).unwrap_err(),
             RejectReason::ComputeInFlightExceeded { cap: 3 },
             "two more units do not fit beside two"
         );
-        let light = controller.try_compute(1).unwrap();
+        let light = controller.try_compute(serving(1)).unwrap();
         let cheap: Vec<_> = (0..100)
-            .map(|_| controller.try_compute(0).unwrap())
+            .map(|_| controller.try_compute(ComputeWeight::NONE).unwrap())
             .collect();
         assert_eq!(controller.snapshot().compute_count, 3);
         drop((heavy, light, cheap));
         assert_eq!(controller.snapshot().compute_count, 0);
         // A weight above the limit can never run.
-        assert!(controller.try_compute(4).is_err());
+        assert!(controller.try_compute(serving(4)).is_err());
     }
 
     /// With no limit there is no CPU admission: the behaviour of a host that
@@ -809,6 +1082,158 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    /// The bulk class is capped below the total, so serving keeps the rest and
+    /// can borrow what bulk leaves idle; the cap is the setting, else half.
+    #[test]
+    fn bulk_weight_is_capped_and_serving_keeps_the_remainder() {
+        for (total, bulk, cap) in [
+            (Some(8), None, Some(4)),
+            (Some(5), None, Some(3)),
+            (Some(1), None, Some(1)),
+            (Some(8), Some(2), Some(2)),
+            (Some(4), Some(9), Some(4)),
+            (None, Some(3), Some(3)),
+            (None, None, None),
+        ] {
+            let limits = WorkloadLimits {
+                compute_inflight_max: total,
+                bulk_compute_max: bulk,
+                ..WorkloadLimits::default()
+            };
+            assert_eq!(
+                limits.class_cap(ComputeClass::Bulk),
+                cap,
+                "{total:?} {bulk:?}"
+            );
+            assert_eq!(limits.class_cap(ComputeClass::Serving), total);
+        }
+        let controller = classed(Some(4), Some(2));
+        let bulk = controller.try_compute(ComputeWeight::bulk(2)).unwrap();
+        assert_eq!(
+            controller.try_compute(ComputeWeight::EXPORT).unwrap_err(),
+            RejectReason::BulkComputeExceeded { cap: 2 },
+            "bulk is at its capacity"
+        );
+        let _reads = (0..2)
+            .map(|_| controller.try_compute(ONE).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            controller.try_compute(ONE).unwrap_err(),
+            RejectReason::ComputeInFlightExceeded { cap: 4 }
+        );
+        drop(bulk);
+        // Serving borrows what bulk left.
+        let _borrowed = (0..2)
+            .map(|_| controller.try_compute(ONE).unwrap())
+            .collect::<Vec<_>>();
+        let snapshot = controller.snapshot();
+        assert_eq!(
+            (snapshot.compute_count, snapshot.bulk_compute_count),
+            (4, 0)
+        );
+    }
+
+    /// A bulk request above its capacity is granted the capacity and runs
+    /// alone, never refused for ever; serving weight is never reduced.
+    #[test]
+    fn an_oversized_bulk_weight_is_granted_the_class_capacity() {
+        let controller = classed(Some(4), Some(2));
+        let guard = controller.try_compute(ComputeWeight::bulk(32)).unwrap();
+        assert_eq!(controller.snapshot().bulk_compute_count, 2);
+        drop(guard);
+        let snapshot = controller.snapshot();
+        assert_eq!(
+            (snapshot.compute_count, snapshot.bulk_compute_count),
+            (0, 0)
+        );
+        assert!(controller.try_compute(serving(32)).is_err());
+    }
+
+    /// Serving is refused at once; bulk waits in order for a bounded time and
+    /// gets the weight when it is released, and leaves the queue when it gives
+    /// up or is dropped.
+    #[tokio::test]
+    async fn bulk_waits_its_turn_in_order_and_is_refused_after_the_bound() {
+        const WAIT: Duration = Duration::from_millis(400);
+        let controller = classed(Some(2), Some(1));
+        let held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
+        // Serving does not wait.
+        let started = tokio::time::Instant::now();
+        let _read = controller.compute(ONE).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        // Two bulk waiters: the first is served first when `held` drops.
+        let first = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                controller
+                    .compute_within(ComputeWeight::EXPORT, WAIT)
+                    .await
+                    .map(|guard| (guard, 1))
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                controller
+                    .compute_within(ComputeWeight::EXPORT, WAIT)
+                    .await
+                    .map(|guard| (guard, 2))
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(controller.snapshot().bulk_waiting, 2);
+        drop(held);
+        let (granted, which) = first.await.unwrap().unwrap();
+        assert_eq!(which, 1);
+        // The second waits out the bound while the first holds the capacity.
+        let refused = second.await.unwrap().unwrap_err();
+        assert_eq!(refused, RejectReason::BulkComputeExceeded { cap: 1 });
+        assert!(started.elapsed() >= WAIT);
+        let snapshot = controller.snapshot();
+        assert_eq!((snapshot.bulk_waiting, snapshot.bulk_compute_count), (0, 1));
+        drop(granted);
+        assert_eq!(controller.snapshot().bulk_compute_count, 0);
+        assert_eq!(
+            WAIT,
+            ComputeClass::Bulk.admission_wait(WAIT),
+            "bulk waits the bound"
+        );
+        assert_eq!(Duration::ZERO, ComputeClass::Serving.admission_wait(WAIT));
+    }
+
+    /// A bulk waiter whose future is dropped leaves the queue, so the next
+    /// waiter is not stuck behind it.
+    #[tokio::test]
+    async fn a_dropped_bulk_waiter_leaves_the_queue() {
+        let controller = classed(Some(2), Some(1));
+        let held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
+        let abandoned = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                controller
+                    .compute_within(ComputeWeight::EXPORT, Duration::from_secs(5))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let next = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                controller
+                    .compute_within(ComputeWeight::EXPORT, Duration::from_secs(5))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        abandoned.abort();
+        let _ = abandoned.await;
+        drop(held);
+        let _granted = next.await.unwrap().unwrap();
+        assert_eq!(controller.snapshot().bulk_waiting, 0);
     }
 
     /// The limit is the `compute_inflight_max` setting, read from the

@@ -2490,6 +2490,11 @@ pub struct ReadinessOutput {
     /// unlimited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute_inflight_max: Option<u64>,
+    /// The most compute weight bulk operations (`optimize`, `export`, a change
+    /// baseline) hold at once, from the `bulk_compute_max` setting or its
+    /// derived share; absent when unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_compute_max: Option<u64>,
     /// The process CPU budget and the pool sizes derived from it. Absent when
     /// the host embedding the server did not install one.
     #[serde(skip_serializing_if = "Option::is_none")]
