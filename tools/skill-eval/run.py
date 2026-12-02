@@ -4,23 +4,25 @@
 Each task in tasks/*.toml gives an agent that has never seen Omnigraph a job on a
 small graph (or none), then checks the graph and the agent's files with the real
 CLI. Agents get the skill the way they do in the field, from
-`omnigraph skill show [<path>]`; nothing is installed. Two setups ("arms"):
+`omnigraph skill show [<path>]`; nothing is installed. Each arm says where that
+answer comes from (`--arm NAME=SOURCE`, repeatable):
 
-  bare  `omnigraph skill` is refused: only --help and error messages (the control)
-  cli   `omnigraph skill show|export` answers
+  bare=none     `omnigraph skill` is refused: only --help and errors (the control)
+  cli=builtin   the binary's built-in copy
+  new=DIR       the skill in DIR, so a rewrite is tested without rebuilding the CLI
 
-`--skill-dir` makes `omnigraph skill` serve that directory instead of the
-binary's built-in copy, so a rewritten skill is tested without rebuilding the
-CLI. The report counts which skill files agents fetched and how they read them
-(whole, `head -N`, `grep`), which is what progressive disclosure has to serve.
+Only a `builtin` arm runs a binary that still embeds the skill; the others run a
+copy with it blanked, so they cannot reach it through the binary. The report
+compares each arm with a baseline task by task, with 95% intervals clustered by
+task, and counts which skill files agents fetched and how they read them.
 
 Every run gets an empty HOME and an empty Claude config directory, and on macOS
 runs inside sandbox-exec with the user's home unreadable, so no user memory,
 skills, plugins, Omnigraph operator config or local checkouts reach the agent.
 
   python3 run.py validate                 # reference solutions must pass every check
-  python3 run.py run --repeat 2 --parallel 6 [--skill-dir ../../skills/omnigraph]
-  python3 run.py report runs/<stamp>      # summary table of a finished run
+  python3 run.py run --parallel 6 [--arm old=DIR --arm new=DIR]
+  python3 run.py report runs/<stamp> [runs/<other>=NAME ...] [--baseline NAME]
 
 `run` needs CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or
 ANTHROPIC_API_KEY in the environment, and `omnigraph` and `claude` on PATH.
@@ -44,8 +46,9 @@ HERE = Path(__file__).resolve().parent
 TASKS = HERE / "tasks"
 FIXTURE = HERE / "fixture"
 FILES = HERE / "files"
-# Whether `omnigraph skill` answers in each arm.
-ARMS = {"bare": False, "cli": True}
+# An arm is where `omnigraph skill` gets its answer: `none` (refused: the
+# control), `builtin` (the binary's own copy) or a skill directory.
+DEFAULT_ARMS = ["bare=none", "cli=builtin"]
 
 PREAMBLE_GRAPH = (
     "You are in a project directory that holds an Omnigraph graph at `./graph.omni`. "
@@ -96,17 +99,45 @@ def omnigraph_bin():
     return path
 
 
-AGENT_OMNIGRAPH = None  # the copy agents run; set by cmd_run outside the user's home
+def copy_file(src, dest):
+    if subprocess.run(["cp", "-c", str(src), str(dest)], capture_output=True).returncode:
+        shutil.copy2(src, dest)  # no clonefile: a full copy
+
+
+def strip_skill(binary):
+    """Blank the skill the binary embeds, so an arm that must not see it cannot
+    reach it by running the binary directly or reading its bytes (`strings`).
+    Agents in the control did both: the wrapper script names the binary's path."""
+    with tempfile.TemporaryDirectory(prefix="og-eval-skill-") as tmp:
+        r = subprocess.run([str(binary), "skill", "export", tmp], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"could not export the built-in skill: {r.stderr}")
+        data = bytearray(binary.read_bytes())
+        # build.rs embeds every file but dot-files; export adds a dot-file of its own
+        for f in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and not p.name.startswith(".")):
+            body = f.read_bytes()
+            if data.count(body) != 1:
+                sys.exit(f"cannot strip {f.relative_to(tmp)}: found {data.count(body)} copies in {binary}")
+            at = data.find(body)
+            data[at:at + len(body)] = b" " * len(body)
+    binary.write_bytes(bytes(data))
+    if sys.platform == "darwin":  # the edit voids the signature; arm64 runs only signed code
+        subprocess.run(["codesign", "-s", "-", "-f", str(binary)], check=True, capture_output=True)
+    r = subprocess.run([str(binary), "skill", "show"], capture_output=True, text=True)
+    if r.stdout.strip():
+        sys.exit(f"{binary} still answers `skill show`")
 
 
 def stage_omnigraph():
-    """Copy the CLI outside the user's home, so a sandbox that hides home still runs it."""
-    global AGENT_OMNIGRAPH
-    dest = Path(tempfile.mkdtemp(prefix="og-eval-bin-")) / "omnigraph"
-    if subprocess.run(["cp", "-c", omnigraph_bin(), str(dest)], capture_output=True).returncode:
-        shutil.copy2(omnigraph_bin(), dest)  # no clonefile: a full copy
-    AGENT_OMNIGRAPH = str(dest)
-    return dest.parent
+    """Copy the CLI outside the user's home, so a sandbox that hides home still runs
+    it: `omnigraph` as installed, and `lib/omnigraph` with its skill blanked (a
+    plain name: the wrapper that runs it shows its path to the agent)."""
+    staged = Path(tempfile.mkdtemp(prefix="og-eval-bin-"))
+    copy_file(omnigraph_bin(), staged / "omnigraph")
+    (staged / "lib").mkdir()
+    copy_file(omnigraph_bin(), staged / "lib" / "omnigraph")
+    strip_skill(staged / "lib" / "omnigraph")
+    return staged
 
 
 SANDBOX = """(version 1)
@@ -246,21 +277,43 @@ def cmd_validate(args):
                 if not c["ok"]:
                     print(f"     check {i + 1}: {c['detail']}")
     print(f"{len(tasks) - failed}/{len(tasks)} reference solutions pass")
-    return 1 if failed else 0
+    wrong = check_rule_cases()
+    for n, rule, want, got in wrong:
+        print(f"FAIL rule case {n}: {rule} should be {want}, is {got}")
+    print(f"{len(RULE_CASES) - len({n for n, *_ in wrong})}/{len(RULE_CASES)} rule cases pass")
+    return 1 if failed or wrong else 0
 
 
 # ---------------------------------------------------------------- run
 
-def stage_skill(args, staged):
-    """Copy --skill-dir beside the staged CLI (outside home, so the sandbox can read it)."""
-    if not args.skill_dir:
-        return None
-    src = Path(args.skill_dir).resolve()
-    if not (src / "SKILL.md").is_file():
-        sys.exit(f"{src} has no SKILL.md")
-    dest = staged / "skill"
-    shutil.copytree(src, dest, ignore=shutil.ignore_patterns("evals", ".*"))
-    return dest
+def parse_arms(specs):
+    """`NAME=none|builtin|DIR`: where the arm's `omnigraph skill` gets its answer."""
+    arms = {}
+    for spec in specs:
+        name, sep, source = spec.partition("=")
+        if not sep or not name or name in arms:
+            sys.exit(f"bad or repeated arm {spec!r}; write NAME=none, NAME=builtin or NAME=DIR")
+        if source not in ("none", "builtin"):
+            path = Path(source).expanduser().resolve()
+            if not (path / "SKILL.md").is_file():
+                sys.exit(f"arm {name}: {path} has no SKILL.md")
+            source = str(path)
+        arms[name] = source
+    return arms
+
+
+def stage_skills(arms, staged):
+    """Copy each arm's skill directory beside the staged CLI (outside home, so the
+    sandbox can read it). Returns {arm: none | builtin | staged directory}."""
+    out = {}
+    for name, source in arms.items():
+        if source in ("none", "builtin"):
+            out[name] = source
+            continue
+        dest = staged / "skills" / name
+        shutil.copytree(source, dest, ignore=shutil.ignore_patterns("evals", ".*"))
+        out[name] = str(dest)
+    return out
 
 
 # `omnigraph skill show|export` answered from a directory, as the binary answers
@@ -284,19 +337,19 @@ REFUSE_SKILL = """if [ "$1" = skill ]; then echo "error: unrecognized subcommand
 """
 
 
-def prepare_arm(arm, root, skill):
-    """An empty Claude config dir, and a PATH whose `omnigraph` fits the arm."""
+def prepare_arm(source, root, staged):
+    """An empty Claude config dir, and a PATH whose `omnigraph` fits the arm. Only
+    the builtin arm runs a binary that still carries the built-in skill."""
     cfg = root / "claude-config"
     bindir = root / "bin"
     cfg.mkdir()
     bindir.mkdir()
-    real = AGENT_OMNIGRAPH or omnigraph_bin()
-    if ARMS[arm] and skill is None:
-        (bindir / "omnigraph").symlink_to(real)
+    if source == "builtin":
+        (bindir / "omnigraph").symlink_to(staged / "omnigraph")
         return cfg, bindir
-    body = f'SKILL="{skill}"\n' + SERVE_SKILL if ARMS[arm] else REFUSE_SKILL
+    body = REFUSE_SKILL if source == "none" else f'SKILL="{source}"\n' + SERVE_SKILL
     wrapper = bindir / "omnigraph"
-    wrapper.write_text("#!/bin/sh\n" + body + f'exec "{real}" "$@"\n')
+    wrapper.write_text("#!/bin/sh\n" + body + f'exec "{staged / "lib" / "omnigraph"}" "$@"\n')
     wrapper.chmod(0o755)
     return cfg, bindir
 
@@ -337,9 +390,106 @@ def skill_fetches(cmd):
     return out
 
 
-def analyse(transcript, root):
+# How the agent works, scored apart from whether the task passed: a passing run
+# can still break a rule the skill states. A rule reads the run's events in
+# order: each single command of a shell call (help calls left out), and
+# `write:<path>` for a file the Write or Edit tool wrote. It applies to a run
+# when `when` matches an event (`fixture` rules only on the fixture graph), and
+# is kept when, for every event `when` matches, `needs_before` matches an earlier
+# event whose call succeeded and `needs_after` a later event. `{arg}` in those
+# stands for what `when` captured as `arg`. A `forbid` rule applies to every run
+# and is kept when no event matches it.
+GRAPH = r"(?<![\w.-])(?:\./)?graph\.omni/?(?![\w.-])"  # the fixture graph, not a copy of it
+SCHEMA_ARG = r"(?=.*--schema[\s=]+(?:\./)?(?P<arg>[^\s;&|]+))"
+RULES = [
+    {"id": "plan-before-apply", "rule": "Seven Rules 2",
+     "when": r"\bschema\s+apply\b" + SCHEMA_ARG,
+     "needs_before": r"\bschema\s+plan\b(?=.*--schema[\s=]+(?:\./)?{arg}(?![^\s;&|]))"},
+    {"id": "lint-written-gq", "rule": "Seven Rules 1",
+     "when": r"^write:.*\.gq$|>\s*['\"]?[\w./-]*\.gq\b", "needs_after": r"\bomnigraph\s+lint\b"},
+    {"id": "keep-fixture-graph", "rule": "never rebuild the graph you were given", "fixture": True,
+     "forbid": rf"\brm\b.*{GRAPH}|\binit\b.*{GRAPH}"},
+    {"id": "no-overwrite-fixture", "rule": "Seven Rules 4: overwrite replaces whole types", "fixture": True,
+     "forbid": rf"(?=.*--mode[\s=]+overwrite).*{GRAPH}"},
+]
+# Each rule's cases: (the run's events in order, {rule: kept}); `validate` checks
+# them, since a rule that misreads transcripts scores every run wrong. An event
+# is a shell call, or `write:<path>`.
+RULE_CASES = [
+    (["omnigraph schema plan --help; omnigraph schema apply --help"], {"plan-before-apply": None}),
+    (["omnigraph schema apply --target ./graph.omni --schema ./s.pg"], {"plan-before-apply": False}),
+    (["omnigraph schema plan --target g --schema s.pg && omnigraph schema apply --schema ./s.pg --target g"],
+     {"plan-before-apply": True}),
+    (["omnigraph schema plan --schema a.pg --target g", "omnigraph schema apply --schema b.pg --target g"],
+     {"plan-before-apply": False}),
+    (["rm -rf scratch_graph.omni graph.omni.bak"], {"keep-fixture-graph": True}),
+    (["rm -rf ./graph.omni && omnigraph init --schema s.pg ./graph.omni"], {"keep-fixture-graph": False}),
+    (["omnigraph load --data x.jsonl --mode overwrite --target ./graph.omni"], {"no-overwrite-fixture": False}),
+    (["omnigraph load --data x.jsonl --mode overwrite --target ./scratch.omni"], {"no-overwrite-fixture": True}),
+    (["write:/w/queries.gq", "omnigraph lint --schema s.pg --query queries.gq"], {"lint-written-gq": True}),
+    (["cat > q.gq <<'GQ'"], {"lint-written-gq": False}),
+]
+
+
+def check_rule_cases():
+    """The RULE_CASES that check_rules gets wrong: (case number, rule, want, got)."""
+    wrong = []
+    for n, (calls, want) in enumerate(RULE_CASES, 1):
+        events = []
+        for c in calls:
+            events += ([{"text": c, "status": {"ok": True}}] if c.startswith("write:")
+                       else command_events(c, {"ok": True}))
+        got = check_rules(events, fixture=True)
+        wrong += [(n, rule, kept, got.get(rule)) for rule, kept in want.items() if got.get(rule) != kept]
+    return wrong
+
+
+HELP = re.compile(r"(?:^|\s)(?:--help|-h|help)(?:\s|$)")
+
+# A shell command that fetches from the network. Web tools are disabled, but Bash
+# is not, so the control could still download the skill; the report lists such runs.
+NETWORK = re.compile(r"\b(curl|wget|git\s+clone|gh\s+\w|pip3?\s+(?:install|download)|npm\s+\w|npx\s|brew\s+\w|cargo\s+install)\b")
+
+
+def command_events(cmd, status):
+    """One event per single command of a shell call; `status` is shared, so the
+    call's result marks them all. Pipelines stay whole."""
+    return [{"text": seg, "status": status} for seg in SEGMENT.split(cmd)
+            if seg.strip() and not HELP.search(seg)]
+
+
+def check_rules(events, fixture):
+    """{rule id: True (kept) | False (broken)} for the rules that apply to a run."""
+    out = {}
+    for rule in RULES:
+        if rule.get("fixture") and not fixture:
+            continue
+        if "forbid" in rule:
+            out[rule["id"]] = not any(re.search(rule["forbid"], e["text"]) for e in events)
+            continue
+        kept = None
+        for i, e in enumerate(events):
+            m = re.search(rule["when"], e["text"])
+            if not m:
+                continue
+            arg = re.escape(m.groupdict().get("arg") or "")
+            ok = True
+            if "needs_before" in rule:
+                need = rule["needs_before"].replace("{arg}", arg)
+                ok &= any(x["status"]["ok"] and re.search(need, x["text"]) for x in events[:i])
+            if "needs_after" in rule:
+                need = rule["needs_after"].replace("{arg}", arg)
+                ok &= any(re.search(need, x["text"]) for x in events[i + 1:])
+            kept = ok if kept is None else kept and ok
+        if kept is not None:
+            out[rule["id"]] = kept
+    return out
+
+
+def analyse(transcript, root, fixture=True):
     """Turn a stream-json transcript into the numbers the report needs."""
     tool_uses, bash, reads, skill_calls, errors, outside, fetches = 0, [], [], [], 0, [], []
+    events, by_id = [], {}
     pending = {}
     result = {}
     for line in transcript.splitlines():
@@ -361,10 +511,14 @@ def analyse(transcript, root):
             if block.get("type") == "tool_use":
                 tool_uses += 1
                 name, inp = block.get("name"), block.get("input") or {}
+                if name in ("Write", "Edit", "MultiEdit"):
+                    events.append({"text": "write:" + inp.get("file_path", ""), "status": {"ok": True}})
                 if name == "Bash":
                     cmd = inp.get("command", "")
                     bash.append(cmd)
                     pending[block["id"]] = cmd
+                    by_id[block["id"]] = {"ok": True}
+                    events.extend(command_events(cmd, by_id[block["id"]]))
                     if "omnigraph skill" in cmd:
                         skill_calls.append(cmd)
                         fetches.extend(skill_fetches(cmd))
@@ -380,6 +534,8 @@ def analyse(transcript, root):
                 elif name == "Skill":
                     skill_calls.append(f"Skill:{inp.get('skill')}")
             elif block.get("type") == "tool_result" and block.get("is_error"):
+                if block.get("tool_use_id") in by_id:
+                    by_id[block["tool_use_id"]]["ok"] = False
                 if "omnigraph" in pending.get(block.get("tool_use_id"), ""):
                     errors += 1
     # files of an exported copy that the agent opened with Read
@@ -390,6 +546,10 @@ def analyse(transcript, root):
         "cost_usd": result.get("total_cost_usd"),
         "duration_s": round((result.get("duration_ms") or 0) / 1000, 1),
         "agent_error": result.get("is_error"),
+        # the agent stopped at --max-turns: a run error, not a finished attempt
+        "max_turns_hit": result.get("subtype") == "error_max_turns",
+        "rules": check_rules(events, fixture),
+        "network": [c for c in bash if NETWORK.search(c)],
         "tool_uses": tool_uses,
         "omnigraph_errors": errors,
         "skill_reads": skill_reads,
@@ -400,12 +560,12 @@ def analyse(transcript, root):
     }
 
 
-def run_one(task, arm, rep, out, skill, args):
+def run_one(task, arm, rep, out, source, staged, args):
     run_id = f"{task['id']}.{arm}.{rep}"
     root = Path(tempfile.mkdtemp(prefix="og-eval-"))
     try:
         work, home = prepare_workspace(task, root)
-        cfg, bindir = prepare_arm(arm, root, skill)
+        cfg, bindir = prepare_arm(source, root, staged)
         preamble = PREAMBLE_GRAPH if task["graph"] == "fixture" else PREAMBLE_NONE
         prompt = preamble + task["prompt"].strip() + EPILOGUE
         cmd = [args.claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
@@ -428,13 +588,16 @@ def run_one(task, arm, rep, out, skill, args):
             transcript = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
             timed_out = True
         checks = run_checks(task, work, home)
+        stats = analyse(transcript, root, fixture=task["graph"] == "fixture")
         record = {
             "run": run_id, "task": task["id"], "area": task["area"], "arm": arm, "rep": rep,
-            "model": args.model, "pass": all(c["ok"] for c in checks) and not timed_out,
+            "model": args.model,
+            # a run cut off by the timeout or the turn cap did not finish: it fails
+            "pass": all(c["ok"] for c in checks) and not timed_out and not stats["max_turns_hit"],
             "checks_passed": sum(c["ok"] for c in checks), "checks": len(checks),
             "failures": [c["detail"] for c in checks if not c["ok"]],
             "timed_out": timed_out, "wall_s": round(time.time() - started, 1),
-            **analyse(transcript, root),
+            **stats,
         }
         dest = out / "runs" / run_id
         dest.mkdir(parents=True)
@@ -450,24 +613,26 @@ def run_one(task, arm, rep, out, skill, args):
 def cmd_run(args):
     if not (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")):
         sys.exit("set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY")
-    arms = args.arms.split(",")
-    for arm in arms:
-        if arm not in ARMS:
-            sys.exit(f"unknown arm {arm}; choose from {', '.join(ARMS)}")
+    arms = parse_arms(args.arm or DEFAULT_ARMS)
     tasks = load_tasks(args.tasks)
     stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
     out = Path(args.out or HERE / "runs" / stamp).resolve()
     out.mkdir(parents=True)
     staged = stage_omnigraph()
-    skill = stage_skill(args, staged)
+    sources = stage_skills(arms, staged)
     version = subprocess.run([omnigraph_bin(), "--version"], capture_output=True, text=True).stdout.strip()
+    claude = subprocess.run([args.claude, "--version"], capture_output=True, text=True).stdout.strip()
     (out / "meta.json").write_text(json.dumps({
-        "omnigraph": version, "skill_dir": args.skill_dir and str(Path(args.skill_dir).resolve()), "model": args.model, "arms": arms,
-        "tasks": [t["id"] for t in tasks], "repeat": args.repeat, "sandbox": args.sandbox}, indent=2))
+        "omnigraph": version, "claude": claude, "model": args.model, "arms": arms,
+        "tasks": [t["id"] for t in tasks], "repeat": args.repeat, "max_turns": args.max_turns,
+        "parallel": args.parallel, "sandbox": args.sandbox, "platform": sys.platform,
+        "started": stamp}, indent=2))
+    # Every arm runs each task in the same round, so the arms share the time of
+    # day, the API's load and the machine's: compare arms within a run, not across runs.
     jobs = [(t, a, r) for r in range(1, args.repeat + 1) for t in tasks for a in arms]
     print(f"{len(jobs)} runs, {args.parallel} at a time, results in {out}", flush=True)
     with open(out / "results.jsonl", "a") as fh, cf.ThreadPoolExecutor(args.parallel) as pool:
-        futures = {pool.submit(run_one, t, a, r, out, skill, args): (t, a, r) for t, a, r in jobs}
+        futures = {pool.submit(run_one, t, a, r, out, sources[a], staged, args): (t, a, r) for t, a, r in jobs}
         for fut in cf.as_completed(futures):
             t, a, r = futures[fut]
             try:
@@ -481,39 +646,145 @@ def cmd_run(args):
             fh.flush()
             print(f"{'pass' if rec['pass'] else 'FAIL'} {rec['run']}", flush=True)
     shutil.rmtree(staged, ignore_errors=True)
-    report(out)
+    report([str(out)], out=out / "report.md")
 
 
 # ---------------------------------------------------------------- report
 
-def report(out):
-    recs = [json.loads(l) for l in open(Path(out) / "results.jsonl")]
-    arms = [a for a in ARMS if any(r["arm"] == a for r in recs)]
+# Two-sided 95% Student t quantiles for small samples; beyond the table the
+# Cornish-Fisher expansion is within 0.003 of the exact value.
+T975 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262]
+
+
+def t975(df):
+    if df <= len(T975):
+        return T975[df - 1]
+    z = 1.959964
+    return z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+
+
+def interval(values):
+    """Mean and the half-width of its 95% interval. Each value is one task's mean
+    over its trials, so the interval is clustered by task: trials of one task are
+    not independent samples (Miller, "Adding error bars to evals", 2024)."""
+    n = len(values)
+    mean = sum(values) / n
+    if n < 2:
+        return mean, None
+    sd = (sum((v - mean) ** 2 for v in values) / (n - 1)) ** 0.5
+    return mean, t975(n - 1) * sd / n ** 0.5
+
+
+# (record field, label, decimals) compared between arms; `pass` is the outcome,
+# the rest are what a run costs
+METRICS = [("pass", "pass rate", 3), ("turns", "turns", 1), ("omnigraph_errors", "failed omnigraph calls", 2),
+           ("duration_s", "seconds", 1), ("cost_usd", "cost (USD)", 4)]
+
+
+def load_results(sources):
+    """Records from each `DIR[=ARM]`; `=ARM` relabels every record of that run, so
+    two runs of one arm can be pooled, or compared under different names."""
+    recs = []
+    for spec in sources:
+        path, _, label = spec.partition("=")
+        for line in open(Path(path) / "results.jsonl"):
+            rec = json.loads(line)
+            if label:
+                rec["arm"] = label
+            recs.append(rec)
+    return recs
+
+
+def task_means(recs, arm, key):
+    """{task: mean of `key` over that task's trials in `arm`}."""
+    by_task = {}
+    for r in recs:
+        if r["arm"] == arm and r.get(key) is not None:
+            by_task.setdefault(r["task"], []).append(float(r[key]))
+    return {t: sum(v) / len(v) for t, v in by_task.items()}
+
+
+def fmt(mean, half, places):
+    return f"{mean:.{places}f}" + (f" ± {half:.{places}f}" if half is not None else "")
+
+
+def report(sources, baseline=None, out=None):
+    recs = load_results(sources)
+    arms = list(dict.fromkeys(r["arm"] for r in recs))
+    baseline = baseline or arms[0]
+    if baseline not in arms:
+        sys.exit(f"no arm {baseline}; the runs hold {', '.join(arms)}")
     tasks = sorted({r["task"] for r in recs})
+    of = lambda arm, task=None: [r for r in recs if r["arm"] == arm and (task is None or r["task"] == task)]
+
+    lines = [f"Arms: {', '.join(arms)}. Baseline: {baseline}. Intervals are 95%, clustered by task.", "",
+             "| per arm | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
+    row = lambda label, cells: lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    row("runs", [str(len(of(a))) for a in arms])
+    for key, label, places in METRICS:
+        row(label, [fmt(*interval(list(m.values())), places) if (m := task_means(recs, a, key)) else "-"
+                    for a in arms])
+
+    def pass_all(a):  # pass^k: the share of tasks that passed every one of their k trials
+        ks = {len(of(a, t)) for t in tasks if of(a, t)}
+        done = [all(r["pass"] for r in of(a, t)) for t in tasks if of(a, t)]
+        k = f"{min(ks)}" if len(ks) == 1 else f"{min(ks)}-{max(ks)}"
+        return f"{sum(done)}/{len(done)} (k={k})"
+    row("pass^k (tasks passing every trial)", [pass_all(a) for a in arms])
+    row("run errors (harness, timeout, turn cap)", [
+        f"{sum(bool(r.get('harness_error')) for r in of(a))}, {sum(bool(r.get('timed_out')) for r in of(a))}, "
+        f"{sum(bool(r.get('max_turns_hit')) for r in of(a))}" for a in arms])
+
+    others = [a for a in arms if a != baseline]
+    if others:
+        lines += ["", f"Paired difference from {baseline} (arm minus {baseline}, over the tasks both ran; "
+                  "* where the interval excludes 0):", "",
+                  "| metric | " + " | ".join(others) + " |", "|---|" + "---|" * len(others)]
+        for key, label, places in METRICS:
+            base = task_means(recs, baseline, key)
+            cells = []
+            for a in others:
+                cand = task_means(recs, a, key)
+                diffs = [cand[t] - base[t] for t in tasks if t in cand and t in base]
+                if not diffs:
+                    cells.append("-")
+                    continue
+                mean, half = interval(diffs)
+                star = " *" if half is not None and abs(mean) > half else ""
+                cells.append(f"{mean:+.{places}f}" + (f" ± {half:.{places}f}" if half is not None else "")
+                             + f"{star} (n={len(diffs)})")
+            row(label, cells)
 
     def cell(rs):
         return f"{sum(r['pass'] for r in rs)}/{len(rs)}" if rs else "-"
-
-    lines = ["| task | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
+    lines += ["", "| task | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
     for t in tasks:
-        lines.append(f"| {t} | " + " | ".join(
-            cell([r for r in recs if r["task"] == t and r["arm"] == a]) for a in arms) + " |")
-    lines.append("| **all** | " + " | ".join(
-        f"**{cell([r for r in recs if r['arm'] == a])}**" for a in arms) + " |")
+        row(t, [cell(of(a, t)) for a in arms])
+    row("**all**", [f"**{cell(of(a))}**" for a in arms])
+    base = task_means(recs, baseline, "pass")
+    for a in others:
+        cand = task_means(recs, a, "pass")
+        moved = [(t, cand[t] - base[t]) for t in tasks if t in cand and t in base and cand[t] != base[t]]
+        for word, sign in (("Regressions", -1), ("Improvements", 1)):
+            hits = [f"{t} ({cell(of(baseline, t))} → {cell(of(a, t))})" for t, d in moved if d * sign > 0]
+            if hits:
+                lines.append(f"- {word}, {a} against {baseline}: " + ", ".join(hits))
 
-    def mean(key, a):
-        vals = [r.get(key) for r in recs if r["arm"] == a and r.get(key) is not None]
-        return round(sum(vals) / len(vals), 2) if vals else "-"
+    lines += ["", "Rules kept, out of the runs each applies to (how the agent worked, apart from the outcome):", "",
+              "| rule | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
+    for rule in RULES:
+        cells = []
+        for a in arms:
+            seen = [r["rules"][rule["id"]] for r in of(a) if rule["id"] in (r.get("rules") or {})]
+            cells.append(f"{sum(seen)}/{len(seen)}" if seen else "-")
+        row(f"{rule['id']} ({rule['rule']})", cells)
 
-    lines += ["", "| per run (mean) | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
-    for key in ("turns", "tool_uses", "omnigraph_errors", "duration_s", "cost_usd"):
-        lines.append(f"| {key} | " + " | ".join(str(mean(key, a)) for a in arms) + " |")
-    lines += ["", "How agents read the skill (`omnigraph skill show`, and Read of an exported copy):"]
+    lines += ["", "How agents read the skill (`omnigraph skill show`, and Read of an exported copy; "
+              "a `none` arm refuses it):"]
     for a in arms:
-        rs = [r for r in recs if r["arm"] == a]
+        rs = of(a)
         fetched = [r for r in rs if r.get("skill_fetches") or r.get("skill_reads")]
-        verb = "read" if ARMS[a] else "tried to read (refused)"
-        lines.append(f"- {a}: {len(fetched)}/{len(rs)} runs {verb} the skill; "
+        lines.append(f"- {a}: {len(fetched)}/{len(rs)} runs fetched the skill; "
                      f"{sum(any('omnigraph skill' in c for c in r.get('skill_calls', [])) for r in rs)}"
                      f"/{len(rs)} ran `omnigraph skill`")
         files, hows = {}, {}
@@ -532,16 +803,41 @@ def report(out):
         if hows:
             lines.append("  - SKILL.md read as: " + ", ".join(f"{k} {n}" for k, n in sorted(hows.items(), key=lambda x: -x[1]))
                          + (f" (head lengths: median {heads[len(heads) // 2]}, range {heads[0]}-{heads[-1]})" if heads else ""))
-    leaks = [r["run"] for r in recs if r.get("outside_paths")]
-    if leaks:
-        lines += ["", "Runs that touched paths outside their workspace: " + ", ".join(leaks)]
+
+    for field, words in (("outside_paths", "touched paths outside their workspace"),
+                         ("network", "ran a network fetch, which can bring in the skill from outside")):
+        flagged = [f"{r['arm']}:{r['run']}" for r in recs if r.get(field)]
+        if flagged:
+            lines += ["", f"Runs that {words}: " + ", ".join(flagged)]
     text = "\n".join(lines)
-    (Path(out) / "report.md").write_text(text + "\n")
+    if out:
+        Path(out).write_text(text + "\n")
     print(text)
 
 
+def cmd_rescore(args):
+    """Score the stored transcripts of finished runs again, after RULES or the
+    transcript analysis changed. The graph checks are not run again."""
+    graphs = {t["id"]: t["graph"] for t in load_tasks()}
+    for d in args.runs:
+        path = Path(d) / "results.jsonl"
+        recs = [json.loads(line) for line in open(path)]
+        for rec in recs:
+            transcript = Path(d) / "runs" / rec["run"] / "transcript.jsonl"
+            if rec.get("harness_error") or not transcript.is_file():
+                continue
+            # outside_paths needs the run's temporary root, which no longer exists
+            fresh = analyse(transcript.read_text(), Path("/nonexistent"),
+                            fixture=graphs.get(rec["task"]) == "fixture")
+            for key in ("rules", "network", "max_turns_hit"):
+                rec[key] = fresh[key]
+        path.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        print(f"rescored {len(recs)} runs in {d}")
+
+
 def cmd_report(args):
-    report(args.out)
+    report(args.runs, args.baseline, Path(args.runs[0].partition("=")[0]) / "report.md"
+           if len(args.runs) == 1 else None)
 
 
 def main():
@@ -551,24 +847,29 @@ def main():
     v.add_argument("tasks", nargs="*")
     r = sub.add_parser("run")
     r.add_argument("tasks", nargs="*")
-    r.add_argument("--arms", default=",".join(ARMS))
-    r.add_argument("--repeat", type=int, default=1)
+    r.add_argument("--arm", action="append", metavar="NAME=none|builtin|DIR",
+                   help=f"an arm and where its `omnigraph skill` answers from; repeat it "
+                        f"(default: {' '.join(DEFAULT_ARMS)})")
+    r.add_argument("--repeat", type=int, default=5, help="trials per task and arm")
     r.add_argument("--parallel", type=int, default=4)
     r.add_argument("--model")
     r.add_argument("--max-turns", type=int, default=40)
     r.add_argument("--timeout", type=int, default=900)
-    r.add_argument("--skill-dir", help="serve `omnigraph skill` from this directory instead of the binary's copy")
     r.add_argument("--claude", default=os.path.realpath(shutil.which("claude") or "claude"))
     r.add_argument("--out")
     r.add_argument("--no-sandbox", dest="sandbox", action="store_false",
                    help="do not wrap agents in sandbox-exec (macOS), which hides the user's home")
     r.set_defaults(sandbox=sys.platform == "darwin")
     p = sub.add_parser("report")
-    p.add_argument("out")
+    p.add_argument("runs", nargs="+", metavar="DIR[=ARM]",
+                   help="run directories; `=ARM` relabels a run's records, to pool or compare runs")
+    p.add_argument("--baseline", help="the arm others are compared to (default: the first)")
+    s = sub.add_parser("rescore", help="re-score stored transcripts (rules, network fetches, turn cap)")
+    s.add_argument("runs", nargs="+", metavar="DIR")
     args = ap.parse_args()
     if getattr(args, "tasks", None) == []:
         args.tasks = None
-    sys.exit({"validate": cmd_validate, "run": cmd_run, "report": cmd_report}[args.cmd](args) or 0)
+    sys.exit({"validate": cmd_validate, "run": cmd_run, "report": cmd_report, "rescore": cmd_rescore}[args.cmd](args) or 0)
 
 
 if __name__ == "__main__":
