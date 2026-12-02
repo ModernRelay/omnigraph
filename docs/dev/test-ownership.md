@@ -784,7 +784,10 @@ runs one repetition with the same two binaries over a prefix of a bucket:
 the apply onto the prefix, the lock read from `cluster status`, the server
 started on the prefix, and the root's deletion. It returns early without
 `OMNIGRAPH_S3_TEST_BUCKET`, and the RustFS job of `ci.yml` enrolls it after
-the call that leaves the binaries in `target/debug`. The release tests of
+the call that leaves the binaries in `target/debug`. In CI the benchmark
+reads the RustFS version and digest from `OMNIGRAPH_S3_TEST_RUSTFS_IMAGE`,
+the exact image the job starts. Local tests without that variable use a
+synthetic benchmark identity. The release tests of
 `tests/integration/cli.rs` named `the_rebuild_route_…` own the owner loop end
 to end. Each returns early unless the build is release and
 `OMNIGRAPH_BENCH_PRODUCT` and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the
