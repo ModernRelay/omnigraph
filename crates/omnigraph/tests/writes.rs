@@ -269,8 +269,8 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
 }
 
 /// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
-/// parser sees a byte, at the engine's strict batch door and the file read the CLI uses (the server
-/// and CLI tests own their doors), with the same `load_source_bytes` refusal, which names the setting and the
+/// parser sees a byte, at the file read the CLI uses and `check_load_source_len` (the server and CLI tests own
+/// their doors; the embedded loaders are deliberately unbounded here), with the same `load_source_bytes` refusal, which names the setting and the
 /// CSV bulk path, and publishes nothing. The payloads are not valid JSON (and the file not valid
 /// UTF-8), so a refusal that came after parsing or reading would be a different error.
 /// Rust: the property is "refused before work", which only a payload that cannot parse can show.
@@ -303,15 +303,8 @@ async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_is
         }
     };
 
-    // The strict batch door (the CLI's) refuses from the length.
-    check(
-        limited
-            .load_graph_batch_as("main", None, &oversized, LoadMode::Merge, None)
-            .await
-            .unwrap_err(),
-    );
-    // The lenient embedded loader keeps its bulk-replacement contract (an overwrite may exceed
-    // the keyed envelope): the engine API applies no source bound, the doors do.
+    // The embedded engine APIs apply no source bound of their own (the lenient loader keeps its
+    // bulk-replacement contract, the strict batch its own parse accounting): the doors do.
     let lenient = limited
         .load("main", &oversized, LoadMode::Overwrite)
         .await
@@ -330,15 +323,20 @@ async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_is
             .unwrap_err(),
     );
 
-    // A source at the limit is admitted to the parser (and refused there as invalid JSON).
-    let at_limit = "x".repeat(64);
-    let error = limited
-        .load_graph_batch_as("main", None, &at_limit, LoadMode::Merge, None)
-        .await
-        .unwrap_err();
-    assert!(
-        !matches!(error, OmniError::ResourceLimitExceeded { .. }),
-        "a source of exactly the limit is not refused for its length: {error}"
+    // A file of exactly the limit is read; one byte more is refused.
+    std::fs::write(&file, "x".repeat(64)).unwrap();
+    assert_eq!(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap()
+            .len(),
+        64
+    );
+    std::fs::write(&file, "x".repeat(65)).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
     );
 
     assert_eq!(head_commit_id(uri).await, head, "nothing was published");

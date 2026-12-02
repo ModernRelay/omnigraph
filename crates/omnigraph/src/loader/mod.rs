@@ -425,9 +425,10 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
-        // The lenient loader keeps its bulk-replacement contract: an `overwrite`
-        // may exceed the keyed envelope, so the embedded API applies no source
-        // bound. The doors that carry a source (CLI, HTTP, MCP) bound it.
+        // The embedded API applies no source bound of its own: the lenient
+        // loader keeps its bulk-replacement contract (an `overwrite` may exceed
+        // the keyed envelope) and the strict batch keeps its parse and Arrow
+        // accounting. The doors that carry a source (CLI, HTTP, MCP) bound it.
         self.load_input_as(
             branch,
             base,
@@ -474,9 +475,6 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
-        // The one source rule: refused from its length, before the parser or
-        // any attempt state exists.
-        check_load_source_len(data.len() as u64, self.settings().load_source_max_bytes())?;
         self.load_input_as(
             branch,
             base,
