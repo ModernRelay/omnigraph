@@ -426,6 +426,80 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
     assert_eq!(count_rows(&db, "node:Person").await, 1);
 }
 
+/// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
+/// parser sees a byte, at the file read the CLI uses and `check_load_source_len` (the server and CLI tests own
+/// their doors; the embedded loaders are deliberately unbounded here), with the same `load_source_bytes` refusal, which names the setting and the
+/// CSV bulk path, and publishes nothing. The payloads are not valid JSON (and the file not valid
+/// UTF-8), so a refusal that came after parsing or reading would be a different error.
+/// Rust: the property is "refused before work", which only a payload that cannot parse can show.
+#[tokio::test]
+async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let limited = with_setting(&db, "load_source_max_bytes", "64");
+
+    let oversized = "{ not json ".repeat(10);
+    assert!(oversized.len() > 64);
+    let check = |error: OmniError| {
+        assert!(
+            matches!(
+                &error,
+                OmniError::ResourceLimitExceeded { resource, limit: 64, actual }
+                    if resource == "load_source_bytes" && *actual > 64
+            ),
+            "expected the source-length refusal, got {error}"
+        );
+        let text = error.to_string();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(text.contains(named), "the refusal names {named}: {text}");
+        }
+    };
+
+    // The embedded engine APIs apply no source bound of their own (the lenient loader keeps its
+    // bulk-replacement contract, the strict batch its own parse accounting): the doors do.
+    let lenient = limited
+        .load("main", &oversized, LoadMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(lenient, OmniError::ResourceLimitExceeded { .. }),
+        "the lenient embedded loader is not source-bounded: {lenient}"
+    );
+
+    // The file read the CLI door uses: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
+    let file = dir.path().join("big.jsonl");
+    std::fs::write(&file, [0xffu8; 128]).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    // A file of exactly the limit is read; one byte more is refused.
+    std::fs::write(&file, "x".repeat(64)).unwrap();
+    assert_eq!(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap()
+            .len(),
+        64
+    );
+    std::fs::write(&file, "x".repeat(65)).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    assert_eq!(head_commit_id(uri).await, head, "nothing was published");
+}
+
 /// Mutation text the parser refuses keeps its diagnostic through the engine
 /// door, as read text does: the code and the position survive, and nothing
 /// is published.

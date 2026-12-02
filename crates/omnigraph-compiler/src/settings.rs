@@ -203,7 +203,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
-        doc: "the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission",
+        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
     },
     SettingSpec {
         name: "query_memory_bytes",

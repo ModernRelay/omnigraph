@@ -6,6 +6,27 @@ pub type Result<T> = std::result::Result<T, OmniError>;
 
 const STORAGE_MESSAGE_PREFIX: &str = "storage: ";
 
+/// The resource a load source over `load_source_max_bytes` is refused under,
+/// at every door that reads a JSONL source (embedded, CLI, HTTP, MCP). The
+/// CSV door's own name is `csv_source_bytes`; both share one origin note.
+pub const LOAD_SOURCE_BYTES_RESOURCE: &str = "load_source_bytes";
+
+/// Where a named limit comes from, appended to a refusal of that resource:
+/// the setting that holds it, how it is raised, and the way around it. Empty
+/// for a resource whose limit is not a setting. One table, so every door that
+/// refuses a load source says the same thing.
+pub fn resource_limit_origin(resource: &str) -> &'static str {
+    match resource {
+        LOAD_SOURCE_BYTES_RESOURCE | "csv_source_bytes" => {
+            "; the limit is the `load_source_max_bytes` setting (default 32 MiB; set it with \
+             OMNIGRAPH_LOAD_SOURCE_MAX_BYTES or `--set load_source_max_bytes=<bytes>`, a served \
+             load only up to its server's ceiling); to load more, split the input, or load a \
+             CSV object with `load csv \"<uri>\" into <type> mode overwrite`"
+        }
+        _ => "",
+    }
+}
+
 /// Evidence supplied by the operation that owns its effect boundary, independent
 /// of the error's cause. This does not authorize replay or prove native I/O drain.
 ///
@@ -380,7 +401,7 @@ pub enum OmniError {
     /// A write was rejected before publication because its bounded
     /// physical plan would exceed an explicit safety ceiling. This is a
     /// retryable input-shaping error, not a partial-success signal.
-    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}")]
+    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource))]
     ResourceLimitExceeded {
         resource: String,
         limit: u64,
@@ -1075,6 +1096,12 @@ impl OmniError {
             type_key: type_key.into(),
             entity_id: Some(entity_id.into()),
         }
+    }
+
+    /// A load source of `actual` bytes over the `limit` of `load_source_max_bytes`,
+    /// refused before it is read or parsed.
+    pub fn load_source_over_budget(limit: u64, actual: u64) -> Self {
+        Self::resource_limit(LOAD_SOURCE_BYTES_RESOURCE, limit, actual)
     }
 
     pub fn resource_limit(resource: impl Into<String>, limit: u64, actual: u64) -> Self {

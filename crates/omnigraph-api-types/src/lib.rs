@@ -267,8 +267,8 @@ pub struct SettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = write_max_bytes_schema)]
     pub write_max_bytes: Option<i64>,
-    /// `load_source_max_bytes`: the largest object a `load csv` statement
-    /// reads, at least `1`; an `i64` like `traversal_work_limit`.
+    /// `load_source_max_bytes`: the largest source one load reads
+    /// (a `load csv` object or a JSONL source), at least `1`; an `i64` like `traversal_work_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = load_source_max_bytes_schema)]
     pub load_source_max_bytes: Option<i64>,

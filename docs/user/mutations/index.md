@@ -215,7 +215,7 @@ admits a larger object. A direct `omnigraph mutate` run installs an
 embedded-only base over a `file://` source's directory for that statement, so
 the file is admitted by the same rule, unless it overlaps the cluster's storage
 root (by default its config directory; a standalone graph's own root); a served
-run refuses a `file://` source. A refusal has `effects: none`, `action: fix`.
+run refuses a `file://` source. A refusal has `effects: none`, `action: fix`. A JSONL source (`omnigraph load`, `POST /load`, `POST /load/ndjson`, MCP `load`) is bounded by the same setting from its length, before it is read or parsed, at every door (`resource_limit`, resource `load_source_bytes`).
 
 `explain` before a `load csv` statement prints the load's plan, the same
 document a query's explain prints: the source, the one validation with each
