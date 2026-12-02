@@ -38,11 +38,11 @@ print("enum values added:",sorted(enadd))
 ida={k:v.get('operationId') for k,v in oa.items()};idb={k:v.get('operationId') for k,v in ob.items()}
 print("operationId changed:",[ (k,ida[k],idb[k]) for k in set(ida)&set(idb) if ida[k]!=idb[k]][:20])
 # params removed / newly required
-pr=[];pn=[]
+pr=[];req_new=[]
 for k in set(oa)&set(ob):
     na={(p.get('name'),p.get('in')):p for p in oa[k].get('parameters',[]) if 'name' in p}
     nb={(p.get('name'),p.get('in')):p for p in ob[k].get('parameters',[]) if 'name' in p}
     for x in set(na)-set(nb): pr.append((k,x))
     for x in set(nb)-set(na):
-        if nb[x].get('required'): pn.append((k,x))
-print("params removed:",pr[:15], len(pr));print("new required params:",pn[:10],len(pn))
+        if nb[x].get('required'): req_new.append((k,x))
+print("params removed:",pr[:15], len(pr));print("new required params:",req_new[:10],len(req_new))
