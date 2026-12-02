@@ -87,24 +87,27 @@ fn loaded_credential_is_revalidated_before_constructing_graph_or_registry_client
     }
 }
 
+/// Block until a unix-second `expiry` has passed. A request carries its
+/// credential and the CLI checks it immediately before dispatch, so a
+/// credential that expires after the client is built is refused then.
+fn wait_until_expired(expiry: i64) {
+    while OffsetDateTime::now_utc().unix_timestamp() < expiry {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[tokio::test]
-async fn loaded_data_credential_expiry_is_rechecked_after_discovery() {
+async fn loaded_data_credential_expiry_is_rechecked_before_dispatch() {
     for graph in [Some("knowledge"), None] {
         let expiry = OffsetDateTime::now_utc().unix_timestamp() + 2;
-        let data = IntentApiFixture::graph_with_discovery_hook(
-            vec![IntentReply::json(200, json!({"graphs": []}))],
-            move || {
-                while OffsetDateTime::now_utc().unix_timestamp() < expiry {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            },
-        );
+        let data = IntentApiFixture::graph(vec![IntentReply::json(200, json!({"graphs": []}))]);
         let mut context = context();
         context.endpoint = Some(data.origin.clone());
         let mut credential = identity_credential(&context, &data.origin);
         set_identity_expiry(&mut credential, expiry);
         crate::operator_routing::test_transport_scope(&[&data.origin], async {
             let client = resolve_loaded(graph, &context, credential).unwrap();
+            wait_until_expired(expiry);
             let result = if graph.is_some() {
                 client
                     .invoke_named::<Value>("write", true, None, None, None, None)
@@ -114,10 +117,9 @@ async fn loaded_data_credential_expiry_is_rechecked_after_discovery() {
             };
             assert_eq!(
                 data.requests().len(),
-                1,
+                0,
                 "expired data credentials must not be dispatched"
             );
-            assert!(!data.requests()[0].headers.contains_key("authorization"));
             assert_eq!(
                 result
                     .unwrap_err()
@@ -130,13 +132,9 @@ async fn loaded_data_credential_expiry_is_rechecked_after_discovery() {
 }
 
 #[tokio::test]
-async fn managed_mcp_credential_expiry_is_rechecked_after_discovery() {
+async fn managed_mcp_credential_expiry_is_rechecked_before_dispatch() {
     let expiry = OffsetDateTime::now_utc().unix_timestamp() + 2;
-    let data = IntentApiFixture::graph_with_discovery_hook(vec![], move || {
-        while OffsetDateTime::now_utc().unix_timestamp() < expiry {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    });
+    let data = IntentApiFixture::graph(vec![]);
     let mut context = context();
     context.endpoint = Some(data.origin.clone());
     let mut credential = identity_credential(&context, &data.origin);
@@ -152,13 +150,17 @@ async fn managed_mcp_credential_expiry_is_rechecked_after_discovery() {
             .unwrap()
             .bearer_auth(token.unwrap())
             .body("{}");
+        wait_until_expired(expiry);
         let error = http.send_mcp(request).await.unwrap_err();
         assert_eq!(
             error.downcast_ref::<crate::credential_sources::CredentialError>(),
             Some(&crate::credential_sources::CredentialError::Expired)
         );
-        assert_eq!(data.requests().len(), 1);
-        assert!(!data.requests()[0].headers.contains_key("authorization"));
+        assert_eq!(
+            data.requests().len(),
+            0,
+            "an expired credential is never dispatched"
+        );
         data.assert_complete();
     })
     .await;
@@ -178,21 +180,9 @@ fn refused_credential_removal_preserves_a_concurrent_replacement() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn valid_data_credential_remains_usable_when_control_expires_during_discovery() {
+async fn valid_data_credential_remains_usable_when_the_control_credential_expires() {
     let directory = tempfile::tempdir().unwrap();
-    let expiry = std::sync::Arc::new(std::sync::Mutex::new(None::<OffsetDateTime>));
-    let data = IntentApiFixture::graph_with_discovery_hook(
-        vec![IntentReply::json(200, json!({"graphs": []}))],
-        {
-            let expiry = expiry.clone();
-            move || {
-                let expiry = expiry.lock().unwrap().unwrap();
-                while OffsetDateTime::now_utc() < expiry {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        },
-    );
+    let data = IntentApiFixture::graph(vec![IntentReply::json(200, json!({"graphs": []}))]);
     let helper = directory.path().join("helper.sh");
     let response = directory.path().join("response.json");
     let calls = directory.path().join("calls");
@@ -228,7 +218,6 @@ async fn valid_data_credential_remains_usable_when_control_expires_during_discov
         crate::operator_routing::AUTH
             .scope(Some(authentication.clone()), async {
                 let expires = OffsetDateTime::now_utc() + time::Duration::seconds(2);
-                *expiry.lock().unwrap() = Some(expires);
                 std::fs::write(
                     &response,
                     json!({"version": 1,
@@ -242,9 +231,11 @@ async fn valid_data_credential_remains_usable_when_control_expires_during_discov
                 let credential = identity_credential(&context, &data.origin);
                 let expected = format!("Bearer {}", credential.token);
                 let client = resolve_loaded(None, &context, credential).unwrap();
+                // The control credential expires; the data credential is valid.
+                wait_until_expired(expires.unix_timestamp() + 1);
                 client.list_graphs().await.unwrap();
-                assert_eq!(data.requests().len(), 2);
-                assert_eq!(data.requests()[1].headers["authorization"], expected);
+                assert_eq!(data.requests().len(), 1);
+                assert_eq!(data.requests()[0].headers["authorization"], expected);
                 assert_eq!(
                     std::fs::read_to_string(&calls).unwrap(),
                     "called\n",

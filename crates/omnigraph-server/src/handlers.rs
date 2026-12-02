@@ -471,6 +471,115 @@ pub(crate) async fn require_bearer_auth(
     Ok(next.run(request).await)
 }
 
+/// The query parameters each protected operation declares, from the one
+/// served OpenAPI document (`served_openapi`): `(lowercase method, path
+/// template) -> names`. Derived, so a parameter the published contract does
+/// not list can never be accepted by a route.
+fn declared_query_parameters()
+-> &'static std::collections::HashMap<(String, String), std::collections::HashSet<String>> {
+    static DECLARED: std::sync::OnceLock<
+        std::collections::HashMap<(String, String), std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    DECLARED.get_or_init(|| {
+        let mut declared = std::collections::HashMap::new();
+        let mut doc = crate::served_openapi();
+        for (path, item) in &mut doc.paths.paths {
+            let operations = [
+                ("get", item.get.as_ref()),
+                ("head", item.head.as_ref()),
+                ("post", item.post.as_ref()),
+                ("put", item.put.as_ref()),
+                ("delete", item.delete.as_ref()),
+                ("patch", item.patch.as_ref()),
+            ];
+            for (method, operation) in operations {
+                let Some(operation) = operation else { continue };
+                let names = operation
+                    .parameters
+                    .iter()
+                    .flatten()
+                    .filter(|parameter| {
+                        matches!(
+                            parameter.parameter_in,
+                            utoipa::openapi::path::ParameterIn::Query
+                        )
+                    })
+                    .map(|parameter| parameter.name.clone())
+                    .collect();
+                declared.insert((method.to_string(), path.clone()), names);
+            }
+        }
+        declared
+    })
+}
+
+/// The documented operation a request addresses: the document's path
+/// templates matched segment by segment against the request's own path, the
+/// most literal template winning. The router's matched route is not enough: the
+/// branch routes dispatch `merge`, `diff` and `merge-base` as names under
+/// `/branches/{branch_name}`, which the document lists as separate paths.
+fn documented_query_names(request: &Request) -> Option<&'static std::collections::HashSet<String>> {
+    let declared = declared_query_parameters();
+    let method = request.method().as_str().to_ascii_lowercase();
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|original| original.0.path())
+        .unwrap_or_else(|| request.uri().path());
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // `HEAD` shares its `GET` operation's parameters when the document lists none of its own.
+    let methods: Vec<&str> = if method == "head" {
+        vec!["head", "get"]
+    } else {
+        vec![method.as_str()]
+    };
+    let mut best: Option<(usize, &'static std::collections::HashSet<String>)> = None;
+    for ((operation_method, template), names) in declared {
+        if !methods.contains(&operation_method.as_str()) {
+            continue;
+        }
+        let template_segments: Vec<&str> = template.trim_matches('/').split('/').collect();
+        if template_segments.len() != segments.len() {
+            continue;
+        }
+        let mut literal = 0;
+        let matches = template_segments.iter().zip(&segments).all(|(want, got)| {
+            if want.starts_with('{') && want.ends_with('}') {
+                !got.is_empty()
+            } else if want == got {
+                literal += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if matches && best.is_none_or(|(most, _)| literal > most) {
+            best = Some((literal, names));
+        }
+    }
+    best.map(|(_, names)| names)
+}
+
+/// Refuse a query parameter the addressed operation does not declare (400,
+/// before graph work). A request the document does not describe is left to the
+/// router's own refusals.
+fn refuse_unknown_query(request: &Request) -> std::result::Result<(), ApiError> {
+    let Some(query) = request.uri().query() else {
+        return Ok(());
+    };
+    let Some(names) = documented_query_names(request) else {
+        return Ok(());
+    };
+    for (name, _) in url::form_urlencoded::parse(query.as_bytes()) {
+        if !names.contains(name.as_ref()) {
+            return Err(ApiError::bad_request(format!(
+                "invalid query string: unknown query parameter '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a request whose `omnigraph-if-actor` header names another actor
 /// than its credential resolved to. It runs after authentication and the
 /// contract check, before graph resolution or any body work, and can only
@@ -480,6 +589,10 @@ pub(crate) async fn require_expected_actor(
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
+    // The request's own preconditions, shared by every protected route and run
+    // before any graph work: a query parameter the operation does not declare is
+    // refused, never ignored.
+    refuse_unknown_query(&request)?;
     let mut values = request.headers().get_all(IF_ACTOR_HEADER).iter();
     let Some(value) = values.next() else {
         return Ok(next.run(request).await);

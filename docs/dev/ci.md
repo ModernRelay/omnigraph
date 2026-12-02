@@ -398,24 +398,48 @@ Container entrypoint and Azure deployment-validation jobs test argument composit
 
 ## Compatibility declaration
 
-The server declares what it speaks in one table,
-`crates/omnigraph-api-types/src/compat.rs`: the envelope version range
-(`API_MIN`, `API_MAX`, `API_DEPRECATED`), the GQ language versions, the storage
-range and the capability registry. The envelope version is a small integer that
-covers only what every request depends on (headers, authentication, error shape,
-framing). Behaviour is a capability; the two never overlap. Jobs in `ci.yml` keep
-the table, `openapi.json`, the changelog fragments and the release manifest
-telling one story. All are in the `CI Gate` `needs:` list and run on every
-event, so they block `main`; the base is the pull request's, the merge queue's or
-the push's previous commit.
+The request carries everything it relies on, and the replica that executes it
+refuses what it does not understand before any effects ([RFC](../rfcs/2026-12-02-declared-client-contract.md)).
+Discovery (`GET /healthz`) lists the same facts for interfaces that grey out
+features; it is a convenience, never a safety mechanism. Five rules govern what
+CI has to prove:
 
-**What these checks prove, and what they do not.** They prove bookkeeping
-consistency and that evidence exists: a decision was recorded, the record
-agrees with the table, and each advertised promise names a conformance test that
-exists. They cannot tell that a change altered behaviour; a reviewer does. The
+1. **Evolve by addition.** Servers only add. Clients ignore unknown response
+   fields and treat unknown enum values as `Unknown`. Servers reject unknown
+   request fields and parameters.
+2. **One integer per surface a peer chooses across, admitted as a range:** the
+   API envelope (`Omnigraph-Api`), the GQ language (`Omnigraph-Gq`), the storage
+   format and the CLI JSON protocols. The client sends the version it was built
+   for; the server answers in it or refuses with its range. The legacy
+   `Omnigraph-Http-Api: 0.14` header is envelope 0, served for the deprecation
+   window, so the first move is an ordinary deprecation, not a reset.
+3. **Requirements travel with the request:** a new field or route (an old server
+   rejects it) or a name in `Omnigraph-Require`, which the server refuses when it
+   does not know the name.
+4. **A behaviour change is opt-in by name or bumps an integer.** No third kind.
+5. **Proof is real binaries against each other.** The release manifest and the
+   cross-version matrix are the core; `oasdiff` guards rule 1; the stated support
+   window is whatever the matrix runs.
+
+What a build understands lives in one table,
+`crates/omnigraph-api-types/src/compat.rs`: the envelope range (`API_MIN`,
+`API_MAX`, `API_DEPRECATED`), the GQ range (`GQ_MIN`, `GQ_MAX`) and the names
+`Omnigraph-Require` accepts (`REQUIREMENTS`, a name and one line each). There is
+no lifecycle, holder or promise text: the table is the names this build
+understands. A name is never reused for another behaviour, and removing one is an
+envelope bump. The jobs below keep the table, `openapi.json`, the changelog
+fragments and the release manifest telling one story. All are in the `CI Gate`
+`needs:` list and run on every event, so they block `main`; the base is the pull
+request's, the merge queue's or the push's previous commit.
+
+**What these checks prove, and what they do not.** The lint and the classifier
+prove bookkeeping consistency: a decision was recorded, the record agrees with the
+table, and the wire shape only grew unless the envelope moved. They cannot tell
+that a change altered behaviour; a reviewer does, and the cross-version matrix is
+the only mechanism that runs the old and the new binary against each other. The
 compat owner in `.github/CODEOWNERS` (advisory, like every entry there) is asked
 to review the table, the policy files, the release manifest, `openapi.json` and
-every `capabilities=none` claim, and the check prints a `notice:` line for each
+every `requirements=none` claim, and the check prints a `notice:` line for each
 such claim.
 
 ### `Compatibility Fragments`
@@ -429,142 +453,132 @@ part, so neither can waive it. Rules:
    rendering hides (`scripts/release_notes.py` strips it from the note):
 
    ```markdown
-   <!-- compat: surface=cli api=unchanged capabilities=+cli.direct_write.requires_actor_under_policy -->
+   - A note.
+   <!-- compat: surface=http,cli api=unchanged requirements=+writes.card_minimum_on_every_write -->
    ```
 
-   `surface` is a comma-separated list of distinct names from `http`, `cli`,
-   `gq`, `pg`, `cluster_yaml`, `policy`, `storage_format`. `api` is `unchanged`,
-   `add`, `retire` or `reset` (rule 6). `capabilities` is `none:<reason>` or a
-   comma-separated delta of `+name` and `-name`. Notes of other categories may
-   carry a trailer, which is then validated. The earlier field `contract=` is
-   refused with a pointer to `api=`.
-2. **A decision is required.** A pull request that changes `openapi.json` or the
-   table adds or changes some fragment, of any category, whose trailer records
-   the decision.
-3. **Delta, surface and envelope action.** The union of the deltas equals the
-   registry's base-to-head change of active names. Each delta item's registry
-   surface must be among the fragment's surfaces. `none:` is allowed only with
-   `api=unchanged`. `add`, `retire` and `reset` name `http` among their surfaces.
-4. **Durable identity.** Each registry row is `name`, `surface`, `holder`,
-   `status` (`Active` or `Retired`), `summary` (the promise) and `test`. Per
-   name, the surface and the promise never change. A row is never deleted:
-   retiring a capability sets `Status::Retired`, so the name is never freed; a
-   retired name returns only with the identical promise, which is how a revert
-   restores it. Names follow one grammar, `[a-z][a-z0-9_]*(.[a-z][a-z0-9_]*)+`,
-   in the check and in the Rust unit test. Rows are sorted. The check parses whole
-   `Capability { .. }` literals, not every `name:` in the file.
-5. **Evidence.** An active row's `test` is `path/to/file.rs::fn_name`; the file
-   must exist and contain `fn fn_name`. CI runs that test with the rest of the
-   suite; this check proves only that it exists.
-6. **The envelope range.** The trailer's `api=` must equal the move the diff
-   makes, and the range moves only up:
-   - `add` raises `API_MAX` and keeps the lower versions. The new version must
-     exceed the newest envelope version a declared stable release serves
-     (`compat/releases.json` at the base; `--released-api-max N` overrides it in
-     tests).
-   - `retire` raises `API_MIN`. Each removed version must have been listed in
-     `API_DEPRECATED`, and the first stable release whose table listed it (read
-     from the release tags) must be at least two released minors and 60 days
-     behind. This is the deprecation window of the RFC.
-   - `reset` is the one fixed move from the legacy `HTTP_API_CONTRACT` `"0.14"`
-     to the range `1..1`, judged on the base's literal, so it cannot repeat.
-   - Listing a version in `API_DEPRECATED` needs a `*.deprecated.md` fragment.
-   - Adding and retiring in one change, an empty range, or a deprecated version
-     outside the range fails.
+   `surface` is a comma list of `http`, `cli`, `gq`, `pg`, `cluster_yaml`,
+   `policy`, `storage_format`. `api` is `unchanged`, `add` or `retire`.
+   `requirements` is `none:<reason>` (no spaces in the reason) or a list of
+   `+name` and `-name`. Fragments of other categories may carry a trailer; if
+   they do it is validated. The retired fields `contract=` and `capabilities=`
+   are refused with a pointer to `api=` and `requirements=`.
+2. **A decision is recorded.** A pull request that changes `openapi.json`, the
+   table, or a wire constant of `lib.rs` (the header names and the envelope text)
+   adds or changes some fragment of any category whose trailer records it, and a
+   moved `GQ_MIN` or `GQ_MAX` names `gq`.
+3. **The delta is the diff.** The union of the fragments' `+name` and `-name`
+   equals the table's base-to-head diff of requirement names; `add` and `retire`
+   name `http`.
+4. **Names last.** A row's summary never changes; a name present in a released
+   manifest row never comes back after it was removed; removing a name needs
+   `api=add` or `api=retire` in the same pull request (an envelope bump). Names
+   follow one grammar (`[a-z][a-z0-9_]*(.[a-z][a-z0-9_]*)+`) and rows are sorted.
+5. **The envelope range moves only as the trailer says.** `api=add` raises
+   `API_MAX` past every released version and keeps the lower ones. `api=retire`
+   raises `API_MIN`, only for versions listed in `API_DEPRECATED` for at least
+   two released minors and 60 days (read from the `v*` tags and their dates); a
+   version enters `API_DEPRECATED` with a `*.deprecated.md` fragment. The first
+   move, from the legacy dotted `HTTP_API_CONTRACT` `"0.14"` (envelope 0 only) to
+   `API_MIN=0`, `API_MAX=1`, `API_DEPRECATED=[0]`, is an ordinary `api=add`.
+
+`--released` and `--released-api-max` override the tag and manifest readings in
+tests. **Limits.** The lint cannot verify that the compat owner approved a
+`none` claim. Whether a change alters behaviour is a reviewer's judgement; the
+matrix below is the only mechanical evidence.
 
 ### `OpenAPI Classification`
 
-`oasdiff changelog` compares the base and head `openapi.json` with
-`--flatten-allof` (so a schema rewritten into `allOf` is compared by what it
-describes) and the policy `.github/oasdiff-severity.txt`. The tool is pinned by
-version and archive checksum in `ci.yml`; the file format has no comments, so
-the policy is explained here:
-
-| Change | Level |
-|---|---|
-| Removed optional response property; narrowed response enum; removed response non-success status or media type; removed request property or parameter; retyped property; removed operation | ERR |
-| A new response enum value | WARN; see the allowlist below |
-| Removal after deprecation | WARN: the notice requirement is met, the classification and the floor are still owed |
-| A new optional response property, a new operation or request parameter | INFO |
-
+`oasdiff changelog` compares the base and head `openapi.json` with the severity
+policy in `.github/oasdiff-severity.txt` and `--flatten-allof`;
 `scripts/classify-openapi.py` turns the result into one sticky pull-request
-comment (the `<!-- openapi-classify -->` marker; a read-only fork token degrades
-to the job summary) and fails when:
+comment (found by its `<!-- openapi-classify -->` marker; a read-only fork token
+writes the job summary only) and fails the job. It guards rule 1, the shape of
+the wire; it never judges behaviour. `oasdiff` is pinned by version and archive
+checksum in `ci.yml`, and the job first replays the fixtures in
+`scripts/test_classify_openapi.py` through that binary (`OASDIFF_REQUIRED=1`):
+an optional response field removed, a response enum narrowed, a request element
+removed or narrowed, a retyped field, a removed status or media type, a widened
+response enum, a flattened `allOf`, and removal after deprecation.
 
-- the `Omnigraph-Api` header parameter changes are counted. They are the
-  admission identifier, derived from the envelope range (the retired
-  `Omnigraph-Http-Api` parameter is classed the same way); they are reported
-  separately and never justify an envelope move. An `api=add` therefore needs a
-  wire ERR change;
-- a wire ERR change leaves the envelope range unchanged while the newest
-  envelope version is one a stable release already serves. A break inside a
-  released version adds the next version (`api=add`) and keeps the old one
-  through its deprecation window. A second break inside an unreleased version
-  needs no new value;
-- `API_MAX` rose without a wire ERR change. `api=reset` and `api=retire` need
-  none;
-- any WARN, or any response enum addition off `.github/oasdiff-extensible-enums.txt`
-  (the properties whose supported consumers decode unknown values and prove it
-  in a test; empty today, because the Rust `ErrorCode` and `AccessAction` are
-  closed), is not acknowledged by a compat trailer in the pull request. WARNs are
-  listed in the comment, never ignored;
-- an operation is removed after deprecation and fewer than one released minor
-  and 14 days separate the removal from the first stable release that marked it
-  deprecated (read from the release tags). Parameters and properties are not
-  traced: they are listed and need the trailer.
+- The header parameters the server derives from the table (`Omnigraph-Api`,
+  `Omnigraph-Http-Api`, `Omnigraph-Require`, `Omnigraph-Gq`) are admission
+  identifiers. Their changes are reported separately and never count as the
+  shape break that justifies an envelope move, so a bump cannot supply its own
+  justification.
+- A shape break inside an envelope version a stable release already serves fails:
+  add the next version (`api=add`) and keep the old one through its window.
+  Inside an unreleased version a second break needs no new value.
+- `api=add` needs a wire ERR, except the first move (the legacy contract to the
+  range 0..1), which is an ordinary deprecation of the legacy header. `api=retire`
+  needs none.
+- No WARN is ignored. Each is listed and needs a trailer to acknowledge it.
+- A new response enum value is INFO only for properties in
+  `.github/oasdiff-extensible-enums.txt` (consumers that decode unknown values as
+  `Unknown` and prove it). It is empty today: `ErrorCode` and `AccessAction` are
+  closed in the Rust consumers. Any other addition is review-required and needs a
+  trailer. The match is by property name, not by schema.
+- Removal after deprecation is classified, needs a trailer, and for operations
+  the floor (the later of one released minor and 14 days) is read from the
+  release tags. `oasdiff` cannot express the floor, so parameters and properties
+  are listed for a reviewer.
+- An added operation or parameter is a note: a request that depends on it is a new
+  field or route, which an old server already rejects.
 
-An added operation or parameter with an empty capability diff is a note: add a
-capability if clients must detect it before sending.
-
-`scripts/test_classify_openapi.py` replays small specs through the real pinned
-binary and the checked-in policy for each class above: an optional response
-field removed (the reverted discovery change), response enum narrowing and
-widening, request narrowing, a retyped field, a removed status, a changed media
-type, removal after deprecation, an added and a retired envelope version
-(admission only) and the reset (the header swap). The `OpenAPI Classification`
-job installs the binary and runs it with `OASDIFF_REQUIRED=1`; without a binary
-the replay cases skip locally.
-
-### Release manifest
+### Release manifest and the cross-version matrix
 
 `compat/releases.json` lists the servers a client can face: every stable release
-and the rolling `edge` build, one row each, from the first release before the
-declaration to now. `scripts/release-manifest.py` owns it (`--self-test`):
+and the rolling `edge` build, one row each. A row before the envelope
+(`declared: false`) records the legacy `http_contract` it sent, verbatim, and is
+envelope 0 (`api {0, 0}`). A declared row carries `api {min, max, deprecated}`,
+`gq {min, max}`, `internal_schema {writes, serves}` and `requirements`.
+`scripts/release-manifest.py` owns it (`--self-test`):
 
-- `validate` runs in the `Compatibility Fragments` job. It checks the format;
-  that stable rows are unique and ascending with `edge` last; that no declared
-  row precedes `first_declaring` and every row from it on declares; that a
-  declared row has a legal `api` range, `gq_languages`, `internal_schema`,
-  sorted capability names of the one grammar, and a `capabilities_digest` equal
-  to the first 16 hex characters of the SHA-256 of the sorted names joined by a
-  newline (the digest every response carries in `Omnigraph-Capabilities`); and
-  that an undeclared row records only the legacy `http_contract` it sent. The
-  rows for v0.12.0 to v0.17.1 are seeded `declared: false` from each tag's
-  `HTTP_API_CONTRACT`.
-- `matrix --speaks 1[,2] [--last N]` prints the rows a client that sends those
+- `validate` runs in the `Compatibility Fragments` job: format; unique, ascending
+  stable rows with `edge` last; no declared row before `first_declaring` and
+  every row from it on declares; a legal range; sorted requirement names of the
+  one grammar; no field of the retired stamp design.
+- `matrix --speaks 1[,2] [--last N]` prints the servers a client that sends those
   envelope versions runs its live suite against: the newest `N` (default 3)
-  declared stable releases whose range intersects, the `edge` row, and a
-  `managed-pin` slot the control plane resolves. Undeclared rows are never in
-  it: they cannot serve the envelope. First-party clients read this output
-  instead of typing a server list in a workflow.
-- `generate` builds one row from `omnigraph version --json` and the table at
-  the built commit (the CLI reports the capabilities the CLI holds; the digest
-  covers the ones the server holds, which the table's `holder` column names).
-  `add` replaces a row and re-validates.
+  declared releases whose range intersects (`expect: serves`), the newest `N`
+  envelope-0 releases (`expect: refuses` for a client that does not speak 0), the
+  `edge` row and a `managed-pin` slot the control plane resolves. First-party
+  clients read this instead of typing a server list in a workflow.
+- `generate` builds one row from `omnigraph version --json` and the table at the
+  built commit; `add` replaces a row and re-validates. `build-release-archives.yml`
+  runs `generate` on the Linux x86-64 archive when the source declares an API
+  range and uploads `compat-manifest-row-<channel>`; `release.yml` attaches the
+  stable row to the release. A maintainer then runs `add` and commits
+  `compat/releases.json`; nothing commits it automatically.
 
-`build-release-archives.yml` runs `generate` on the Linux x86-64 archive when
-the source declares an API range, and uploads the row as the artifact
-`compat-manifest-row-<channel>`, outside the archive set `verify` checks.
-`release.yml` attaches the stable row to the GitHub release as
-`release-manifest-row.json`. A maintainer then runs `release-manifest.py add`
-and commits `compat/releases.json`; CI validates the result. Nothing commits
-the file automatically.
+**The matrix is the core proof.** Real binaries against each other:
+
+- **Here, on the merge path.** The `cross_version_envelope` module of the CLI's
+  `integration` binary runs in `Test Workspace` with the predecessor row
+  `release-0.17.1` (`.github/predecessors.toml`), the last release before the
+  envelope, which speaks only envelope 0 and refuses any other header shape. An
+  old server REFUSES a new client (the current CLI and raw HTTP): a typed
+  `api_contract_mismatch` with effects `none`. A new server SERVES an old client
+  while envelope 0 is inside the window: a legacy-header request is answered in
+  the legacy header, a discovery probe carries both stamps so an old CLI's
+  preflight passes, and the old CLI is admitted. A request naming both headers, a
+  wrong legacy value or neither is refused. When the window closes (`API_MIN`
+  rises) the row and its cases go (its `retire_when`).
+- **In each client's repository.** `omnigraph-ts`, `omnigraph-python` and Studio
+  run their live suites against `matrix --speaks <their envelope>`: the last `N`
+  servers they can face and the reverse refusals, plus `edge` and the managed
+  pin. These run in the client repositories, not here. Omnigraph runs the reverse
+  canary (the clients' `main` suites against `edge`) nightly.
+
+The support window is whatever the matrix runs: a version is supported when a row
+that speaks it passes, and unsupported when no row does.
 
 **Limits.** The release-workflow steps have run only through YAML and action-pin
 checks, not on a real release. The edge row is refreshed by hand from the edge
-workflow's artifact. The manifest cannot say whether a release's capabilities
-behave as promised: the clients' live suites against the rows are the check for
-undeclared drift, and they run in each client's repository, not here.
+workflow's artifact. Provisioning `release-0.17.1` downloads a published binary;
+the cases skip with a line when it is not provisioned and fail when the job
+provisions with `require`. The client-side suites and the nightly canary are not
+built in this repository.
 
 ## Full correctness graphs
 

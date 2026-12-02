@@ -55,7 +55,7 @@ request requires exactly one `Omnigraph-Api` header whose integer value is in th
 cluster-deployment calls, including `/graphs/discovery`, JSON, streams and Blob GET/HEAD. Missing,
 duplicate, combined or unsupported values return `400 api_contract_mismatch`
 after authentication but before graph lookup, body decoding or execution. This HTTP identifier is
-separate from package/storage versions and grants no permission. The envelope version is an integer decoupled from releases and covers only headers, authentication, error shape and framing; behaviour is a named capability in the [discovery document](http-contract.md#the-server-declaration). The server admits any version in its range and answers in the one asked for. [HTTP contract history](http-contract.md) lists the envelope moves.
+separate from package/storage versions and grants no permission. The envelope version is an integer decoupled from releases and covers only headers, authentication, error shape and framing; behaviour is a named capability in the [discovery document](http-contract.md#discovery). The server admits any version in its range and answers in the one asked for. [HTTP contract history](http-contract.md) lists the envelope moves.
 
 Ordinary responses, including errors and streams, carry the same header. Check
 it before decoding or emitting the body. A missing/incompatible response header

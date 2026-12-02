@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
-"""The release manifest: what each release declares, one row each.
+"""The release manifest: what each release understands, one row each.
 
 `compat/releases.json` lists the releases a client can face as a server: the
 stable releases and the rolling `edge` build. Each client runs its live suite
-against the rows its envelope versions intersect, plus `edge` and the managed
-pin (docs/dev/ci.md, "Release manifest"). The manifest is the only list of
-"which servers"; no workflow types one in.
+against the rows its envelope versions intersect, plus the old envelope-0
+servers (which must refuse it), `edge` and the managed pin (docs/dev/ci.md,
+"Release manifest and the cross-version matrix"). The manifest is the only list
+of "which servers"; no workflow types one in, and the support window is
+whatever the matrix runs.
 
     release-manifest.py validate [--manifest compat/releases.json]
     release-manifest.py matrix --speaks 1[,2] [--last N]
     release-manifest.py generate --version-json FILE --compat-source FILE [--channel stable|edge] [--released DATE] [--out FILE]
     release-manifest.py add --row FILE [--manifest compat/releases.json]
 
-Rows of releases before the declaration (`declared: false`) carry only the
-legacy `http_contract` they sent; they cannot be a server for a client that
-speaks the envelope version, and the matrix omits them.
+A row of a release before the declaration (`declared: false`) records the legacy
+`http_contract` it sent (`0.x`, verbatim) and is envelope 0 (`api {0, 0}`). A
+declared row carries `api {min, max, deprecated}`, `gq {min, max}`,
+`internal_schema {writes, serves}` and `requirements` (the names the build
+understands). The envelope-0 rows are the servers a new client must be refused
+by.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import re
@@ -38,13 +42,6 @@ DEFAULT = "compat/releases.json"
 FORMAT = 1
 STABLE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 EDGE = "edge"
-HOLDS_SERVER = ("Server", "Both")
-
-
-def capabilities_digest(names: list[str]) -> str:
-    """The digest every response's `omnigraph-capabilities` header carries: the
-    first 16 hex characters of the SHA-256 of the sorted names joined by a newline."""
-    return hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()[:16]
 
 
 def version_key(release: str) -> tuple[int, int, int]:
@@ -107,88 +104,93 @@ def validate(manifest: dict) -> list[str]:
         else:
             if not isinstance(row.get("http_contract"), str) or not re.fullmatch(r"\d+\.\d+", row["http_contract"]):
                 errors.append(f"{where}: an undeclared row records the legacy `http_contract` it sent (N.M)")
-            for key in ("api", "capabilities_digest"):
-                if row.get(key) is not None:
-                    errors.append(f"{where}: an undeclared row has no {key}")
-            if row.get("capabilities", []) != []:
-                errors.append(f"{where}: an undeclared row lists no capabilities")
+            if row.get("api") != {"min": 0, "max": 0, "deprecated": []}:
+                errors.append(f"{where}: an undeclared row is envelope 0: api {{min: 0, max: 0, deprecated: []}}")
+            if row.get("requirements", []) != []:
+                errors.append(f"{where}: an undeclared row lists no requirements")
     return errors
 
 
 def validate_declared(where: str, row: dict) -> list[str]:
     errors: list[str] = []
+    for retired in ("capabilities", "capabilities_digest", "cli_capabilities", "gq_languages"):
+        if retired in row:
+            errors.append(f"{where}: `{retired}` is not a field of a revision-3 row")
     api = row.get("api")
     if not (isinstance(api, dict) and all(isinstance(api.get(k), int) for k in ("min", "max"))
             and isinstance(api.get("deprecated", []), list)):
         errors.append(f"{where}: a declared row has api {{min, max, deprecated}}")
-    elif not 1 <= api["min"] <= api["max"] or not set(api.get("deprecated", [])) <= set(range(api["min"], api["max"] + 1)):
+    elif not 0 <= api["min"] <= api["max"] or not set(api.get("deprecated", [])) <= set(range(api["min"], api["max"] + 1)):
         errors.append(f"{where}: api range {api['min']}..{api['max']} (deprecated {api.get('deprecated')}) is not a legal range")
-    languages = row.get("gq_languages")
-    if not (isinstance(languages, list) and languages and all(isinstance(v, str) for v in languages)):
-        errors.append(f"{where}: gq_languages is a non-empty list of strings")
+    gq = row.get("gq")
+    if not (isinstance(gq, dict) and isinstance(gq.get("min"), int) and isinstance(gq.get("max"), int)
+            and gq["min"] <= gq["max"]):
+        errors.append(f"{where}: gq is {{min, max}} with min <= max")
     schema = row.get("internal_schema")
     if not (isinstance(schema, dict) and isinstance(schema.get("writes"), int)
             and isinstance(schema.get("serves"), list) and len(schema["serves"]) == 2):
         errors.append(f"{where}: internal_schema is {{writes, serves: [lo, hi]}}")
-    names = row.get("capabilities")
+    names = row.get("requirements")
     if not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
-        errors.append(f"{where}: capabilities is a list of names")
+        errors.append(f"{where}: requirements is a list of names")
         return errors
     for name in names:
         if not lint.NAME.fullmatch(name):
-            errors.append(f"{where}: capability `{name}` is not dotted lowercase {lint.NAME.pattern}")
+            errors.append(f"{where}: requirement `{name}` is not dotted lowercase {lint.NAME.pattern}")
     if names != sorted(names) or len(set(names)) != len(names):
-        errors.append(f"{where}: capabilities are sorted and unique")
-    if row.get("capabilities_digest") != capabilities_digest(names):
-        errors.append(f"{where}: capabilities_digest {row.get('capabilities_digest')!r} is not "
-                      f"{capabilities_digest(names)!r}, the digest of the listed names")
+        errors.append(f"{where}: requirements are sorted and unique")
     return errors
 
 
 def matrix(manifest: dict, speaks: set[int], last: int) -> list[dict]:
-    """The servers a client that sends `speaks` must run its live suite against:
-    the newest `last` declared stable releases whose range intersects, the edge
-    build, and the managed pin (resolved by the control plane, not here)."""
-    chosen = []
-    for row in manifest["releases"]:
-        if row["channel"] != "stable" or not row["declared"]:
-            continue
-        api = row["api"]
-        if speaks & set(range(api["min"], api["max"] + 1)):
-            chosen.append(row)
-    chosen = sorted(chosen, key=lambda row: version_key(row["release"]))[-last:]
-    result = [{"kind": "release", "release": row["release"], "api": row["api"]} for row in chosen]
+    """The servers a client that sends `speaks` must run its live suite against.
+
+    - `release`: the newest `last` declared stable releases whose envelope range
+      intersects (`expect: serves`);
+    - `legacy-envelope-0`: the newest `last` stable releases before the
+      envelope, which speak only envelope 0 (`expect: refuses` unless the client
+      speaks 0): the proof that an old server refuses a new client;
+    - `edge`: the rolling build, when its range intersects;
+    - `managed-pin`: resolved by the control plane, not here."""
+    declared = [row for row in manifest["releases"] if row["channel"] == "stable" and row["declared"]
+                and speaks & set(range(row["api"]["min"], row["api"]["max"] + 1))]
+    declared = sorted(declared, key=lambda row: version_key(row["release"]))[-last:]
+    result = [{"kind": "release", "release": row["release"], "api": row["api"], "expect": "serves"}
+              for row in declared]
+    legacy = [row for row in manifest["releases"] if row["channel"] == "stable" and not row["declared"]]
+    legacy = sorted(legacy, key=lambda row: version_key(row["release"]))[-last:]
+    expect = "serves" if 0 in speaks else "refuses"
+    result += [{"kind": "legacy-envelope-0", "release": row["release"], "api": row["api"],
+                "http_contract": row["http_contract"], "expect": expect} for row in legacy]
     edge = next((row for row in manifest["releases"] if row["channel"] == "edge"), None)
     if edge is not None and speaks & set(range(edge["api"]["min"], edge["api"]["max"] + 1)):
-        result.append({"kind": "edge", "release": EDGE, "api": edge["api"]})
-    result.append({"kind": "managed-pin", "release": None, "api": None})
+        result.append({"kind": "edge", "release": EDGE, "api": edge["api"], "expect": "serves"})
+    result.append({"kind": "managed-pin", "release": None, "api": None, "expect": "serves"})
     return result
 
 
 def generate(version_json: dict, compat_source: str, channel: str, released: str | None) -> dict:
     """One row, from `omnigraph version --json` and the table at the built commit.
 
-    The CLI reports the capabilities the CLI holds; the digest every response
-    carries covers the ones the SERVER holds, which the table's `holder` column
-    names, so the server list comes from the table."""
+    The requirement names are the server's: they come from the table's
+    `REQUIREMENTS`, because the CLI reports only what it needs itself."""
     rows, problems = lint.parse_rows(compat_source)
     if problems:
         raise SystemExit("; ".join(problems))
-    server = sorted(name for name, row in rows.items() if row["active"] and row["holder"] in HOLDS_SERVER)
-    cli = sorted(version_json.get("capabilities", []))
-    api = version_json["api"]
+    server_api = lint.parse_api(compat_source, None)
+    gq = lint.parse_gq(compat_source)
+    if server_api is None or server_api["max"] is None or gq is None:
+        raise SystemExit("the table declares no API_MIN, API_MAX, GQ_MIN or GQ_MAX")
     version = str(version_json["version"])
     core = version.split("-")[0].split("+")[0]
     row = {
         "release": core if channel == "stable" else EDGE,
         "channel": channel,
         "declared": True,
-        "api": {"min": int(api["min"]), "max": int(api["max"]), "deprecated": sorted(api.get("deprecated", []))},
-        "gq_languages": list(version_json["gq_languages"]),
+        "api": {"min": server_api["min"], "max": server_api["max"], "deprecated": server_api["deprecated"]},
+        "gq": {"min": gq[0], "max": gq[1]},
         "internal_schema": version_json["internal_schema"],
-        "capabilities": server,
-        "cli_capabilities": cli,
-        "capabilities_digest": capabilities_digest(server),
+        "requirements": sorted(rows),
         "build": version,
     }
     if version_json.get("commit"):

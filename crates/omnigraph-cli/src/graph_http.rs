@@ -4,16 +4,13 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::bail;
-use omnigraph_api_types::compat::{self, ApiRange, Direction};
 use omnigraph_api_types::{
-    API_VERSION_HEADER, BUILD_HEADER, CAPABILITIES_HEADER, ErrorCode, IF_ACTOR_HEADER,
+    API_VERSION, API_VERSION_HEADER, ErrorCode, IF_ACTOR_HEADER, LEGACY_API_HEADER,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 
 use crate::helpers::MissingCredential;
-
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The total time one managed JSON request may take, connection and receipt
 /// included. A self-hosted transport sets no deadline of its own, whichever
@@ -221,290 +218,45 @@ fn unix_transport(_root: &str) -> Result<ServerTransport> {
     bail!("invalid server address: a unix:// server needs a Unix platform")
 }
 
-/// A failure establishing the contract for this request. Earlier requests in a
-/// compound command may already have effects; this marker says nothing about them.
+/// A response that is not an envelope-1 answer, so no contract was
+/// established. The request carries everything it relies on and the server
+/// refuses what it does not understand, so a refusal by an envelope-1 server is
+/// its own 400 body and never reaches this type.
 #[derive(Debug, Serialize)]
 pub(crate) struct ApiContractError {
     pub(crate) error: String,
     pub(crate) code: ErrorCode,
     pub(crate) http_status: Option<u16>,
+    /// Always true: the CLI dispatches first and the server refuses.
     pub(crate) request_dispatched: bool,
-    /// Which stage failed; see [`ContractFailure`].
-    pub(crate) kind: ContractFailure,
-    /// The capabilities the operation requires that the server's declaration
-    /// lacks; set with [`ContractFailure::MissingCapabilities`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) missing_capabilities: Vec<String>,
-    /// Both sides of a contract mismatch, when the server's side was readable.
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub(crate) mismatch: Option<ContractMismatch>,
-}
-
-/// The stage at which the contract failed, so a caller never reads a refusal
-/// as an unknown outcome or the reverse. A verified pre-effect refusal by the
-/// server is its own 400 `api_contract_mismatch` body (`api_contract`), not one
-/// of these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ContractFailure {
-    /// Discovery could not establish the contract; the data request was not sent.
-    DiscoveryFailed,
-    /// The server's declaration lacks a capability the operation requires; the
-    /// data request was not sent.
-    MissingCapabilities,
-    /// A response after dispatch did not carry a trustworthy contract: the
-    /// request's effects are unknown.
-    UnknownOutcome,
-}
-
-/// What this CLI speaks and what the server declared, with the side to
-/// upgrade. The same content, in every first-party client, of a refused
-/// envelope version.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct ContractMismatch {
-    pub(crate) client_speaks: Vec<u32>,
-    /// The server's envelope range, from `GET /healthz`, when it was readable.
-    pub(crate) server_api: Option<ApiRange>,
-    /// The version on the server's response header, when it carried exactly one.
-    pub(crate) server_speaks: Option<u32>,
-    /// The build that answered, from its `omnigraph-build` header or `version`.
-    pub(crate) server_release: Option<String>,
-    pub(crate) direction: Direction,
-}
-
-/// The envelope versions the CLI implements; every version it can send. The
-/// highest in the server's range is used.
-pub(crate) const CLIENT_API: &[u32] = &[compat::API_MAX];
-
-/// What `GET /healthz` says, read tolerantly: a server that predates the
-/// envelope lacks every field but `version`.
-#[derive(Debug, Default, serde::Deserialize)]
-struct ServerDeclaration {
-    version: Option<String>,
-    api: Option<ApiRange>,
-    capabilities: Option<Vec<String>>,
-    capabilities_digest: Option<String>,
-}
-
-/// The most of `GET /healthz` the CLI reads. The declaration is a few
-/// kilobytes; a larger body is not one.
-const DECLARATION_BYTE_LIMIT: usize = 64 * 1024;
-
-impl ServerDeclaration {
-    /// Whether the body agrees with itself and with the stamps of the response
-    /// that carried it: the range is well formed and holds the version the probe
-    /// saw, and the digest the body states is both the digest header's and the
-    /// digest of the capabilities it lists. A contradictory declaration is not
-    /// used.
-    fn consistent_with(&self, served: u32, digest_header: Option<&str>) -> bool {
-        let range_holds_served = self
-            .api
-            .as_ref()
-            .is_none_or(|api| api.min <= api.max && api.admits(served));
-        let digest_agrees = match (&self.capabilities, &self.capabilities_digest) {
-            (Some(capabilities), Some(digest)) => {
-                compat::capabilities_digest(capabilities) == *digest
-                    && digest_header.is_none_or(|header| header == digest)
-            }
-            (None, None) => true,
-            // A list without a digest, or the reverse, is not a declaration.
-            _ => false,
-        };
-        range_holds_served && digest_agrees
-    }
-}
-
-impl ContractMismatch {
-    fn new(
-        served: Option<u32>,
-        release: Option<String>,
-        declared: Option<ServerDeclaration>,
-    ) -> Self {
-        let declared = declared.unwrap_or_default();
-        // Direction exists only when the client's versions and the server's
-        // range are wholly ordered.
-        let direction = match (&declared.api, served) {
-            (Some(range), _) => Direction::between(CLIENT_API, range),
-            (None, Some(version)) => Direction::between(
-                CLIENT_API,
-                &ApiRange {
-                    min: version,
-                    max: version,
-                    deprecated: Vec::new(),
-                },
-            ),
-            (None, None) => Direction::Unknown,
-        };
-        Self {
-            client_speaks: CLIENT_API.to_vec(),
-            server_api: declared.api,
-            server_speaks: served,
-            server_release: declared.version.or(release),
-            direction,
-        }
-    }
-
-    /// One message with the same content in every client: both sides, the
-    /// side to upgrade, and whether the request was sent.
-    fn message(&self, request_dispatched: bool) -> String {
-        let versions = match (&self.server_api, self.server_speaks) {
-            (Some(range), _) if range.min == range.max => Some(format!("version {}", range.max)),
-            (Some(range), _) => Some(format!("versions {} to {}", range.min, range.max)),
-            (None, Some(version)) => Some(format!("version {version}")),
-            (None, None) => None,
-        };
-        let server = match (versions, &self.server_release) {
-            (Some(versions), Some(release)) => {
-                format!("This server admits Omnigraph API envelope {versions} (release {release})")
-            }
-            (Some(versions), None) => {
-                format!("This server admits Omnigraph API envelope {versions}")
-            }
-            (None, _) => "This server did not state an Omnigraph API envelope version".to_string(),
-        };
-        let speaks = self
-            .client_speaks
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let remedy = match self.direction {
-            Direction::ClientNewer => "server is older than this CLI: upgrade the server to a release whose range includes the CLI's version, or use an older omnigraph CLI".to_string(),
-            Direction::ClientOlder => "CLI is older than the server: upgrade omnigraph to a release that speaks a version in the server's range".to_string(),
-            Direction::Unknown => "versions do not line up on one side: compare the two ranges and upgrade the side that lacks the other's version".to_string(),
-        };
-        let sent = if request_dispatched {
-            "This request's effects are unknown; do not retry automatically."
-        } else {
-            "No request was sent."
-        };
-        format!(
-            "{server}; this omnigraph CLI {} speaks {speaks}. The {remedy}. {sent}",
-            omnigraph_api_types::build::reported_version(env!("CARGO_PKG_VERSION")),
-        )
-    }
 }
 
 impl ApiContractError {
-    fn discovery(status: Option<StatusCode>) -> Self {
+    /// The server answered in the legacy envelope 0 only: it predates
+    /// envelope 1 and refused the request before any graph work, which is what
+    /// its own contract promises for a request it does not recognise.
+    fn legacy_server(status: StatusCode) -> Self {
         Self {
             error: format!(
-                "could not establish {API_VERSION_HEADER} through successful server discovery; this data request was not sent; configure the server root and select the graph separately"
-            ),
-            code: ErrorCode::ApiContractMismatch,
-            http_status: status.map(|status| status.as_u16()),
-            request_dispatched: false,
-            kind: ContractFailure::DiscoveryFailed,
-            missing_capabilities: Vec::new(),
-            mismatch: None,
-        }
-    }
-
-    fn discovery_transport(error: reqwest::Error, transport: &ServerTransport) -> Self {
-        // Classify the typed cause instead of rendering its source chain:
-        // connector errors can contain URLs or reflected credentials.
-        let cause = if error.is_timeout() {
-            "server discovery timed out"
-        } else if error.is_connect() {
-            match transport {
-                ServerTransport::Tcp => {
-                    "server discovery connection failed (DNS, TCP, proxy, or TLS)"
-                }
-                #[cfg(unix)]
-                ServerTransport::Unix { .. } => "server discovery connection failed (Unix socket)",
-            }
-        } else {
-            "server discovery transport failed"
-        };
-        Self {
-            error: format!(
-                "{cause}; could not establish {API_VERSION_HEADER}; this data request was not sent"
-            ),
-            code: ErrorCode::ApiContractMismatch,
-            http_status: error.status().map(|status| status.as_u16()),
-            request_dispatched: false,
-            kind: ContractFailure::DiscoveryFailed,
-            missing_capabilities: Vec::new(),
-            mismatch: None,
-        }
-    }
-
-    /// The server answered with a contract this CLI does not speak.
-    fn mismatched(
-        status: StatusCode,
-        mismatch: ContractMismatch,
-        request_dispatched: bool,
-    ) -> Self {
-        Self {
-            error: mismatch.message(request_dispatched),
-            code: ErrorCode::ApiContractMismatch,
-            http_status: Some(status.as_u16()),
-            request_dispatched,
-            kind: if request_dispatched {
-                ContractFailure::UnknownOutcome
-            } else {
-                ContractFailure::DiscoveryFailed
-            },
-            missing_capabilities: Vec::new(),
-            mismatch: Some(mismatch),
-        }
-    }
-
-    /// The server speaks an accepted contract but its declaration lacks a
-    /// capability the operation requires. Nothing was sent.
-    fn missing(missing: Vec<String>, mismatch: ContractMismatch) -> Self {
-        Self {
-            error: format!(
-                "This server{} does not declare the capabilit{} this command requires: {}. \
-                 Upgrade the server to a release that declares {}, or drop the option that needs {}. No request was sent.",
-                mismatch
-                    .server_release
-                    .as_ref()
-                    .map_or(String::new(), |release| format!(" (release {release})")),
-                if missing.len() == 1 { "y" } else { "ies" },
-                missing.join(", "),
-                if missing.len() == 1 { "it" } else { "them" },
-                if missing.len() == 1 { "it" } else { "them" },
-            ),
-            code: ErrorCode::ApiContractMismatch,
-            http_status: None,
-            request_dispatched: false,
-            kind: ContractFailure::MissingCapabilities,
-            missing_capabilities: missing,
-            mismatch: Some(mismatch),
-        }
-    }
-
-    /// The response was stamped by a build whose capability set differs from the
-    /// one discovery read: a mixed fleet answered. The effects are unknown.
-    fn other_build(status: StatusCode, build: Option<&str>) -> Self {
-        Self {
-            error: format!(
-                "the response came from {}, whose capability set differs from the one discovered; this request's effects are unknown: settle it from history, do not retry automatically",
-                build.map_or("another build".to_string(), |build| format!(
-                    "build {build}"
-                )),
+                "this server answered only in the legacy {LEGACY_API_HEADER} header: it predates envelope version {API_VERSION}, which this omnigraph CLI {} sends in {API_VERSION_HEADER}. Upgrade the server to a release that admits envelope {API_VERSION}, or use an older omnigraph CLI. The server refused the request before any effect.",
+                omnigraph_api_types::build::reported_version(env!("CARGO_PKG_VERSION")),
             ),
             code: ErrorCode::ApiContractMismatch,
             http_status: Some(status.as_u16()),
             request_dispatched: true,
-            kind: ContractFailure::UnknownOutcome,
-            missing_capabilities: Vec::new(),
-            mismatch: None,
         }
     }
 
+    /// The response carried neither envelope header: it is not an answer of an
+    /// Omnigraph server of any envelope, or a proxy replaced it.
     fn response(status: StatusCode) -> Self {
         Self {
             error: format!(
-                "server response did not carry exactly the {API_VERSION_HEADER} version this request named; this request's effects are unknown; do not retry automatically"
+                "server response did not carry the {API_VERSION_HEADER} version this request named; this request's effects are unknown; do not retry automatically"
             ),
             code: ErrorCode::ApiContractMismatch,
             http_status: Some(status.as_u16()),
             request_dispatched: true,
-            kind: ContractFailure::UnknownOutcome,
-            missing_capabilities: Vec::new(),
-            mismatch: None,
         }
     }
 }
@@ -730,36 +482,27 @@ impl GraphHttpClient {
         })
     }
 
+    /// Send a graph request. The request carries what it relies on: the
+    /// envelope version this CLI was built for (`Omnigraph-Api`) and, for `--as`,
+    /// the actor it asserts. There is no preflight: the server refuses what it
+    /// does not understand before any effect, and its refusal names its range.
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response> {
-        let (request, discovered) = self.discovered(request).await?;
+        let request = self.prepared(request.header(API_VERSION_HEADER, API_VERSION))?;
         let bearer = self.validate_credential(&request)?;
         crate::command_outcome::dispatched(request.method());
         let mut response = self.client.execute(request).await?;
         crate::command_outcome::response(response.status(), response.headers(), bearer.as_deref());
-        // Verify after the fact which build answered and in what shape. The
-        // request is already sent: no second request, no fallback, and a body
-        // that carries no trustworthy stamp is not read as a refusal.
+        // A server that answers in envelope 1 names it. One that answers only in
+        // the legacy header predates envelope 1; anything else is not an
+        // Omnigraph answer.
         match served_version(&response) {
-            Served::Version(version) if version == discovered.version => {}
-            Served::Version(version) => {
-                let release = header_text(&response, BUILD_HEADER);
-                return Err(ApiContractError::mismatched(
-                    response.status(),
-                    ContractMismatch::new(Some(version), release, None),
-                    true,
-                )
-                .into());
+            Served::Version(version) if version.to_string() == API_VERSION => {}
+            Served::Absent if response.headers().contains_key(LEGACY_API_HEADER) => {
+                return Err(ApiContractError::legacy_server(response.status()).into());
             }
-            Served::Absent => return Err(ApiContractError::response(response.status()).into()),
-        }
-        if let Some(expected) = &discovered.capabilities_digest
-            && header_text(&response, CAPABILITIES_HEADER).as_deref() != Some(expected.as_str())
-        {
-            return Err(ApiContractError::other_build(
-                response.status(),
-                header_text(&response, BUILD_HEADER).as_deref(),
-            )
-            .into());
+            Served::Version(_) | Served::Absent => {
+                return Err(ApiContractError::response(response.status()).into());
+            }
         }
         if response.status() == StatusCode::UNAUTHORIZED
             && bearer.is_none()
@@ -798,171 +541,27 @@ impl GraphHttpClient {
     }
 
     /// [`Self::send`] for `/mcp`, which follows the MCP transport instead of
-    /// the graph contract: the request is scoped, asserts its actor and is
-    /// preceded by discovery as every other is, but the server stamps no
-    /// contract header on an MCP answer, so none is required. Every answer,
-    /// a 401 included, is the caller's to read.
+    /// the graph contract: the request is scoped and asserts its actor, and the
+    /// server stamps no envelope header on an MCP answer, so none is sent or
+    /// required. Every answer, a 401 included, is the caller's to read.
     pub(crate) async fn send_mcp(&self, request: RequestBuilder) -> Result<Response> {
-        let (request, _) = self.discovered(request).await?;
+        let request = self.prepared(request)?;
         self.validate_credential(&request)?;
         Ok(self.client.execute(request).await?)
     }
 
-    /// The request with its envelope and actor headers, once its route lies
-    /// in the captured scope and a fresh discovery probe established an
-    /// envelope version both sides speak. Nothing of the request has been sent
-    /// when this fails.
-    async fn discovered(&self, request: RequestBuilder) -> Result<(reqwest::Request, Discovered)> {
+    /// The request with its actor header, once its route lies in the captured
+    /// scope. A nested endpoint declaration cannot silently replace the already
+    /// captured credential owner.
+    fn prepared(&self, request: RequestBuilder) -> Result<reqwest::Request> {
         let mut request = request;
         if let Some(actor) = &self.expected_actor {
             request = request.header(IF_ACTOR_HEADER, actor);
         }
-        let mut request = request.build()?;
-        // Validate the exact route before even public discovery. A nested endpoint
-        // declaration cannot silently replace the already captured credential owner.
+        let request = request.build()?;
         self.validate_scope(request.url())?;
-        self.validate_scope(&self.health_url)?;
-        // No bearer and no body consumption. A fresh probe precedes each data
-        // request; it is discovery, not a fence against a changed backend.
-        let discovery = self
-            .client
-            .head(self.health_url.clone())
-            .timeout(DISCOVERY_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| ApiContractError::discovery_transport(error, &self.transport))?;
-        if !discovery.status().is_success() {
-            return Err(ApiContractError::discovery(Some(discovery.status())).into());
-        }
-        let served = match served_version(&discovery) {
-            Served::Version(value) => value,
-            Served::Absent => {
-                return Err(ApiContractError::discovery(Some(discovery.status())).into());
-            }
-        };
-        let release = header_text(&discovery, BUILD_HEADER);
-        // A probe names only the server's highest version. When that is one the
-        // CLI speaks and the operation needs no capability, the probe decides.
-        // Anything else reads the declaration, once, from one bounded GET.
-        let required = self.required_capabilities();
-        let direct = CLIENT_API.contains(&served);
-        let declared = if direct && required.is_empty() {
-            None
-        } else {
-            self.declared(served).await
-        };
-        let version = if direct {
-            served
-        } else {
-            // Membership in a range, not equality: a server whose highest
-            // version is newer may still admit one the CLI speaks. Only its
-            // declaration says so.
-            match declared
-                .as_ref()
-                .and_then(|declared| declared.api.as_ref())
-                .and_then(|api| compat::negotiated(CLIENT_API, api))
-            {
-                Some(version) => version,
-                None => {
-                    return Err(ApiContractError::mismatched(
-                        discovery.status(),
-                        ContractMismatch::new(Some(served), release, declared),
-                        false,
-                    )
-                    .into());
-                }
-            }
-        };
-        // A server whose declaration is missing or unreadable promises nothing,
-        // so a required capability is missing; it is never assumed from the
-        // release or from the probe.
-        let capabilities_digest = if required.is_empty() {
-            None
-        } else {
-            let have = declared
-                .as_ref()
-                .and_then(|declared| declared.capabilities.as_deref())
-                .unwrap_or_default();
-            let missing = compat::missing_capabilities(&required, have);
-            if !missing.is_empty() {
-                return Err(ApiContractError::missing(
-                    missing.into_iter().map(str::to_string).collect(),
-                    ContractMismatch::new(Some(served), release, declared),
-                )
-                .into());
-            }
-            declared
-                .as_ref()
-                .and_then(|declared| declared.capabilities_digest.clone())
-        };
-        request.headers_mut().insert(
-            API_VERSION_HEADER,
-            reqwest::header::HeaderValue::from_str(&compat::version_text(version))
-                .expect("a decimal is a header value"),
-        );
-        Ok((
-            request,
-            Discovered {
-                version,
-                capabilities_digest,
-            },
-        ))
+        Ok(request)
     }
-
-    /// The capabilities this client's request needs the server to hold. A
-    /// request that asserts an actor (`--as`) needs the server to enforce the
-    /// assertion; a server that ignores `Omnigraph-If-Actor` would run the
-    /// write as the credential's actor.
-    fn required_capabilities(&self) -> Vec<&'static str> {
-        let mut required = Vec::new();
-        if self.expected_actor.is_some() {
-            required.push("http.if_actor_header");
-        }
-        required
-    }
-
-    /// The server's declaration from `GET /healthz`, public and
-    /// credential-free: one bounded read, validated against the version the
-    /// preceding probe saw (`served`), against the stamps of its own response
-    /// and against itself. `None` when it cannot be read within the discovery
-    /// bound or contradicts itself.
-    async fn declared(&self, served: u32) -> Option<ServerDeclaration> {
-        let mut response = self
-            .client
-            .get(self.health_url.clone())
-            .timeout(DISCOVERY_TIMEOUT)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        match served_version(&response) {
-            Served::Version(value) if value == served => {}
-            _ => return None,
-        }
-        let digest = header_text(&response, CAPABILITIES_HEADER);
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len() + chunk.len() > DECLARATION_BYTE_LIMIT {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let declared: ServerDeclaration = serde_json::from_slice(&body).ok()?;
-        declared
-            .consistent_with(served, digest.as_deref())
-            .then_some(declared)
-    }
-}
-
-/// What discovery established for one request.
-struct Discovered {
-    /// The envelope version the request names and the response must carry.
-    version: u32,
-    /// The capability-set digest of the build discovery read, when the operation
-    /// depends on capabilities; the response must carry the same.
-    capabilities_digest: Option<String>,
 }
 
 enum Served {
@@ -975,17 +574,8 @@ enum Served {
 fn served_version(response: &Response) -> Served {
     let mut values = response.headers().get_all(API_VERSION_HEADER).iter();
     match (values.next(), values.next()) {
-        (Some(value), None) => {
-            compat::parse_version(value.as_bytes()).map_or(Served::Absent, Served::Version)
-        }
+        (Some(value), None) => omnigraph_api_types::compat::parse_version(value.as_bytes())
+            .map_or(Served::Absent, Served::Version),
         _ => Served::Absent,
-    }
-}
-
-fn header_text(response: &Response, name: &str) -> Option<String> {
-    let mut values = response.headers().get_all(name).iter();
-    match (values.next(), values.next()) {
-        (Some(value), None) => value.to_str().ok().map(str::to_string),
-        _ => None,
     }
 }

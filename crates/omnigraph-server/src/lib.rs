@@ -547,7 +547,9 @@ enum ApiErrorDetails {
     WriterFenced(api::WriterFencedOutput),
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
-    ApiContract(api::compat::ApiRange),
+    /// The envelope range this server admits, and any `Omnigraph-Require`
+    /// names it does not understand.
+    ApiContract(api::compat::ApiRange, Vec<String>),
     ComputeRefusal(api::ComputeRefusalOutput),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
@@ -594,7 +596,7 @@ impl ApiErrorDetails {
             | Self::BlobPreconditionFailure(_)
             | Self::BranchStartRefusal(_)
             | Self::Diagnostic(_)
-            | Self::ApiContract(_)
+            | Self::ApiContract(..)
             | Self::Unauthenticated(_) => DetailClass::Refusal,
             Self::RecoveryRequired(_)
             | Self::FullTextIndexRebuildRequired(_)
@@ -2201,7 +2203,10 @@ impl ApiError {
                 ApiErrorDetails::WriterFenced(value) => output.writer_fenced = Some(value),
                 ApiErrorDetails::KeyConflict(value) => output.key_conflict = Some(value),
                 ApiErrorDetails::ResourceLimit(value) => output.resource_limit = Some(value),
-                ApiErrorDetails::ApiContract(value) => output.api_contract = Some(value),
+                ApiErrorDetails::ApiContract(range, unknown) => {
+                    output.api_contract = Some(range);
+                    output.unknown_requirements = unknown;
+                }
                 ApiErrorDetails::ComputeRefusal(value) => output.compute_refusal = Some(value),
                 ApiErrorDetails::BlobRange(value) => output.blob_range = Some(value),
                 ApiErrorDetails::ExternalBlobSource(value) => {

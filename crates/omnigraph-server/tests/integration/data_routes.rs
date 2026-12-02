@@ -3875,11 +3875,16 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
     let (status, explicit_history) = get_json(&app, g("/commits?listing=history")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(explicit_history, history);
+    // Servers refuse a parameter they do not understand rather than ignore it
+    // (rule 1 of the compatibility design); the retired keys are no different.
     let (status, with_unknown) = get_json(&app, g("/commits?future_option=ignored")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        with_unknown, history,
-        "only the two retired keys change unknown-key handling"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{with_unknown}");
+    assert!(
+        with_unknown["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown query parameter 'future_option'"),
+        "{with_unknown}"
     );
     assert!(
         history["commits"]

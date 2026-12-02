@@ -4,29 +4,57 @@
 **Authority:** the envelope version and the server declaration; the admission
 rules are in [the server guide](server.md#http-contract)
 
-## Envelope version 1 (release 0.18)
+## Envelope versions 0 and 1 (release 0.18)
 
 Before 0.18 the `Omnigraph-Http-Api` header carried a dotted value that tracked
-the release minor. Release 0.18 retires it for `Omnigraph-Api`, a small integer
-**envelope version** decoupled from release numbers. The move from `0.14` to
-envelope `1` is a one-time **baseline reset**, not a shape break. For the
-elements that existed at `0.14`, the net `openapi.json` shape between `0.14` and
-0.17.1 only grew: nothing was removed, retyped or newly required. The 0.15 to
-0.17.1 releases still shipped breaking *behaviour* changes under the value
-`0.14`, so a `0.14` peer cannot be told from any of those builds. Envelope `1`
-makes every client built before the declaration refuse rather than run
-unverified. It does not wait for the GQ 3 language, which is declared in
-`gq_languages`.
+the release minor. Release 0.18 introduces `Omnigraph-Api`, a small integer
+**envelope version** decoupled from release numbers, and keeps the old header as
+**envelope 0** for a deprecation window. Clients send `1`; servers admit `0` and
+`1` and answer in the one the request named. The first transition is an
+ordinary deprecation, not a reset.
 
 The envelope covers only what every request depends on: headers,
-authentication, the error shape and framing. Everything behavioural is a named
-**capability** in the discovery document. The two never overlap, and any other
-behaviour change stays compatible or bumps the envelope.
+authentication, the error shape and framing. Envelope 0 promises exactly that
+and nothing more. The 0.15 to 0.17.1 releases shipped breaking *behaviour*
+changes under the value `0.14`, which never promised them, so a client that
+needs a behaviour asks for it by name (below) rather than inferring it from a
+version.
 
-The reset is a coordinated cutover with no overlap: a server that speaks
-envelope `1` refuses a `0.14` client, and the reverse. Upgrade the clients first
-or together, as the notes below say, and do not run old and new servers behind
-one route; see [Deployment](#deployment).
+## The request carries what it relies on
+
+A server refuses what it does not understand **before any effect**, so a client
+never has to read anything first:
+
+| The request says | Header | The server |
+|---|---|---|
+| the envelope version it was built for | `Omnigraph-Api: 1` (or `Omnigraph-Http-Api: 0.14` for envelope 0) | answers in it, or refuses with its range |
+| the GQ language of its query text | `Omnigraph-Gq: 2` (absent means GQ 2) | compiles it, or refuses with its range |
+| a behaviour it relies on that changes nothing in the request's shape | `Omnigraph-Require: name, name` | refuses an unknown name |
+| anything else it relies on | a new field, parameter or route | refuses an unknown field or parameter |
+
+The refusal is 400 `api_contract_mismatch` with `api_contract: {min, max,
+deprecated}` and, for requirements, `unknown_requirements`. It never echoes the
+received value. A server only adds: clients ignore unknown response fields and
+treat an unknown enum value or error code as unknown, keeping the raw value.
+The server rejects unknown request fields and query parameters.
+
+A behaviour change is either requested by name (the old behaviour stays the
+default) or the integer moves. A requirement name is never reused, and removing
+one is an envelope bump. `Omnigraph-Require` is safe only because every server
+from envelope 1 on checks it: a server before envelope 1 refuses an envelope-1
+request outright.
+
+## Discovery
+
+`GET /healthz` lists what a build understands: `api` (`min`, `max`,
+`deprecated`), `gq` (`min`, `max`), `internal_schema` (`writes`, and `serves` as
+`[lowest, highest]`) and `requirements` (sorted names). It is for interfaces
+that grey out features; no request depends on having read it, and the CLI does
+not probe before it sends. A probe that names no envelope is answered in the
+highest version and, while envelope 0 is served, in the legacy header too.
+
+A removal is announced by listing the version in `api.deprecated` for at least
+two released minors and 60 days before `min` rises.
 
 Breaking changes since 0.14 that this value declares:
 
@@ -50,69 +78,18 @@ Breaking changes since 0.14 that this value declares:
   budget for results (#1526).
 - Logs: an unknown publication's graph commit is its own field (#1124).
 
-Upgrade the CLI, server, Studio, `omnigraph-ts` and `omnigraph-python` together.
-
-## The server declaration
-
-A server declares what it speaks; a client decides whether it can use it. The
-declaration is one table in `omnigraph-api-types` (`compat.rs`). `GET /healthz`
-(the discovery document), `omnigraph version --json`, the header parameter in
-`openapi.json` and the stamp on every response derive from it. It describes the
-build, never its configuration.
-
-| Field | Meaning |
-|---|---|
-| `api` | `min` and `max`: the envelope versions admitted; `deprecated`: versions in the range announced for removal. |
-| `gq_languages` | The GQ language versions this build compiles. |
-| `internal_schema` | `writes`, and `serves` as `[lowest, highest]`: the storage stamps. |
-| `capabilities` | Sorted names of promises a client can choose to depend on. |
-| `capabilities_digest` | The first 16 hex digits of the SHA-256 of the sorted names joined by newlines. |
-
-A server admits any envelope version in `api.min..=api.max`, in the canonical
-spelling, and answers in the one the client asked for. Today the range holds
-one value. A removal is announced by listing the version in `api.deprecated`
-for at least two released minors and 60 days before `min` rises.
-
-Every response (except MCP and OAuth metadata, which keep their own protocols)
-carries three headers: `omnigraph-api` (the version it was answered in),
-`omnigraph-build` (the build that served it) and `omnigraph-capabilities` (the
-digest). A client checks them after the fact: a response in another version, or
-from a build whose digest differs from the one the client discovered, is an
-unknown outcome, and a write is settled from history, never resent.
-
-A client checks two things, both as set membership: a version it speaks is in
-the server's range, and every capability it requires is in `capabilities`. It
-never compares version strings. The 400 `api_contract_mismatch` body carries
-`api_contract: {min, max, deprecated}`; it never echoes the received value.
-
-A capability's name states a promise and never changes meaning. An incompatible
-change retires the name and registers another, so removal is the signal a
-client that required it refuses on; see
-[Compatibility declaration](../../dev/ci.md#compatibility-declaration).
+Upgrade the CLI, server, Studio, `omnigraph-ts` and `omnigraph-python`
+together.
 
 ## Failures a client reports
 
-A client names one of four distinct cases, never one generic error:
-
-| Case | Effects | Source |
+| What happened | Effects | Reported as |
 |---|---|---|
-| Discovery failed (`kind: discovery_failed`) | The data request was not sent. | The CLI, from the probe. |
-| Refused (400 `api_contract_mismatch` with `api_contract`) | None: the server refused before graph work. | The server's own body. |
-| Unknown outcome (`kind: unknown_outcome`) | Unknown: the response after dispatch carried another version, another build's digest or no stamp. A write is settled from history, never resent. | The CLI. |
-| Missing capability (`kind: missing_capabilities`) | None: the request was not sent. | The CLI, from the declaration. |
+| The server understood the request's envelope, language and requirements and refused for another reason | per that refusal | the server's own error |
+| The server refused the request's envelope, language or a requirement | none: refused before any work | 400 `api_contract_mismatch` with the server's range |
+| The server answered only in the legacy header (it predates envelope 1) | none: it refused before any work | `api_contract_mismatch` naming the server as older |
+| The response carries no envelope header | unknown | `api_contract_mismatch`, effects unknown |
+| A write was sent and its response was lost | unknown | a transport failure with effects unknown; settle it from history, never resend |
 
-`direction` (`client_older`, `client_newer`) exists only when the versions the
-client speaks and the server's range are wholly ordered; otherwise it is
-`unknown`.
-
-## Deployment
-
-A client reads the declaration from one request and sends the next to a server.
-Those two must reach the same compatibility profile. Route a client by build:
-during a rollout or a rollback, do not serve one client route from replicas
-that declare different capabilities or ranges. The response stamp turns a
-violation into a detectable unknown outcome rather than a silent one. An
-operation that depends on a capability (today `--as` on a served write, which
-needs `http.if_actor_header`) reads the declaration before every request; the
-server does not check capabilities on requests. A rollback after new-format
-writes is a separate storage operation; see [upgrade](upgrade.md).
+The last row is a transport and idempotency case, not a versioning one; see
+[recovery](../../dev/recovery.md).

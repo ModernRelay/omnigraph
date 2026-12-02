@@ -322,11 +322,10 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
         let requests = server.requests();
         assert_eq!(
             requests.len(),
-            2,
-            "one discovery and one read, without replay: {case}"
+            1,
+            "one read, without a preflight and without replay: {case}"
         );
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[0].method, "GET");
         server.assert_complete();
     }
 }
@@ -3928,22 +3927,23 @@ fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
     assert_eq!(parse_stdout_json(&verify)["rows"][0]["p.age"], 31);
 }
 
-/// An older server cannot establish the current HTTP contract. Discovery must
-/// stop even a conditional mutation before its data request is dispatched.
+/// An older server refuses an envelope-1 request itself, before any graph work.
+/// The request is sent exactly once, never resent, and the CLI names the
+/// server's age without echoing its body.
 #[test]
 fn remote_if_commit_fails_closed_against_an_older_server() {
     const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
 
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
-    for (status, headers) in [
-        (404, vec![]),
+    for (status, headers, expected) in [
+        // A server that answers only in the legacy envelope header.
         (
-            200,
-            vec![(
-                omnigraph_api_types::API_VERSION_HEADER.into(),
-                "0.12".into(),
-            )],
+            400,
+            vec![(omnigraph_api_types::LEGACY_API_HEADER.into(), "0.14".into())],
+            "predates envelope version",
         ),
+        // Anything that answers in no envelope header at all.
+        (404, vec![], "did not carry"),
     ] {
         let server = IntentApiFixture::new(vec![IntentReply {
             status,
@@ -3970,21 +3970,23 @@ fn remote_if_commit_fails_closed_against_an_older_server() {
         let error = parse_stdout_json(&output);
         assert_eq!(error["code"], "api_contract_mismatch");
         assert_eq!(error["http_status"], status);
-        assert_eq!(error["request_dispatched"], false);
-        assert_eq!(
-            error["disposition"],
-            serde_json::json!({
-                "effects":"none", "action":"fix"
-            })
+        assert_eq!(error["request_dispatched"], true);
+        assert!(
+            error["error"].as_str().unwrap().contains(expected),
+            "{error}"
         );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("untrusted body"));
         let requests = server.requests();
         assert_eq!(
             requests.len(),
             1,
-            "the CLI must not send any data request to an older server"
+            "the request is sent once and never resent: {requests:?}"
         );
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].headers[omnigraph_api_types::API_VERSION_HEADER],
+            omnigraph_api_types::API_VERSION
+        );
         server.assert_complete();
     }
 }
@@ -4009,9 +4011,6 @@ fn served_credential_follows_the_sent_url_issue_1022() {
             }),
         )
     };
-    // A path-prefixed root's discovery is `/<prefix>/healthz`, which the
-    // fixture answers from its script.
-    let discovery = || IntentReply::json(200, json!({}));
     let home = tempdir().unwrap();
     let query = |token: (&str, &str), server: &str, graph: &str| {
         let mut command = cli();
@@ -4031,7 +4030,7 @@ fn served_credential_follows_the_sent_url_issue_1022() {
     };
 
     // A server declared under a path prefix.
-    let fixture = IntentApiFixture::graph(vec![discovery(), rows()]);
+    let fixture = IntentApiFixture::graph(vec![rows()]);
     fs::write(
         home.path().join("config.yaml"),
         format!(
@@ -4596,8 +4595,8 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
             assert_eq!(&actual, body, "preserve every typed detail");
             assert_eq!(
                 server.requests().len(),
-                2,
-                "one discovery and one submission, without replay"
+                1,
+                "one submission, without a preflight or replay"
             );
             server.assert_complete();
         },
@@ -4624,7 +4623,7 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
             serde_json::json!({"effects":"unknown","action":"reconcile"})
         );
         assert_eq!(actual["http_status"], 200);
-        assert_eq!(server.requests().len(), 2);
+        assert_eq!(server.requests().len(), 1);
         server.assert_complete();
     }
 }
@@ -4709,8 +4708,8 @@ fn a_dry_run_merge_whose_answer_is_lost_has_no_effects_issue_1447() {
         }
         assert_eq!(
             server.requests().len(),
-            2,
-            "{case}: one discovery and one merge request"
+            1,
+            "{case}: one merge request, no preflight"
         );
         server.assert_complete();
     }
@@ -4749,15 +4748,13 @@ fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
         }
     }
     for_each_concurrently(matrix, CASE_WORKERS, |(status, headers, arguments)| {
-        let server = IntentApiFixture::new(vec![
-                IntentReply {
-                    status: 200, headers: vec![(HEADER.into(), CONTRACT.into())], body: vec![],
-                },
-                IntentReply {
-                    status, headers,
-                    body: br#"{"error":"untrusted-secret-body","code":"forbidden","rows":[{"success":true}]}"#.to_vec(),
-                },
-            ]);
+        let server = IntentApiFixture::new(vec![IntentReply {
+            status,
+            headers,
+            body:
+                br#"{"error":"untrusted-secret-body","code":"forbidden","rows":[{"success":true}]}"#
+                    .to_vec(),
+        }]);
         let mut command = cli();
         command
             .args(["--target"])
@@ -4778,7 +4775,6 @@ fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
             );
             assert_eq!(error["http_status"], status);
             assert_eq!(error["request_dispatched"], true);
-            assert_eq!(error["kind"], "unknown_outcome");
             assert!(
                 error["error"]
                     .as_str()
@@ -4804,12 +4800,10 @@ fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
         let requests = server.requests();
         assert_eq!(
             requests.len(),
-            2,
-            "no retry or fallback after response mismatch"
+            1,
+            "no preflight, no retry or fallback after response mismatch"
         );
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
-        assert_eq!(requests[1].headers[HEADER], CONTRACT);
+        assert_eq!(requests[0].headers[HEADER], CONTRACT);
         server.assert_complete();
     });
 }
@@ -4974,7 +4968,7 @@ fn read_supports_inline_query_string() {
 }
 
 #[test]
-fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
+fn ordinary_client_setup_keeps_one_operator_config_across_the_request() {
     let ca = tls_gateway::ca_path().display();
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
 
@@ -5039,7 +5033,7 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
             })
         };
         replies.push(IntentReply::json(200, response));
-        let server = IntentApiFixture::graph_with_discovery_hook(replies, {
+        let server = IntentApiFixture::graph_with_first_request_hook(replies, {
             let config = config.clone();
             let replacement = replacement.clone();
             let credentials = credentials.clone();
@@ -5079,14 +5073,17 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
         }
         let output = command.output().unwrap();
         assert_eq!(fs::read_to_string(&config).unwrap(), replacement_config);
-        assert!(!replacement.exists(), "discovery must replace the config");
+        assert!(
+            !replacement.exists(),
+            "the first request must replace the config"
+        );
         assert_eq!(
             fs::read_to_string(&credentials).unwrap(),
             replacement_tokens
         );
         assert!(
             !replacement_credentials.exists(),
-            "discovery must replace the credentials"
+            "the first request must replace the credentials"
         );
         assert!(trap.requests().is_empty(), "setup changed destination");
         assert!(
@@ -5159,7 +5156,7 @@ fn composed_http_routes_refuse_crossing_captured_auth_boundaries() {
     use crate::support::managed_http::IntentApiFixture;
 
     // A graph base can have the selected owner while a later route suffix
-    // belongs to another owner. No discovery or data request may cross it.
+    // belongs to another owner. No data request may cross it.
     for (root_auth, nested_auth, extra, suffix, args) in [
         (
             "auth: {provider: token, source: {env: OMNIGRAPH_TOKEN_PARENT}}",
@@ -5199,13 +5196,6 @@ fn composed_http_routes_refuse_crossing_captured_auth_boundaries() {
             "",
             "",
             "graphs/knowledge/branches",
-            vec!["branch", "list", "--json"],
-        ),
-        (
-            "auth: {provider: token, source: {env: OMNIGRAPH_TOKEN_PARENT}}",
-            "auth: {provider: anonymous}",
-            "",
-            "healthz",
             vec!["branch", "list", "--json"],
         ),
     ] {
@@ -5330,79 +5320,12 @@ fn as_on_a_served_write_asserts_the_actor() {
         &["commit", "publish", "some-commit"],
         &["commit", "drop", "some-commit", "--yes"],
     ];
-    // What a server that enforces the header declares, and one that does not.
-    let declaration = |capabilities: &[&str]| {
-        let digest = omnigraph_api_types::compat::capabilities_digest(capabilities);
-        IntentReply {
-            status: 200,
-            headers: vec![
-                (HEADER.into(), CONTRACT.into()),
-                (
-                    omnigraph_api_types::CAPABILITIES_HEADER.into(),
-                    digest.clone(),
-                ),
-            ],
-            body: serde_json::to_vec(&json!({
-                "status": "ok",
-                "version": "0.18.0",
-                "api": {"min": 1, "max": 1, "deprecated": []},
-                "capabilities": capabilities,
-                "capabilities_digest": digest,
-            }))
-            .unwrap(),
-        }
-    };
     for write in writes {
-        // A same-contract server that does not declare the capability: the
-        // matching header is not enough, and nothing is sent.
-        let undeclared = IntentApiFixture::new(vec![
-            IntentReply {
-                status: 200,
-                headers: vec![(HEADER.into(), CONTRACT.into())],
-                body: vec![],
-            },
-            declaration(&[]),
-        ]);
-        let output = cli()
-            .args(write)
-            .args(["--target"])
-            .fixture_target(&undeclared.origin)
-            .args(["--graph", "knowledge", "--as", "act-nope", "--json"])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{write:?}: {output:?}");
-        let error = parse_stdout_json(&output);
-        assert_eq!(error["code"], "api_contract_mismatch", "{write:?}: {error}");
-        assert_eq!(error["kind"], "missing_capabilities", "{write:?}: {error}");
-        assert_eq!(
-            error["missing_capabilities"],
-            json!(["http.if_actor_header"])
-        );
-        assert_eq!(error["request_dispatched"], false, "{write:?}: {error}");
-        let requests = undeclared.requests();
-        assert_eq!(requests.len(), 2, "{write:?}: {requests:?}");
-        assert!(requests.iter().all(|request| request.path == "/healthz"));
-        undeclared.assert_complete();
-
-        let server = IntentApiFixture::new(vec![
-            IntentReply {
-                status: 200,
-                headers: vec![(HEADER.into(), CONTRACT.into())],
-                body: vec![],
-            },
-            declaration(&["http.if_actor_header"]),
-            IntentReply {
-                status: 412,
-                headers: vec![
-                    (HEADER.into(), CONTRACT.into()),
-                    (
-                        omnigraph_api_types::CAPABILITIES_HEADER.into(),
-                        omnigraph_api_types::compat::capabilities_digest(&["http.if_actor_header"]),
-                    ),
-                ],
-                body: br#"{"error":"the credential resolves to actor 'act-real', not the expected 'act-nope'","code":"actor_mismatch"}"#.to_vec(),
-            },
-        ]);
+        let server = IntentApiFixture::new(vec![IntentReply {
+            status: 412,
+            headers: vec![(HEADER.into(), CONTRACT.into())],
+            body: br#"{"error":"the credential resolves to actor 'act-real', not the expected 'act-nope'","code":"actor_mismatch"}"#.to_vec(),
+        }]);
         let output = cli()
             .args(write)
             .args(["--target"])
@@ -5419,25 +5342,26 @@ fn as_on_a_served_write_asserts_the_actor() {
             json!({"effects":"none","action":"fix"}),
             "{write:?}: {error}"
         );
+        // The request carries what it relies on, with no preflight: the
+        // envelope it speaks and the actor it asserts.
         let requests = server.requests();
-        let write_request = requests.last().unwrap();
+        assert_eq!(requests.len(), 1, "{write:?}: {requests:?}");
         assert_eq!(
-            write_request
-                .headers
-                .get(IF_ACTOR_HEADER)
-                .map(String::as_str),
+            requests[0].headers.get(IF_ACTOR_HEADER).map(String::as_str),
             Some("act-nope"),
-            "{write:?}: {write_request:?}"
+            "{write:?}: {:?}",
+            requests[0]
         );
+        assert_eq!(requests[0].headers[HEADER], CONTRACT);
         server.assert_complete();
 
-        // A server on the contract before the header would ignore it and run
-        // the write as the credential's actor; discovery refuses its contract,
-        // so nothing is sent.
+        // A server before envelope 1 would ignore the actor header and run the
+        // write as the credential's actor; it refuses an envelope-1 request
+        // before any graph work (its contract), and the CLI names it.
         let older = IntentApiFixture::new(vec![IntentReply {
-            status: 200,
-            headers: vec![(HEADER.into(), "0.13".into())],
-            body: vec![],
+            status: 400,
+            headers: vec![(omnigraph_api_types::LEGACY_API_HEADER.into(), "0.14".into())],
+            body: br#"{"error":"exactly one Omnigraph-Http-Api header with value 0.14 is required","code":"api_contract_mismatch"}"#.to_vec(),
         }]);
         let output = cli()
             .args(write)
@@ -5447,12 +5371,16 @@ fn as_on_a_served_write_asserts_the_actor() {
             .args(["--as", "act-nope", "--json"])
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{write:?}: {output:?}");
         let error = parse_stdout_json(&output);
         assert_eq!(error["code"], "api_contract_mismatch", "{write:?}: {error}");
-        assert_eq!(error["request_dispatched"], false, "{write:?}: {error}");
-        let requests = older.requests();
-        assert_eq!(requests.len(), 1, "{write:?}: only discovery: {requests:?}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("predates envelope version"),
+            "{write:?}: {error}"
+        );
+        assert_eq!(older.requests().len(), 1);
         older.assert_complete();
     }
 }

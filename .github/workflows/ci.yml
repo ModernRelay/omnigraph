@@ -723,10 +723,13 @@ jobs:
       # The two journeys the owner check below requires run against these
       # registry rows (.github/predecessors.toml); every other predecessor
       # case of the workspace graph skips here and runs in its own job.
+      # release-0.17.1 is the old side of the API envelope matrix
+      # (`cross_version_envelope`): an envelope-0 server must refuse a new
+      # client, and a new server must serve an old CLI inside the window.
       - name: Provision predecessors
         uses: ./.github/actions/predecessors
         with:
-          rows: release-0.9.0 release-0.10.0
+          rows: release-0.9.0 release-0.10.0 release-0.17.1
 
       - name: Run workspace and failpoint tests once
         run: |
@@ -1686,7 +1689,9 @@ jobs:
       # The release manifest is the one list of the servers a client runs its
       # live suite against (docs/dev/ci.md, "Release manifest").
       - name: Validate the release manifest
-        run: python3 scripts/release-manifest.py validate
+        run: |
+          python3 scripts/release-manifest.py validate
+          python3 scripts/release-manifest.py matrix --speaks 1 > /dev/null
 
       - name: Check the registry, the fragments and the contract literal
         env:

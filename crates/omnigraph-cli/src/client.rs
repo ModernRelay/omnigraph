@@ -38,7 +38,7 @@ use crate::blob_cli::{
 use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
-use crate::graph_http::{ApiContractError, ContractFailure};
+use crate::graph_http::ApiContractError;
 use crate::graph_http::{GraphHttpClient, RequestDeadline};
 use crate::helpers::{
     ContradictoryReply, PreconditionFailedCli, apply_bearer_token, branch_statement_change_request,
@@ -3351,109 +3351,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn graph_http_refuses_credential_expired_during_discovery() {
-        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-        let directory = tempfile::tempdir().unwrap();
-        let expiry = std::sync::Arc::new(std::sync::Mutex::new(None::<OffsetDateTime>));
-        let server = IntentApiFixture::graph_with_discovery_hook(
-            vec![IntentReply::json(
-                200,
-                json!({"unexpected": "mutation dispatched"}),
-            )],
-            {
-                let expiry = expiry.clone();
-                move || {
-                    let expiry = expiry.lock().unwrap().unwrap();
-                    while OffsetDateTime::now_utc() < expiry {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                }
-            },
-        );
-        let helper = directory.path().join("helper.sh");
-        let response = directory.path().join("response.json");
-        let calls = directory.path().join("calls");
-        std::fs::write(
-            &helper,
-            "IFS= read -r request\nprintf 'called\\n' >> \"$2\"\ncat \"$1\"\n",
-        )
-        .unwrap();
-        let configuration = json!({"version": 1, "targets": {"served": {
-            "kind": "server", "endpoint": server.origin, "default_graph": "knowledge",
-            "auth": {
-                "provider": "exec", "command": ["/bin/sh", helper, response, calls]
-            }
-        }}});
-        std::fs::write(
-            directory.path().join("config.yaml"),
-            configuration.to_string(),
-        )
-        .unwrap();
-        let input = InvocationConfig::at(Some(directory.path().to_owned()), None);
-        let cli =
-            crate::invocation::parse_from(["omnigraph", "mutate", "write", "--target", "served"])
-                .unwrap()
-                .cli;
-        let target = crate::scope::resolve(&cli, &input, directory.path(), false, &mut Vec::new())
-            .unwrap()
-            .unwrap();
-        let authentication = crate::operator_routing::authentication(&cli, &input, Some(&target))
-            .unwrap()
-            .unwrap();
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            crate::operator_routing::AUTH
-                .scope(Some(authentication.clone()), async {
-                    let expires = OffsetDateTime::now_utc() + time::Duration::seconds(2);
-                    *expiry.lock().unwrap() = Some(expires);
-                    std::fs::write(
-                        &response,
-                        json!({"version": 1,
-                            "credential": {"type": "bearer", "token": "expiring-test-only"},
-                            "expires_at": expires.format(&Rfc3339).unwrap()
-                        })
-                        .to_string(),
-                    )
-                    .unwrap();
-                    authentication.token().await.unwrap();
-                    let client = GraphClient::from_target(
-                        &input,
-                        &target,
-                        Some("knowledge"),
-                        None,
-                        &mut Vec::new(),
-                    )
-                    .await
-                    .unwrap();
-                    let result = client
-                        .invoke_named::<Value>("write", true, None, None, None, None)
-                        .await;
-                    let requests = server.requests();
-                    assert_eq!(
-                        requests.len(),
-                        1,
-                        "expired credentials must never reach the mutation endpoint"
-                    );
-                    assert_eq!(requests[0].method, "HEAD");
-                    assert!(!requests[0].headers.contains_key("authorization"));
-                    let error = result.unwrap_err();
-                    assert_eq!(
-                        error.downcast_ref::<crate::credential_sources::CredentialError>(),
-                        Some(&crate::credential_sources::CredentialError::Expired)
-                    );
-                    assert!(!format!("{error:?}").contains("expiring-test-only"));
-                    assert_eq!(
-                        std::fs::read_to_string(&calls).unwrap(),
-                        "called\n",
-                        "expiry must not rerun the helper"
-                    );
-                })
-                .await;
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn commit_listing_sends_the_enum_selector_on_both_http_transports() {
         for managed in [false, true] {
             let server = IntentApiFixture::graph(
@@ -3524,299 +3421,63 @@ mod tests {
         }
     }
 
+    /// A response that is not an envelope-1 answer is not read as one. A server
+    /// that answers only in the legacy header predates envelope 1; one that
+    /// answers in no envelope header is not an Omnigraph answer. Either way the
+    /// request was sent exactly once and nothing is resent.
     #[tokio::test]
-    async fn graph_http_discovery_refuses_before_data_dispatch() {
-        use omnigraph_api_types::{API_VERSION as CONTRACT, API_VERSION_HEADER as HEADER};
-
-        let target = IntentApiFixture::new(vec![]);
-        crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            // Case 4 carries a canonical version that is not ours: the CLI then
-            // reads the declaration. Cases 1 to 3 are not envelope versions (the
-            // retired dotted form, an alias), so there is no declaration to read.
-            let differs = |case: usize| case == 4;
-            let cases: [(u16, Vec<(String, String)>); 10] = [
-                (200, vec![]),
-                (200, vec![(HEADER.into(), "0.11".into())]),
-                (200, vec![(HEADER.into(), "0.18".into())]),
-                (200, vec![(HEADER.into(), "01".into())]),
-                (200, vec![(HEADER.into(), "2".into())]),
-                (
-                    200,
-                    vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
-                ),
-                (
-                    200,
-                    vec![
-                        (HEADER.into(), CONTRACT.into()),
-                        (HEADER.into(), CONTRACT.into()),
-                    ],
-                ),
-                (401, vec![(HEADER.into(), CONTRACT.into())]),
-                (503, vec![(HEADER.into(), CONTRACT.into())]),
-                (
-                    302,
-                    vec![
-                        (HEADER.into(), CONTRACT.into()),
-                        ("Location".into(), target.origin.clone()),
-                    ],
-                ),
-            ];
-            for managed in [false, true] {
-                let server = IntentApiFixture::new(
-                    cases
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(i, (status, headers))| {
-                            let discovery = IntentReply {
-                                status: *status,
-                                headers: headers.clone(),
-                                body: b"secret untrusted body".to_vec(),
-                            };
-                            // A different contract makes the CLI read the
-                            // server's declaration, which here is unreadable.
-                            let declaration = differs(i).then(|| IntentReply::json(404, json!({})));
-                            std::iter::once(discovery).chain(declaration)
-                        })
-                        .collect(),
-                );
-                crate::operator_routing::test_transport_scope(&[&server.origin], async {
-                    let mut endpoint = url::Url::parse(&server.origin).unwrap();
-                    endpoint.set_username("secret-user").unwrap();
-                    endpoint.set_password(Some("secret-password")).unwrap();
-                    let http = crate::operator_routing::test_transport_scope(
-                        &[endpoint.as_str()],
-                        async {
-                            if managed {
-                                GraphHttpClient::managed(endpoint.as_str())
-                            } else {
-                                GraphHttpClient::new(endpoint.as_str())
-                            }
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    let mut sent = 0;
-                    for (i, (status, _)) in cases.iter().enumerate() {
-                        let error = remote_json_bounded::<Value>(
-                            &http,
-                            Method::POST,
-                            format!("{}/graphs/knowledge/mutate", server.origin),
-                            Some(json!({"query":"mutation m() {}"})),
-                            Some("secret-bearer"),
-                            None,
-                            None,
-                        )
-                        .await
-                        .unwrap_err();
-                        let contract = error.downcast_ref::<ApiContractError>().unwrap();
-                        assert!(!contract.request_dispatched);
-                        assert_eq!(contract.http_status, Some(*status));
-                        assert!(!format!("{error:?}").contains("secret"));
-                        let requests = server.requests();
-                        let probes = if differs(i) { 2 } else { 1 };
-                        assert_eq!(requests.len(), sent + probes);
-                        assert_eq!(requests[sent].method, "HEAD");
-                        assert_eq!(requests[sent].path, "/healthz");
-                        if differs(i) {
-                            // The accepted set comes from the public declaration.
-                            assert_eq!(requests[sent + 1].method, "GET");
-                            assert_eq!(requests[sent + 1].path, "/healthz");
-                            assert!(contract.mismatch.is_some());
-                        }
-                        for request in &requests[sent..] {
-                            assert!(!request.headers.contains_key("authorization"));
-                        }
-                        sent += probes;
-                    }
-                    server.assert_complete();
-                })
-                .await;
-            }
-            assert!(
-                target.requests().is_empty(),
-                "discovery never follows redirects"
-            );
-            let server = IntentApiFixture::new(vec![IntentReply::json(200, json!(null))]);
+    async fn graph_http_names_a_server_that_does_not_answer_in_envelope_1() {
+        use omnigraph_api_types::{
+            API_VERSION as VERSION, API_VERSION_HEADER as HEADER, LEGACY_API_HEADER,
+        };
+        let cases: Vec<(Vec<(String, String)>, &str)> = vec![
+            (
+                vec![(LEGACY_API_HEADER.into(), "0.14".into())],
+                "predates envelope version",
+            ),
+            (vec![], "did not carry"),
+            (vec![(HEADER.into(), "2".into())], "did not carry"),
+            (
+                vec![(HEADER.into(), format!("{VERSION}, {VERSION}"))],
+                "did not carry",
+            ),
+        ];
+        for (headers, expected) in cases {
+            let server = IntentApiFixture::new(vec![IntentReply {
+                status: 400,
+                headers,
+                body: br#"{"error":"untrusted body"}"#.to_vec(),
+            }]);
             crate::operator_routing::test_transport_scope(&[&server.origin], async {
-                let input = InvocationConfig::at(None, None);
-                let target = server_target(&server.origin);
-                let probe = GraphClient::registry_from_target(&input, &target, &mut Vec::new())
-                    .await
-                    .unwrap();
-                let error = probe.list_graphs().await.unwrap_err();
-                assert!(error.downcast_ref::<ApiContractError>().is_some());
+                let http = GraphHttpClient::new(&server.origin).unwrap();
+                let error = remote_json_bounded::<Value>(
+                    &http,
+                    Method::GET,
+                    format!("{}/graphs", server.origin),
+                    None,
+                    Some("secret"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                let contract = error.downcast_ref::<ApiContractError>().unwrap();
+                assert!(contract.request_dispatched);
+                assert!(contract.error.contains(expected), "{}", contract.error);
+                assert!(!contract.error.contains("untrusted"));
+                let requests = server.requests();
+                assert_eq!(requests.len(), 1, "no preflight, no resend");
+                assert_eq!(requests[0].headers[HEADER], VERSION);
                 server.assert_complete();
             })
             .await;
-        })
-        .await;
-    }
-
-    /// A probe that names a version other than the CLI's is not yet a refusal:
-    /// the server's declared range decides, by membership.
-    #[tokio::test]
-    async fn graph_http_discovery_decides_by_the_servers_declared_range() {
-        use omnigraph_api_types::compat::capabilities_digest;
-        use omnigraph_api_types::{
-            API_VERSION as VERSION, API_VERSION_HEADER as HEADER, CAPABILITIES_HEADER,
-        };
-
-        let head = |version: &str| IntentReply {
-            status: 200,
-            headers: vec![(HEADER.into(), version.into())],
-            body: Vec::new(),
-        };
-        // A declaration stamped as its server stamps it: its highest version and
-        // the digest of the capabilities it lists.
-        let declaration = |served: &str, body: Value| {
-            let digest = body["capabilities_digest"].as_str().map(str::to_string);
-            let mut headers = vec![(HEADER.into(), served.to_string())];
-            if let Some(digest) = digest {
-                headers.push((CAPABILITIES_HEADER.into(), digest));
-            }
-            IntentReply {
-                status: 200,
-                headers,
-                body: serde_json::to_vec(&body).unwrap(),
-            }
-        };
-        let document = |min: u32, max: u32, release: &str| {
-            json!({"version": release, "api": {"min": min, "max": max, "deprecated": []},
-                   "capabilities": [], "capabilities_digest": capabilities_digest(&Vec::<String>::new())})
-        };
-        let send = |http: GraphHttpClient, origin: String| async move {
-            remote_json_bounded::<Value>(
-                &http,
-                Method::GET,
-                format!("{origin}/graphs"),
-                None,
-                Some("secret"),
-                None,
-                None,
-            )
-            .await
-        };
-        let answer = |version: &str| IntentReply {
-            status: 200,
-            headers: vec![(HEADER.into(), version.into())],
-            body: br#"{"graphs":[]}"#.to_vec(),
-        };
-
-        // Client-side membership only: no server serves two versions yet
-        // (the range is [1, 1]), so this reply is handcrafted. Widening needs a
-        // real-server matrix, per the RFC. A server whose highest version is
-        // newer and whose range still holds ours is used, in our version.
-        let server = IntentApiFixture::new(vec![
-            head("2"),
-            declaration("2", document(1, 2, "0.99.0")),
-            answer(VERSION),
-        ]);
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            send(http, server.origin.clone()).await.unwrap();
-            let requests = server.requests();
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|r| r.method.as_str())
-                    .collect::<Vec<_>>(),
-                ["HEAD", "GET", "GET"]
-            );
-            // The request names the version negotiated, not the server's highest.
-            assert_eq!(requests[2].headers[HEADER], VERSION);
-        })
-        .await;
-
-        // A declaration that contradicts the probe's version, lies about its
-        // digest, or exceeds the read limit is not used: the refusal carries no range.
-        let lying_digest = json!({"version": "0.99.0", "api": {"min": 1, "max": 2, "deprecated": []},
-                                  "capabilities": ["a.b"], "capabilities_digest": "0000000000000000"});
-        for body in [
-            document(3, 4, "0.99.0"), // does not hold the probe's 2
-            lying_digest,
-            json!({"version": "x".repeat(70 * 1024), "api": {"min": 1, "max": 2, "deprecated": []}}),
-        ] {
-            let server = IntentApiFixture::new(vec![head("2"), declaration("2", body)]);
-            crate::operator_routing::test_transport_scope(&[&server.origin], async {
-                let http = GraphHttpClient::new(&server.origin).unwrap();
-                let error = send(http, server.origin.clone()).await.unwrap_err();
-                let contract = error.downcast_ref::<ApiContractError>().unwrap();
-                assert!(!contract.request_dispatched);
-                let mismatch = contract.mismatch.as_ref().unwrap();
-                assert!(mismatch.server_api.is_none(), "{}", contract.error);
-                assert_eq!(server.requests().len(), 2);
-            })
-            .await;
         }
-
-        // A header that is not a canonical integer is not discovery: it is the
-        // generic discovery failure, with no read.
-        for alias in ["+1", "01", "0.18", "1, 1"] {
-            let server = IntentApiFixture::new(vec![head(alias)]);
-            crate::operator_routing::test_transport_scope(&[&server.origin], async {
-                let http = GraphHttpClient::new(&server.origin).unwrap();
-                let error = send(http, server.origin.clone()).await.unwrap_err();
-                let contract = error.downcast_ref::<ApiContractError>().unwrap();
-                assert!(contract.mismatch.is_none(), "{alias}");
-                assert_eq!(server.requests().len(), 1, "{alias}");
-            })
-            .await;
-        }
-
-        // An older server (a range above ours here) is refused with both sides
-        // named, before any dispatch.
-        let server =
-            IntentApiFixture::new(vec![head("3"), declaration("3", document(2, 3, "0.30.0"))]);
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let error = send(http, server.origin.clone()).await.unwrap_err();
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(!contract.request_dispatched);
-            let mismatch = contract.mismatch.as_ref().unwrap();
-            assert_eq!(
-                mismatch.server_api.as_ref().map(|api| (api.min, api.max)),
-                Some((2, 3))
-            );
-            assert_eq!(mismatch.server_release.as_deref(), Some("0.30.0"));
-            assert_eq!(
-                mismatch.direction,
-                omnigraph_api_types::compat::Direction::ClientOlder
-            );
-            for expected in [
-                "envelope versions 2 to 3 (release 0.30.0)",
-                "speaks 1",
-                "CLI is older than the server",
-                "No request was sent",
-            ] {
-                assert!(contract.error.contains(expected), "{}", contract.error);
-            }
-            let serialized = serde_json::to_value(contract).unwrap();
-            assert_eq!(serialized["kind"], "discovery_failed");
-            assert_eq!(serialized["direction"], "client_older");
-            assert_eq!(serialized["code"], "api_contract_mismatch");
-        })
-        .await;
-
-        // A response stamped with another version than the request named is an
-        // unknown outcome: the request is already sent.
-        let server = IntentApiFixture::new(vec![head(VERSION), answer("2")]);
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let error = send(http, server.origin.clone()).await.unwrap_err();
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(contract.request_dispatched);
-            assert_eq!(contract.kind, ContractFailure::UnknownOutcome);
-            assert_eq!(server.requests().len(), 2);
-        })
-        .await;
     }
 
     #[tokio::test]
-    async fn graph_http_discovery_keeps_proxy_prefix_and_probes_every_request() {
+    async fn graph_http_keeps_the_proxy_prefix_and_sends_no_preflight() {
         let server = IntentApiFixture::new(vec![
-            contract_reply(200, json!(null)),
             contract_reply(200, json!({"one": 1})),
-            contract_reply(204, json!(null)),
             contract_reply(200, json!({"two": 2})),
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
@@ -3837,19 +3498,17 @@ mod tests {
                     .unwrap();
                 assert_eq!(value, expected);
             }
+            // The request carries what it relies on; there is no preflight.
             let requests = server.requests();
-            assert_eq!(requests.len(), 4);
-            for pair in requests.chunks_exact(2) {
-                assert_eq!(pair[0].method, "HEAD");
-                assert_eq!(pair[0].path, "/proxy/graphs/front/healthz");
-                assert!(!pair[0].headers.contains_key("authorization"));
+            assert_eq!(requests.len(), 2);
+            for request in &requests {
                 assert_eq!(
-                    pair[1].path,
+                    request.path,
                     "/proxy/graphs/front/graphs/knowledge/queries/read"
                 );
-                assert_eq!(pair[1].headers["authorization"], "Bearer data-bearer");
+                assert_eq!(request.headers["authorization"], "Bearer data-bearer");
                 assert_eq!(
-                    pair[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+                    request.headers[omnigraph_api_types::API_VERSION_HEADER],
                     omnigraph_api_types::API_VERSION
                 );
             }
@@ -3858,83 +3517,9 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    #[ignore = "nightly: waits out the real 5 s discovery bound"]
-    async fn graph_http_discovery_has_its_own_five_second_bound() {
-        let server = IntentApiFixture::with_response_delay(
-            vec![contract_reply(200, json!(null))],
-            std::time::Duration::from_millis(5_250),
-        );
-        crate::operator_routing::test_transport_scope(&[&server.origin], async {
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let started = std::time::Instant::now();
-            let error = remote_json_bounded::<Value>(
-                &http,
-                Method::GET,
-                format!("{}/graphs", server.origin),
-                None,
-                Some("secret"),
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-            assert!(started.elapsed() >= std::time::Duration::from_secs(5));
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(!contract.request_dispatched);
-            assert_eq!(contract.http_status, None);
-            assert!(contract.error.contains("timed out"), "{error:?}");
-            server.assert_complete();
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn graph_http_discovery_preserves_connection_failure_without_credentials() {
-        let server = IntentApiFixture::new(vec![]);
-        let origin = server.origin.clone();
-        crate::operator_routing::test_transport_scope(&[&origin], async {
-            let mut endpoint = url::Url::parse(&server.origin).unwrap();
-            endpoint.set_username("secret-user").unwrap();
-            endpoint.set_password(Some("secret-password")).unwrap();
-            endpoint.set_query(Some("api_key=secret-query"));
-            drop(server);
-
-            let http = crate::operator_routing::test_transport_scope(&[endpoint.as_str()], async {
-                GraphHttpClient::new(endpoint.as_str())
-            })
-            .await
-            .unwrap();
-            let error = remote_json_bounded::<Value>(
-                &http,
-                Method::POST,
-                remote_url(endpoint.as_str(), &["graphs", "knowledge", "change"], &[]).unwrap(),
-                Some(json!({})),
-                Some("secret-bearer"),
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(!contract.request_dispatched);
-            assert_eq!(contract.http_status, None);
-            assert!(contract.error.contains("connection failed"), "{error:?}");
-            assert!(
-                contract
-                    .error
-                    .contains(omnigraph_api_types::API_VERSION_HEADER)
-            );
-            assert!(!format!("{error:?}").contains("secret"));
-            assert!(!serde_json::to_string(contract).unwrap().contains("secret"));
-        })
-        .await;
-    }
-
     /// A `unix://` root's whole path names the socket: the server receives
-    /// only the HTTP target after the root, with the same discovery, bearer
-    /// and contract rules as over TCP. A URL outside the root is never sent.
+    /// only the HTTP target after the root, with the same bearer and envelope
+    /// rules as over TCP. A URL outside the root is never sent.
     #[cfg(unix)]
     #[tokio::test]
     async fn graph_http_over_a_unix_socket_sends_root_relative_targets_issue_979() {
@@ -3958,21 +3543,22 @@ mod tests {
             .unwrap();
             assert_eq!(value, json!({"ok": true}));
             let requests = server.requests();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].method, "HEAD");
-            assert_eq!(requests[0].path, "/healthz");
-            assert!(!requests[0].headers.contains_key("authorization"));
             assert_eq!(
-                requests[1].path,
+                requests.len(),
+                1,
+                "the request carries what it relies on; no preflight"
+            );
+            assert_eq!(
+                requests[0].path,
                 "/graphs/knowledge/branches/etl%2Frun%201?branch=a+b"
             );
-            assert_eq!(requests[1].headers["host"], "localhost");
-            assert_eq!(requests[1].headers["authorization"], "Bearer data-bearer");
+            assert_eq!(requests[0].headers["host"], "localhost");
+            assert_eq!(requests[0].headers["authorization"], "Bearer data-bearer");
             assert_eq!(
-                requests[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+                requests[0].headers[omnigraph_api_types::API_VERSION_HEADER],
                 omnigraph_api_types::API_VERSION
             );
-            assert_eq!(gateway.connections(), 2, "both requests used the socket");
+            assert_eq!(gateway.connections(), 1, "the request used the socket");
             server.assert_complete();
 
             // `--graph` refuses anything but one plain segment before any URL is
@@ -3997,9 +3583,10 @@ mod tests {
                     "{outside}: {error}"
                 );
             }
-            assert_eq!(server.requests().len(), 2);
+            assert_eq!(server.requests().len(), 1);
 
-            // Removing the socket fails discovery before the data request.
+            // Removing the socket fails the request itself: there is no preflight,
+            // so it is a transport failure, not a contract answer.
             drop(gateway);
             let error = remote_json_bounded::<Value>(
                 &http,
@@ -4012,12 +3599,12 @@ mod tests {
             )
             .await
             .unwrap_err();
-            let contract = error.downcast_ref::<ApiContractError>().unwrap();
-            assert!(!contract.request_dispatched);
             assert!(
-                contract.error.contains("connection failed (Unix socket)"),
+                error.downcast_ref::<ApiContractError>().is_none(),
                 "{error:?}"
             );
+            assert!(!format!("{error:?}").contains("data-bearer"));
+            assert_eq!(server.requests().len(), 1, "nothing reached the server");
         })
         .await;
     }
@@ -4042,19 +3629,16 @@ mod tests {
             "blob-get",
             "blob-head",
         ];
-        let mut replies = Vec::new();
-        for _ in forms {
-            for dispatched in [false, true] {
-                if dispatched {
-                    replies.push(contract_reply(200, json!(null)));
-                }
-                replies.push(IntentReply {
-                    status: 200,
-                    headers: vec![],
-                    body: b"untrusted body must not escape\n".to_vec(),
-                });
-            }
-        }
+        // An answer without the envelope header is not an Omnigraph answer: its
+        // body is never exposed, whatever the form of the request.
+        let replies: Vec<_> = forms
+            .iter()
+            .map(|_| IntentReply {
+                status: 200,
+                headers: vec![],
+                body: b"untrusted body must not escape\n".to_vec(),
+            })
+            .collect();
         let server = IntentApiFixture::new(replies);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
             let client = GraphClient::managed(
@@ -4063,9 +3647,8 @@ mod tests {
                 crate::credential_sources::test_credential(&server.origin, "data-bearer"),
             )
             .unwrap();
-            let mut served = 0;
-            for form in forms {
-                for dispatched in [false, true] {
+            for (served, form) in forms.into_iter().enumerate() {
+                {
                     let mut output = Vec::new();
                     let result = match form {
                         "json" => client
@@ -4104,14 +3687,13 @@ mod tests {
                     let contract = error
                         .downcast_ref::<ApiContractError>()
                         .unwrap_or_else(|| panic!("{form}: {error:?}"));
-                    assert_eq!(contract.request_dispatched, dispatched, "{form}");
+                    assert!(contract.request_dispatched, "{form}");
                     assert_eq!(contract.http_status, Some(200));
                     assert!(
                         output.is_empty(),
                         "{form} must validate before writing any bytes"
                     );
-                    served += if dispatched { 2 } else { 1 };
-                    assert_eq!(server.requests().len(), served, "{form}");
+                    assert_eq!(server.requests().len(), served + 1, "{form}");
                 }
             }
             server.assert_complete();
@@ -4145,11 +3727,7 @@ mod tests {
                     .await
                     .unwrap_err();
                     assert!(error.downcast_ref::<RemoteErrorCli>().is_some());
-                    assert_eq!(
-                        server.requests().len(),
-                        2,
-                        "one discovery and one data request"
-                    );
+                    assert_eq!(server.requests().len(), 1, "one data request, no preflight");
                     server.assert_complete();
                 })
                 .await;

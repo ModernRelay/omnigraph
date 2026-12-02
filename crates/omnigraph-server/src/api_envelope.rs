@@ -1,10 +1,16 @@
-//! Admission by envelope-version range, and the stamp on every response.
-//! Authentication runs first; admission precedes graph resolution and body work.
-//! The envelope covers only what every request depends on (headers, auth, error
-//! shape, framing); behaviour is a capability (`omnigraph_api_types::compat`).
+//! Admission of a request by what it says it relies on, and the version a
+//! response is answered in.
+//!
+//! The request carries everything it relies on; this layer refuses what the
+//! server does not understand before authentication-independent graph work:
+//! the envelope version (a range, with the legacy `Omnigraph-Http-Api: 0.14`
+//! header as envelope `0` for the deprecation window), the GQ language, and the
+//! names in `Omnigraph-Require`. Authentication runs first. The envelope covers
+//! only what every request depends on (headers, auth, error shape, framing);
+//! behaviour is a requirement name (`omnigraph_api_types::compat`).
 
 use axum::extract::Request;
-use axum::http::HeaderValue;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use utoipa::openapi::header::Header;
@@ -13,9 +19,11 @@ use utoipa::openapi::schema::{Object, Type};
 use utoipa::openapi::{Content, Ref, RefOr};
 
 use crate::ApiError;
-use crate::api::compat::{self, API_MAX, API_MIN, ApiRange, Declaration};
+use crate::api::compat::{
+    self, API_MAX, API_MIN, ApiRange, GQ_MAX, GQ_MIN, LEGACY_API_VALUE, VersionRange,
+};
 use crate::api::{
-    API_VERSION_HEADER, BUILD_HEADER, CAPABILITIES_HEADER, ErrorCode, IF_ACTOR_HEADER,
+    API_VERSION_HEADER, ErrorCode, GQ_HEADER, IF_ACTOR_HEADER, LEGACY_API_HEADER, REQUIRE_HEADER,
 };
 
 /// The Title-Case spelling the published description and messages give a
@@ -35,25 +43,30 @@ pub(crate) fn display_header_name(name: &str) -> String {
 
 fn mismatch_message() -> String {
     let header = display_header_name(API_VERSION_HEADER);
-    if API_MIN == API_MAX {
-        format!("exactly one {header} header with value {API_MAX} is required")
+    let (min, max) = (compat::API_HEADER_MIN, API_MAX);
+    if min == max {
+        format!("exactly one {header} header with value {max} is required")
     } else {
-        format!("exactly one {header} header with a value from {API_MIN} to {API_MAX} is required")
+        format!("exactly one {header} header with a value from {min} to {max} is required")
     }
 }
 
-/// The envelope version a request asked for, when it asked for exactly one
-/// canonical, admitted value.
-fn requested_version(request: &Request) -> Option<u32> {
-    let mut values = request.headers().get_all(API_VERSION_HEADER).iter();
-    let version = compat::parse_version(values.next()?.as_bytes())?;
-    (values.next().is_none() && ApiRange::current().admits(version)).then_some(version)
+fn values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a [u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect()
 }
 
-/// The capability digest of this build, computed once.
-fn capabilities_digest() -> &'static str {
-    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    DIGEST.get_or_init(|| Declaration::server().capabilities_digest)
+/// The envelope version a request named, when it named exactly one admitted
+/// version: `Omnigraph-Api` for `1` and up, or the legacy header for `0`.
+fn named_version(headers: &HeaderMap) -> Option<u32> {
+    compat::admit_envelope(
+        &values(headers, API_VERSION_HEADER),
+        &values(headers, LEGACY_API_HEADER),
+        &ApiRange::current(),
+    )
 }
 
 /// The error body a path's refusals carry: the change routes' projection, or
@@ -106,44 +119,97 @@ fn retry_after_header() -> Header {
     header
 }
 
+/// Refuse, before any graph work, a request that names an envelope version, a
+/// GQ language or a requirement this server does not understand. Exact and
+/// stateless: the refusal names this server's range (and the unknown
+/// requirement names) and never echoes a received value.
 pub(crate) async fn require_api_version(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if requested_version(&request).is_none() {
-        // Exact and stateless: one canonical integer in the range. The body
-        // names this server's range and never echoes the received value.
-        return Err(
-            ApiError::new(ErrorCode::ApiContractMismatch, mismatch_message())
-                .with_details(crate::ApiErrorDetails::ApiContract(ApiRange::current())),
-        );
+    let headers = request.headers();
+    let refuse = |message: String, unknown: Vec<String>| {
+        ApiError::new(ErrorCode::ApiContractMismatch, message).with_details(
+            crate::ApiErrorDetails::ApiContract(ApiRange::current(), unknown),
+        )
+    };
+    if named_version(headers).is_none() {
+        return Err(refuse(mismatch_message(), Vec::new()));
+    }
+    let gq = VersionRange {
+        min: GQ_MIN,
+        max: GQ_MAX,
+    };
+    if compat::admit_gq(&values(headers, GQ_HEADER), &gq).is_none() {
+        return Err(refuse(
+            format!(
+                "at most one {} header, with a GQ language version from {GQ_MIN} to {GQ_MAX}",
+                display_header_name(GQ_HEADER)
+            ),
+            Vec::new(),
+        ));
+    }
+    let Some(requested) = compat::parse_requirements(&values(headers, REQUIRE_HEADER)) else {
+        return Err(refuse(
+            format!(
+                "{} must be one header of comma-separated requirement names",
+                display_header_name(REQUIRE_HEADER)
+            ),
+            Vec::new(),
+        ));
+    };
+    let unknown = compat::unknown_requirements(&requested);
+    if !unknown.is_empty() {
+        return Err(refuse(
+            format!(
+                "this server does not understand the requirement{} {}; nothing ran",
+                if unknown.len() == 1 { "" } else { "s" },
+                unknown.join(", ")
+            ),
+            unknown,
+        ));
     }
     Ok(next.run(request).await)
 }
 
-/// Stamp every response with the envelope version it was answered in (the one
-/// the request asked for, or this build's highest when it asked for none or was
-/// refused), the build that served it and the digest of its capability set, so
-/// a client can verify after the fact which build answered and in what shape.
+/// Answer in the envelope version the request named: `omnigraph-api: N` for `1`
+/// and up, the legacy `omnigraph-http-api: 0.14` for envelope `0`. A request
+/// that named none (discovery) or was refused is answered in this build's
+/// highest version and, while envelope `0` is in the range, also in the legacy
+/// header, so a client of either envelope can read a probe or a refusal.
 pub(crate) async fn identify_response(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if path == "/mcp" || crate::mcp::is_resource_metadata_path(path) {
         return next.run(request).await;
     }
     let discovery = path == "/healthz";
-    let version = requested_version(&request).unwrap_or(API_MAX);
+    let named = named_version(request.headers());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&compat::version_text(version)) {
-        headers.insert(API_VERSION_HEADER, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&crate::api::build::reported_version(env!(
-        "CARGO_PKG_VERSION"
-    ))) {
-        headers.insert(BUILD_HEADER, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(capabilities_digest()) {
-        headers.insert(CAPABILITIES_HEADER, value);
+    match named {
+        Some(0) => {
+            headers.insert(
+                LEGACY_API_HEADER,
+                HeaderValue::from_static(LEGACY_API_VALUE),
+            );
+        }
+        Some(version) => {
+            if let Ok(value) = HeaderValue::from_str(&compat::version_text(version)) {
+                headers.insert(API_VERSION_HEADER, value);
+            }
+        }
+        None => {
+            headers.insert(
+                API_VERSION_HEADER,
+                HeaderValue::from_static(crate::api::API_VERSION),
+            );
+            if API_MIN == 0 {
+                headers.insert(
+                    LEGACY_API_HEADER,
+                    HeaderValue::from_static(LEGACY_API_VALUE),
+                );
+            }
+        }
     }
     if discovery {
         headers.insert(
@@ -158,9 +224,14 @@ pub(crate) async fn identify_response(request: Request, next: Next) -> Response 
 const CHALLENGE_DESCRIPTION: &str = "Bearer challenge (RFC 6750 §3). It carries error=\"invalid_token\" when a presented bearer credential was refused, and resource_metadata naming the OAuth protected-resource metadata when the server has an OIDC resource identity.";
 
 pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
-    // An integer, one of the envelope versions this build admits.
+    // An integer, one of the envelope versions a client sends in
+    // `Omnigraph-Api`. Version 0 is the legacy header, described below.
     let mut schema = Object::with_type(Type::Integer);
-    schema.enum_values = Some((API_MIN..=API_MAX).map(|version| version.into()).collect());
+    schema.enum_values = Some(
+        (compat::API_HEADER_MIN..=API_MAX)
+            .map(|version| version.into())
+            .collect(),
+    );
     let contract_header = display_header_name(API_VERSION_HEADER);
     let if_actor_header = display_header_name(IF_ACTOR_HEADER);
     for (path, item) in &mut doc.paths.paths {
@@ -182,6 +253,47 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
                     .parameters
                     .get_or_insert_with(Vec::new)
                     .push(parameter);
+                // The request carries what it relies on: the legacy envelope
+                // header while envelope 0 is served, the names it requires, and
+                // the GQ language of its query text.
+                let mut extra = Vec::new();
+                if API_MIN == 0 {
+                    let mut legacy = Parameter::new(display_header_name(LEGACY_API_HEADER));
+                    legacy.parameter_in = ParameterIn::Header;
+                    legacy.required = utoipa::openapi::Required::False;
+                    legacy.deprecated = Some(utoipa::openapi::Deprecated::True);
+                    let mut legacy_schema = Object::with_type(Type::String);
+                    legacy_schema.enum_values = Some(vec![LEGACY_API_VALUE.into()]);
+                    legacy.schema = Some(legacy_schema.into());
+                    legacy.description = Some(format!(
+                        "Envelope 0, the legacy spelling `{LEGACY_API_VALUE}`, in place of {contract_header}. Served for the deprecation window; the response is answered in the same header."
+                    ));
+                    extra.push(legacy);
+                }
+                let mut require = Parameter::new(display_header_name(REQUIRE_HEADER));
+                require.parameter_in = ParameterIn::Header;
+                require.required = utoipa::openapi::Required::False;
+                require.schema = Some(Object::with_type(Type::String).into());
+                require.description = Some(
+                    "Comma-separated names of behaviours the request relies on (`requirements` in the discovery document). The server refuses an unknown name with 400 api_contract_mismatch before any graph work."
+                        .into(),
+                );
+                extra.push(require);
+                let mut gq = Parameter::new(display_header_name(GQ_HEADER));
+                gq.parameter_in = ParameterIn::Header;
+                gq.required = utoipa::openapi::Required::False;
+                let mut gq_schema = Object::with_type(Type::Integer);
+                gq_schema.enum_values = Some((GQ_MIN..=GQ_MAX).map(|v| v.into()).collect());
+                gq.schema = Some(gq_schema.into());
+                gq.description = Some(
+                    "The GQ language version of the query text; absent means the lowest the server compiles."
+                        .into(),
+                );
+                extra.push(gq);
+                operation
+                    .parameters
+                    .get_or_insert_with(Vec::new)
+                    .extend(extra);
                 let mut expected_actor = Parameter::new(if_actor_header.as_str());
                 expected_actor.parameter_in = ParameterIn::Header;
                 expected_actor.required = utoipa::openapi::Required::False;
@@ -206,7 +318,7 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
                     operation,
                     path,
                     "400",
-                    "api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+                    "api_contract_mismatch when the envelope header is missing, duplicated or unsupported, or the request requires something this server does not understand",
                 );
                 // The router's own refusals reach every protected operation;
                 // a path under a graph also names a graph that may not be
@@ -279,23 +391,10 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
                 if let RefOr::T(response) = response {
                     let mut header = Header::new(schema.clone());
                     header.description = Some(
-                        "The envelope version the response was answered in: the one the request named, or the server's highest."
+                        "The envelope version the response was answered in: the one the request named, or the server's highest when it named none."
                             .into(),
                     );
                     response.headers.insert(contract_header.clone(), header);
-                    let mut build = Header::new(Object::with_type(Type::String));
-                    build.description = Some("The build that served the response.".into());
-                    response
-                        .headers
-                        .insert(display_header_name(BUILD_HEADER), build);
-                    let mut digest = Header::new(Object::with_type(Type::String));
-                    digest.description = Some(
-                        "Digest of the capability set of the build that served the response; it equals `capabilities_digest` of the discovery document."
-                            .into(),
-                    );
-                    response
-                        .headers
-                        .insert(display_header_name(CAPABILITIES_HEADER), digest);
                     if path == "/healthz" {
                         let mut cache_schema = Object::with_type(Type::String);
                         cache_schema.enum_values = Some(vec!["no-store".into()]);

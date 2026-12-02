@@ -81,6 +81,14 @@ facts; the OpenAPI owner tests their published description.
 
 ## Compatibility and coverage
 
+The server rejects unknown request elements: an unknown field in a JSON body is
+refused by its type (`deny_unknown_fields`), and an unknown query parameter is
+refused before the handler runs against the parameters the addressed operation
+declares in the served OpenAPI document. Both are 400. This is rule 1 of
+[versioning](versioning.md#wire-compatibility), and it is what lets a client rely
+on an old server refusing a request that carries something it does not know.
+A test walks every protected operation in the document to keep it true.
+
 Changing an operationId or schema name changes generated SDK source even when
 the wire is unchanged. Since contract 0.14, access results use `actor_id` in access
 results and the `listing` enum for commit lists.  Retired `unpublished` and `unattached` query keys are refused

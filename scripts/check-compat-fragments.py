@@ -1,41 +1,45 @@
 #!/usr/bin/env python3
-"""Bookkeeping and evidence checks for the declared client contract.
+"""Bookkeeping and evidence checks for the request-carries-its-requirements contract.
 
-The server declares what it speaks in one table,
-`crates/omnigraph-api-types/src/compat.rs`: the envelope version range
-(`API_MIN`, `API_MAX`, `API_DEPRECATED`) and the capability registry
-(`CAPABILITIES`). This check proves that table and the `changelog.d`
-fragments tell one story (docs/dev/ci.md, "Compatibility declaration"). It
-proves bookkeeping consistency and that evidence exists; it does not decide
-whether a change alters behaviour. A reviewer does.
+A request carries everything it relies on, and the replica that executes it
+refuses what it does not understand before any effects. What a build
+understands lives in one table, `crates/omnigraph-api-types/src/compat.rs`:
+the envelope range (`API_MIN`, `API_MAX`, `API_DEPRECATED`), the GQ language
+range (`GQ_MIN`, `GQ_MAX`) and the names a request may carry in
+`Omnigraph-Require` (`REQUIREMENTS`, name and one line each). This check proves
+that table and the `changelog.d` fragments tell one story
+(docs/dev/ci.md, "Compatibility declaration"). It proves bookkeeping
+consistency; it does not decide whether a change alters behaviour. A reviewer
+does, and the cross-version matrix runs real binaries against each other.
 
 Rules, all computed from the diff (the pull-request title and the
 `skip-changelog` label play no part):
 
 1. Every `changelog.d` fragment added or changed since the base that is a
    `*.breaking.md` or `*.changed.md` note ends with one trailer,
-   `<!-- compat: surface=S[,S] api=A capabilities=D -->`. `S` names surfaces,
-   `A` is `unchanged`, `add`, `retire` or `reset`, and `D` is `none:<reason>`
-   or a comma-separated list of `+name` / `-name`. Fragments of other
-   categories may carry one; if they do it is validated.
-2. A pull request that changes `openapi.json` or the table adds or changes
-   some fragment (any category) whose trailer records the decision.
-3. The union of the fragments' deltas equals the registry's base-to-head diff of
-   ACTIVE names; each delta item's registry surface is among the fragment's
-   surfaces; `none:` is allowed only with `api=unchanged`; `add`, `retire` and
-   `reset` name `http`.
-4. A registry row is never deleted or reworded: per name, `surface` and
-   `summary` (the promise) never change, a retired name stays registered, and
-   a retired name returns only with the identical promise. Names follow one
-   grammar, rows are sorted, and an active row names a conformance test
-   `path::fn` that exists.
+   `<!-- compat: surface=S[,S] api=A requirements=D -->`. `S` names surfaces,
+   `A` is `unchanged`, `add` or `retire`, and `D` is `none:<reason>` or a
+   comma-separated list of `+name` / `-name`. Fragments of other categories
+   may carry one; if they do it is validated.
+2. A pull request that changes `openapi.json`, the table, or an envelope
+   constant of `lib.rs` adds or changes some fragment (any category) whose
+   trailer records the decision.
+3. The union of the fragments' deltas equals the table's base-to-head diff of
+   requirement names. `add` and `retire` name `http`; a GQ range move names
+   `gq`. A `none:` claim is reviewed by the compat owner.
+4. A requirement name is never reused for another behaviour: a row's summary
+   never changes, a name present in a released manifest row never returns
+   after it was removed, and removing a name is an envelope bump (`api=add` or
+   `api=retire` in the same pull request). Names follow one grammar and rows
+   are sorted.
 5. The envelope range moves only with the fragment that says so, and the
-   trailer's `api=` equals the move the diff makes: `add` raises `API_MAX`
-   past every released envelope version and keeps the lower ones; `retire`
-   raises `API_MIN`, only for versions listed in `API_DEPRECATED` for at least
-   two released minors and 60 days; `reset` is the one fixed transition from
-   the legacy `HTTP_API_CONTRACT` `"0.14"` to the range 1..1. Listing a
-   version in `API_DEPRECATED` needs a `*.deprecated.md` fragment.
+   trailer's `api=` equals the move the diff makes: `add` raises `API_MAX` past
+   every released envelope version and keeps the lower ones; `retire` raises
+   `API_MIN`, only for versions listed in `API_DEPRECATED` for at least two
+   released minors and 60 days. The first move, from the legacy dotted
+   `HTTP_API_CONTRACT` `"0.14"` (envelope 0 only) to `API_MIN=0`, `API_MAX=1`,
+   `API_DEPRECATED=[0]`, is an ordinary `add`, not a reset. Listing a version in
+   `API_DEPRECATED` needs a `*.deprecated.md` fragment.
 
 `--base REF` (default `origin/main`) names the base; the head is the working
 tree. `--released 0.17,0.18` overrides the released minors read from `v0.N.P`
@@ -58,9 +62,7 @@ TABLE = "crates/omnigraph-api-types/src/compat.rs"
 LIB = "crates/omnigraph-api-types/src/lib.rs"
 OPENAPI = "openapi.json"
 SURFACES = ("http", "cli", "gq", "pg", "cluster_yaml", "policy", "storage_format")
-SURFACE_VARIANTS = {"Http": "http", "Cli": "cli", "Gq": "gq", "Pg": "pg", "ClusterYaml": "cluster_yaml",
-                    "Policy": "policy", "StorageFormat": "storage_format"}
-APIS = ("unchanged", "add", "retire", "reset")
+APIS = ("unchanged", "add", "retire")
 TRAILER = re.compile(r"^<!--\s*compat:\s*(?P<fields>.*?)\s*-->\s*$")
 # One grammar; crates/omnigraph-api-types/src/compat.rs checks the same expression.
 NAME = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
@@ -68,13 +70,16 @@ LEGACY_CONTRACT = re.compile(r'\bHTTP_API_CONTRACT:\s*&str\s*=\s*"(?P<value>[^"]
 API_MIN = re.compile(r"\bpub const API_MIN:\s*u32\s*=\s*(\d+)\s*;")
 API_MAX = re.compile(r"\bpub const API_MAX:\s*u32\s*=\s*(\d+)\s*;")
 API_DEPRECATED = re.compile(r"\bpub const API_DEPRECATED:\s*&\[u32\]\s*=\s*&\[([^\]]*)\]\s*;")
+GQ_MIN = re.compile(r"\bpub const GQ_MIN:\s*u32\s*=\s*(\d+)\s*;")
+GQ_MAX = re.compile(r"\bpub const GQ_MAX:\s*u32\s*=\s*(\d+)\s*;")
+# The constants of lib.rs that name the wire: a change to any of them is a change to the envelope.
+LIB_WIRE = re.compile(r'\bpub const (API_VERSION_HEADER|API_VERSION|LEGACY_API_HEADER|REQUIRE_HEADER|GQ_HEADER):\s*&str\s*=\s*"([^"]*)"')
 MANIFEST = "compat/releases.json"
 DEPRECATION_MINORS, DEPRECATION_DAYS = 2, 60
 FRAGMENT = re.compile(r"changelog\.d/[^/]+\.(?P<category>breaking|added|changed|fixed|performance|deprecated|removed)\.md")
 NEEDS_TRAILER = ("breaking", "changed")
 CONTRACT_VALUE = re.compile(r"(\d+)\.(\d+)")
-RESET_FROM = "0.14"
-TEST_REF = re.compile(r"(?P<path>[^:]+\.rs)::(?P<fn>[A-Za-z_][A-Za-z0-9_]*)")
+FIRST_FROM = "0.14"  # the legacy dotted contract is envelope 0
 
 
 def contract_tuple(value: str | None) -> tuple[int, int] | None:
@@ -83,7 +88,7 @@ def contract_tuple(value: str | None) -> tuple[int, int] | None:
 
 
 # --------------------------------------------------------------------------
-# The registry: whole struct literals, not any `name:` in the file.
+# The table: whole struct literals, not any `name:` in the file.
 
 def _matching(source: str, start: int, opener: str, closer: str) -> int:
     """Index of the bracket closing the one at `start`, skipping string literals."""
@@ -101,7 +106,7 @@ def _matching(source: str, start: int, opener: str, closer: str) -> int:
             if depth == 0:
                 return i
         i += 1
-    raise ValueError(f"unbalanced {opener}{closer} in the registry")
+    raise ValueError(f"unbalanced {opener}{closer} in the table")
 
 
 def _field(body: str, name: str, pattern: str) -> str | None:
@@ -110,10 +115,10 @@ def _field(body: str, name: str, pattern: str) -> str | None:
 
 
 def parse_rows(source: str | None) -> tuple[dict[str, dict], list[str]]:
-    """(rows by name, problems) of the `CAPABILITIES` registry; empty when absent."""
+    """(rows by name, problems) of the `REQUIREMENTS` table; empty when absent."""
     if not source:
         return {}, []
-    start = source.find("pub const CAPABILITIES")
+    start = source.find("pub const REQUIREMENTS")
     if start < 0:
         return {}, []
     equals = source.index("=", start)
@@ -125,39 +130,27 @@ def parse_rows(source: str | None) -> tuple[dict[str, dict], list[str]]:
     order: list[str] = []
     cursor = 0
     while True:
-        found = re.compile(r"\bCapability\s*\{").search(body, cursor)
+        found = re.compile(r"\bRequirement\s*\{").search(body, cursor)
         if not found:
             break
         end = _matching(body, found.end() - 1, "{", "}")
         literal = body[found.end():end]
         cursor = end + 1
         name = _field(literal, "name", r'"((?:[^"\\]|\\.)*)"')
-        surface = _field(literal, "surface", r"Surface::(\w+)")
-        status = _field(literal, "status", r"Status::(\w+)")
         summary = _field(literal, "summary", r'"((?:[^"\\]|\\.)*)"')
-        test = _field(literal, "test", r'"((?:[^"\\]|\\.)*)"')
         if name is None:
-            problems.append("a registry row has no `name`")
+            problems.append("a requirement row has no `name`")
             continue
-        missing = [f for f, v in (("surface", surface), ("status", status), ("summary", summary), ("test", test)) if v is None]
-        if missing:
-            problems.append(f"registry row `{name}` lacks {', '.join(missing)}")
-            continue
-        if surface not in SURFACE_VARIANTS:
-            problems.append(f"registry row `{name}` has unknown surface `{surface}`")
-            continue
-        if status not in ("Active", "Retired"):
-            problems.append(f"registry row `{name}` has unknown status `{status}`")
+        if summary is None:
+            problems.append(f"requirement row `{name}` lacks a summary")
             continue
         if name in rows:
-            problems.append(f"registry name `{name}` appears twice")
+            problems.append(f"requirement name `{name}` appears twice")
             continue
-        holder = _field(literal, "holder", r"Holder::(\w+)")
-        rows[name] = {"surface": SURFACE_VARIANTS[surface], "active": status == "Active", "summary": summary,
-                      "test": test, "holder": holder}
+        rows[name] = {"summary": summary}
         order.append(name)
     if order != sorted(order):
-        problems.append("registry rows are not sorted by name")
+        problems.append("requirement rows are not sorted by name")
     return rows, problems
 
 
@@ -166,7 +159,7 @@ def parse_api(table: str | None, lib: str | None = None) -> dict | None:
 
     `{"min", "max", "deprecated", "legacy"}`: the table's `API_MIN`, `API_MAX`
     and `API_DEPRECATED`; before the table existed only the legacy
-    `HTTP_API_CONTRACT` literal of `lib.rs` (`legacy`, no range)."""
+    `HTTP_API_CONTRACT` literal of `lib.rs` (`legacy`, no range: envelope 0)."""
     source = table or ""
     low, high = API_MIN.search(source), API_MAX.search(source)
     if low and high:
@@ -179,24 +172,38 @@ def parse_api(table: str | None, lib: str | None = None) -> dict | None:
     return None
 
 
+def parse_gq(table: str | None) -> tuple[int, int] | None:
+    low, high = GQ_MIN.search(table or ""), GQ_MAX.search(table or "")
+    return (int(low[1]), int(high[1])) if low and high else None
+
+
+def wire_constants(lib: str | None) -> dict[str, str]:
+    """The `lib.rs` constants that name the wire (headers and the version text)."""
+    return dict(LIB_WIRE.findall(lib or ""))
+
+
 def api_kind(base: dict | None, head: dict | None) -> tuple[str | None, str | None]:
     """(the move the diff makes, a reason it is not a legal move).
 
-    `reset`, `add`, `retire` or `unchanged`; the reason is set when the diff is
-    none of them."""
+    `add`, `retire` or `unchanged`; the reason is set when the diff is none of
+    them. The first move, from the legacy contract (envelope 0 only), is an `add`:
+    the range becomes 0..1 with 0 deprecated."""
     if head is None and base is None:
         return "unchanged", None  # a tree with no declaration at all: nothing to move
     if head is None or head["max"] is None:
         return None, "the table declares no API_MIN and API_MAX"
-    if head["min"] > head["max"] or head["min"] < 1:
-        return None, f"the range {head['min']}..{head['max']} is empty or starts below 1"
+    if head["min"] > head["max"]:
+        return None, f"the range {head['min']}..{head['max']} is empty"
     if not set(head["deprecated"]) <= set(range(head["min"], head["max"] + 1)):
         return None, f"API_DEPRECATED {head['deprecated']} is not inside the range {head['min']}..{head['max']}"
     if base is None or base["max"] is None:
-        if base is not None and base["legacy"] == RESET_FROM and (head["min"], head["max"]) == (1, 1):
-            return "reset", None
+        if base is not None and base["legacy"] == FIRST_FROM:
+            if (head["min"], head["max"], head["deprecated"]) == (0, 1, [0]):
+                return "add", None
+            return None, (f"the first move keeps the legacy envelope 0 and adds 1: expected API_MIN=0, API_MAX=1, "
+                          f"API_DEPRECATED=[0]; found {head['min']}..{head['max']} deprecated {head['deprecated']}")
         was = "no declaration" if base is None else f"the legacy contract {base['legacy']!r}"
-        return None, (f"the one fixed reset is the legacy contract {RESET_FROM!r} -> the range 1..1; "
+        return None, (f"the first move is the legacy contract {FIRST_FROM!r} (envelope 0) -> the range 0..1; "
                       f"this change is {was} -> {head['min']}..{head['max']}")
     grew, shrank = head["max"] > base["max"], head["min"] > base["min"]
     if head["max"] < base["max"] or head["min"] < base["min"]:
@@ -211,42 +218,28 @@ def api_kind(base: dict | None, head: dict | None) -> tuple[str | None, str | No
 
 
 def parse_table(source: str | None, lib: str | None = None) -> tuple[frozenset[str], dict | None]:
-    """(active capability names, the declared envelope range)."""
+    """(requirement names, the declared envelope range)."""
     rows, _ = parse_rows(source)
-    return frozenset(name for name, row in rows.items() if row["active"]), parse_api(source, lib)
+    return frozenset(rows), parse_api(source, lib)
 
 
 def check_registry(base: dict[str, dict], head: dict[str, dict], parse_problems: list[str],
-                   read_file) -> list[str]:
-    """Durable identity: the rows' rules, against the base and on their own."""
+                   released_names: frozenset[str] = frozenset()) -> list[str]:
+    """Durable names: a name's meaning never changes and is never reused."""
     errors = list(parse_problems)
     for name, row in head.items():
         if not NAME.fullmatch(name):
-            errors.append(f"registry name `{name}` is not dotted lowercase {NAME.pattern}")
+            errors.append(f"requirement name `{name}` is not dotted lowercase {NAME.pattern}")
         if not row["summary"].strip():
-            errors.append(f"registry row `{name}` has an empty promise")
-        if row["active"]:
-            ref = TEST_REF.fullmatch(row["test"])
-            if not ref:
-                errors.append(f"active registry row `{name}` needs `test: \"path/to/file.rs::fn_name\"`, "
-                              f"found {row['test']!r}")
-            else:
-                text = read_file(ref["path"])
-                if text is None:
-                    errors.append(f"registry row `{name}`: conformance test file {ref['path']} does not exist")
-                elif not re.search(rf"\bfn\s+{re.escape(ref['fn'])}\b", text):
-                    errors.append(f"registry row `{name}`: {ref['path']} has no `fn {ref['fn']}`")
+            errors.append(f"requirement row `{name}` has an empty summary")
+        if name not in base and name in released_names:
+            errors.append(f"requirement name `{name}` was in a released build and was removed: a name is never "
+                          "reused; register a new name")
     for name, was in base.items():
         now = head.get(name)
-        if now is None:
-            errors.append(f"registry row `{name}` was deleted; a name is never freed. Set `status: Status::Retired` instead")
-            continue
-        if now["surface"] != was["surface"]:
-            errors.append(f"registry row `{name}` changed surface {was['surface']} -> {now['surface']}: a name's "
-                          "promise never changes; retire it and register a new name")
-        if now["summary"] != was["summary"]:
-            errors.append(f"registry row `{name}` changed its promise: a name's meaning never changes; retire it "
-                          "and register a new name (a retired name returns only with the identical promise)")
+        if now is not None and now["summary"] != was["summary"]:
+            errors.append(f"requirement row `{name}` changed its summary: a name's meaning never changes; "
+                          "remove it (an envelope bump) and register a new name")
     return errors
 
 
@@ -260,42 +253,41 @@ def parse_trailer(path: str, text: str, required: bool) -> tuple[dict | None, li
     if not lines and not required:
         return None, []
     if len(lines) != 1:
-        return None, [f"{path}: needs exactly one `<!-- compat: surface=S api=A capabilities=D -->` "
+        return None, [f"{path}: needs exactly one `<!-- compat: surface=S api=A requirements=D -->` "
                       f"trailer, found {len(lines)}"]
     fields = dict(part.split("=", 1) for part in TRAILER.match(lines[0])["fields"].split() if "=" in part)
     errors = []
-    unknown = set(fields) - {"surface", "api", "capabilities"}
-    if "contract" in unknown:
-        errors.append(f"{path}: the trailer field `contract=` is now `api=` ({', '.join(APIS)})")
-        unknown.discard("contract")
+    unknown = set(fields) - {"surface", "api", "requirements"}
+    for old, new in (("contract", "api"), ("capabilities", "requirements")):
+        if old in unknown:
+            errors.append(f"{path}: the trailer field `{old}=` is now `{new}=`")
+            unknown.discard(old)
     if unknown:
         errors.append(f"{path}: unknown trailer field(s) {sorted(unknown)}")
     surfaces = [s for s in fields.get("surface", "").split(",") if s]
     if not surfaces or any(s not in SURFACES for s in surfaces) or len(set(surfaces)) != len(surfaces):
         errors.append(f"{path}: surface={fields.get('surface')!r} must be distinct names from {', '.join(SURFACES)}, "
                       "comma-separated")
-    if "contract" not in fields and fields.get("api") not in APIS:
+    if fields.get("api") not in APIS and "contract" not in fields:
         errors.append(f"{path}: api={fields.get('api')!r} is not one of {', '.join(APIS)}")
     delta: set[str] = set()
     none_reason: str | None = None
-    raw = fields.get("capabilities")
+    raw = fields.get("requirements")
     if raw is None:
-        errors.append(f"{path}: capabilities= is required (`none:<reason>` or `+name,-name`)")
+        if "capabilities" not in fields:
+            errors.append(f"{path}: requirements= is required (`none:<reason>` or `+name,-name`)")
     elif raw.startswith("none:") or raw == "none":
         none_reason = raw.removeprefix("none:").strip()
         if not none_reason or raw == "none":
-            errors.append(f"{path}: capabilities=none needs a reason: `none:<reason>`")
+            errors.append(f"{path}: requirements=none needs a reason: `none:<reason>`")
     else:
         for item in raw.split(","):
             if len(item) < 2 or item[0] not in "+-" or not NAME.fullmatch(item[1:]):
-                errors.append(f"{path}: capability delta item {item!r} is not `+name` or `-name` "
+                errors.append(f"{path}: requirement delta item {item!r} is not `+name` or `-name` "
                               f"(dotted lowercase {NAME.pattern})")
             else:
                 delta.add(item)
-    if none_reason is not None and fields.get("api") in ("add", "retire", "reset"):
-        errors.append(f"{path}: capabilities=none is allowed only with api=unchanged; an envelope move "
-                      "names the capabilities it adds or removes")
-    if fields.get("api") in ("add", "retire", "reset") and "http" not in surfaces:
+    if fields.get("api") in ("add", "retire") and "http" not in surfaces:
         errors.append(f"{path}: api={fields.get('api')} moves the envelope range, so surface must include http")
     if errors:
         return None, errors
@@ -317,7 +309,8 @@ def check_envelope(kind: str | None, reason: str | None, base: dict | None, head
             errors.append(f"{path}: says api={claimed} but the diff makes the move {kind!r}"
                           if kind != "unchanged" else
                           f"{path}: says api={claimed} but the envelope range is unchanged")
-    if kind == "add" and released_api_max is not None and head["max"] <= released_api_max:
+    if kind == "add" and base is not None and base["max"] is not None and released_api_max is not None \
+            and head["max"] <= released_api_max:
         errors.append(f"envelope version {head['max']} is already released (newest released: {released_api_max}); "
                       "a break after a release adds the next version")
     if kind == "retire":
@@ -349,11 +342,12 @@ def check(base_table: str | None, head_table: str | None, fragments: dict[str, s
           base_lib: str | None = None, head_lib: str | None = None, *,
           changed_paths: frozenset[str] | set[str] = frozenset(), released: set[tuple[int, int]] | None = None,
           released_api_max: int | None = None, listing=lambda version: None, now: datetime.datetime | None = None,
-          read_file=lambda path: None) -> list[str]:
+          released_names: frozenset[str] = frozenset()) -> list[str]:
     """Every violation. `fragments` maps each changed `changelog.d` file to its text;
     `changed_paths` are all paths the pull request changed; `listing(v)` is the
     first stable release that listed envelope version `v` as deprecated, as
-    `((major, minor), date)`."""
+    `((major, minor), date)`; `released_names` are the requirement names any
+    released manifest row lists."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     base_rows, _ = parse_rows(base_table)
     head_rows, head_problems = parse_rows(head_table)
@@ -369,28 +363,28 @@ def check(base_table: str | None, head_table: str | None, fragments: dict[str, s
         errors += problems
         if fields:
             parsed.append((path, fields))
-    errors += check_registry(base_rows, head_rows, head_problems, read_file)
+    errors += check_registry(base_rows, head_rows, head_problems, released_names)
     if errors:
         return errors
 
     kind, reason = api_kind(base_api, head_api)
     public = {OPENAPI, TABLE} & set(changed_paths)
-    if (public or kind not in (None, "unchanged")) and not parsed:
+    if wire_constants(base_lib) != wire_constants(head_lib) and (base_lib is not None or head_lib is not None):
+        public = public | {f"the envelope constants of {LIB}"}
+    gq_moved = parse_gq(base_table) != parse_gq(head_table) and head_table is not None and base_table is not None
+    if (public or kind not in (None, "unchanged") or gq_moved) and not parsed:
         what = ", ".join(sorted(public) or ["the envelope range"])
         errors.append(f"this pull request changes {what}, so it adds or changes a changelog.d fragment (any "
                       "category) whose compat trailer records the decision; neither the title nor the "
                       "`skip-changelog` label waives it")
+    if gq_moved and not any("gq" in fields["surface"] for _, fields in parsed):
+        errors.append("GQ_MIN or GQ_MAX moved but no fragment's surface names `gq`")
 
-    active = lambda rows: {name for name, row in rows.items() if row["active"]}  # noqa: E731
-    table_delta = {f"+{n}" for n in active(head_rows) - active(base_rows)} | {f"-{n}" for n in active(base_rows) - active(head_rows)}
+    table_delta = {f"+{n}" for n in set(head_rows) - set(base_rows)} | {f"-{n}" for n in set(base_rows) - set(head_rows)}
     claimed: dict[str, str] = {}
     for path, fields in parsed:
         for item in fields["delta"]:
             claimed[item] = path
-            row = head_rows.get(item[1:])
-            if row is not None and row["surface"] not in fields["surface"]:
-                errors.append(f"{path}: `{item}` belongs to surface {row['surface']}, which the fragment's "
-                              f"surface={','.join(fields['surface'])} omits")
     for item, path in sorted(claimed.items()):
         if item not in table_delta:
             errors.append(f"{path}: claims `{item}` but {TABLE} did not make that change")
@@ -398,6 +392,10 @@ def check(base_table: str | None, head_table: str | None, fragments: dict[str, s
         errors.append(f"{TABLE} changed `{item}` but no fragment declares it"
                       if parsed else
                       f"{TABLE} changed `{item}` but the pull request adds no fragment declaring it")
+    removed = sorted(item for item in table_delta if item.startswith("-"))
+    if removed and kind not in ("add", "retire"):
+        errors.append(f"{TABLE} removes {', '.join(removed)}: removing a requirement name is an envelope bump "
+                      "(`api=add` or `api=retire` in the same pull request)")
 
     errors += check_envelope(kind, reason, base_api, head_api, parsed, fragments, released=released or set(),
                              released_api_max=released_api_max, listing=listing, now=now)
@@ -405,15 +403,15 @@ def check(base_table: str | None, head_table: str | None, fragments: dict[str, s
 
 
 def none_notices(fragments: dict[str, str]) -> list[str]:
-    """Fragments that claim `capabilities=none`: the compat owner reviews each claim."""
+    """Fragments that claim `requirements=none`: the compat owner reviews each claim."""
     notices = []
     for path, text in sorted(fragments.items()):
         if not FRAGMENT.fullmatch(path):
             continue
         fields, _ = parse_trailer(path, text, required=False)
         if fields and fields["none"] is not None:
-            notices.append(f"{path}: capabilities=none:{fields['none']} claims no client-visible rule; the compat "
-                           "owner (CODEOWNERS) reviews that claim")
+            notices.append(f"{path}: requirements=none:{fields['none']} claims no requirement name is involved; the "
+                           "compat owner (CODEOWNERS) reviews that claim")
     return notices
 
 
@@ -475,6 +473,18 @@ def released_api_max_of(manifest: str | None) -> int | None:
     return max(highest) if highest else None
 
 
+def released_names_of(manifest: str | None) -> frozenset[str]:
+    """Every requirement name any released (declared stable) manifest row lists."""
+    if not manifest:
+        return frozenset()
+    try:
+        rows = json.loads(manifest).get("releases", [])
+    except ValueError:
+        return frozenset()
+    return frozenset(name for row in rows if row.get("declared") and row.get("channel") == "stable"
+                     for name in row.get("requirements", []))
+
+
 def stable_tags() -> list[str]:
     tags = [t for t in git("tag", "--list", "v*").stdout.split() if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
     return sorted(tags, key=lambda t: tuple(int(x) for x in t[1:].split(".")))
@@ -500,7 +510,8 @@ def run(base: str, released: str | None, released_api_max: int | None) -> int:
     errors = check(base_source(base, TABLE), head_source(TABLE), fragments,
                    base_source(base, LIB), head_source(LIB),
                    changed_paths=frozenset(changed_files(base)), released=released_minors(released),
-                   released_api_max=released_api_max, listing=listing_from_tags, read_file=head_source)
+                   released_api_max=released_api_max, listing=listing_from_tags,
+                   released_names=released_names_of(base_source(base, MANIFEST)))
     for error in errors:
         print(f"error: {error}")
     if not errors:

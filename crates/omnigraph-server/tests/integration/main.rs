@@ -17,3 +17,4 @@ mod schema_routes;
 mod stored_queries;
 #[path = "../support/mod.rs"]
 mod support;
+mod unknown_request_elements;

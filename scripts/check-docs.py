@@ -519,10 +519,10 @@ def check_skill_version(errors: list[str]) -> None:
             "skills/omnigraph/SKILL.md: compatibility must name the envelope version it covers "
             "as `Omnigraph-Api: N`"
         )
-    elif not low_high[0] <= int(declared.group(1)) <= low_high[1]:
+    elif not max(low_high[0], 1) <= int(declared.group(1)) <= low_high[1]:
         errors.append(
             "skills/omnigraph/SKILL.md: compatibility names `Omnigraph-Api: "
-            f"{declared.group(1)}`, outside the range {low_high[0]}..{low_high[1]} in "
+            f"{declared.group(1)}`, outside the range {max(low_high[0], 1)}..{low_high[1]} in "
             "omnigraph-api-types compat.rs"
         )
 
@@ -550,6 +550,9 @@ def check_envelope_mentions(files: list[Path], errors: list[str]) -> None:
     bounds = api_range(errors)
     if bounds is None:
         return
+    # Envelope 0 is the legacy `Omnigraph-Http-Api: 0.14` header, which the
+    # `Omnigraph-Api` header cannot spell, so a document states 1 or more.
+    bounds = (max(bounds[0], 1), bounds[1])
     for path in files:
         relative = path.relative_to(ROOT).as_posix()
         if relative.startswith(ENVELOPE_HISTORY):

@@ -41,8 +41,8 @@ def find_oasdiff() -> str | None:
     return None
 
 
-def api(low: int = 1, high: int | None = None) -> dict:
-    return {"min": low, "max": high or low, "deprecated": [], "legacy": None}
+def api(low: int = 1, high: int | None = None, deprecated: list[int] | None = None) -> dict:
+    return {"min": low, "max": low if high is None else high, "deprecated": deprecated or [], "legacy": None}
 
 
 LEGACY = {"min": None, "max": None, "deprecated": [], "legacy": "0.14"}
@@ -94,10 +94,6 @@ def mutate(fn, versions: int | tuple[int, ...] = 1) -> dict:
     return doc
 
 
-def table(*_) -> str:
-    return "pub const CAPABILITIES: &[Capability] = &[];\n"
-
-
 class Unit(unittest.TestCase):
     ERR = {"id": "response-optional-property-removed", "level": 3, "operation": "GET", "path": "/things", "text": "removed `b`"}
     WARN = {"id": "request-parameter-pattern-changed", "level": 2, "operation": "GET", "path": "/things", "text": "pattern"}
@@ -112,7 +108,7 @@ class Unit(unittest.TestCase):
     ADD = {"id": "endpoint-added", "level": 1, "operation": "GET", "path": "/new", "text": "added"}
 
     def run_classify(self, changes, base=api(1), head=api(1), released_api_max=None, **kw):
-        return classify.classify(changes, base, head, table(), table(), released_api_max=released_api_max, **kw)
+        return classify.classify(changes, base, head, released_api_max=released_api_max, **kw)
 
     def test_admission_changes_are_separate_and_never_justify_an_added_version(self):
         markdown, ok = self.run_classify([self.HEADER], api(1), api(1, 2), 1)
@@ -121,11 +117,14 @@ class Unit(unittest.TestCase):
         self.assertIn("reported separately", markdown)
         self.assertTrue(self.run_classify([self.HEADER, self.ERR], api(1), api(1, 2), 1)[1])
 
-    def test_the_reset_is_the_one_move_without_a_wire_err(self):
-        # The legacy header goes, the envelope header arrives: both are admission.
-        self.assertTrue(self.run_classify([self.LEGACY_REMOVED, self.NEW_HEADER], LEGACY, api(1))[1])
-        self.assertFalse(self.run_classify([self.NEW_HEADER], {**LEGACY, "legacy": "0.15"}, api(1))[1])
-        self.assertFalse(self.run_classify([], LEGACY, api(1, 2))[1])
+    def test_the_first_move_is_an_ordinary_deprecation_without_a_wire_err(self):
+        # The legacy header stays served as envelope 0; the envelope header arrives: both are admission.
+        first = api(0, 1, [0])
+        self.assertTrue(self.run_classify([self.NEW_HEADER], LEGACY, first)[1])
+        self.assertTrue(self.run_classify([], LEGACY, first)[1])
+        # Any other move from the legacy contract is not legal.
+        self.assertFalse(self.run_classify([self.NEW_HEADER], {**LEGACY, "legacy": "0.15"}, first)[1])
+        self.assertFalse(self.run_classify([self.NEW_HEADER], LEGACY, api(1))[1])
 
     def test_a_break_in_a_released_version_needs_the_next_version(self):
         self.assertFalse(self.run_classify([self.ERR], api(1), api(1), 1)[1])
@@ -165,10 +164,16 @@ class Unit(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("floor", markdown)
 
-    def test_additive_with_empty_capability_diff_is_a_note(self):
+    def test_additive_operations_are_a_note(self):
         markdown, ok = self.run_classify([self.ADD])
         self.assertTrue(ok)
-        self.assertIn("empty capability diff", markdown)
+        self.assertIn("already rejects", markdown)
+
+    def test_require_and_gq_headers_are_admission(self):
+        for header in ("Omnigraph-Require", "Omnigraph-Gq"):
+            change = {"id": "new-optional-request-parameter", "level": 1, "operation": "GET", "path": "/things",
+                      "text": f"added the new optional `header` request parameter `{header}` to the endpoint"}
+            self.assertTrue(classify.is_admission(change), header)
 
     def test_allowlist_parsing_ignores_comments(self):
         self.assertEqual(classify.load_allowlist("# c\nkind  # why\n\nstatus\n"), frozenset({"kind", "status"}))
@@ -202,7 +207,7 @@ class Replay(unittest.TestCase):
 
     def verdict(self, head, *, base_api=api(1), head_api=api(1), released_api_max=1, base=None, **kw):
         changes = self.changes(head, base or spec(1))
-        return changes, classify.classify(changes, base_api, head_api, table(), table(),
+        return changes, classify.classify(changes, base_api, head_api,
                                           released_api_max=released_api_max, **kw)
 
     def ids(self, changes):
@@ -281,19 +286,19 @@ class Replay(unittest.TestCase):
         # Only the admission enum changes, as a derived header always does when a version is added.
         changes = self.changes(spec((1, 2)), spec(1))
         self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
-        _, ok = classify.classify(changes, api(1), api(1, 2), table(), table(), released_api_max=1)
+        _, ok = classify.classify(changes, api(1), api(1, 2), released_api_max=1)
         self.assertFalse(ok)
 
     def test_retiring_a_version_passes_on_the_admission_change_alone(self):
         changes = self.changes(spec(2), spec((1, 2)))
         self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
-        _, ok = classify.classify(changes, api(1, 2), api(2), table(), table(), released_api_max=2)
+        _, ok = classify.classify(changes, api(1, 2), api(2), released_api_max=2)
         self.assertTrue(ok)
 
-    def test_the_reset_passes_on_the_header_swap_alone(self):
+    def test_the_first_move_passes_on_the_header_swap_alone(self):
         changes = self.changes(spec(1), spec(legacy="0.14"))
         self.assertTrue(changes and all(classify.is_admission(c) for c in changes), changes)
-        _, ok = classify.classify(changes, LEGACY, api(1), table(), table(), released_api_max=None)
+        _, ok = classify.classify(changes, LEGACY, api(0, 1, [0]), released_api_max=None)
         self.assertTrue(ok)
 
     def test_a_flattened_allof_is_not_a_removal(self):

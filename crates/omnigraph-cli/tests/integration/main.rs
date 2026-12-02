@@ -8,6 +8,7 @@ mod cli_data;
 mod cli_mcp;
 mod cli_queries;
 mod cli_schema_config;
+mod cross_version_envelope;
 mod crossversion_upgrade;
 mod gqt_served_smoke;
 mod parity_matrix;

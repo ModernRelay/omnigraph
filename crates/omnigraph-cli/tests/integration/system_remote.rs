@@ -750,14 +750,12 @@ fn assert_merge_delivery_loss_never_replays_committed_effect(statement: bool) {
         let requests = proxy.requests();
         assert_eq!(
             requests.len(),
-            2,
-            "discovery and exactly one data submission"
+            1,
+            "exactly one data submission, no preflight"
         );
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
-        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[0].method, "POST");
         assert_eq!(
-            requests[1].path,
+            requests[0].path,
             format!(
                 "/graphs/{GRAPH_ID}/{}",
                 if statement {
@@ -958,13 +956,11 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
             let requests = proxy.requests();
             assert_eq!(
                 requests.len(),
-                2,
-                "discovery and exactly one commit control, without replay"
+                1,
+                "exactly one commit control, without a preflight or replay"
             );
-            assert_eq!(requests[0].method, "HEAD");
-            assert_eq!(requests[0].path, "/healthz");
             assert_eq!(
-                requests[1].method,
+                requests[0].method,
                 if operation == "publish" {
                     "POST"
                 } else {
@@ -972,14 +968,14 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
                 }
             );
             assert_eq!(
-                requests[1].path,
+                requests[0].path,
                 if operation == "publish" {
                     format!("/graphs/{GRAPH_ID}/commits/{commit_id}/publish")
                 } else {
                     format!("/graphs/{GRAPH_ID}/commits/{commit_id}")
                 }
             );
-            assert!(requests[1].raw_body.is_empty());
+            assert!(requests[0].raw_body.is_empty());
         }
     }
 }
@@ -1140,12 +1136,11 @@ fn remote_blob_write_delivery_loss_never_replays_committed_effect() {
             }
             proxy.assert_complete();
             let requests = proxy.requests();
-            assert_eq!(requests.len(), 2, "discovery and exactly one submission");
-            assert_eq!(requests[0].method, "HEAD");
-            assert_eq!(requests[1].method, if put { "PUT" } else { "DELETE" });
+            assert_eq!(requests.len(), 1, "exactly one submission, no preflight");
+            assert_eq!(requests[0].method, if put { "PUT" } else { "DELETE" });
             if put {
                 assert_eq!(
-                    requests[1].raw_body, bytes,
+                    requests[0].raw_body, bytes,
                     "the raw body crossed unchanged"
                 );
             }

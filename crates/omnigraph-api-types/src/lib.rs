@@ -31,23 +31,28 @@ pub mod compat;
 pub mod operations;
 
 /// The request header that names the envelope version a request speaks, and
-/// the response header that names the version it was answered in. The
-/// envelope covers only what every request depends on (headers,
-/// authentication, error shape, framing); behaviour is a
-/// [`compat::Capability`]. Decoupled from release numbers.
+/// the response header that names the version it was answered in. The envelope
+/// covers only what every request depends on (headers, authentication, error
+/// shape, framing). Decoupled from release numbers; admitted as a range.
 pub const API_VERSION_HEADER: &str = "omnigraph-api";
-/// The response header naming the build that served it.
-pub const BUILD_HEADER: &str = "omnigraph-build";
-/// The response header carrying the digest of the capability set of the build
-/// that served it ([`compat::capabilities_digest`]).
-pub const CAPABILITIES_HEADER: &str = "omnigraph-capabilities";
-/// The text of [`compat::API_MAX`], the version a build answers in when a
-/// request names none. A compile-time assertion ties the two.
+/// The text of [`compat::API_MAX`]: the envelope version this build is built to
+/// send and the one it answers a request with none in. A compile-time
+/// assertion ties the two.
 pub const API_VERSION: &str = "1";
 const _: () = {
     let text = API_VERSION.as_bytes();
     assert!(text.len() == 1 && (text[0] - b'0') as u32 == compat::API_MAX);
 };
+/// The legacy request header: `omnigraph-http-api: 0.14` names envelope `0`,
+/// served for the deprecation window and answered in the same header.
+pub const LEGACY_API_HEADER: &str = "omnigraph-http-api";
+/// The request header that carries the names a request relies on
+/// ([`compat::REQUIREMENTS`]). The server refuses an unknown name with 400
+/// before any graph work.
+pub const REQUIRE_HEADER: &str = "omnigraph-require";
+/// The request header that names the GQ language version of the query text;
+/// absent means the lowest this build compiles.
+pub const GQ_HEADER: &str = "omnigraph-gq";
 /// An optional request header naming the actor the caller expects its
 /// credential to resolve to. The server refuses a mismatch with
 /// [`ErrorCode::ActorMismatch`] before graph lookup or effects; a matching
@@ -160,13 +165,12 @@ pub mod build {
         format!("internal-schema {INTERNAL_SCHEMA_WRITES} (serves v{lowest} to v{highest})")
     }
 
-    /// The envelope versions of [`version_report`]: `1`, or `1 to 2`.
-    pub fn api_line() -> String {
-        let (min, max) = (super::compat::API_MIN, super::compat::API_MAX);
-        if min == max {
-            min.to_string()
+    /// The envelope versions of [`version_report`]: `1`, or `0 to 1`.
+    pub fn api_line(api: &super::compat::ApiRange) -> String {
+        if api.min == api.max {
+            api.min.to_string()
         } else {
-            format!("{min} to {max}")
+            format!("{} to {}", api.min, api.max)
         }
     }
 
@@ -176,12 +180,12 @@ pub mod build {
     /// packaged build, its commit. `omnigraph version` and
     /// `omnigraph-server --version` both print it, so a CLI and a server can
     /// be compared without a request.
-    pub fn version_report(package: &str) -> String {
+    pub fn version_report(package: &str, api: &super::compat::ApiRange) -> String {
         let mut report = format!(
             "{}\n{}\napi {}",
             reported_version(package),
             internal_schema_line(),
-            api_line()
+            api_line(api)
         );
         if let Some(commit) = SOURCE_COMMIT {
             report.push_str("\ncommit ");
@@ -492,6 +496,7 @@ pub struct SnapshotOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchCreateRequest {
     /// Parent branch to fork from; the new branch starts at its head.
     /// Mutually exclusive with `from_commit`. Defaults to `main`.
@@ -518,6 +523,7 @@ pub struct BranchCreateOutput {
 
 /// Query parameters for listing branches.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct BranchListQuery {
     /// `true` adds `details`: each branch's head, the branch and commit it
@@ -596,6 +602,7 @@ pub struct BranchDeleteOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchMergeRequest {
     /// Source branch whose commits will be merged.
     pub source: String,
@@ -1729,6 +1736,7 @@ pub struct ChangeFeedQuery {
 
 /// Body for the change baseline handshake.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeBaselineRequest {
     /// Branch to capture. Defaults to `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1783,6 +1791,11 @@ pub struct ChangeErrorOutput {
     /// contract admission refuses before a change route runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_contract: Option<compat::ApiRange>,
+    /// Set with `api_contract_mismatch` when `Omnigraph-Require` named
+    /// something this server does not understand: the names, so a client can
+    /// say which behaviour it asked for. Nothing ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_requirements: Vec<String>,
     /// Set when a requested limit exceeds a public ceiling, or a single change
     /// exceeds the poll's own byte ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1844,6 +1857,7 @@ pub struct QueryRequest {
 
 /// Query parameters shared by `GET` and `HEAD /graphs/{graph_id}/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct BlobReadQuery {
     /// Select a logical node or edge cell.
@@ -2172,6 +2186,7 @@ pub struct ChangeRequest {
 /// named in the path. The query source and name come from the registry,
 /// never the body; only the runtime inputs are supplied here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
     /// JSON object whose keys match the stored query's declared parameters.
     #[serde(default)]
@@ -2367,6 +2382,7 @@ impl From<omnigraph_compiler::SystemColumns> for SystemColumnsOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IngestRequest {
     /// Target branch. Defaults to `main`. Without `from`, the branch must
     /// already exist — a missing branch is a 404, never an implicit fork.
@@ -2393,6 +2409,7 @@ pub struct IngestRequest {
 
 /// Query parameters for `POST /load/ndjson`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct GraphBatchLoadQuery {
     /// Target branch. Defaults to `main`. Without `from`, it must exist.
@@ -2444,6 +2461,7 @@ pub struct ExportRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct SnapshotQuery {
     /// Branch whose snapshot to read. Defaults to `main`.
@@ -2696,9 +2714,10 @@ impl<'de> Deserialize<'de> for CommitListQuery {
     where
         D: serde::Deserializer<'de>,
     {
-        // Retired selectors are recognized only to refuse them. Keeping this
-        // helper private excludes them from IntoParams and the public query
-        // type, while unrelated unknown parameters retain their old behavior.
+        // Retired selectors are recognized only to refuse them with their own
+        // message. Keeping this helper private excludes them from IntoParams and
+        // the public query type. Any other undeclared parameter is refused by
+        // the server before this runs.
         #[derive(Deserialize)]
         struct Raw {
             branch: Option<String>,
@@ -2751,21 +2770,20 @@ pub struct HealthOutput {
     pub internal_schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_version: Option<String>,
-    // The declaration's fields, spelled out so the schema stays one flat object
-    // (a flattened struct renders as `allOf`, which generators and `oasdiff`
-    // read as a different shape). [`HealthOutput::new`] fills them from
-    // [`compat::Declaration`], the one source; a test pins the two together.
+    // The discovery document's fields, spelled out so the schema stays one flat
+    // object. [`HealthOutput::new`] fills them from [`compat::Declaration`], the
+    // one source. A convenience for interfaces that grey out features; no
+    // request depends on having read it.
     /// The envelope versions this build admits.
     pub api: compat::ApiRange,
-    /// The GQ language versions this build compiles, lowest first.
-    pub gq_languages: Vec<String>,
+    /// The GQ language versions this build compiles.
+    pub gq: compat::VersionRange,
     /// The storage-format stamps this build writes and serves.
     pub internal_schema: compat::InternalSchemaDeclaration,
-    /// Sorted names of the client-visible promises this build holds. It
-    /// describes the build, never its configuration.
-    pub capabilities: Vec<String>,
-    /// The digest every response carries in `omnigraph-capabilities`.
-    pub capabilities_digest: String,
+    /// Sorted names of the requirements this build understands: what a request
+    /// may carry in `Omnigraph-Require`. It describes the build, never its
+    /// configuration.
+    pub requirements: Vec<String>,
 }
 
 impl HealthOutput {
@@ -2781,10 +2799,9 @@ impl HealthOutput {
             internal_schema_version: declaration.internal_schema.writes,
             source_version,
             api: declaration.api,
-            gq_languages: declaration.gq_languages,
+            gq: declaration.gq,
             internal_schema: declaration.internal_schema,
-            capabilities: declaration.capabilities,
-            capabilities_digest: declaration.capabilities_digest,
+            requirements: declaration.requirements,
         }
     }
 
@@ -2792,10 +2809,9 @@ impl HealthOutput {
     pub fn declaration(&self) -> compat::Declaration {
         compat::Declaration {
             api: self.api.clone(),
-            gq_languages: self.gq_languages.clone(),
+            gq: self.gq,
             internal_schema: self.internal_schema,
-            capabilities: self.capabilities.clone(),
-            capabilities_digest: self.capabilities_digest.clone(),
+            requirements: self.requirements.clone(),
         }
     }
 }
@@ -3553,6 +3569,11 @@ pub struct ErrorOutput {
     /// echoes the received header value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_contract: Option<compat::ApiRange>,
+    /// Set with `api_contract_mismatch` when `Omnigraph-Require` named
+    /// something this server does not understand: the names, so a client can
+    /// say which behaviour it asked for. Nothing ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_requirements: Vec<String>,
     /// Set with HTTP 429 when the compute weight in flight is at its limit:
     /// which class refused, its capacity, the wait, and when to come back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3627,6 +3648,7 @@ impl ErrorOutput {
             key_conflict: None,
             resource_limit: None,
             api_contract: None,
+            unknown_requirements: Vec::new(),
             compute_refusal: None,
             blob_range: None,
             external_blob_source: None,

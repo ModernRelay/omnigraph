@@ -651,66 +651,118 @@ async fn signed_merge_requires_separate_policy_permission_to_delete_source() {
 }
 
 /// Every envelope version in the admitted range is served, and each answer is
-/// stamped with the version the request named, the build and the digest. A
-/// widened range must pass this for each of its versions.
+/// in the version the request named: `Omnigraph-Api` for 1 and up, the legacy
+/// header for 0. A widened range must pass this for each of its versions.
 #[tokio::test(flavor = "multi_thread")]
-async fn every_admitted_envelope_version_is_served_and_stamped() {
-    use omnigraph_server::api::compat::{API_MAX, API_MIN, Declaration};
+async fn every_admitted_envelope_version_is_served_and_answered_in_kind() {
+    use omnigraph_server::api::LEGACY_API_HEADER;
+    use omnigraph_server::api::compat::{API_MAX, API_MIN, LEGACY_API_VALUE};
     let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
-    let digest = Declaration::server().capabilities_digest;
+    let get = |header: &str, value: &str| {
+        Request::get(g("/snapshot?branch=main"))
+            .header("authorization", "Bearer demo-token")
+            .header(header, value.to_string())
+            .body(Body::empty())
+            .unwrap()
+    };
     for version in API_MIN..=API_MAX {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(g("/snapshot?branch=main"))
-                    .header("authorization", "Bearer demo-token")
-                    .header(API_VERSION_HEADER, version.to_string())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "version {version}");
+        let (header, value) = if version == 0 {
+            (LEGACY_API_HEADER, LEGACY_API_VALUE.to_string())
+        } else {
+            (API_VERSION_HEADER, version.to_string())
+        };
+        let response = app.clone().oneshot(get(header, &value)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "envelope {version}");
         assert_eq!(
-            response.headers()[API_VERSION_HEADER],
-            version.to_string().as_str()
+            response.headers()[header],
+            value.as_str(),
+            "envelope {version}"
         );
-        assert_eq!(
-            response.headers()[omnigraph_server::api::CAPABILITIES_HEADER],
-            digest.as_str()
-        );
+        // Answered in the version asked, not in both.
+        let other = if version == 0 {
+            API_VERSION_HEADER
+        } else {
+            LEGACY_API_HEADER
+        };
         assert!(
-            response
-                .headers()
-                .contains_key(omnigraph_server::api::BUILD_HEADER)
+            response.headers().get(other).is_none(),
+            "envelope {version}"
         );
     }
-    // Outside the range, or not the canonical spelling: refused, and the
-    // refusal is stamped in the server's highest version.
-    for refused in [
-        (API_MAX + 1).to_string(),
-        format!("0{API_MAX}"),
-        format!("+{API_MAX}"),
-        "0".to_string(),
-        "x".to_string(),
+    // Outside the range, not the canonical spelling, or the wrong header for
+    // the version: refused, and the refusal is answered in the highest version.
+    for (header, refused) in [
+        (API_VERSION_HEADER, (API_MAX + 1).to_string()),
+        (API_VERSION_HEADER, format!("0{API_MAX}")),
+        (API_VERSION_HEADER, format!("+{API_MAX}")),
+        (API_VERSION_HEADER, "0".to_string()),
+        (API_VERSION_HEADER, "x".to_string()),
+        (LEGACY_API_HEADER, "0.13".to_string()),
+        (LEGACY_API_HEADER, "0".to_string()),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(g("/snapshot?branch=main"))
-                    .header("authorization", "Bearer demo-token")
-                    .header(API_VERSION_HEADER, refused.as_str())
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+        let response = app.clone().oneshot(get(header, &refused)).await.unwrap();
         assert_eq!(
-            response.headers()[API_VERSION_HEADER],
-            API_MAX.to_string().as_str(),
-            "{refused}"
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{header}: {refused}"
         );
+        assert_eq!(response.headers()[API_VERSION_HEADER], API_VERSION);
+    }
+}
+
+/// The request carries what it relies on, and the server refuses what it does
+/// not understand before any effect: an unknown requirement, a malformed
+/// requirement header, an unsupported GQ language. A known name is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_naming_what_the_server_does_not_understand_is_refused_before_any_work() {
+    use omnigraph_server::api::{GQ_HEADER, REQUIRE_HEADER};
+    let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
+    let known = omnigraph_server::api::compat::requirement_names();
+    let get = |extra: &[(&str, &str)]| {
+        let mut request = Request::get(g("/snapshot?branch=main"))
+            .header("authorization", "Bearer demo-token")
+            .header(API_VERSION_HEADER, API_VERSION);
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    // Known names, and a GQ language the server compiles, are accepted.
+    let all_known = known.join(", ");
+    for extra in [
+        vec![],
+        vec![(REQUIRE_HEADER, all_known.as_str())],
+        vec![(GQ_HEADER, "2")],
+    ] {
+        let (status, body) = json_response(&app, get(&extra)).await;
+        assert_eq!(status, StatusCode::OK, "{extra:?}: {body}");
+    }
+    // An unknown name is refused, named, and the body carries the range.
+    let (status, body) = json_response(
+        &app,
+        get(&[(
+            REQUIRE_HEADER,
+            "writes.card_minimum_on_every_write, no.such_requirement",
+        )]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "api_contract_mismatch");
+    assert_eq!(
+        body["unknown_requirements"],
+        serde_json::json!(["no.such_requirement"])
+    );
+    assert!(body["api_contract"]["max"].is_number());
+    // Malformed requirement headers and unsupported GQ versions are refused too.
+    for extra in [
+        (REQUIRE_HEADER, "a.b,"),
+        (REQUIRE_HEADER, "NotAName"),
+        (GQ_HEADER, "3"),
+        (GQ_HEADER, "x"),
+    ] {
+        let (status, body) = json_response(&app, get(&[extra])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra:?}: {body}");
+        assert_eq!(body["code"], "api_contract_mismatch");
     }
 }
 
@@ -735,23 +787,24 @@ async fn healthz_succeeds_after_startup() {
     assert_eq!(body["api"]["min"], declared.api.min);
     assert_eq!(body["api"]["max"], declared.api.max);
     assert_eq!(
-        body["gq_languages"],
-        serde_json::json!(declared.gq_languages)
+        body["api"]["deprecated"],
+        serde_json::json!(declared.api.deprecated)
     );
+    assert_eq!(body["gq"]["min"], declared.gq.min);
+    assert_eq!(body["gq"]["max"], declared.gq.max);
     assert_eq!(
-        body["capabilities"],
-        serde_json::json!(declared.capabilities)
+        body["requirements"],
+        serde_json::json!(declared.requirements)
     );
-    assert_eq!(body["capabilities_digest"], declared.capabilities_digest);
-    // Every response says which build answered and what that build holds.
+    // A probe names no envelope, so it is answered in the highest version and,
+    // while envelope 0 is served, in the legacy header too.
+    assert_eq!(response_headers[API_VERSION_HEADER], API_VERSION);
     assert_eq!(
-        response_headers[omnigraph_server::api::CAPABILITIES_HEADER],
-        declared.capabilities_digest.as_str()
+        response_headers[omnigraph_server::api::LEGACY_API_HEADER],
+        omnigraph_server::api::compat::LEGACY_API_VALUE
     );
-    assert_eq!(
-        response_headers[omnigraph_server::api::BUILD_HEADER],
-        omnigraph_server::api::build::reported_version(env!("CARGO_PKG_VERSION")).as_str()
-    );
+    assert!(response_headers.get("omnigraph-build").is_none());
+    assert!(response_headers.get("omnigraph-capabilities").is_none());
     assert_eq!(
         body["internal_schema"]["writes"].as_u64().unwrap(),
         u64::from(declared.internal_schema.writes)

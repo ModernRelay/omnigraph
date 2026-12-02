@@ -445,64 +445,64 @@ points are refused
 
 ## Wire compatibility
 
-The server declares, the client decides, CI proves
-([RFC](../rfcs/2026-12-02-declared-client-contract.md)). Two primitives never
-overlap. The **envelope version**, an integer in `Omnigraph-Api`, covers only
-what every request depends on (headers, authentication, error shape, framing)
-and is decoupled from release numbers. A **capability** is a named promise a
-client can choose to depend on; everything behavioural is one. Any other
-behaviour change stays compatible or bumps the envelope.
+The request carries everything it relies on, and the replica that executes it
+refuses what it does not understand before any effect
+([RFC](../rfcs/2026-12-02-declared-client-contract.md)). Five rules:
 
-One table in `omnigraph-api-types` (`compat.rs`) declares the envelope range
-`[API_MIN, API_MAX]`, the deprecated versions, the GQ language versions, the
-storage range and the capability registry. `GET /healthz` (the discovery
-document), `omnigraph version --json`, the `openapi.json` header parameter and
-the stamp on every response derive from it; see the
-[declaration](../user/operations/http-contract.md#the-server-declaration).
+1. **Evolve by addition.** Servers only add. Clients ignore unknown response
+   fields and treat unknown enum values and error codes as unknown. Servers
+   reject unknown request fields and query parameters.
+2. **One integer per surface a peer chooses across, admitted as a range:** the
+   API envelope (`Omnigraph-Api`), the GQ language (`Omnigraph-Gq`), the storage
+   format (`internal_schema`) and the CLI JSON protocols (`protocols`). The
+   client sends the version it was built for; the server answers in it or
+   refuses with its range. The legacy `Omnigraph-Http-Api: 0.14` header is
+   envelope `0`, served for a deprecation window: a version is listed in
+   `api.deprecated` for at least two released minors and 60 days before the
+   range's minimum rises past it.
+3. **Requirements travel with the request.** Anything a request relies on is a
+   new field, parameter or route (an old server already rejects it) or a name in
+   `Omnigraph-Require` for behaviour that changes nothing in the request's shape.
+   The server refuses an unknown name with 400 before graph work. This is safe
+   only because every server from envelope 1 on checks it, and it must ship in
+   envelope 1.
+4. **A behaviour change is opt-in or a version bump.** Either the new behaviour
+   is requested by name and the old one stays the default, or the integer moves.
+   A requirement name is never reused; removing one is an envelope bump.
+5. **Proof is real binaries against each other:** the release manifest and the
+   cross-version matrix (each client against the last N servers, and the
+   reverse). The stated support window is whatever the matrix runs. `oasdiff`
+   guards rule 1.
 
-Admission is exact, stateless and by range. The HTTP boundary requires
-`Omnigraph-Api` exactly once on protected graph and registry requests, as a
-canonical integer in the range (today only `1`). Authentication precedes
-admission; missing, duplicate, non-canonical or out-of-range values return
-typed 400 `api_contract_mismatch`, carrying `api_contract: {min, max,
-deprecated}`, before graph resolution or body execution. Every response except
-MCP and OAuth metadata carries `omnigraph-api` (the version it was answered
-in, the one the request named), `omnigraph-build` and `omnigraph-capabilities`.
-Public health, readiness and OpenAPI routes remain accessible without the
-request header.
+The envelope covers only what every request depends on: headers, authentication,
+error shape and framing. Everything behavioural is a requirement name.
 
-A client decides by set membership: a version it speaks is in the server's
-range, and every capability it requires is in `capabilities`. The CLI probes
-`HEAD /healthz` before each data request, without credentials and with a
-five-second discovery bound. For an operation that requires no capability, a
-probe naming a version the CLI speaks proceeds. Otherwise it reads the `GET
-/healthz` declaration (one read, bounded in size and time, checked against the
-probe's version, its own digest header and itself) and proceeds only when the
-range holds a version it speaks and every required capability is declared. After
-dispatch it verifies the response stamp. The failure is one typed
-`api_contract_mismatch` in one of three CLI cases (`discovery_failed`,
-`missing_capabilities`, `unknown_outcome`) or the server's own refusal body; see
-[the failures a client reports](../user/operations/http-contract.md#failures-a-client-reports).
-Discovery failure means that request was not sent; a response in another
-version or from a build with another capability set leaves effects unknown and
-is not read as a refusal. Graph HTTP requests follow no redirects and retry
-nothing automatically. See the
-[HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
-[operator guidance](../user/operations/server.md).
+One table in `omnigraph-api-types` (`compat.rs`) holds the ranges and the
+requirement names; `GET /healthz` lists them, and `omnigraph version --json`
+reports the CLI's view, for interfaces that grey out features. No request
+depends on having read it: the CLI sends no preflight. See
+[the request carries what it relies on](../user/operations/http-contract.md#the-request-carries-what-it-relies-on).
 
-The envelope moves only for a break CI classifies in what every request
-depends on or in the wire shape, and once for the 0.18 baseline reset. Adding a
-version keeps the previous one served. A version is removed only after it has
-been listed in `api.deprecated` for at least two released minors and 60 days,
-announced by a `deprecation` changelog fragment. A behaviour change a client
-must see adds or retires a capability instead, and every compat-bearing
-changelog fragment names its surface and capability delta, which CI checks
-against the registry. The server serves every version in its range, so
-widening the range needs, per added version, one implemented request/response
-codec and a real-server matrix test. The envelope is independent of package and
-graph-storage versions and grants no permission to replay a write. New wire
-changes update shared DTOs, the declaration, OpenAPI and transport
-qualification together.
+Admission is exact and stateless. A protected request names exactly one
+envelope: `Omnigraph-Api` as a canonical integer of 1 or more, or the legacy
+header for envelope 0. Authentication precedes admission; a missing, duplicate,
+non-canonical or out-of-range value, an unsupported GQ language or an unknown
+requirement returns typed 400 `api_contract_mismatch`, carrying `api_contract:
+{min, max, deprecated}` (and `unknown_requirements`), before graph resolution or
+body execution. Every response except MCP and OAuth metadata is answered in the
+version the request named. Public health, readiness and OpenAPI routes remain
+accessible without the request headers. An unknown request field or query
+parameter is refused the same way a malformed body is.
+
+Dropping the mandatory preflight reopens a choice recorded in the
+[HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md), which
+had the CLI check `HEAD /healthz` before each data request; the RFC flags it for
+the maintainers. See also [operator guidance](../user/operations/server.md). A
+write whose response is lost has an unknown outcome: that is a transport and
+idempotency case, settled from history and never resent
+([recovery](recovery.md)), not a versioning one. Graph HTTP requests follow no
+redirects and retry nothing automatically. The envelope is independent of
+package and graph-storage versions and grants no permission to replay a write.
 
 The [HTTP API guide](http-api.md#compatibility-and-coverage) owns the field and
 SDK-name changes. The CLI access-report protocol is 2. MCP keeps its own

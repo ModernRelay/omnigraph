@@ -87,3 +87,11 @@ toolchain = "1.97.1"
 binaries = ["omnigraph"]
 reports = "omnigraph 0.14.0"
 retire_when = "Graphs a Lance 11 writer stored are no longer read and written without conversion"
+
+[predecessors."release-0.17.1"]
+about = "Release 0.17.1, the last release before the API envelope: its server and CLI speak only envelope 0 (`Omnigraph-Http-Api: 0.14`) and refuse any other request header shape before graph work"
+release = "v0.17.1"
+sha256 = { linux-x86_64 = "758e0ea99b021242b2ddf949ca937fd25d2387a5f8bd4221f1423c5abad01807", linux-arm64 = "428b19999f8bc3bb6b9e80c934a2333de75718eacc484d6cbaf236d04eba1335", macos-arm64 = "96f6f56c8520dfb43030a83da447c857823a9b419bc7100b274a1b174f246a5f" }
+binaries = ["omnigraph", "omnigraph-server"]
+reports = "omnigraph 0.17.1"
+retire_when = "Envelope 0 leaves the supported window (API_MIN rises past 0) and the cross-version matrix no longer runs envelope-0 rows"

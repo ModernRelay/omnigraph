@@ -636,14 +636,12 @@ fn a_source_this_cli_cannot_parse_is_sent_to_the_server_verbatim() {
         );
         assert!(only_target_report(&output), "{verb}: {output:?}");
         let requests = server.requests();
-        assert_eq!(requests.len(), 2, "one discovery and one data request");
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
-        assert_eq!(requests[1].method, "POST");
-        assert_eq!(requests[1].path, route);
-        assert_eq!(requests[1].body[source_field], SOURCE);
+        assert_eq!(requests.len(), 1, "one data request, no preflight");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, route);
+        assert_eq!(requests[0].body[source_field], SOURCE);
         assert_eq!(
-            requests[1].headers[omnigraph_api_types::API_VERSION_HEADER],
+            requests[0].headers[omnigraph_api_types::API_VERSION_HEADER],
             omnigraph_api_types::API_VERSION
         );
         server.assert_complete();

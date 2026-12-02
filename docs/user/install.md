@@ -108,7 +108,7 @@ and the HTTP envelope versions it admits next to the latest stable release's. A 
 the build writes to is left at the build's storage format, and a stable binary
 refuses a format newer than its own, so test on a copy of the graph or back it
 up first ([upgrades](operations/upgrade.md)). A client and a server must share an
-envelope version, and a client checks the capabilities it needs.
+envelope version, and a request names the requirements it relies on.
 
 Install a specific stable tag with `VERSION=v0.16.0` on macOS/Linux or
 `-Version v0.16.0` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
@@ -207,9 +207,8 @@ CLI and a server can be compared before either connects to the other.
   "channel": "stable",
   "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
   "api": { "min": 1, "max": 1, "deprecated": [] },
-  "gq_languages": ["2"],
-  "capabilities": ["cli.direct_write.requires_actor_under_policy", "schema.unique.scalars_only"],
-  "capabilities_digest": "0123456789abcdef",
+  "gq": { "min": 2, "max": 2 },
+  "requirements": [],
   "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 17,
@@ -239,9 +238,9 @@ accepts. A graph it opens keeps its own format, apart from the v14 and v15
 stamps described in [upgrading](operations/upgrade.md). `snapshot --json`
 reports a graph's own stamp as `internal_schema_version`.
 
-`api` is the range of `Omnigraph-Api` envelope versions the CLI speaks. A server
-accepts any version in its own range, answers in the one the request named and stamps
-every response with it, including `HEAD /healthz` ([HTTP contract](operations/server.md#http-contract)).
+`api` is the envelope version the CLI sends in `Omnigraph-Api`. A server
+accepts any version in its own range and answers in the one the request named, or
+refuses with its range before any effect ([HTTP contract](operations/server.md#http-contract)).
 When several CLIs are installed, for example one in `~/.local/bin` and an
 older one from Homebrew, choose by this field, not by the package version.
 `protocols.target` and `protocols.credential` identify compatible generations of

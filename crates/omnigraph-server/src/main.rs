@@ -14,8 +14,12 @@ static VERSION: LazyLock<String> =
     LazyLock::new(|| omnigraph_server::api::build::reported_version(env!("CARGO_PKG_VERSION")));
 /// `--version`: the report `omnigraph version` prints, so the server can be
 /// checked against a CLI before it boots.
-static LONG_VERSION: LazyLock<String> =
-    LazyLock::new(|| omnigraph_server::api::build::version_report(env!("CARGO_PKG_VERSION")));
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
+    omnigraph_server::api::build::version_report(
+        env!("CARGO_PKG_VERSION"),
+        &omnigraph_server::api::compat::ApiRange::current(),
+    )
+});
 
 #[derive(Debug, Parser)]
 #[command(name = "omnigraph-server")]
@@ -165,7 +169,10 @@ mod tests {
                 "internal-schema {} (serves v{lowest} to v{highest})",
                 build::INTERNAL_SCHEMA_WRITES
             ),
-            format!("api {}", build::api_line()),
+            format!(
+                "api {}",
+                build::api_line(&omnigraph_server::api::compat::ApiRange::current())
+            ),
         ];
         expected.extend(build::SOURCE_COMMIT.map(|commit| format!("commit {commit}")));
         let rendered = long.to_string();

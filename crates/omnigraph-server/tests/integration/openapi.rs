@@ -1186,13 +1186,7 @@ fn health_output_schema_has_expected_fields() {
     assert!(props.contains_key("source_version"));
     // The declaration's fields are spelled out: one flat object, no `allOf`.
     assert!(schema.get("allOf").is_none());
-    for declared in [
-        "api",
-        "gq_languages",
-        "internal_schema",
-        "capabilities",
-        "capabilities_digest",
-    ] {
+    for declared in ["api", "gq", "internal_schema", "requirements"] {
         assert!(props.contains_key(declared), "{declared}");
     }
 }
@@ -1200,7 +1194,8 @@ fn health_output_schema_has_expected_fields() {
 #[test]
 fn envelope_header_enum_is_the_admitted_range() {
     let doc = openapi_json();
-    let admitted: Vec<u64> = (omnigraph_server::api::compat::API_MIN
+    // `Omnigraph-Api` carries versions 1 and up; envelope 0 is the legacy header.
+    let admitted: Vec<u64> = (omnigraph_server::api::compat::API_HEADER_MIN
         ..=omnigraph_server::api::compat::API_MAX)
         .map(u64::from)
         .collect();
@@ -1671,6 +1666,7 @@ fn change_error_output_schema_matches_every_change_route_detail() {
         "code",
         "disposition",
         "api_contract",
+        "unknown_requirements",
         "resource_limit",
         "recovery_required",
         "change_feed_gap",
@@ -1683,7 +1679,7 @@ fn change_error_output_schema_matches_every_change_route_detail() {
     }
     assert_eq!(
         props.len(),
-        8,
+        9,
         "change errors must not grow generic storage-conflict details: {props:?}"
     );
 }
@@ -2875,7 +2871,7 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
                 assert_eq!(
                     parameter["schema"]["enum"],
                     serde_json::json!(
-                        (omnigraph_server::api::compat::API_MIN
+                        (omnigraph_server::api::compat::API_HEADER_MIN
                             ..=omnigraph_server::api::compat::API_MAX)
                             .collect::<Vec<_>>()
                     )
@@ -2920,7 +2916,7 @@ fn openapi_describes_api_contract_admission_and_response_identity() {
                     assert_eq!(
                         contract["schema"]["enum"],
                         serde_json::json!(
-                            (omnigraph_server::api::compat::API_MIN
+                            (omnigraph_server::api::compat::API_HEADER_MIN
                                 ..=omnigraph_server::api::compat::API_MAX)
                                 .collect::<Vec<_>>()
                         ),

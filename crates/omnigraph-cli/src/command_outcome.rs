@@ -282,14 +282,6 @@ pub(crate) struct Failure {
     pub(crate) retry_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) request_dispatched: Option<bool>,
-    /// The typed contract diagnostic, kept whole through this path: the stage
-    /// that failed, the capabilities missing and both sides of the mismatch.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<crate::graph_http::ContractFailure>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) missing_capabilities: Vec<String>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub(crate) mismatch: Option<crate::graph_http::ContractMismatch>,
     /// The CLI's account of a refused request that carried no credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) missing_credential: Option<MissingCredential>,
@@ -342,14 +334,6 @@ impl Failure {
         let retry = matches!(admission, Some(Action::Retry));
         let contract = error.downcast_ref::<ApiContractError>();
         let request_dispatched = contract.map(|value| value.request_dispatched);
-        let (kind, missing_capabilities, mismatch) =
-            contract.map_or((None, Vec::new(), None), |value| {
-                (
-                    Some(value.kind),
-                    value.missing_capabilities.clone(),
-                    value.mismatch.clone(),
-                )
-            });
         let http_status = remote
             .map(|value| value.status.as_u16())
             .or_else(|| contract.and_then(|value| value.http_status))
@@ -381,12 +365,6 @@ impl Failure {
         } else if let Some(contract) = contract {
             let mut output = ErrorOutput::message(contract.error.clone());
             output.code = Some(contract.code);
-            // The server's side survives this projection; the full typed
-            // diagnostic (kind, direction) is the CLI's own JSON error.
-            output.api_contract = contract
-                .mismatch
-                .as_ref()
-                .and_then(|mismatch| mismatch.server_api.clone());
             output
         } else {
             match error.downcast::<EngineWriteError>() {
@@ -469,9 +447,6 @@ impl Failure {
             http_status,
             retry_after,
             request_dispatched,
-            kind,
-            missing_capabilities,
-            mismatch,
             missing_credential,
             exit,
         }

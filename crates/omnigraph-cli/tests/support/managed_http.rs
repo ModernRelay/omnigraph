@@ -121,9 +121,10 @@ impl IntentApiFixture {
         Self::start(replies, None, Duration::ZERO, true)
     }
 
-    /// Change fixture state before the first discovery response without races
-    /// between a test thread and the client receiving that response.
-    pub fn graph_with_discovery_hook(
+    /// Change fixture state when the first request arrives, before its response,
+    /// without races between a test thread and the client receiving that
+    /// response. The CLI sends no preflight, so this is the data request.
+    pub fn graph_with_first_request_hook(
         replies: Vec<IntentReply>,
         before_discovery: impl FnOnce() + Send + 'static,
     ) -> Self {
@@ -387,8 +388,8 @@ impl IntentApiFixture {
                 let discovery = graph
                     && matches!(request_line[0].as_str(), "HEAD" | "GET")
                     && request_line[1] == "/healthz";
-                if discovery && let Some(before_discovery) = before_discovery.take() {
-                    before_discovery();
+                if graph && let Some(before_first_request) = before_discovery.take() {
+                    before_first_request();
                 }
                 if !discovery {
                     sleep(delay);
@@ -603,20 +604,6 @@ impl IntentApiFixture {
                     reply.headers.push((
                         omnigraph_api_types::API_VERSION_HEADER.into(),
                         omnigraph_api_types::API_VERSION.into(),
-                    ));
-                }
-                // A server stamps the capability digest of its build on every
-                // response; a graph fixture is a server that declares everything
-                // the CLI may require.
-                if graph
-                    && forwarding.is_none()
-                    && !reply.headers.iter().any(|(name, _)| {
-                        name.eq_ignore_ascii_case(omnigraph_api_types::CAPABILITIES_HEADER)
-                    })
-                {
-                    reply.headers.push((
-                        omnigraph_api_types::CAPABILITIES_HEADER.into(),
-                        omnigraph_api_types::compat::Declaration::server().capabilities_digest,
                     ));
                 }
                 let mut response = format!(

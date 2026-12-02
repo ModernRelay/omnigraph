@@ -67,7 +67,10 @@ pub(crate) fn write_version(json: bool, stdout: &mut dyn Write) -> Result<()> {
     writeln!(
         stdout,
         "omnigraph {}",
-        omnigraph_api_types::build::version_report(env!("CARGO_PKG_VERSION"))
+        omnigraph_api_types::build::version_report(
+            env!("CARGO_PKG_VERSION"),
+            &omnigraph_api_types::compat::Declaration::cli().api,
+        )
     )?;
     Ok(())
 }

@@ -185,6 +185,12 @@ def compatibility(build: Facts, stable_tag: str | None, stable: Facts | None, up
             else:
                 parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} serves {theirs}, with no version "
                              "in common: upgrade the CLI, the server and every HTTP integration together.\n\n")
+        elif build.api and not stable.api and build.api[0] == 0:
+            parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} speaks the legacy contract "
+                         f"{stable.http_contract or 'not reported'}, which is envelope 0. This build still serves "
+                         "envelope 0 during its deprecation window, so a client built for the legacy header works "
+                         "against it. A client built for envelope 1 or later is refused by "
+                         f"{stable_tag}: upgrade the server first.\n\n")
         elif build.api or stable.api:
             parts.append(f"**HTTP.** This build serves {ours} and {stable_tag} serves {theirs}. A release before "
                          "the API version speaks a contract number that the new header refuses: upgrade the CLI, "
