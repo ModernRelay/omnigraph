@@ -3,9 +3,9 @@
 # notes: `@index` on a String builds an NGRAM beside its BTREE, and no full-text index (the GQ 3
 # notes: RFC section 4, "Scalar indexes"). `contains` probes it for candidates (lowercased, ASCII-folded trigrams)
 # notes: and Lance rechecks each with the case-sensitive substring test, so a case-mismatched or accent-folded
-# notes: needle returns the scan's rows. A needle shorter than three characters, a needle with no alphanumeric
-# notes: trigram (which Lance 13 would answer with no row, so the engine pushes it in a form no index answers)
-# notes: and a negated `contains` take the scan. Rows equal the reference interpreter's and an unindexed twin's;
+# notes: needle returns the scan's rows. A needle with no alphanumeric trigram probes it too: Lance 15 rechecks
+# notes: the empty candidate set it returns, where Lance 13 answered no row and the engine took the scan. A
+# notes: needle shorter than three characters and a negated `contains` take the scan. Rows equal the reference interpreter's and an unindexed twin's;
 # notes: a null text never matches. The appended rows lie outside the index (partial coverage). A delete
 # notes: through a trigram-less needle removes its row.
 
@@ -243,7 +243,7 @@ query contains_no_trigram_indexed() {
 n.slug: String
 
 --- expect plan
-scan Note as $n: access sequential
+scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_no_trigram_unindexed() {
@@ -355,7 +355,7 @@ query appended_contains_no_trigram_indexed() {
 n.slug: String
 
 --- expect plan
-scan Note as $n: access sequential
+scan Note as $n: access index_probe text ngram
 
 --- query
 query appended_contains_no_trigram_unindexed() {
@@ -394,7 +394,7 @@ query deleted_no_trigram_indexed() {
 n.slug: String
 
 --- expect plan
-scan Note as $n: access sequential
+scan Note as $n: access index_probe text ngram
 
 --- query
 query deleted_no_trigram_lower() {
