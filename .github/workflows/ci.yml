@@ -241,6 +241,11 @@ jobs:
       - name: Check required storage upgrade coverage
         run: python3 scripts/check-storage-upgrade-ci.py --self-test
 
+      # Includes the registry's own check: every row well formed and asked
+      # for by a test, every row a test or workflow names a registry row.
+      - name: Check the predecessor registry
+        run: python3 scripts/predecessors.py --self-test
+
       - name: Check required contexts report on the merge queue and the gate is wired
         run: python3 scripts/check-merge-group-triggers.py --self-test
 
@@ -377,9 +382,7 @@ jobs:
 
       - name: Install public-Rust system dependencies
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Restore pinned public-Rust tooling
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
@@ -590,9 +593,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       # See the toolchain note in `fmt`. Before the cache step so the cache
       # key sees the pinned rustc.
@@ -678,9 +679,7 @@ jobs:
           df -h /
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -728,30 +727,13 @@ jobs:
       - name: Verify catalogue inventories against the built CLI
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
-      - name: Install genuine v0.9 release for upgrade regression
-        run: |
-          set -euo pipefail
-          v09_dir="$RUNNER_TEMP/omnigraph-v09"
-          # The installer downloads the official archive and verifies its
-          # SHA256 before extraction. An exact VERSION never falls back to edge.
-          REPO_SLUG=ModernRelay/omnigraph VERSION=v0.9.0 INSTALL_DIR="$v09_dir" \
-            bash scripts/install.sh
-          test -x "$v09_dir/omnigraph"
-          [[ "$("$v09_dir/omnigraph" --version)" == "omnigraph 0.9.0" ]] \
-            || { echo "::error::upgrade regression requires the genuine v0.9.0 CLI"; exit 1; }
-          echo "OMNIGRAPH_V09_BIN=$v09_dir/omnigraph" >> "$GITHUB_ENV"
-
-      - name: Install genuine v0.10 release for the v6 format fence
-        run: |
-          set -euo pipefail
-          v6_dir="$RUNNER_TEMP/omnigraph-v010"
-          # 0.10.0, the last release that writes internal schema v6
-          REPO_SLUG=ModernRelay/omnigraph VERSION=v0.10.0 INSTALL_DIR="$v6_dir" \
-            bash scripts/install.sh
-          test -x "$v6_dir/omnigraph"
-          [[ "$("$v6_dir/omnigraph" --version)" == "omnigraph 0.10.0" ]] \
-            || { echo "::error::the v6 format fence requires the genuine v0.10.0 CLI"; exit 1; }
-          echo "OMNIGRAPH_V6_BIN=$v6_dir/omnigraph" >> "$GITHUB_ENV"
+      # The two journeys the owner check below requires run against these
+      # registry rows (.github/predecessors.toml); every other predecessor
+      # case of the workspace graph skips here and runs in its own job.
+      - name: Provision predecessors
+        uses: ./.github/actions/predecessors
+        with:
+          rows: release-0.9.0 release-0.10.0
 
       - name: Run workspace and failpoint tests once
         run: |
@@ -782,7 +764,7 @@ jobs:
           # The two upgrade journeys and these real CLI/server/proxy journeys
           # must execute in the ordinary workspace gate. A removed, filtered or
           # re-ignored owner is not green, and a journey that skipped its
-          # released binary is not green either. The live-apply journey
+          # predecessor is not green either. The live-apply journey
           # (`cluster_e2e_live_apply_changes_schema_queries_and_adds_graph_without_restart`)
           # waits on the CLI's real 500 ms poll interval for about 30 s, so it
           # is a `nightly:` owner of `tests-slow-nightly.yml` instead. The
@@ -815,9 +797,9 @@ jobs:
           done
           python3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml \
             "${owners[@]}" \
-            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=skipping v0.9 upgrade e2e:" \
+            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=skipping: predecessor" \
             --output-has "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=v0.9 refusal and export/import rebuild completed" \
-            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10=skipping immediate-predecessor v6 upgrade test"
+            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10=skipping: predecessor"
 
       # Kept on every run, red or green: per-test durations and the compile's
       # unit timings are what a change to this job's scheduling is sized from.
@@ -843,25 +825,60 @@ jobs:
 
 
 
+  windows_local_roots:
+    name: Windows Local Roots (storage and cluster lib tests)
+    needs: classify_changes
+    # A reporting context, like the S3 and Azure owners: the `cfg(windows)`
+    # code of `LocalRoot` (the verbatim `\\?\` prefix, drive letters, shares,
+    # reserved names) and the cluster's local-root handling run nowhere else.
+    # Not on the merge queue's branch, same reason as the format fence.
+    if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
+    runs-on: windows-latest
+    # A cold debug build of the engine on a Windows runner took most of an
+    # hour with debug info; without it the compile fits with room to spare.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: 16777216
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Windows dependencies
+        run: choco install protoc -y
+
+      # See the toolchain note in `fmt`.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: |
+            . -> target
+          key: windows-local-roots
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Storage and cluster lib tests
+        run: cargo test --locked --no-fail-fast -p omnigraph-storage -p omnigraph-cluster --lib
+
   storage_upgrade_compatibility:
     name: Storage Upgrade Compatibility
     runs-on: ubuntu-latest
-    # Three builds use one target directory here: genuine stamp-13 and
-    # Lance 11 predecessor CLIs (one package, one bin, no test features),
-    # then the current tree's test targets. Their dependency feature sets differ (the
-    # test builds enable dev-dependency features such as lance-io's defaults
-    # and test-util), so the second build reuses only the dependency artifacts
-    # whose features match. The v5 fence measured a cold predecessor CLI at
-    # 25m40s.
+    # Two source predecessors (stamp-13, lance-11) build in their own target
+    # directories when the predecessor cache misses; the v5 fence measured a
+    # cold predecessor CLI at 25m40s. Then the current tree's test targets.
     timeout-minutes: 120
     permissions:
       contents: read
     env:
       CARGO_TERM_COLOR: always
       RUST_MIN_STACK: 16777216
-      # A missing predecessor binary fails the genuine journey instead of
-      # skipping it: this context is required on every change.
-      OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS: '1'
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
@@ -870,9 +887,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -895,98 +910,17 @@ jobs:
       - name: Check storage compatibility gate configuration
         run: python3 scripts/check-storage-upgrade-ci.py --self-test
 
-      # The genuine predecessors of the release route (`omnigraph upgrade`,
-      # storage format 8 or 9 to 14): v0.11.0 writes stamp 9 and converts a
-      # v0.10.0 graph to stamp 8. The release assets are trusted exactly as
-      # the `test` job's v0.9.0 and v0.10.0 installs trust them: `install.sh`
-      # verifies the archive against the `.sha256` published beside it, and
-      # no digest is pinned here.
-      - name: Install released v0.10.0 and v0.11.0 CLIs
-        run: |
-          set -euo pipefail
-          v6_dir="$RUNNER_TEMP/omnigraph-v010"
-          v011_dir="$RUNNER_TEMP/omnigraph-v011"
-          # The installer downloads the official archive and verifies its
-          # SHA256 before extraction. An exact VERSION never falls back to edge.
-          # A failed download leaves nothing behind, so each release gets three
-          # attempts before this blocking job fails.
-          install_release() {
-            for attempt in 1 2 3; do
-              REPO_SLUG=ModernRelay/omnigraph VERSION="$1" INSTALL_DIR="$2" \
-                bash scripts/install.sh && return 0
-              echo "install of $1 failed on attempt $attempt/3; retrying"
-              sleep 10
-            done
-            return 1
-          }
-          install_release v0.10.0 "$v6_dir"
-          test -x "$v6_dir/omnigraph"
-          [[ "$("$v6_dir/omnigraph" --version)" == "omnigraph 0.10.0" ]] \
-            || { echo "::error::the storage upgrades of a 0.10.0 graph require the genuine v0.10.0 CLI"; exit 1; }
-          install_release v0.11.0 "$v011_dir"
-          test -x "$v011_dir/omnigraph"
-          [[ "$("$v011_dir/omnigraph" --version)" == "omnigraph 0.11.0" ]] \
-            || { echo "::error::the release storage upgrade requires the genuine v0.11.0 CLI"; exit 1; }
-          echo "OMNIGRAPH_V6_BIN=$v6_dir/omnigraph" >> "$GITHUB_ENV"
-          echo "OMNIGRAPH_V011_BIN=$v011_dir/omnigraph" >> "$GITHUB_ENV"
-
-      # The genuine stamp-13 predecessor for the main-build in-place route
-      # (`omnigraph upgrade`, storage format 13 to 14). Keep this immutable:
-      # HEAD^ is not a stable format reference, and the last main commit that
-      # wrote stamp 13 is the source the journey converts.
-      - name: Build genuine stamp-13 CLI
-        env:
-          STAMP_13_SOURCE_COMMIT: c0a4519f38d65dc1356728981983da8b096cfbef
-        run: |
-          set -euo pipefail
-          v13_source="$RUNNER_TEMP/omnigraph-stamp-13"
-          v13_bin="$RUNNER_TEMP/omnigraph-stamp-13-bin"
-          git fetch --no-tags --depth=1 origin "$STAMP_13_SOURCE_COMMIT"
-          git worktree add --detach "$v13_source" "$STAMP_13_SOURCE_COMMIT"
-          cargo build --locked \
-            --manifest-path "$v13_source/Cargo.toml" \
-            --package omnigraph-cli \
-            --bin omnigraph \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          cp "$GITHUB_WORKSPACE/target/debug/omnigraph" "$v13_bin"
-          test -x "$v13_bin"
-          # Clean path-package artifacts through both workspace manifests while
-          # retaining shared registry dependencies: the predecessor and current
-          # packages share names and versions, so either manifest alone can
-          # miss a stale path identity and link the wrong rlib.
-          cargo clean --workspace --locked \
-            --manifest-path "$v13_source/Cargo.toml" \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          cargo clean --workspace --locked \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          echo "OMNIGRAPH_V13_BIN=$v13_bin" >> "$GITHUB_ENV"
-
-      # Same graph format, genuinely older substrate. A version label alone
-      # cannot distinguish this writer from the candidate, so pin its source.
-      - name: Build genuine Lance 11 CLI
-        env:
-          LANCE11_SOURCE_COMMIT: 0a62bb7b2aa5b99b012f413807c216277f7f9596
-        run: |
-          set -euo pipefail
-          lance11_source="$RUNNER_TEMP/omnigraph-lance-11"
-          lance11_bin="$RUNNER_TEMP/omnigraph-lance-11-bin"
-          git fetch --no-tags --depth=1 origin "$LANCE11_SOURCE_COMMIT"
-          git worktree add --detach "$lance11_source" "$LANCE11_SOURCE_COMMIT"
-          test "$(git -C "$lance11_source" rev-parse HEAD)" = "$LANCE11_SOURCE_COMMIT"
-          # Run inside the predecessor checkout so its workspace configuration applies.
-          (cd "$lance11_source" && cargo build --locked \
-            --package omnigraph-cli \
-            --bin omnigraph \
-            --target-dir "$GITHUB_WORKSPACE/target")
-          cp "$GITHUB_WORKSPACE/target/debug/omnigraph" "$lance11_bin"
-          test -x "$lance11_bin"
-          # Remove both path-package identities before linking the candidate tests.
-          cargo clean --workspace --locked \
-            --manifest-path "$lance11_source/Cargo.toml" \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          cargo clean --workspace --locked \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          echo "OMNIGRAPH_LANCE11_BIN=$lance11_bin" >> "$GITHUB_ENV"
+      # The genuine predecessors of the in-place route (`omnigraph upgrade`):
+      # release-0.11.0 writes stamp 9 and converts a release-0.10.0 graph to
+      # stamp 8; stamp-13 is the last main commit that wrote stamp 13;
+      # lance-11 is the same graph format on a genuinely older substrate.
+      # `require` fails a journey whose row is missing instead of skipping
+      # it: this context is required on every change.
+      - name: Provision predecessors
+        uses: ./.github/actions/predecessors
+        with:
+          rows: stamp-13 lance-11 release-0.10.0 release-0.11.0
+          require: true
 
       # The owner is the `crossversion_upgrade` module of the CLI's
       # `integration` binary. The exact case names come from the compiled
@@ -1040,10 +974,9 @@ jobs:
     # contexts alone, so a reporting run there would finish after the merge.
     if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
     runs-on: ubuntu-latest
-    # This job owns the immutable predecessor build in parallel with the
-    # current-tree workspace job. The 2026-07-28 cold measurement was 25m40s
-    # for the predecessor CLI; exact current-CLI fence compilation reuses the same locked
-    # dependency graph and retains bounded headroom here.
+    # This job owns the stamp-5 predecessor in parallel with the current-tree
+    # workspace job. The 2026-07-28 cold measurement was 25m40s for the
+    # predecessor CLI, built only when the predecessor cache misses.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1058,9 +991,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1081,37 +1012,13 @@ jobs:
         with:
           version: "v0.16.0"
 
-      # CI pins only the immediate predecessor. Older seams remain env-gated
-      # and on-demand, per docs/dev/testing.md.
-      - name: Build genuine final-v5 CLI
-        env:
-          # Final v5-writing main commit immediately before RFC-023 activated
-          # the exact non-null `id` primary-key contract in v6. Keep this
-          # immutable: HEAD^ is not a stable format reference.
-          FINAL_INTERNAL_V5_COMMIT: 46b6d9084fb629b88d4ac9e8c546e0a30d213d19
-        run: |
-          set -euo pipefail
-          v5_source="$RUNNER_TEMP/omnigraph-final-v5"
-          v5_bin="$RUNNER_TEMP/omnigraph-final-v5-bin"
-          git fetch --no-tags --depth=1 origin "$FINAL_INTERNAL_V5_COMMIT"
-          git worktree add --detach "$v5_source" "$FINAL_INTERNAL_V5_COMMIT"
-          cargo build --locked \
-            --manifest-path "$v5_source/Cargo.toml" \
-            --package omnigraph-cli \
-            --bin omnigraph \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          cp "$GITHUB_WORKSPACE/target/debug/omnigraph" "$v5_bin"
-          test -x "$v5_bin"
-          # Clean path-package artifacts through both workspace manifests while
-          # retaining shared registry dependencies. The predecessor and current
-          # packages have the same names+versions, so either manifest alone can
-          # miss a stale path identity and make the fence link the wrong rlib.
-          cargo clean --workspace --locked \
-            --manifest-path "$v5_source/Cargo.toml" \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          cargo clean --workspace --locked \
-            --target-dir "$GITHUB_WORKSPACE/target"
-          echo "OMNIGRAPH_V5_BIN=$v5_bin" >> "$GITHUB_ENV"
+      # The final v5-writing main commit, immediately before RFC 0023
+      # activated the exact non-null `id` primary-key contract in v6.
+      - name: Provision predecessors
+        uses: ./.github/actions/predecessors
+        with:
+          rows: stamp-5
+          require: true
 
       - name: Run exact v5↔v10 refusal and rebuild fence
         run: |
@@ -1120,10 +1027,6 @@ jobs:
           cargo test --locked -p omnigraph-cli --test integration \
             crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 \
             -- --exact --nocapture 2>&1 | tee "$test_log"
-          if grep -Fq "skipping immediate-predecessor v5 upgrade test" "$test_log"; then
-            echo "::error::v5↔v10 format fence skipped despite a configured predecessor binary"
-            exit 1
-          fi
           grep -Eq "test crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 \.\.\. ok" "$test_log" \
             || { echo "::error::exact v5↔v10 format fence did not execute normally"; exit 1; }
           grep -Eq "test result: ok\. 1 passed; 0 failed" "$test_log" \
@@ -1155,9 +1058,7 @@ jobs:
 
       - name: Install system dependencies
         if: needs.classify_changes.outputs.run_full_ci == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         if: needs.classify_changes.outputs.run_full_ci == 'true'
@@ -1220,9 +1121,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1255,15 +1154,11 @@ jobs:
     name: RustFS S3 Integration (${{ matrix.shard }})
     # Pull requests too, as a reporting context, same reason as the format
     # fence: the configured S3 owners run nowhere else. Independent of the
-    # workspace job on purpose: both cold compile graphs start together.
+    # workspace job on purpose so their cold builds can start together.
     #
-    # Two parallel feature graphs: the default graph compiles every selected
-    # engine/server/cluster/CLI test binary in one Cargo invocation, while the
-    # failpoints graph stays isolated. Presenting the full default DAG together
-    # avoids discovering it as a serial compile/link waterfall. The previous
-    # five-shard layout repeated the same ~26-29m cold substrate compile five
-    # times and maintained five target caches, pressuring GitHub's repository
-    # cache cap. `fail-fast: false` lets both graphs report independently.
+    # Keep one package selection per shard so a cold Lance build finishes inside
+    # the job's time budget. GQT enables DST and has its own dependency graph.
+    # The engine-only failpoint tests keep their independent feature selection.
     # Not on the merge queue's branch, same reason as the format fence.
     needs: classify_changes
     if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
@@ -1277,6 +1172,7 @@ jobs:
         shard:
           - default
           - failpoints
+          - gqt
     permissions:
       contents: read
     env:
@@ -1289,6 +1185,8 @@ jobs:
       AWS_S3_FORCE_PATH_STYLE: "true"
       OMNIGRAPH_S3_TEST_BUCKET: omnigraph-ci
       OMNIGRAPH_S3_TEST_PREFIX: github-actions
+      # The benchmark fixture records the same multi-architecture image that CI runs.
+      OMNIGRAPH_S3_TEST_RUSTFS_IMAGE: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
       CARGO_TERM_COLOR: always
       RUST_MIN_STACK: 16777216
       RUSTC_WRAPPER: sccache
@@ -1299,9 +1197,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold python3-pip
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1326,15 +1222,6 @@ jobs:
           version: "v0.16.0"
 
       - name: Start RustFS
-        # Pinned to 1.0.0-beta.12 (2026-07-30). beta.8 carried hyper's short
-        # header_read_timeout for idle keep-alive connections (rustfs#4360,
-        # fixed in beta.10), matching the intermittent "error sending request"
-        # PUT failures observed here on pooled connections. The S3 suites
-        # (engine `s3_storage` and server `s3`, modules of their `integration`
-        # binaries, cluster s3_cluster, engine failpoints
-        # s3_) were validated against the beta.12
-        # binary locally before this bump. Keep CI pinned to the immutable
-        # multi-arch index digest so upgrades are deliberate.
         run: |
           docker rm -f rustfs >/dev/null 2>&1 || true
           docker run -d \
@@ -1343,7 +1230,7 @@ jobs:
             -p 9001:9001 \
             -e RUSTFS_ACCESS_KEY="${AWS_ACCESS_KEY_ID}" \
             -e RUSTFS_SECRET_KEY="${AWS_SECRET_ACCESS_KEY}" \
-            rustfs/rustfs:1.0.0-beta.12@sha256:41fe89380f4120a337790c02af192c3fe7bb55c3edc2e6e9357b487b47c6ab21 \
+            "${OMNIGRAPH_S3_TEST_RUSTFS_IMAGE}" \
             /data
 
       - name: Install AWS CLI
@@ -1373,11 +1260,12 @@ jobs:
             s3api create-bucket \
             --bucket "${OMNIGRAPH_S3_TEST_BUCKET}"
 
-      # Compile and execute the selected default targets in one Cargo resolve.
-      # A superset prebuild followed by narrower commands would still rebuild
-      # workspace crates under different feature fingerprints. Both calls
-      # select the same four packages, so they share that one resolve.
-      #
+      - name: Test the native S3 qualification fixture offline
+        if: matrix.shard == 'default'
+        run: python3 -B -m unittest discover -s crates/omnigraph-cli/tests/native_aws_s3 -p 'test_*.py' -v
+
+      # Keep all three Cargo calls on the same package selection. The first
+      # also builds the CLI and server binaries for the benchmark rebuild test.
       # The first call selects modules of the `integration` binaries by
       # libtest substring filter: `s3_storage::`, `cli_cluster_e2e::` and
       # `system_local::` take their whole modules; the server's `s3` module is
@@ -1391,11 +1279,8 @@ jobs:
           set -euo pipefail
           test_log="$RUNNER_TEMP/rustfs-default.log"
           : >"$test_log"
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
+          selection=(-p omnigraph-engine -p omnigraph-server -p omnigraph-cluster -p omnigraph-cli -p omnigraph-bench)
+          cargo test --locked "${selection[@]}" \
             --test integration \
             -- --nocapture --test-threads=1 \
             s3_storage:: \
@@ -1406,45 +1291,17 @@ jobs:
             s3::server_boots_cluster_from_bare_storage_uri_and_serves_query \
             s3::server_boots_azure_cluster_from_bare_storage_uri_and_serves_query \
             2>&1 | tee -a "$test_log"
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
+          cargo test --locked "${selection[@]}" \
             --test lance_surface_guards \
             --test s3_cluster \
             --test bound_storage \
             -- --nocapture --test-threads=1 2>&1 | tee -a "$test_log"
 
-          # Keep the same package feature graph for this admitted-startup unit
-          # fixture; selecting only server would rebuild Lance and object_store.
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
-            --lib \
+          cargo test --locked "${selection[@]}" --lib -- --nocapture --test-threads=1 --exact \
             settings::tests::s3_bootstrap_handoff_serves_empty_then_deploys_first_graph \
-            -- --exact --nocapture --test-threads=1 2>&1 | tee -a "$test_log"
-
-          # The GQT runner's `--base` cases (the graph shallow clone RFC's
-          # first four observations) against the bucket. The runner's crate
-          # is outside the four-package resolve above, so this is its own
-          # build.
-          cargo test --locked \
-            -p omnigraph-gqt \
-            --test runner_dispatch \
-            clone_cases_run_against_a_bucket \
-            -- --exact --nocapture 2>&1 | tee -a "$test_log"
-
-          # The benchmark store over a bucket prefix (RFC 0039 §The store):
-          # the base built in place and hit by its listing, clones leaving it
-          # unchanged, records and binaries. Its own build, as the runner's.
-          cargo test --locked \
-            -p omnigraph-bench \
-            --lib \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
-            -- --exact --nocapture 2>&1 | tee -a "$test_log"
+            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
+            2>&1 | tee -a "$test_log"
 
           if grep -Eiq \
             "SKIP public_physical_ref_token_rejects_s3_same_version_aba|skipping s3 " \
@@ -1474,8 +1331,8 @@ jobs:
             s3_storage::racing_updates_of_a_base_object_over_a_clone_root_admit_one \
             s3_storage::s3_read_through_adapter_masks_the_base_and_leaves_its_listing_as_it_was \
             s3_storage::s3_open_clone_reads_the_base_and_writes_only_its_own_prefix \
-            clone_cases_run_against_a_bucket \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
+            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
             public_physical_ref_token_rejects_s3_same_version_aba \
             s3::server_opens_s3_graph_directly_and_serves_snapshot_and_read \
             s3::server_boots_cluster_from_bare_storage_uri_and_serves_query \
@@ -1519,6 +1376,20 @@ jobs:
             grep -Fq "test ${test_name} ... ok" "$test_log" \
               || { echo "::error::required RustFS failpoint cell did not pass: $test_name"; exit 1; }
           done
+
+      - name: Run RustFS GQT clone cases
+        if: matrix.shard == 'gqt'
+        run: |
+          set -euo pipefail
+          test_log="$RUNNER_TEMP/rustfs-gqt.log"
+          cargo test --locked -p omnigraph-gqt --test runner_dispatch \
+            clone_cases_run_against_a_bucket -- --exact --nocapture 2>&1 | tee "$test_log"
+          if grep -Eiq 'skipping s3[ _]' "$test_log"; then
+            echo "::error::the configured RustFS GQT test emitted its unconfigured skip"
+            exit 1
+          fi
+          grep -Fq 'test clone_cases_run_against_a_bucket ... ok' "$test_log" \
+            || { echo "::error::required RustFS GQT cell clone_cases_run_against_a_bucket did not pass"; exit 1; }
 
       - name: Dump RustFS diagnostics on failure
         if: failure()
@@ -1576,9 +1447,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install

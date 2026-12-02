@@ -9,42 +9,35 @@
 //! 2. the documented `export → init → load` rebuild round-trips the data,
 //!    including a `Vector` column, off a genuine v3 export.
 //!
-//! The v3 case uses `OMNIGRAPH_OLD_BIN` (0.7.2), and the v4 case uses
-//! `OMNIGRAPH_PREVIOUS_BIN` (0.8.1). The immediate-predecessor v5 case uses
-//! `OMNIGRAPH_V5_BIN` (built from the final internal-v5 commit) and proves both
-//! directions of the v5/v10 format fence. Each case skips only when its variable
-//! is unset; a set but invalid path fails loudly.
-//! `OMNIGRAPH_V09_BIN` selects the released v0.9 CLI for the end-to-end
-//! journey of a fully exercised v6 graph — branches, edges, vectors,
-//! full-text and blobs — which the current binary refuses and which is
-//! rebuilt from a 0.9 export.
-//! `OMNIGRAPH_V6_BIN` (the released 0.10.x CLI) proves both directions of the
-//! v6/v10 fence (RFC 0062 registration clock, RFC 0042 native-ref retirement
-//! metadata and RFC 0040 system columns); that case skips when the variable
-//! is unset, as the older fences do.
-//! `OMNIGRAPH_V13_BIN` (a main build that writes storage format 13, CI builds
-//! `c0a4519f`) and `OMNIGRAPH_V011_BIN` (the released 0.11.0 CLI, which writes
-//! storage format 9 and converts a 0.10.x graph to format 8 or 9) drive the
-//! in-place route: the offline `omnigraph upgrade` of a genuine stamp-13,
-//! stamp-9 or stamp-8 root to the current format with its branches and commit history
-//! kept. Those two, and `OMNIGRAPH_V6_BIN` where a journey starts from a 0.10.x
-//! graph, fall back to a binary under `target/storage-upgrade-binaries/`; with
-//! `OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS=1` an unresolved predecessor of a
-//! journey fails instead of skipping.
-//! `OMNIGRAPH_LANCE11_BIN` selects exact main0a62bb7b, a Lance11 writer of
-//! graph format16, for candidate/rollback reads without any storage conversion.
-//! It uses the same required/fallback resolver and is enrolled in the gate.
-//! The ignored 0.12.0 cluster-ledger journey is manual release qualification:
-//! storage is served at 14 until the candidate's first publish stamps a branch
-//! 16, followed by live deployment without restart.
-//! Explicit invocation requires `OMNIGRAPH_V012_BIN` and
-//! `OMNIGRAPH_V012_SERVER_BIN` from the official release; it never skips.
+//! Each case runs one or two predecessors of `.github/predecessors.toml`,
+//! resolved by `support::predecessors::predecessor`: it skips with a line
+//! when its row is not provisioned, and fails when the job provisioned with
+//! `--require` (docs/dev/testing.md, Predecessor binaries).
+//!
+//! - `release-0.7.2` (v3), `release-0.8.1` (v4) and `stamp-5` (the final
+//!   internal-v5 commit): the current binary refuses and rebuilds their
+//!   graphs, and `stamp-5` refuses the current graph in turn.
+//! - `release-0.9.0`: the end-to-end journey of a fully exercised v6 graph
+//!   (branches, edges, vectors, full-text and Blobs), refused by the current
+//!   binary and rebuilt from a 0.9 export.
+//! - `release-0.10.0`: both directions of the v6/v10 fence (RFC 0062
+//!   registration clock, RFC 0042 native-ref retirement metadata and RFC 0040
+//!   system columns), and the graph the stamp-8 and stamp-9 journeys start
+//!   from.
+//! - `stamp-13` and `release-0.11.0` (storage format 9, converting a 0.10.x
+//!   graph to format 8 or 9): the in-place route, the offline
+//!   `omnigraph upgrade` of a genuine stamp-13, stamp-9 or stamp-8 root to the
+//!   current format with its branches and commit history kept.
+//! - `lance-11`: a Lance 11 writer of graph format 16, for candidate and
+//!   rollback reads without any storage conversion.
 
 use crate::support;
+use omnigraph_cluster::test_support::applied_graph_path;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::support::predecessors::predecessor;
 use crate::support::{
     HERMETIC_OPERATOR_HOME, apply_cluster_fixture, cli, fixture, only_target_report,
     output_failure, output_success, unlock_cluster_fixture,
@@ -53,494 +46,7 @@ use omnigraph::db::{Omnigraph, ReadTarget};
 use omnigraph::{BlobCell, BlobContent, EntityKind};
 use tempfile::tempdir;
 
-/// Explicit release qualification requires both published executables.
-#[cfg(unix)]
-fn v012_binaries() -> (PathBuf, PathBuf) {
-    let binary = |variable| {
-        let path =
-            PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| {
-                panic!("manual cluster upgrade qualification requires {variable}")
-            }));
-        assert!(
-            path.is_file(),
-            "required {variable} is not a binary file: {}",
-            path.display()
-        );
-        path
-    };
-    (
-        binary("OMNIGRAPH_V012_BIN"),
-        binary("OMNIGRAPH_V012_SERVER_BIN"),
-    )
-}
-
-/// Process/transport and genuine predecessor bytes cannot be expressed in GQT.
-/// SIGTERM + successful process exit precedes exact-ID lock release; no graph
-/// storage conversion, receipt fabrication or source rewrite stands in for it.
-#[cfg(unix)]
-#[test]
-#[ignore = "release-binaries: official 0.12 CLI/server; manual release qualification"]
-fn genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment() {
-    use crate::support::{
-        cli_at, parse_stdout_json, spawn_server_with_cluster_binary_env,
-        write_cluster_config_fixture,
-    };
-    use serde_json::{Value, json};
-    use std::fs;
-    use std::time::Duration;
-
-    let (old, old_server) = v012_binaries();
-    let current = assert_cmd::cargo::cargo_bin("omnigraph");
-    let current_server = std::env::var_os("CARGO_BIN_EXE_omnigraph-server")
-        .map(PathBuf::from)
-        .or_else(support::built_server_binary)
-        .expect("build the candidate server before the cluster upgrade journey");
-    let version = output_success(cli_at(&old).arg("version"));
-    let version = String::from_utf8(version.stdout).unwrap();
-    assert_eq!(version.lines().next(), Some("omnigraph 0.12.0"));
-    assert!(version.contains("internal-schema 14 (serves v14 to v14)"));
-    let candidate_version = output_success(cli_at(&current).arg("version"));
-    assert!(
-        String::from_utf8(candidate_version.stdout)
-            .unwrap()
-            .contains("internal-schema 18 (serves v14 to v18)")
-    );
-
-    let temp = tempdir().unwrap();
-    let root = temp.path();
-    let root_uri = format!("file://{}", root.display());
-    let graph = root.join("graphs/knowledge.omni");
-    let state_path = root.join("__cluster/state.json");
-    write_cluster_config_fixture(root);
-    let config_path = root.join("cluster.yaml");
-    let config = fs::read_to_string(&config_path).unwrap();
-    fs::write(&config_path, format!("{}policies:\n  operator:\n    file: ./cluster.policy.yaml\n    applies_to: [cluster]\n  graph:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n", config.split("policies:").next().unwrap())).unwrap();
-    fs::write(root.join("cluster.policy.yaml"), "version: 1\ngroups:\n  operators: [act-parity]\nrules:\n  - id: manage\n    allow:\n      actors: { group: operators }\n      actions: [config_manage]\n").unwrap();
-    let policy = "version: 1\ngroups:\n  operators: [act-parity]\n  readers: [act-unbound]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [read, change, schema_apply, invoke_query]\n  - id: reader\n    allow:\n      actors: { group: readers }\n      actions: [read]\n";
-    fs::write(root.join("graph.policy.yaml"), policy).unwrap();
-    let unlock = |binary: &Path| {
-        let path = root.join("__cluster/lock.json");
-        let lock: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        output_success(cli_at(binary).args([
-            if binary == old.as_path() {
-                "--cluster"
-            } else {
-                "--target"
-            },
-            &root_uri,
-            "cluster",
-            "force-unlock",
-            lock["lock_id"].as_str().unwrap(),
-            "--json",
-        ]));
-        assert!(!root.join("__cluster/lock.json").exists());
-    };
-    let initial = parse_stdout_json(&output_success(
-        cli_at(&old)
-            .args(["cluster", "apply", "--config"])
-            .arg(root)
-            .arg("--json"),
-    ));
-    assert_eq!(initial["status"], "complete", "{initial}");
-    assert_eq!(initial["result"]["restart_required"], true);
-    let original_domain =
-        initial["result"]["graphs"]["knowledge"]["contract"]["schema_identity_domain"].clone();
-    assert!(original_domain.is_string());
-    unlock(&old);
-    output_success(
-        cli_at(&old)
-            .args([
-                "--as",
-                "act-parity",
-                "mutate",
-                "seed",
-                "-e",
-                "query seed() { insert Person { name: \"Alice\", age: 31 } }",
-                "--store",
-            ])
-            .arg(&graph)
-            .arg("--json"),
-    );
-    unlock(&old);
-
-    let server_env = [(
-        "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
-        r#"{"act-parity":"parity-tok","act-reader":"reader-token"}"#,
-    )];
-    let predecessor = spawn_server_with_cluster_binary_env(root, &old_server, &server_env);
-    let query = "query people() { match { $p: Person } return { $p.name, $p.age, $p.bio } }";
-    let served = |binary: &Path, server: &support::TestServer, args: &[&str]| {
-        parse_stdout_json(&output_success(
-            cli_at(binary)
-                .envs(if binary == old.as_path() {
-                    server.legacy_credential("parity-tok")
-                } else {
-                    server.credential("parity-tok")
-                })
-                .args(args)
-                .args([
-                    if binary == old.as_path() {
-                        "--server"
-                    } else {
-                        "--target"
-                    },
-                    &if binary == old.as_path() {
-                        server.legacy_base_url()
-                    } else {
-                        support::KEYED_SERVER_NAME.to_owned()
-                    },
-                    "--graph",
-                    "knowledge",
-                    "--json",
-                ]),
-        ))
-    };
-    let apply = |binary: &Path, server: &support::TestServer| {
-        parse_stdout_json(&output_success(
-            cli_at(binary)
-                .envs(if binary == old.as_path() {
-                    server.legacy_credential("parity-tok")
-                } else {
-                    server.credential("parity-tok")
-                })
-                .args([
-                    "cluster",
-                    "apply",
-                    if binary == old.as_path() {
-                        "--server"
-                    } else {
-                        "--target"
-                    },
-                    &if binary == old.as_path() {
-                        server.legacy_base_url()
-                    } else {
-                        support::KEYED_SERVER_NAME.to_owned()
-                    },
-                    "--config",
-                ])
-                .arg(root)
-                .arg("--json"),
-        ))
-    };
-    let http = reqwest::blocking::Client::builder()
-        .add_root_certificate(support::tls_gateway::certificate())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let reader = |base: &str, contract: &str, query: &str| {
-        http.post(format!("{base}/graphs/knowledge/query"))
-            .header(omnigraph_api_types::HTTP_API_CONTRACT_HEADER, contract)
-            .bearer_auth("reader-token")
-            .json(&json!({"query":query}))
-            .send()
-            .unwrap()
-    };
-    let reported_contract = |base: &str| {
-        http.head(format!("{base}/healthz"))
-            .send()
-            .unwrap()
-            .headers()[omnigraph_api_types::HTTP_API_CONTRACT_HEADER]
-            .to_str()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(reported_contract(&predecessor.base_url), "0.12");
-    fs::write(
-        root.join("people.pg"),
-        "node Person { name: String @key age: I32? bio: String? }\n",
-    )
-    .unwrap();
-    let old_applied = apply(&old, &predecessor);
-    assert_eq!(old_applied["active"], true, "{old_applied}");
-    assert_eq!(
-        old_applied["deployment"]["result"]["restart_required"],
-        false
-    );
-    assert!(old_applied["deployment"]["result"]["activation"].is_object());
-    let old_snapshot = served(&old, &predecessor, &["snapshot"]);
-    assert_eq!(old_snapshot["internal_schema_version"], 14);
-    let old_history = served(&old, &predecessor, &["commit", "list"]);
-    assert_eq!(old_history["commits"].as_array().unwrap().len(), 3);
-    let seeded_commit = old_history["commits"][1]["graph_commit_id"]
-        .as_str()
-        .unwrap();
-    let historical_query = "query people() { match { $p: Person } return { $p.name, $p.age } }";
-    let historical_args = [
-        "query",
-        "people",
-        "-e",
-        historical_query,
-        "--snapshot",
-        seeded_commit,
-    ];
-    let historical_rows = served(&old, &predecessor, &historical_args)["rows"].clone();
-    assert_eq!(historical_rows, json!([{"p.name":"Alice","p.age":31}]));
-    let old_read = served(&old, &predecessor, &["query", "people", "-e", query]);
-    assert_eq!(old_read["columns"], json!(["p.name", "p.age", "p.bio"]));
-    let old_rows = old_read["rows"].clone();
-    // JSON object rows omit null cells; the columns still prove the new field.
-    assert_eq!(old_rows, json!([{"p.name":"Alice","p.age":31}]));
-    assert_eq!(reader(&predecessor.base_url, "0.12", query).status(), 403);
-    predecessor.stop_gracefully();
-    unlock(&old);
-
-    let old_bytes = fs::read(&state_path).unwrap();
-    let old_state: Value = serde_json::from_slice(&old_bytes).unwrap();
-    assert_eq!(old_state["version"], 2);
-    assert!(old_state.get("outstanding").is_none());
-    assert_eq!(old_state["deployment_results"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        old_state["applied_revision"]["schema_contracts"]["knowledge"]["schema_identity_domain"],
-        original_domain
-    );
-    // The candidate refuses before opening graph storage or starting a listener.
-    let refusal = output_failure(
-        cli_at(&current_server)
-            .args(["--cluster"])
-            .arg(root)
-            .args(["--bind", "127.0.0.1:0"])
-            .env(server_env[0].0, server_env[0].1)
-            .timeout(Duration::from_secs(10)),
-    );
-    assert!(String::from_utf8_lossy(&refusal.stderr).contains("ledger_upgrade_required"));
-    assert_eq!(fs::read(&state_path).unwrap(), old_bytes);
-    assert!(!root.join("__cluster/lock.json").exists());
-    let refused = output_failure(cli_at(&current).args([
-        "--target",
-        &root_uri,
-        "cluster",
-        "upgrade-ledger",
-        "--json",
-    ]));
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--writers-stopped"));
-    assert_eq!(fs::read(&state_path).unwrap(), old_bytes);
-    output_success(cli_at(&current).args([
-        "--as",
-        "act-parity",
-        "--target",
-        &root_uri,
-        "cluster",
-        "upgrade-ledger",
-        "--writers-stopped",
-        "--json",
-    ]));
-    let converted: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    let mut expected = old_state.clone();
-    for receipt in expected["deployment_results"].as_array_mut().unwrap() {
-        receipt.as_object_mut().unwrap().remove("restart_required");
-        receipt.as_object_mut().unwrap().remove("activation");
-    }
-    expected["state_revision"] = json!(old_state["state_revision"].as_u64().unwrap() + 1);
-    assert_eq!(
-        converted, expected,
-        "only obsolete runtime claims and ledger revision change"
-    );
-    assert!(!root.join("__cluster/lock.json").exists());
-
-    let candidate = spawn_server_with_cluster_binary_env(root, &current_server, &server_env);
-    let pid = candidate.id();
-    let contract = omnigraph_api_types::HTTP_API_CONTRACT;
-    assert_eq!(reported_contract(&candidate.base_url), contract);
-    assert_eq!(served(&current, &candidate, &["snapshot"]), old_snapshot);
-    assert_eq!(
-        served(&current, &candidate, &["commit", "list"]),
-        old_history
-    );
-    assert_eq!(
-        served(&current, &candidate, &historical_args)["rows"],
-        historical_rows
-    );
-    assert_eq!(
-        served(&current, &candidate, &["query", "people", "-e", query])["rows"],
-        old_rows
-    );
-    assert_eq!(reader(&candidate.base_url, contract, query).status(), 403);
-
-    // Upgrade resumes the existing identities, then schema and policy take
-    // effect in the same process. A second apply proves revocation too.
-    fs::write(
-        root.join("people.pg"),
-        "node Person { name: String @key age: I32? bio: String? email: String? }\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("graph.policy.yaml"),
-        policy.replace("readers: [act-unbound]", "readers: [act-reader]"),
-    )
-    .unwrap();
-    let applied = apply(&current, &candidate);
-    assert_eq!(applied["active"], true, "{applied}");
-    assert_eq!(applied["deployment"]["result"]["converged"], true);
-    let current_query = "query people() { match { $p: Person } return { $p.name, $p.email } }";
-    let allowed = reader(&candidate.base_url, contract, current_query);
-    assert_eq!(allowed.status(), 200);
-    let allowed = allowed.json::<Value>().unwrap();
-    assert_eq!(allowed["columns"], json!(["p.name", "p.email"]));
-    assert_eq!(allowed["rows"], json!([{"p.name":"Alice"}]));
-    let new_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(
-        new_state["applied_revision"]["schema_contracts"]["knowledge"]["schema_identity_domain"],
-        original_domain
-    );
-    let history = served(&current, &candidate, &["commit", "list"]);
-    assert_eq!(
-        &history["commits"].as_array().unwrap()[1..],
-        old_history["commits"].as_array().unwrap()
-    );
-    fs::write(root.join("graph.policy.yaml"), policy).unwrap();
-    assert_eq!(apply(&current, &candidate)["active"], true);
-    assert_eq!(
-        reader(&candidate.base_url, contract, current_query).status(),
-        403
-    );
-    assert_eq!(served(&current, &candidate, &["commit", "list"]), history);
-    assert_eq!(
-        served(&current, &candidate, &historical_args)["rows"],
-        historical_rows
-    );
-    assert_eq!(candidate.id(), pid);
-    candidate.stop_gracefully();
-    unlock(&current);
-}
-
-/// Resolve the old (0.7.2) binary. `None` ONLY when `OMNIGRAPH_OLD_BIN` is
-/// unset — the legitimate skip. A var that is SET but points at a missing path
-/// is a misconfiguration (wrong install path / renamed binary) and must fail
-/// loudly, never skip vacuously: in CI the var is deliberately set so the test
-/// is expected to run.
-fn old_bin() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("OMNIGRAPH_OLD_BIN")?);
-    assert!(
-        path.exists(),
-        "OMNIGRAPH_OLD_BIN is set but does not exist: {} \
-         (unset it to skip, or point it at a real 0.7.2 omnigraph binary)",
-        path.display(),
-    );
-    Some(path)
-}
-fn previous_bin() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("OMNIGRAPH_PREVIOUS_BIN")?);
-    assert!(
-        path.exists(),
-        "OMNIGRAPH_PREVIOUS_BIN is set but does not exist: {} \
-         (unset it to skip, or point it at a real 0.8.1 omnigraph binary)",
-        path.display(),
-    );
-    Some(path)
-}
-
-/// Resolve the final internal-v5 binary. This is deliberately separate from
-/// `OMNIGRAPH_PREVIOUS_BIN`: the latter is the released v4 baseline, while this
-/// seam is built from the repository commit immediately before v6 activation.
-fn v5_bin() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("OMNIGRAPH_V5_BIN")?);
-    assert!(
-        path.exists() && path.is_file(),
-        "OMNIGRAPH_V5_BIN is set but is not a binary file: {} \
-         (unset it to skip, or point it at the omnigraph binary built from the final internal-v5 commit)",
-        path.display(),
-    );
-    Some(path)
-}
-
-/// Resolve the final internal-v6 binary for the v6/v10 fence: the last release
-/// that wrote internal schema v6, from `OMNIGRAPH_V6_BIN` alone. Unset skips,
-/// as for the older fences; the fence is never required.
-fn v6_bin() -> Option<PathBuf> {
-    let Some(path) = std::env::var_os("OMNIGRAPH_V6_BIN").map(PathBuf::from) else {
-        eprintln!(
-            "skipping immediate-predecessor v6 upgrade test: OMNIGRAPH_V6_BIN is not set to a 0.10.x binary"
-        );
-        return None;
-    };
-    assert!(
-        path.is_file(),
-        "OMNIGRAPH_V6_BIN is set but is not a binary file: {} \
-         (unset it to skip, or point it at the released 0.10.x omnigraph binary (the last internal-v6 writer))",
-        path.display(),
-    );
-    Some(released_v6(path))
-}
-
-/// Resolve the 0.10.x CLI a storage upgrade journey starts its graph with:
-/// `OMNIGRAPH_V6_BIN`, else `target/storage-upgrade-binaries/v0.10.0/`, and
-/// required under `OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS`.
-fn v6_bin_for_storage_upgrade() -> Option<PathBuf> {
-    storage_upgrade_predecessor(
-        "OMNIGRAPH_V6_BIN",
-        "v0.10.0",
-        "the released 0.10.x omnigraph binary (the last internal-v6 writer)",
-    )
-    .map(released_v6)
-}
-
-/// `path`, once it has reported itself as a released 0.10.x binary.
-fn released_v6(path: PathBuf) -> PathBuf {
-    let version = run_old(&path, &["version"]);
-    assert_ok("v6 version", &version);
-    let reported = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        reported.contains("omnigraph 0.10."),
-        "OMNIGRAPH_V6_BIN must be a released 0.10.x binary (the last internal-v6 writer), got: {reported}",
-    );
-    path
-}
-
-/// Resolve the stamp-13 predecessor: `OMNIGRAPH_V13_BIN`, else a binary under
-/// `target/storage-upgrade-binaries/stamp-13/`. The journey proves the stamp
-/// by behaviour, so any main build that writes format 13 serves locally.
-fn v13_bin() -> Option<PathBuf> {
-    storage_upgrade_predecessor(
-        "OMNIGRAPH_V13_BIN",
-        "stamp-13",
-        "an omnigraph binary built from a stamp-13 main commit",
-    )
-}
-
-/// Resolve the released 0.11.0 CLI: `OMNIGRAPH_V011_BIN`, else a binary under
-/// `target/storage-upgrade-binaries/v0.11.0/`. Main builds 10 to 13 print the
-/// same version, so the journeys prove the stamp it writes by behaviour.
-fn v011_bin() -> Option<PathBuf> {
-    storage_upgrade_predecessor(
-        "OMNIGRAPH_V011_BIN",
-        "v0.11.0",
-        "the released 0.11.0 omnigraph binary",
-    )
-}
-
-/// A predecessor of the in-place route: `variable`, else the binary under
-/// `target/storage-upgrade-binaries/<directory>/`. Neither one skips, or
-/// fails under `OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS`.
-fn storage_upgrade_predecessor(
-    variable: &str,
-    directory: &str,
-    described: &str,
-) -> Option<PathBuf> {
-    let local = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/storage-upgrade-binaries")
-        .join(directory)
-        .join(format!("omnigraph{}", std::env::consts::EXE_SUFFIX));
-    let selected = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .or_else(|| local.is_file().then_some(local));
-    let Some(path) = selected else {
-        assert!(
-            std::env::var_os("OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS").is_none(),
-            "required storage upgrade predecessor {variable} is unset"
-        );
-        eprintln!("skipping genuine {directory} storage upgrade: {variable} is unset");
-        return None;
-    };
-    assert!(
-        path.is_file(),
-        "{variable} is not a binary file: {} (unset it to skip, or point it at {described})",
-        path.display(),
-    );
-    Some(path)
-}
-
-/// Run the OLD (0.7.2) binary hermetically (no developer `~/.omnigraph`).
+/// Run a predecessor binary hermetically (no developer `~/.omnigraph`).
 fn run_old(bin: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bin)
         .env("OMNIGRAPH_HOME", HERMETIC_OPERATOR_HOME)
@@ -811,12 +317,10 @@ fn assert_rebuilt_blob_bytes(graph: &Path, expected: &[u8]) {
 
 #[test]
 fn current_binary_refuses_and_rebuilds_a_genuine_v3_graph() {
-    let Some(old) = old_bin() else {
-        eprintln!(
-            "skipping cross-version upgrade test: OMNIGRAPH_OLD_BIN is not set to a 0.7.2 binary"
-        );
+    let Some(old) = predecessor("release-0.7.2") else {
         return;
     };
+    let old = old.omnigraph();
 
     let temp = tempdir().unwrap();
     let old_graph = temp.path().join("old-v3.omni");
@@ -902,12 +406,10 @@ fn current_binary_refuses_and_rebuilds_a_genuine_v3_graph() {
 
 #[test]
 fn current_v10_refuses_and_rebuilds_genuine_v4_and_v4_refuses_v10() {
-    let Some(previous) = previous_bin() else {
-        eprintln!(
-            "skipping immediate-predecessor upgrade test: OMNIGRAPH_PREVIOUS_BIN is not set to a 0.8.1 binary"
-        );
+    let Some(previous) = predecessor("release-0.8.1") else {
         return;
     };
+    let previous = previous.omnigraph();
 
     let temp = tempdir().unwrap();
     let old_graph = temp.path().join("old-v4.omni");
@@ -989,12 +491,10 @@ fn current_v10_refuses_and_rebuilds_genuine_v4_and_v4_refuses_v10() {
 
 #[test]
 fn current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10() {
-    let Some(v5) = v5_bin() else {
-        eprintln!(
-            "skipping immediate-predecessor v5 upgrade test: OMNIGRAPH_V5_BIN is not set to a final internal-v5 binary"
-        );
+    let Some(v5) = predecessor("stamp-5") else {
         return;
     };
+    let v5 = v5.omnigraph();
 
     let temp = tempdir().unwrap();
     let v5_graph = temp.path().join("old-v5.omni");
@@ -1163,9 +663,10 @@ fn current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10() {
 
 #[test]
 fn current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10() {
-    let Some(v6) = v6_bin() else {
+    let Some(v6) = predecessor("release-0.10.0") else {
         return;
     };
+    let v6 = v6.omnigraph();
 
     let temp = tempdir().unwrap();
     let v6_graph = temp.path().join("old-v6.omni");
@@ -1420,11 +921,7 @@ fn human_report_lines(
             count("census_reads"),
             count("census_cells")
         ),
-        format!(
-            "rows: {} written, refs: {} unlinked",
-            count("rows_written"),
-            count("refs_unlinked")
-        ),
+        format!("rows: {} written", count("rows_written")),
     ]
 }
 
@@ -1436,17 +933,10 @@ fn current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end() {
     use serde_json::json;
     use std::fs;
 
-    let Some(old) = std::env::var_os("OMNIGRAPH_V09_BIN").map(PathBuf::from) else {
-        eprintln!("skipping v0.9 upgrade e2e: OMNIGRAPH_V09_BIN is unset");
+    let Some(old) = predecessor("release-0.9.0") else {
         return;
     };
-    let version = run_old(&old, &["version"]);
-    assert_ok("version", &version);
-    assert_eq!(
-        String::from_utf8_lossy(&version.stdout).lines().next(),
-        Some("omnigraph 0.9.0"),
-        "the predecessor must be the released v0.9.0 binary"
-    );
+    let old = old.omnigraph();
 
     // Extend the existing search fixture, retaining its vector values, with
     // real edges and a Blob. All persisted state is minted by the old CLI.
@@ -1636,7 +1126,7 @@ query revise($body: String) { update Doc set { body: $body } where slug = "dl-ba
     let refusal = output_failure(cli().arg("snapshot").arg("--target").arg(&graph));
     let refusal_stderr = String::from_utf8_lossy(&refusal.stderr);
     assert!(
-        refusal_stderr.contains("ledger_upgrade_required"),
+        refusal_stderr.contains("unsupported_state_version"),
         "the CLI must refuse the legacy cluster ledger before opening its graph, got: {refusal_stderr}",
     );
 
@@ -1671,7 +1161,7 @@ query revise($body: String) { update Doc set { body: $body } where slug = "dl-ba
         fs::copy(cluster.join(name), rebuilt_cluster.join(name)).unwrap();
     }
     apply_cluster_fixture(&rebuilt_cluster);
-    let rebuilt = rebuilt_cluster.join("graphs/knowledge.omni");
+    let rebuilt = applied_graph_path(&rebuilt_cluster, "knowledge");
     let rebuilt_uri = rebuilt.to_str().unwrap();
     for (i, branch) in ["main", "review"].into_iter().enumerate() {
         let jsonl = temp.path().join(format!("v09-{branch}.jsonl"));
@@ -1945,17 +1435,12 @@ fn storage_upgrade_refuses_cluster_path_aliases() {
     }
 }
 
-const V13_HANDLER: &str = "history-lance-files-v13-to-v18";
-const V9_HANDLER: &str = "history-lance-files-v9-to-v18";
-const V8_HANDLER: &str = "history-lance-files-v8-to-v18";
+const V13_HANDLER: &str = "history-lance-files-v13-to-v19";
+const V9_HANDLER: &str = "history-lance-files-v9-to-v19";
+const V8_HANDLER: &str = "history-lance-files-v8-to-v19";
 
 /// The schema contract a root below stamp 13 keeps as three root objects.
 const ROOT_SCHEMA_OBJECTS: [&str; 3] = ["_schema.pg", "_schema.ir.json", "__schema_state.json"];
-
-/// The live branches of the journey graph once the predecessor is done with
-/// it: `review` is the second branch of that name (the first was merged into
-/// main and deleted) and `child` is a fork of the deleted `temp`.
-const JOURNEY_LIVE_BRANCHES: [&str; 3] = ["main", "review", "child"];
 
 /// Writes the schema, the rows and the queries every in-place journey starts
 /// from under `directory`, and returns their paths in that order.
@@ -2165,13 +1650,10 @@ fn genuine_lance11_storage_upgrade_round_trip() {
     use serde_json::{Value, json};
     use std::fs;
 
-    let Some(old) = storage_upgrade_predecessor(
-        "OMNIGRAPH_LANCE11_BIN",
-        "lance-11",
-        "the Lance 11 CLI built from main commit 0a62bb7b",
-    ) else {
+    let Some(old) = predecessor("lance-11") else {
         return;
     };
+    let old = old.omnigraph();
     let current = assert_cmd::cargo::cargo_bin("omnigraph");
     let temp = tempdir().unwrap();
     let graph = temp.path().join("lance-transition.omni");
@@ -2225,13 +1707,13 @@ query nullable_vectors() {
         assert_ok(&format!("{} {}", binary.display(), args.join(" ")), &output);
         output
     };
-    let rows = |binary: &Path, selector: &str, value: &str, name: &str| {
+    let query = |binary: &Path, selector: &str, value: &str, name: &str| {
         let params = match name {
             "vectors" => r#"{"q":[0.1,0.2,0.3,0.4]}"#,
             "terms" => r#"{"term":"ORGANISM"}"#,
             _ => "{}",
         };
-        let response = support::parse_stdout_json(&run(
+        run_old(
             binary,
             &[
                 "query",
@@ -2246,11 +1728,24 @@ query nullable_vectors() {
                 params,
                 "--json",
             ],
-        ));
+        )
+    };
+    let rows = |binary: &Path, selector: &str, value: &str, name: &str| {
+        let output = query(binary, selector, value, name);
+        assert_ok(name, &output);
+        let response = support::parse_stdout_json(&output);
         if name == "nullable_vectors" {
             assert_eq!(response["columns"], json!(["v.name", "v.embedding"]));
         }
         response["rows"].clone()
+    };
+    let requires_rebuild = |binary: &Path, selector: &str, value: &str| {
+        let output = query(binary, selector, value, "terms");
+        let refusal = refusal_text(&output);
+        assert!(
+            !output.status.success() && refusal.contains("index analyzer generation differs"),
+            "{selector} {value}: expected incompatible analyzer refusal, got {output:?}"
+        );
     };
     let export = |binary: &Path, branch: &str| {
         let args = if binary == old {
@@ -2383,7 +1878,7 @@ query nullable_vectors() {
         assert!(docs.has_unindexed_fragments().await.unwrap());
     });
     const BRANCHES: [&str; 2] = ["main", "review"];
-    const QUERIES: [&str; 5] = ["docs", "edges", "vectors", "terms", "nullable_vectors"];
+    const QUERIES: [&str; 4] = ["docs", "edges", "vectors", "nullable_vectors"];
     let exports = BRANCHES.map(|branch| export(&old, branch));
     let histories = BRANCHES.map(|branch| history(&old, branch));
     let heads: [String; 2] = std::array::from_fn(|index| {
@@ -2399,11 +1894,12 @@ query nullable_vectors() {
             .to_owned()
     });
     let answers = BRANCHES.map(|branch| QUERIES.map(|name| rows(&old, "--branch", branch, name)));
+    let old_terms = BRANCHES.map(|branch| rows(&old, "--branch", branch, "terms"));
     assert_eq!(
-        answers[0][3],
+        old_terms[0],
         json!([{"d.slug":"ml-intro"}, {"d.slug":"old-tail"}])
     );
-    assert_eq!(answers[1][3], json!([{"d.slug":"ml-intro"}]));
+    assert_eq!(old_terms[1], json!([{"d.slug":"ml-intro"}]));
     let certificates: Vec<_> = before
         .iter()
         .filter(|(path, _)| {
@@ -2431,10 +1927,12 @@ query nullable_vectors() {
             certificate["index_uuid"].as_str().unwrap()
         );
     }
-    // Each process is a cold reader. All UUIDs and certificate bytes must stay
-    // unchanged: accepting an old artifact cannot be disguised by rebuilding.
+    // Each cold read preserves all predecessor artifacts. Old postings and
+    // untrained index declarations both require an explicit source-row rebuild.
     for (index, branch) in BRANCHES.into_iter().enumerate() {
         assert_eq!(export(&current, branch), exports[index]);
+        requires_rebuild(&current, "--branch", branch);
+        requires_rebuild(&current, "--snapshot", &heads[index]);
         for (query_index, name) in QUERIES.into_iter().enumerate() {
             assert_eq!(
                 rows(&current, "--branch", branch, name),
@@ -2449,10 +1947,7 @@ query nullable_vectors() {
             assert_lists_commit(&history(&current, branch), commit);
         }
     }
-    assert_eq!(
-        rows(&current, "--snapshot", &untrained_head, "terms"),
-        untrained_terms
-    );
+    requires_rebuild(&current, "--snapshot", &untrained_head);
     assert_eq!(
         graph_files(&graph),
         before,
@@ -2502,7 +1997,7 @@ query nullable_vectors() {
         let certificate: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(
             certificate["analyzer_generation"],
-            "lance11.0.0-frostem1.20260821.3-v1"
+            omnigraph::FTS_ANALYZER_GENERATION
         );
     }
     run(&current, &["optimize", "--target", uri]);
@@ -2521,7 +2016,7 @@ query nullable_vectors() {
             .unwrap();
         assert_eq!(
             manifest.manifest().writer_version.as_ref().unwrap().version,
-            "13.0.0"
+            "15.0.0"
         );
     });
     assert_eq!(
@@ -2541,10 +2036,18 @@ query nullable_vectors() {
             format!("base64:{payload}")
         );
     }
-    // Qualified rollback reads actual candidate data and index writes, including
-    // all-null nullable outer vectors, rather than only reopening old files.
+    // Each generation can search its own postings. An explicit rebuild on main
+    // leaves review and historical snapshots bound to their old analyzer.
+    requires_rebuild(&old, "--branch", "main");
+    requires_rebuild(&current, "--branch", "review");
+    assert_eq!(rows(&old, "--branch", "review", "terms"), old_terms[1]);
     for (index, branch) in BRANCHES.into_iter().enumerate() {
         assert_eq!(export(&old, branch), export(&current, branch));
+        assert_eq!(
+            rows(&old, "--snapshot", &heads[index], "terms"),
+            old_terms[index]
+        );
+        requires_rebuild(&current, "--snapshot", &heads[index]);
         for (query_index, name) in QUERIES.into_iter().enumerate() {
             assert_eq!(
                 rows(&old, "--branch", branch, name),
@@ -2561,12 +2064,11 @@ query nullable_vectors() {
             assert_lists_commit(&history(&old, branch), commit);
         }
     }
-    for binary in [&old, &current] {
-        assert_eq!(
-            rows(binary, "--snapshot", &untrained_head, "terms"),
-            untrained_terms
-        );
-    }
+    assert_eq!(
+        rows(&old, "--snapshot", &untrained_head, "terms"),
+        untrained_terms
+    );
+    requires_rebuild(&current, "--snapshot", &untrained_head);
     // No backup command exists: reuse the owner's offline whole-root byte-copy
     // restore at the original path, including native refs and index artifacts.
     fs::remove_dir_all(&graph).unwrap();
@@ -2576,6 +2078,8 @@ query nullable_vectors() {
         fs::write(destination, bytes).unwrap();
     }
     for (index, branch) in BRANCHES.into_iter().enumerate() {
+        assert_eq!(rows(&old, "--branch", branch, "terms"), old_terms[index]);
+        requires_rebuild(&current, "--branch", branch);
         for binary in [&old, &current] {
             assert_eq!(export(binary, branch), exports[index]);
             for (query_index, name) in QUERIES.into_iter().enumerate() {
@@ -2595,9 +2099,10 @@ query nullable_vectors() {
 
 #[test]
 fn genuine_v13_storage_upgrade_preserves_history() {
-    let Some(old) = v13_bin() else {
+    let Some(old) = predecessor("stamp-13") else {
         return;
     };
+    let old = old.omnigraph();
     storage_upgrade_preserves_history(&old, 13, V13_HANDLER, None);
 }
 
@@ -2605,9 +2110,10 @@ fn genuine_v13_storage_upgrade_preserves_history() {
 /// `optimize` in its history and no predecessor `cleanup`.
 #[test]
 fn genuine_v0_11_0_storage_upgrade_preserves_history() {
-    let Some(old) = v011_bin() else {
+    let Some(old) = predecessor("release-0.11.0") else {
         return;
     };
+    let old = old.omnigraph();
     storage_upgrade_preserves_history(&old, 9, V9_HANDLER, None);
 }
 
@@ -2616,9 +2122,12 @@ fn genuine_v0_11_0_storage_upgrade_preserves_history() {
 /// receipts of the two earlier routes.
 #[test]
 fn genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history() {
-    let (Some(old), Some(born_with)) = (v011_bin(), v6_bin_for_storage_upgrade()) else {
+    let (Some(old), Some(born_with)) =
+        (predecessor("release-0.11.0"), predecessor("release-0.10.0"))
+    else {
         return;
     };
+    let (old, born_with) = (old.omnigraph(), born_with.omnigraph());
     let born_with = BornWith {
         binary: &born_with,
         to_format: Some(8),
@@ -2631,9 +2140,12 @@ fn genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history() {
 /// pre-respelling commits pin `id`/`src`/`dst` tables under the one `__id` root contract.
 #[test]
 fn genuine_v0_10_0_to_stamp_9_by_default_storage_upgrade_preserves_history() {
-    let (Some(old), Some(born_with)) = (v011_bin(), v6_bin_for_storage_upgrade()) else {
+    let (Some(old), Some(born_with)) =
+        (predecessor("release-0.11.0"), predecessor("release-0.10.0"))
+    else {
         return;
     };
+    let (old, born_with) = (old.omnigraph(), born_with.omnigraph());
     let born_with = BornWith {
         binary: &born_with,
         to_format: None,
@@ -2669,11 +2181,19 @@ fn storage_upgrade_preserves_history(
     let temp = tempdir().unwrap();
     let graph = temp.path().join("standalone.omni");
     let uri = graph.to_str().unwrap();
-    let current = omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION;
+    let current = 19; // The existing in-place history conversion target.
     let [schema, data, queries] = journey_fixture(temp.path());
     let query_path = queries.to_str().unwrap();
     let first = born_with.as_ref().map_or(old, |born| born.binary);
     let released_writer = source_format < 13 && born_with.is_none();
+    // The stamp-13 writer unlinks a retired native ref. Preserve the source
+    // it can convert, then exercise that writer's retirement after restore.
+    let unlinks_retired_refs = source_format == 13;
+    let live_branches: &[&str] = if unlinks_retired_refs {
+        &["main", "review", "child", "temp", "topic"]
+    } else {
+        &["main", "review", "child"]
+    };
 
     assert_ok(
         "predecessor init",
@@ -2814,9 +2334,14 @@ fn storage_upgrade_preserves_history(
         branch(binary, &["merge", "review", "--into", "main"]);
         branch(binary, &["delete", "review"]);
     };
-    branch(first, &["create", "review"]);
+    let first_branch = if unlinks_retired_refs {
+        "topic"
+    } else {
+        "review"
+    };
+    branch(first, &["create", first_branch]);
     mutate(first, "retitle", "main", r#"{"title":"organism main"}"#);
-    mutate(first, "remove", "review", "{}");
+    mutate(first, "remove", first_branch, "{}");
     let main_alone = born_with.is_some() && source_format == 9;
     let written_before_conversion = born_with.as_ref().map(|born| {
         if main_alone {
@@ -2858,7 +2383,9 @@ fn storage_upgrade_preserves_history(
         assert!(ids.len() >= 2, "{ids:?}");
         ids
     });
-    if !main_alone {
+    if unlinks_retired_refs {
+        branch(old, &["merge", first_branch, "--into", "main"]);
+    } else if !main_alone {
         merge_and_delete_review(old);
     }
     branch(old, &["create", "review"]);
@@ -2873,13 +2400,16 @@ fn storage_upgrade_preserves_history(
         fork_temp(old);
     }
     branch(old, &["create", "child", "--from", "temp"]);
-    branch(old, &["delete", "temp"]);
+    if !unlinks_retired_refs {
+        branch(old, &["delete", "temp"]);
+    }
     if released_writer {
         assert_ok("predecessor optimize", &run_old(old, &["optimize", uri]));
     }
 
-    let histories: Vec<serde_json::Value> = JOURNEY_LIVE_BRANCHES
-        .into_iter()
+    let histories: Vec<serde_json::Value> = live_branches
+        .iter()
+        .copied()
         .map(|branch| {
             let output = run_old(old, &["commit", "list", uri, "--branch", branch, "--json"]);
             assert_ok("predecessor commit list", &output);
@@ -2891,7 +2421,7 @@ fn storage_upgrade_preserves_history(
         .iter()
         .flat_map(|history| history.as_array().unwrap())
     {
-        if commit["graph_branch"] == "temp" {
+        if commit["graph_branch"] == "temp" && !unlinks_retired_refs {
             continue;
         }
         let id = commit["graph_commit_id"].as_str().unwrap();
@@ -2910,9 +2440,7 @@ fn storage_upgrade_preserves_history(
             .filter(|commit| commit["graph_branch"] == "temp")
             .count(),
         1,
-        "`child` inherits the one commit of the deleted `temp`; neither binary selects a commit \
-         of a deleted branch by id, so `check_history` reads it through `child` where `child` \
-         forks at it: {}",
+        "`child` must inherit the one commit made on its parent `temp`: {}",
         histories[2]
     );
     assert!(
@@ -2930,8 +2458,9 @@ fn storage_upgrade_preserves_history(
             );
         }
     }
-    let exports: Vec<_> = JOURNEY_LIVE_BRANCHES
-        .into_iter()
+    let exports: Vec<_> = live_branches
+        .iter()
+        .copied()
         .map(|branch| {
             let output = run_old(old, &["export", uri, "--branch", branch]);
             assert_ok("predecessor export", &output);
@@ -2969,7 +2498,7 @@ fn storage_upgrade_preserves_history(
     assert_eq!(check["route"], serde_json::json!([handler]));
     assert_eq!(check["completed_handlers"], serde_json::json!([]));
     assert_eq!(check["findings"], serde_json::json!([]));
-    assert_eq!(check["work"]["live_refs"], JOURNEY_LIVE_BRANCHES.len());
+    assert_eq!(check["work"]["live_refs"], live_branches.len());
     assert!(
         check["work"]["legacy_commits"].as_u64().unwrap() >= historical_rows.len() as u64,
         "{check}"
@@ -3036,10 +2565,7 @@ fn storage_upgrade_preserves_history(
     let boundary = upgraded["last_durable_completed_boundary"]
         .as_str()
         .unwrap();
-    assert!(
-        boundary.starts_with("unlinked:ref '") && boundary.ends_with('\''),
-        "the route ends on the last ref file it unlinked after activation: {boundary}"
-    );
+    assert_eq!(boundary, "activated");
     assert_eq!(upgraded["findings"], serde_json::json!([]));
     assert!(upgraded["recovery"].is_null(), "{upgraded}");
     assert_eq!(
@@ -3052,14 +2578,28 @@ fn storage_upgrade_preserves_history(
         "{:?}",
         after.keys().collect::<Vec<_>>()
     );
-    let refs_left: Vec<_> = after
-        .keys()
-        .filter(|path| path.starts_with("__manifest/_refs/branches"))
-        .collect();
-    assert!(
-        refs_left.is_empty(),
-        "the upgrade unlinks every ref file: {refs_left:?}"
-    );
+    // Both active and retirement-marked native refs are required to address
+    // retained trees. A recreated logical branch can have more than one ref.
+    let native_refs = before
+        .iter()
+        .filter(|(path, _)| path.starts_with("__manifest/_refs/branches"));
+    let mut live_named = 0;
+    for (path, contents) in native_refs {
+        assert_eq!(
+            after.get(path),
+            Some(contents),
+            "retained native address {path:?}"
+        );
+        let record: lance::dataset::refs::BranchContents =
+            serde_json::from_slice(contents).unwrap();
+        if !record
+            .metadata
+            .contains_key("omnigraph.retired_manifest_branch")
+        {
+            live_named += 1;
+        }
+    }
+    assert_eq!(live_named, live_branches.len() - 1);
     if let Some(predecessor_schema) = predecessor_schema {
         for object in ROOT_SCHEMA_OBJECTS.map(Path::new) {
             assert_eq!(
@@ -3093,7 +2633,7 @@ fn storage_upgrade_preserves_history(
         "the predecessor must refuse the upgraded root"
     );
 
-    for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+    for (index, branch) in live_branches.iter().copied().enumerate() {
         let exported = output_success(cli().args(["export", "--target", uri, "--branch", branch]));
         assert_eq!(
             canonical_export_rows(&exported.stdout),
@@ -3119,7 +2659,7 @@ fn storage_upgrade_preserves_history(
     let check_history = || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let db = Omnigraph::open(uri).await.unwrap();
-            for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+            for (index, branch) in live_branches.iter().copied().enumerate() {
                 db.sync_branch(branch).await.unwrap();
                 for commit in histories[index].as_array().unwrap() {
                     let written_on = commit["graph_branch"].as_str().unwrap_or("main");
@@ -3350,10 +2890,58 @@ fn storage_upgrade_preserves_history(
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::write(destination, bytes).unwrap();
     }
-    for (index, branch) in JOURNEY_LIVE_BRANCHES.into_iter().enumerate() {
+    for (index, branch) in live_branches.iter().copied().enumerate() {
         let output = run_old(old, &["export", uri, "--branch", branch]);
         assert_ok("whole-root backup restore", &output);
         assert_eq!(canonical_export_rows(&output.stdout), exports[index]);
+    }
+    if unlinks_retired_refs {
+        branch(old, &["delete", "temp"]);
+        let archived = graph_files(&graph);
+        let native_ref = before
+            .keys()
+            .find(|path| {
+                path.starts_with("__manifest/_refs/branches")
+                    && path
+                        .file_stem()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("temp."))
+            })
+            .expect("the original writer registered temp");
+        let native = native_ref.file_stem().unwrap().to_str().unwrap();
+        let archive = Path::new("__manifest/tree")
+            .join(native)
+            .join("_omnigraph_retired_branch.json");
+        assert!(archived.contains_key(&archive), "{archive:?}");
+        assert!(!archived.contains_key(native_ref), "{native_ref:?}");
+        for check in [true, false] {
+            let mut cmd = cli();
+            cmd.args(["upgrade", "--target", uri, "--json"]);
+            if check {
+                cmd.arg("--check");
+            }
+            let refusal = support::parse_stdout_json(&output_failure(&mut cmd));
+            assert_eq!(refusal["outcome"], "check_failed", "{refusal}");
+            assert!(
+                refusal["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| {
+                        let message = finding["message"].as_str().unwrap();
+                        finding["code"] == "unsupported_source"
+                            && message.contains(native)
+                            && message.contains("no matching native ref")
+                            && message.contains("cleanup")
+                            && message.contains("export")
+                    }),
+                "{refusal}"
+            );
+            assert_eq!(
+                graph_files(&graph),
+                archived,
+                "refusal must preserve all predecessor bytes"
+            );
+        }
     }
 }
 
@@ -3363,9 +2951,10 @@ fn storage_upgrade_preserves_history(
 #[test]
 fn genuine_v0_11_0_storage_upgrade_after_predecessor_cleanup() {
     const LIVE_BRANCHES: [&str; 2] = ["main", "review"];
-    let Some(old) = v011_bin() else {
+    let Some(old) = predecessor("release-0.11.0") else {
         return;
     };
+    let old = old.omnigraph();
     let old = old.as_path();
     let temp = tempdir().unwrap();
     let graph = temp.path().join("cleaned.omni");

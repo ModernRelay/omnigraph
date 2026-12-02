@@ -44,9 +44,9 @@ where; a where compares the row's own properties, parameters and now()``. A
 compound `where` runs under either `engine` setting. A `where` that tests over
 four properties twice each with `=`, `!=` or `in` is refused.
 
-Assignment values are constants: literals, parameters, `now()`, and comparisons
-or Boolean operators over them, such as `adult: true or $flag`. A constant's
-value is fixed per invocation: parameters and `now()` are bound once before any
+Assignment values are constants: literals (`pk: -1` included), parameters, `now()`, and comparisons or Boolean
+operators over them, such as `adult: true or $flag`; `[]` takes a list property's element type.
+A constant's value is fixed per invocation: parameters and `now()` are bound once before any
 retry, so a retried mutation computes the same value. It follows the read rules
 for null: with `$flag` null, `true or $flag` is `true` and `false and $flag` is
 `false`, and `$age > 30` with `$age` null is null. A null result assigned to a
@@ -194,26 +194,28 @@ written as its decimal value. The statement never forks a branch.
 
 The source is a URI the engine reads under the graph's external Blob policy
 ([External Blob references](../clusters/config.md#external-blob-references)):
-`s3://` objects beneath a configured
-base, and for an embedded run `file://` paths beneath an `embedded_only`
-base. A graph with no policy denies every source; a URI outside every base,
-an unsupported scheme, and an object over the
-[`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB)
-are refused before any byte is read, and every read of the object (each
-range an overwrite's partition reads, or the one read of an append or merge)
-is bounded by a 120-second deadline. A refused source names `csv_source_bytes`; raising the setting in
-the statement's `set` prefix (or the request's `settings` field) admits a
-larger object. A direct `omnigraph mutate`
-run installs an embedded-only base over a `file://` source's directory for
-that statement, so the file is admitted by the same rule; a served run
-refuses a `file://` source, since the server reads only what it may reach.
+`s3://` objects beneath a configured base, and for an embedded run `file://`
+paths beneath an `embedded_only` base. A graph with no policy denies every
+source; a URI outside every base, an unsupported scheme, and an object over the
+[`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB) are
+refused before any byte is read, and every read of the object (each range an
+overwrite's partition reads, or the one read of an append or merge) is bounded
+by a 120-second deadline. A bucket with versioning enabled or suspended needs
+`s3:GetObjectVersion` beside `s3:GetObject` on the key, since the read is pinned
+to the object version the probe saw; a credential without it fails the first
+read with a `403`. A refused source names `csv_source_bytes`; raising the
+setting in the statement's `set` prefix (or the request's `settings` field)
+admits a larger object. A direct `omnigraph mutate` run installs an
+embedded-only base over a `file://` source's directory for that statement, so
+the file is admitted by the same rule, unless it overlaps the cluster's storage
+root (by default its config directory; a standalone graph's own root); a served
+run refuses a `file://` source. A refusal has `effects: none`, `action: fix`. A JSONL source (`omnigraph load`, `POST /load`, `POST /load/ndjson`, MCP `load`) is bounded by the same setting from its length, before it is read or parsed, at every door (`resource_limit`, resource `load_source_bytes`).
 
 `explain` before a `load csv` statement prints the load's plan, the same
 document a query's explain prints: the source, the one validation with each
-check and its access path, and the write.
-An overwrite runs that plan; append and merge run the keyed adapters.
-It reads the source's metadata and no payload byte.
-See [Explaining a load statement](../queries/explain-load.md).
+check and its access path, and the write. An overwrite runs that plan; append
+and merge run the keyed adapters. It reads the source's metadata and no payload
+byte. See [Explaining a load statement](../queries/explain-load.md).
 
 #### CLI and HTTP requests
 
@@ -253,8 +255,8 @@ entities per touched type. The [`write_max_bytes`](../queries/settings.md)
 setting (default 32 MiB) bounds retained row data per type and across all
 touched types. Blob payloads have a separate allowance of the same size,
 including inline bytes, copied external bytes and carried update values.
-Every version of a key written in one mutation counts, so an insert and an
-update of the same row charge its Blob twice.
+A later write of an entity in one mutation replaces its pending version, so it
+counts once; an update's scan holds both, so rewriting N of them needs 2 × N.
 Keyed loads also bound their parser estimate independently. A strict JSONL
 load retains its projected input check, `strict_input_arrow_bytes`.
 A vector counts its full width (dimension × 4 bytes), present or null: 12 KiB for `Vector(3072)`.
@@ -274,8 +276,6 @@ An overwrite admits that memory once, before any partition reads, one share per
 parse partition that only its own reader charges, so a refusal and its `actual`
 (the smallest admitting limit) are the same on every run (the shares: the
 settings reference); a statement it cannot hold refuses before any fragment write.
-The source object is bounded by `load_source_max_bytes` before it is read
-(refused as `csv_source_bytes`).
 An overwrite probes the object's metadata once, then each parse partition reads
 its own byte range in 8 MiB pieces, every read conditional on the etag and size
 the probe captured; a refusal of the partitioned run reads the ranges once more
@@ -315,7 +315,7 @@ Independent existing constructive datasets stage concurrently. The
 controls that width for both Load and insert/update mutations (default 8,
 range `1..=64`); it is `process` scope, so the server takes it from
 `OMNIGRAPH_LOAD_CONCURRENCY` and a direct CLI run from that variable or from
-`--set` on `load`, `ingest` or `mutate` (a JSONL input carries no `set` line),
+`--set` on `load` or `mutate` (a JSONL input carries no `set` line),
 and an invalid or `0` value refuses startup instead of running the default.
 The same width is the number of Lance writers a `load csv` overwrite runs at
 once: its batches are cut into runs of at most one Lance file (1 M rows), each

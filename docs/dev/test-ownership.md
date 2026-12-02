@@ -52,7 +52,7 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Concern | Existing owners |
 |---|---|
 | Initialization and representative journeys | `integration/lifecycle.rs`, `integration/end_to_end.rs`, `integration/composite_flow.rs`, `integration/consistency.rs` |
-| Query results and operators | `integration/aggregation.rs`, `integration/literal_filters.rs`, `integration/ordering.rs`, `integration/traversal_indexed.rs`, `integration/traversal_adaptive.rs`, `integration/proptest_equivalence.rs`; the `.gqt` corpus lives in `omnigraph-gqt` (`crates/omnigraph-gqt/cases/`) |
+| Query results and operators | `integration/aggregation.rs`, `integration/literal_filters.rs`, `integration/ordering.rs`, `integration/traversal_indexed.rs`, `integration/traversal_adaptive.rs`, `integration/proptest_equivalence.rs`; `failpoints.rs` owns the graph index build gate (concurrent misses build once), whose seams are process-wide; the `.gqt` corpus lives in `omnigraph-gqt` (`crates/omnigraph-gqt/cases/`) |
 | V2 execution and memory | `integration/engine_v2.rs`, `integration/engine_v2_memory.rs`; `integration/repro_issue_703.rs` and `integration/repro_issue_723.rs` own ignored scale symptoms |
 | Frozen engine v1, the reference | `crates/omnigraph-reference-engine/tests/frozen.rs` pins every source file's bytes; `forbidden_apis.rs` owns that `omnigraph-gqt` is the crate's only dependent and that its source names neither the engine nor the planner; the crate has no other tests, and a `.gqt` step's `--- expect same as v1` compares v2's rows with its answer |
 | V2 plan nodes' operators and the execution report | In-source `engine/report/tests.rs` owns which operator each node builds and what its row says (`ran`, `actual_rows`, `drained`); `crates/omnigraph-planner/tests/integration/lower_walk.rs` owns the walk's order and refusals; the `ran` lines of `--- expect plan` read the report of the case's own run |
@@ -60,11 +60,13 @@ The engine integration suite is grouped by behavior, not implementation module:
 | V2 plan acceptance: every read plan checked against its checked query | In-source `crates/omnigraph-planner/src/validate/tests.rs` owns one broken plan per check (binding, traversal and search identity, predicate retention and origin, block strategy, row cut, order and tie-break including fused and grouped searches, projection and score origin, hydration, declared policies, full-text prerequisites), the key-narrowing conjunct admitted only with its re-derived id, exact-fragment membership over admitted and excluded forms, the derivation's rules and rejections (hydrated members included), entry parity under an exhausted limit, and the `instrument:` derivation cost curve; `engine/plan_source/key_tests.rs` owns the narrowed key on a real snapshot and its refusal when edited; `integration/engine_v2_plan_replay.rs` owns that a saved plan failing well-formedness or a requirement is a bad request at the replay door; `validate/replay.rs` and `validate/budget.rs` tests own decoding limits, version refusals and budget charges; `integration/engine_v2.rs::every_read_door_shares_one_acceptance` owns that the run, both explain doors and the inspected run accept one plan and refuse alike; GQT cases claim the scope with `validation scope <scope>` in `--- expect plan` |
 | V2 scrubbed replay: no input beside the bound plan and the snapshot reaches execution | `engine_v2_scrubbed_replay.rs` owns the mechanism (the `std::env` grep over `crates/omnigraph/src/engine/`, the replay under an ambient memory limit and an ambient `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` the plan did not capture, `ann_nprobes` as a plan field, the `profile` rows); `integration/engine_v2_plan_replay.rs` owns the snapshot pins (an edge write or an insert after planning refuses the replay); the inventory cases `cases/v2/planner/input_*.gqt` own one input class each (`engine`, `ann_nprobes`, index build state), and the clock class is owned by `integration/engine_v2_plan_replay.rs`; `integration/engine_v2_memory.rs` owns `ran id_lookup` under a refused build |
 | V2 declared switches: the report names the side a run took | `cases/v2/planner/switch_ran_on_the_report.gqt` (the `ran` line of `--- expect plan`); in-source `engine/report/tests.rs` owns the switch's row and a scan whose plan declares no fallback |
+| V2 cost decisions: the explain document records each | `cases/v2/planner/cost_decisions_in_the_explain_document.gqt` (the `decision` lines of `--- expect plan`): each recording pass on both of its choices; the runner's `validate_decisions` holds every inspected query's records to the document's own physical plan; `integration/engine_v2.rs::explain_records_frontier_estimates_and_honors_the_traversal_pin` owns the row form's `decisions` row and a pinned mode's absence |
 | Search and physical indexes | `search.rs`, `integration/scalar_indexes.rs`, `lance_surface_guards.rs`, `integration/rrf_prefilter_gate.rs` (the rrf plan gate's differential oracle and fences), `integration/repro_issue_563.rs` (`#[ignore]`d overflow-scale symptom tier) |
 | Writes, validation, schema, and policy | `writes.rs`, `integration/validators.rs`, `schema_apply.rs`, `policy_engine_chassis.rs` |
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
 | Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the RFC 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize, system-column-upgrade and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
 | Writer epoch: the row, the check, the holder and the claim | In-source `crates/omnigraph-catalog/src/tests.rs` (`v17_…`) owns the row's round trip, the check's outcomes, the claim's one version, two claims racing, the branch-identity precondition and the refusal below stamp 17, a second process being a publisher with a holder registry of its own; `failpoints.rs` (`branch_claim_…`) owns the door across two real processes through the child-process helper, since the holder is process-wide: a parked publish fenced, a claim above a late write, the race, a recreated branch, a lost acknowledgement, an in-doubt claim, a write whose future is dropped after its commit, a replaced owner's delete that matches nothing in its view and its claim left in doubt, a branch its own process deletes, and what an owner reads of a bound branch another process deleted, until its next write; `policy_engine_chassis.rs` owns the `branch_claim` gate; `integration/write_cost.rs`, `integration/write_cost_s3.rs` and `integration/branch_control_cost.rs` own that a write on a held bound branch issues the requests of an unclaimed one less its head probes, and that a claim costs one publish; `integration/warm_read_cost.rs` (`held_bound_branch_…`) owns that a read there issues no probe, that a second handle of the owner process reaches its publish without one, and that a held branch that is not the bound one is read as before its claim; in-source `v17_the_holder_version_follows_each_landed_publication` owns the version the skip compares and its withdrawal by a failed or dropped attempt; `forbidden_apis.rs` owns that the claim alone writes the row and the holder, that a held head moves only where its version is recorded or withdrawn, and that a branch is retired only where its holder is dropped; DST `WorldOp::WriterClaim` (`Scenario::writer_claims`, fault-free universes only) runs claims among random operations of one process, and the `WriterClaim` rows of the [storage-cost golden](#dst-storage-cost-golden) pin a first claim's object-store calls; the `.gqt` case `held_branch_owner_reads_its_own_writes_across_restart.gqt` owns that the branch's owner reads back its own writes before and after a restart, through the `# writer: held` header pin ([GQT README](../../crates/omnigraph-gqt/README.md#plan-expectations)), which is how a case runs on a held branch; `held_branch_owner_reads_a_write_whose_publish_stays_in_doubt.gqt`, `held_branch_contended_writes_land_and_are_read.gqt` and `held_branch_write_that_fails_before_its_publish_changes_nothing.gqt` own a held publish left in doubt, held writes under contention, and a held write that fails before its publish followed by one that matches nothing; gqt-core's `writer_header_…` tests own the pin's one value, its refusal on `--store` and the runner's claim, and the bench's `raw_dataset_plan_…` and `writer_pin_is_refused_on_a_workload_file` tests the refusal of a dataset recipe and of a workload file |
+| Process CPU budget (pool sizes) and compute admission | In-source `crates/omnigraph/src/cpu_budget.rs` owns the table (`cpu_threads` to each pool), the allowance, and the refusals; `tests/cpu_budget_install.rs` and `tests/cpu_budget_pool_fixed.rs` own `install` in their own processes (it writes the environment, and Lance fixes a pool once); server `workload.rs` owns the compute weight, the classes and the bulk queue (cap, order, bounded wait, oversize grant) and `integration/data_routes.rs::compute_inflight_max_*` its 429 on a read, a mutation and a load, `bulk_compute_max_*` its wait and 429 on an export, `operation_routes.rs::a_recorded_optimize_runs_within_a_one_unit_compute_budget_*` the optimize's weight; the compiler `settings.rs` owns the `read` property (start-only rows) and `omnigraph-gqt-core` `refuses_a_start_only_setting_*` its refusal at the case door; CLI `integration/cli_schema_config.rs` owns the reported sizes and the refusals. `scripts/measure-cpu-budget.py` is the instrument for threads and cores, and `scripts/measure-compute-classes.py` for an index build beside reads, evidence and never a gate |
 | Maintenance and substrate fences | `integration/maintenance.rs`, `lance_surface_guards.rs`, `integration/lance_version_columns.rs`, `forbidden_apis.rs` |
 | Export and lineage | `integration/export.rs`, `integration/lineage_projection.rs` |
 | Legacy-vintage graphs (`id`/`src`/`dst` spellings, born at the current stamp) | `integration/legacy_columns.rs` — load, query, export round trip, evolution; needs `--features failpoints` |
@@ -345,6 +347,10 @@ counted embedding-provider replacement, external-Blob admission changes, catalog
 integrity reporting, schema-drift refusal and missing-root refusal. S3/Azure wrappers
 share the transport-independent phases; local success does not qualify their
 storage-fault paths. CI requires the local journey to execute successfully.
+The ignored `cli_cluster_e2e::native_aws_s3_takeover` owns candidate
+qualification against regional AWS S3 with real server processes and IAM
+roles. The RustFS CI job runs its offline fixture tests. See the
+[native S3 release procedure](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
 
 CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 
@@ -355,7 +361,11 @@ CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on
 Deployment tests extend these owners: cluster `tests.rs` pins no-reset
 ledger conversion, captured source bytes, exact-ID lookup, bounded results and
 exact applied schema identity after receipt eviction; `admission.rs` pins lifetime
-exclusion and exact reconciliation admission. Cluster `tests/failpoints.rs` owns
+exclusion and exact reconciliation admission. The storage faults in
+`deployment/bootstrap_fault_tests/admission_stamps.rs` start each case with a
+fresh cluster. They control which conditional write lands first, interrupt
+serving between the ledger and operation-record stamps, and check the next
+owner’s records and retry count. Cluster `tests/failpoints.rs` owns
 interruption windows, killed-process recovery and corrective successors, including
 deletion before start, during partial removal, after root absence and before
 terminal ledger acknowledgement, same-lifetime older manifest survivors,
@@ -374,13 +384,14 @@ The system tests start workspace binaries on ephemeral localhost ports. Set `OMN
 
 ### Cross-version rebuild and storage upgrade
 
-The cross-version rebuild owner, `integration/crossversion_upgrade.rs`, skips each predecessor case when its binary is not configured, so a local `cargo test -p omnigraph-cli --test integration crossversion_upgrade::` is green even while CI's `V5 ↔ V10 Format Fence` is red. To run the fence locally, build the predecessor CLI from the commit `ci.yml` pins as `FINAL_INTERNAL_V5_COMMIT` (`git worktree add <dir> <sha>`, then `cargo build --locked -p omnigraph-cli --bin omnigraph` inside it) and run the exact case with that binary:
+The cross-version rebuild owner, `integration/crossversion_upgrade.rs`, runs each predecessor case against a row of the [predecessor registry](testing.md#predecessor-binaries) and skips it when the row is not provisioned, so a local `cargo test -p omnigraph-cli --test integration crossversion_upgrade::` is green even while CI's `V5 ↔ V10 Format Fence` is red. To run the fence locally, provision its row and run the exact case:
 
 ```bash
-OMNIGRAPH_V5_BIN=<dir>/target/debug/omnigraph cargo test --locked -p omnigraph-cli --test integration crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 -- --exact --nocapture
+python3 scripts/predecessors.py provision stamp-5
+cargo test --locked -p omnigraph-cli --test integration crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 -- --exact --nocapture
 ```
 
-The v6↔v10 fence works the same way with a released binary: `OMNIGRAPH_V6_BIN` (the 0.10.0 release). The stamps between them are described in [versioning](versioning.md#current-storage-contract). The v0.9 journey is a different case, a fully exercised v6 graph — branches, edges, vectors, full-text and blobs — that the current binary refuses and that is rebuilt from a 0.9 export; `Test Workspace` runs both on every pull request that changes engine input, with the releases it installs.
+The v6↔v10 fence works the same way with the `release-0.10.0` row. The stamps between them are described in [versioning](versioning.md#current-storage-contract). The v0.9 journey (`release-0.9.0`) is a different case, a fully exercised v6 graph — branches, edges, vectors, full-text and blobs — that the current binary refuses and that is rebuilt from a 0.9 export; `Test Workspace` provisions both rows and runs both journeys on every pull request that changes engine input. The v3 (`release-0.7.2`) and v4 (`release-0.8.1`) cases run only where a row is provisioned.
 
 The separate `Storage Upgrade Compatibility` CI job requires the
 `storage_upgrade` cases of `integration/crossversion_upgrade.rs` (the report on a fresh
@@ -394,32 +405,33 @@ graph, the cluster-path refusal and the six genuine journeys:
 `db::upgrade::tests`, `lance_version_columns` and `forbidden_apis`. Missing
 cases, empty runs and skipped required cases fail the job.
 
-The Lance dependency journey uses `OMNIGRAPH_LANCE11_BIN`. CI builds the exact
-main commit `0a62bb7b2aa5b99b012f413807c216277f7f9596`, pinned as
-`LANCE11_SOURCE_COMMIT`, and the test checks its actual manifest writer version
-is Lance 11.0.0. The predecessor writes graph format 16 and the candidate's
+The Lance dependency journey uses the `lance-11` row, an exact main commit
+built from source, and the test checks its actual manifest writer version is
+Lance 11.0.0. The predecessor writes graph format 16 and the candidate's
 publishes keep it; this journey calls no `upgrade`. The predecessor builds full-text and vector indexes, managed Blobs,
 nullable outer vectors, an uncovered search tail, branches and history. Cold
 candidate reads must leave its whole root unchanged, including index UUIDs and
 analyzer certificates. Candidate writes, an explicit full-text rebuild, optimize and cleanup are followed by
-predecessor reads of the new state and retained snapshots, including an old
-untrained analyzer declaration and newly built candidate postings. Finally the test
+reads of the new state and retained snapshots. Each analyzer generation reads
+its own full-text postings and refuses the other generation, including an old
+untrained declaration on the candidate and rebuilt postings on the predecessor. Finally the test
 restores its offline whole-root byte-copy backup at the original path and reads
 it with both binaries. This qualifies those exercised shapes, not arbitrary
 external Lance datasets or every possible downgrade.
 
-The stamp-13 journey needs the stamp-13 CLI: the job builds it from the commit
-`ci.yml` pins as `STAMP_13_SOURCE_COMMIT` and exports `OMNIGRAPH_V13_BIN`. It
-proves its predecessor by behaviour (that binary's `snapshot --json` reports
-`internal_schema_version` 13 and the current `upgrade --check` observes 13),
-builds branches, a merge, a deleted branch, a recreated one and a fork of a
-deleted branch with the old binary, upgrades, and compares commit history,
-rows, `cleanup` and a backup restore after it.
+The `stamp-13` row is built from the last main commit that wrote format 13.
+Its `snapshot --json` and the current `upgrade --check` must both report 13.
+The journey converts native-addressable branches with a merge and a fork,
+and compares their rows and history through cleanup and an offline backup
+restore. The original writer then retires the restored fork's parent. Its
+archive remains without a native ref, and both checking and executing the
+upgrade must refuse without changing any source object.
 
-The 0.11.x journeys need the released CLIs, which the job installs:
-`OMNIGRAPH_V011_BIN` (0.11.0, writes stamp 9) and `OMNIGRAPH_V6_BIN` (0.10.0).
-`genuine_v0_11_0_storage_upgrade_preserves_history` runs the same script as
-the stamp-13 journey plus a schema apply (a new type and a nullable property
+The 0.11.x journeys need the released CLIs, rows `release-0.11.0` (writes
+stamp 9) and `release-0.10.0`.
+`genuine_v0_11_0_storage_upgrade_preserves_history` also deletes and recreates
+a branch, reads a deleted parent's commit through its child and applies a schema
+change (a new type and a nullable property
 on the existing `Doc`, with a commit before and one after it) and an
 `optimize` with the old binary, asserts that the three root schema objects
 are byte-identical after `completed`, and compares what the two commits
@@ -446,35 +458,19 @@ written before the respelling among them. Main builds 10 to 13 also
 print `0.11.0`, so these journeys prove their source by the stamp
 `snapshot --json` reports, not by `--version`.
 
-Each journey resolver reads its variable, else the binary under
-`target/storage-upgrade-binaries/` (`lance-11/`, `stamp-13/`, `v0.11.0/`, `v0.10.0/`).
-Without a binary the journey prints a skip line locally and panics when
-`OMNIGRAPH_REQUIRE_STORAGE_UPGRADE_TESTS=1`, as CI sets. The v6 format fence
-reads `OMNIGRAPH_V6_BIN` alone and skips when it is unset, whatever that
-variable says. To run the
-crossversion scope locally, build the pinned Lance 11 and stamp-13 predecessors
-as for the v5 fence above, install the two releases with `scripts/install.sh` (`VERSION=v0.11.0`
-and `VERSION=v0.10.0`, each with its `INSTALL_DIR`), place the four binaries
-in those directories and run the job's sequence (bash: the cases live in the
-CLI's `integration` binary, where a bare `crossversion_upgrade::` filter would
-add the module's other journeys, so the exact names come from the compiled
-listing, discovery must succeed and the list must be nonempty before Cargo runs
-them, and the log must equal the generated file):
+The job provisions its four rows with `require: true`, so a journey whose row
+is missing fails instead of skipping. To run the crossversion scope locally,
+provision the same rows and run its cases:
 
 ```bash
-set -euo pipefail
-features=omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-scratch=$(mktemp -d)
-cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test integration --features "$features" crossversion_upgrade:: -- --list 2>&1 | tee "$scratch/list.log"
-python3 scripts/check-storage-upgrade-ci.py --list-cases crossversion --compiled "$scratch/list.log" > "$scratch/cases.txt"
-cases=()
-while IFS= read -r name; do
-  cases+=("$name")
-done < "$scratch/cases.txt"
-[ "${#cases[@]}" -gt 0 ]
-cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test integration --features "$features" -- --exact --test-threads=1 "${cases[@]}" 2>&1 | tee "$scratch/run.log"
-python3 scripts/check-storage-upgrade-ci.py --check-log crossversion "$scratch/run.log" --cases "$scratch/cases.txt"
+python3 scripts/predecessors.py provision stamp-13 lance-11 release-0.10.0 release-0.11.0
+cargo dev-test --test integration crossversion_upgrade:: -- --test-threads=1
 ```
+
+The job itself runs the exact `storage_upgrade` names
+`check-storage-upgrade-ci.py --list-cases crossversion --compiled` takes from a
+`-- --list` of the same feature graph, and checks the log against them
+([ci.md](ci.md)).
 
 `db/upgrade/tests.rs` owns the `upgrade_storage` protocol over
 `legacy::write::LegacyHistory`, the test-only writer of
@@ -497,42 +493,6 @@ atomic contract publication, first-touch retry and current-contract historical
 reads. The catalog tests own row uniqueness, projection and validation;
 `lance_surface_guards.rs` owns the filtered packed-record scan. See the
 [support matrix](versioning.md#storage-upgrade-support-matrix).
-
-### Manual 0.12 cluster upgrade qualification
-
-`genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment` is an ignored,
-Unix-only release qualification test. It creates genuine 0.12 receipts, stops
-the old server, converts the ledger, checks data/history/schema identity and
-historical reads, then applies live schema and policy changes. Storage is
-served at format 14 until the candidate's first publish stamps a branch 16.
-Ordinary CI keeps current-version live-deployment coverage; it does
-not download 0.12 or run this journey.
-
-Run explicitly from the repository root when qualifying that upgrade path,
-using a native build with Cargo's default `target/` directory.
-Both predecessor variables are required; missing binaries fail. The installer
-verifies the official archive checksum. Copy the freshly built candidate server
-so another build cannot replace it during qualification:
-
-```bash
-set -euo pipefail
-qualification_dir=$(mktemp -d)
-REPO_SLUG=ModernRelay/omnigraph VERSION=v0.12.0 INSTALL_DIR="$qualification_dir/v012" bash scripts/install.sh
-qualification_features=omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-cargo build --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster --features "$qualification_features"
-cp target/debug/omnigraph-server "$qualification_dir/omnigraph-server"
-env RUST_MIN_STACK=16777216 \
-  OMNIGRAPH_V012_BIN="$qualification_dir/v012/omnigraph" \
-  OMNIGRAPH_V012_SERVER_BIN="$qualification_dir/v012/omnigraph-server" \
-  "CARGO_BIN_EXE_omnigraph-server=$qualification_dir/omnigraph-server" \
-  cargo test --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster \
-    --features "$qualification_features" --test integration \
-    crossversion_upgrade::genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment \
-    -- --exact --ignored --test-threads=1 --nocapture
-```
-
-Qualification requires `1 passed; 0 failed; 0 ignored`; an empty or ignored run
-is not evidence. Keep its output with the release qualification record.
 
 ## Commands
 
@@ -651,7 +611,7 @@ AWS server support has a separate feature owner:
 cargo test -p omnigraph-server --features aws
 ```
 
-S3-backed tests skip unless `OMNIGRAPH_S3_TEST_BUCKET` and the corresponding AWS endpoint/credential variables are set. Azure-backed tests skip unless `OMNIGRAPH_AZURE_TEST_CONTAINER` and the documented Azure/Azurite variables are set. A configured CI backend treats a skip as failure.
+S3-backed tests skip unless `OMNIGRAPH_S3_TEST_BUCKET` and the corresponding AWS endpoint/credential variables are set. Azure-backed tests skip unless `OMNIGRAPH_AZURE_TEST_CONTAINER` and the documented Azure/Azurite variables are set. Google Cloud Storage tests skip unless `OMNIGRAPH_GCS_TEST_BUCKET` names a bucket the application-default credentials can write: `omnigraph-storage`'s `conditional_contract_gcs_when_configured` (generation-checked create and replace, single objects only) and `contract_suite_gcs_when_configured` (the whole shared contract), and the engine's `integration/gcs_storage.rs` journey. No public emulator both serves `object_store`'s XML API and enforces generation preconditions, so CI runs `gs://` on `omnigraph-storage`'s simulated bucket (`simulated_bucket`, `Provider::Gcs`) instead: `gcs_conditions_on_the_object_generation_not_the_etag_issue_1461` runs the shared contract on it, and the `.gqt` cases that declare `omnigraph-engine-dst` with `storage: google-cloud-storage` run the engine through both the control adapter and Lance's `gs` store on it. That proves the generation plumbing, not Google's service. `omnigraph-storage`'s `gcs::tests` pin the one captured `GOOGLE_*` configuration both clients receive: unprefixed names Lance alone would read are refused, Lance's HTTP allowances are mirrored and drift is refused. A configured CI backend treats a skip as failure.
 
 ### GQT execution through DST
 
@@ -708,7 +668,10 @@ objects behind `StorageAdapter`. `dst_bench_cost_count_golden` in
 `crates/omnigraph-dst/tests/scenarios.rs` builds the table from a seeded run of
 random operations and from labeled scenarios (`labeled_cost_rows`), refuses a
 build that does not replay identically, and compares it with the file, so a
-cost change fails as a named line. The `DST pinned suite` job of `dst.yml` runs
+cost change fails as a named line. The direct CLI admission rows count the
+cluster adapter requests at the simulated S3 bucket, including the single
+ledger stamp for a new command and the reads when it reuses that admission.
+The `DST pinned suite` job of `dst.yml` runs
 it on every pull request that changes engine input, as a reporting context.
 
 Add or update a row when:
@@ -756,7 +719,7 @@ pairs through the same
 production core used by GQT correctness tests. It selects one engine operation
 by ordinal and exact header/body echo, then closes its clock and logical
 counters before expectations and subsequent explicit verification. Reads,
-mutations, branch controls, single-call generated loads, and engine restart
+mutations, branch controls, single-call generated loads, engine restart and optimize
 use the same adapter. A workload's `--- concurrent measured` block is the one
 selected step that is not a single operation: the adapter loops its workers
 for the declared warmup and duration, and the sample carries the block's
@@ -820,7 +783,16 @@ tails and stop. Its two ignored tests,
 `every_statement_kind_runs_against_the_builds_own_server`, run a repetition
 against the built `omnigraph` and `omnigraph-server`, which they take from
 the test executable's profile directory; `tests-slow-nightly.yml` enrolls
-both, after the compile that leaves the binaries there. The release tests of
+both, after the compile that leaves the binaries there.
+`rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket`
+runs one repetition with the same two binaries over a prefix of a bucket:
+the apply onto the prefix, the lock read from `cluster status`, the server
+started on the prefix, and the root's deletion. It returns early without
+`OMNIGRAPH_S3_TEST_BUCKET`, and the RustFS job of `ci.yml` enrolls it after
+the call that leaves the binaries in `target/debug`. In CI the benchmark
+reads the RustFS version and digest from `OMNIGRAPH_S3_TEST_RUSTFS_IMAGE`,
+the exact image the job starts. Local tests without that variable use a
+synthetic benchmark identity. The release tests of
 `tests/integration/cli.rs` named `the_rebuild_route_…` own the owner loop end
 to end. Each returns early unless the build is release and
 `OMNIGRAPH_BENCH_PRODUCT` and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the

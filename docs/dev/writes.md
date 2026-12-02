@@ -64,13 +64,26 @@ without reloading manifest history; the publish wraps the nonce into the
 addressable commit id `hb1.<block>.<slot>.<nonce>`. The schema and branch gates serialize
 conflicting control operations. A merge holds its target's branch gate and
 per-table queues through publication, and its source's branch gate only until
-the source snapshot is captured, tagged and proved still current; it takes no
+the source snapshot is captured, tagged and proved unchanged; it takes no
 per-table queue on the source. Both gates are taken in sorted branch order, so
 a merge whose source sorts first (`main` always does) holds the source gate
 while it waits for a target another merge holds. Once the source is captured,
 writes, index builds and deletes on the source do not wait for the merge, and
 the merge's final re-read still refuses a source whose incarnation or schema
-changed.
+changed. The target's re-read refuses a moved head, incarnation, schema or
+table pin, and nothing else: a publication that changed none of them, such as
+the branch row a create or delete adds to `main`'s catalog, moves `main`'s
+manifest version and does not refuse a merge into `main`
+(`ensure_merge_input_unchanged` in `exec/merge.rs`).
+
+The input proof is a probe taken after the merge-input tags exist: a current
+probe shows that each tagged `__manifest` version is still the head. A stale
+probe re-reads both inputs and requires the same head, schema and table pins
+(`ensure_merge_input_unchanged`), so a tag can name a version that is no longer
+the head. On v20 the merge also checks the release on `main` after creating every input tag. A released input is usable only by a nonce the release protects while its target witness is live. On earlier formats a `cleanup` that runs in another process at that moment (`G2`) can
+remove that version. A later cleanup then fails on the tag until the merge
+releases it, and a merge `as commit` whose held source version was removed
+cannot be published. Both results fail closed.
 
 Native branch creation uses an operation-local capture of the bound coordinator
 or that same one-entry cache after the control gates. Reuse
@@ -196,9 +209,12 @@ row, or with a row its fork source wrote, is at epoch 0. A process holds an
 epoch for a branch only after a claim it published landed there. The holder
 registry (`omnigraph-catalog/src/writer_epoch.rs`) is process-wide, keyed by
 root identity and branch name, and records the native branch name of the
-claim (the row's at or above format 18, the ref's below); no reload raises an
-entry, a refusal clears it, the process's own delete of the branch drops it,
-and otherwise it ends with the process.
+claim (the row's at or above format 18, the ref's below). A cluster handle
+also captures the generation of the admission that opened it. A claim records
+that generation on the branch. Reopening under a new admission requires a
+new claim even in the same process. A stale handle cannot borrow or clear
+its successor's holder. A refusal withdraws the matching entry, and process
+exit ends ownership.
 
 Every publication that moves a branch's head asserts the epoch.
 `publish_attempts` runs the check on each attempt over the rows that attempt
@@ -211,12 +227,15 @@ proceeds on rows at `E`. Any other pair
 is refused as `WriterFenced { held, read, current }`, which is not retried
 and clears the refused entry. The check issues no request: it compares the
 loaded rows with the registry, and a process that holds no branch resolves
-no key. An entry whose native name is not the loaded chain's is dropped, so
-what a process held on a deleted branch never counts on a branch created
+no key. An entry whose native name is not the loaded chain's does not count,
+so what a process held on a deleted branch never counts on a branch created
 again under its name. `main` has no native name: after a root is created
 again or restored while a process still holds its `main`, that entry is
-cleared by the first refusal it meets, and until then it counts whenever
-the root's epoch equals it.
+cleared by the first refusal it meets or replaced by the process's next
+claim there, and until then it counts whenever the root's epoch equals it.
+A claim replaces the entry its attempt saw before it loaded the branch,
+whatever the two epochs are, because its put landed on the rows that load
+read; an entry recorded while the claim ran stands when it is the newer one.
 
 A process that holds its handle's bound branch does not probe that branch's
 head at the sites below: no other process's publication can land on it, and
@@ -252,14 +271,18 @@ process deletes the branch (a tombstone that asserts no epoch at or above
 format 18, a ref delete below it), that publish is refused `branch_deleted` by
 the tombstone its load meets, finds the branch gone, or finds the branch
 created again under its name: there the entry's native name is not the loaded
-chain's, so the entry is dropped and the publish proceeds at epoch 0. The
+chain's, so the entry does not count and the publish proceeds at epoch 0. The
 process's own delete of a branch withdraws the recorded version before it
 tombstones the chain (retires the ref below the stamp) and drops the entry
 once the retirement has landed, so its handles probe.
 
 `Omnigraph::claim_branch_writer_as` claims under `branch_claim` on the branch
-it names, the shared schema permit and the branch gate, through a
-coordinator it opens under those gates. The catalog's `claim_writer_epoch`
+it names, the exclusive schema permit and the branch gate, through a
+coordinator it opens under those gates. A claim on the handle's bound branch
+installs that coordinator and reloads the schema view. If the reload fails,
+the error reports an earlier publication when this call advanced the epoch.
+If the process already held the epoch, the reload error reports no effect.
+The catalog's `claim_writer_epoch`
 writes the loaded rows with the row at `E + 1` and a fresh attempt id as the
 next `__manifest` version, under `PublishPrecondition::ExactBranchIdentity`:
 the branch's name and Lance-native identifier, with no head compare. A moved
@@ -277,12 +300,29 @@ When that version cannot be read, or holds another publication after an
 acknowledgement, the claim is in doubt, keyed by the attempt id, and holds
 nothing; the next claim settles it by landing above it.
 
+On current-format graphs, cleanup checks the writer epoch on `main` before
+inventory and again before the sweep, even when the sweep is empty. On a
+managed graph, both checks also verify the admission generation. A collector
+that loses its claim during inventory returns `writer_fenced`. Individual
+file and tag deletes and the removal of a retired branch's entry from
+`main`'s config map carry no epoch assertion. A takeover after the final
+check can therefore overlap those effects. On v20, cleanup first records its proposed retention roots on `main`, validates the inventory again, and publishes the completed release. Fork and merge admission honor that decision even while the old files are still physically present. A successor resumes a prepared release by validating it again. After completion it can resume the sweep directly.
+
+Main’s config carries a short descriptor. Each release publication stores its
+own bounded decision in the native transaction. Lance writes the transaction
+file and also embeds small transactions in that version’s manifest. Later
+versions inherit only the descriptor. The external file preserves the decision
+when the complete transaction is too large to inline. A preparation also
+points directly to the preceding completion. Recovery reads at most two
+exact main versions and checks the publication identity, phase and body
+digest before relying on either decision.
+
 Detached candidate versions (an unpublished commit or an unattached snapshot
-before publication) carry the row and assert nothing. Writes outside the
-publisher are not fenced: the collector's deletes and its removal of a
-retired branch's entry from `main`'s config map, `optimize`'s configuration
-commit, the stamp-only upgrade route (whose stamp commit on `main` carries
-the branch rows), and below format 18 Lance ref metadata and ref deletes.
+before publication) carry the row and assert nothing. Other writes outside
+the publisher also carry no epoch assertion. These include `optimize`'s
+configuration commit, the stamp-only upgrade route (whose stamp commit on
+`main` carries the branch rows), and Lance ref metadata and ref deletes
+below format 18.
 Branch control at or above format 18 is three publications (RFC 2026-11-19,
 "Branch existence in the catalog"): the branch row a create publishes on
 `main` and the retired row a delete publishes there assert `main`'s epoch, so
@@ -551,8 +591,9 @@ vector build holds all of them and runs alone; and the batches join in table
 and specification order, so the publication is the one a serial pass makes.
 The pass owns the budget: one `ensure_indices` or full-text rebuild pass
 (width 4), or one optimize run across the tables it stages at once (width
-its rewrite concurrency, shared with every compaction task, which holds one
-permit), never one budget per table. In optimize, a full-text or vector build
+its rewrite concurrency). A compaction task holds one permit. If a rewritten
+fragment intersects an address-domain index, decoding the address map and
+remapping that table's indexes together hold one permit from the same budget. In optimize, a full-text or vector build
 therefore runs one at a time across the whole run, and no compaction task or
 other build runs beside it; a table waiting for its permit keeps its rewrite
 slot, so later tables wait too. No step waits for a permit while it holds
@@ -599,8 +640,8 @@ commit as one detached `Operation::Project` of the table's pin, the surviving
 columns keeping their field ids, metadata and indexes; added nullable columns
 commit as a detached `Operation::Merge` over the unchanged fragments, with
 field ids above every id the data files reference, which fragments that lack
-them read as null. Lance refuses a Merge that renames a field, so a table with
-both kinds chains the Merge on the Project, and the pin names the tip; either
+them read as null. Tables with both kinds chain the Merge on the Project,
+which can also rename a field onto a name another field vacates. The pin names the tip; either
 way the table publishes one logical version past its published version. No
 data file is written and no row or Blob payload is read, so the apply's memory
 and I/O do not grow with the rows or payload bytes the table stores; they
@@ -895,12 +936,8 @@ that adds a delta segment over a patched fragment must treat the fragment as
 moved, excluding the older segments' entries for it, or the stale entries pass
 the coverage mask.
 
-The join key is rewritten byte for byte, and Lance lists it in
-`fields_modified`, which would withdraw each touched fragment from the `id`
-index. The adapter removes it (`keep_key_index_coverage`): the values and
-stable row ids the index holds are unchanged. Every other index on an
-unpatched column keeps its coverage of the touched fragments, unlike a row
-rewrite, whose new fragment no index covers. A patch carries no inserted-row
+Lance writes the assigned columns and lists them in `fields_modified`. The
+join key stays in its existing file, and the key index keeps its coverage. A patch carries no inserted-row
 filter and no insertion-absence certificate; the branch merge's pure-insert
 proof treats it as an ordinary update. The change feed derives an adjacent
 patch commit by row identity (`candidate_scan::interval_candidate_plan`)
@@ -943,10 +980,10 @@ history, and retires the row on `main`; the tree stays for `cleanup`, which
 reclaims every tree no live row names and keeps what a kept tree's
 `base_paths` reach, so required physical parent history and imported
 merge-base records stay readable while a live branch needs them. Below the
-stamp it records retirement metadata on the exact native `__manifest` ref,
-archives its `BranchContents` inside the native tree, then unlinks the active
-ref, and the archive keeps that history readable; cleanup reclaims unneeded
-trees and archives after checking their dependencies. Delayed staging is
+stamp it records retirement metadata on the exact native `__manifest` ref
+and archives its `BranchContents` inside the native tree. The marked ref keeps
+that history addressable. Cleanup checks dependencies before reclaiming the
+ref, tree and archive together. Delayed staging is
 judged by a complete live-identity inventory after the table listing, with
 final validation of the graph and tag capture before deletion. Cached write
 admission checks the branch's identifier (the row's, or the ref's with its
@@ -1000,6 +1037,7 @@ carried stored external reference the policy refuses fails as
 | A later attempt of a write that selects existing rows sees another branch incarnation or accepted schema than the first, or any write reaches the bound | `ReadSetChanged` |
 | A publish or a claim on a branch whose writer epoch is not the one its process asserts | `WriterFenced { held, read, current }` before the manifest put; never retried; the process's holder for the branch is cleared, and a publish's detached staging stays unpublished for the collector |
 | Exact duplicate on strict insert | `KeyConflict` |
+| After a detached commit lands, the store no longer holds an object it added, or dates one more than the collector's unverified-object age before the commit's manifest | `StagedObjectExpired` (served as `staged_object_expired`, `action: retry`) before publication, `Unpublished`, not prepared again; the detached version is unpublished staging. `cleanup` reclaims an unnamed staged file only once the store dates it past that age before the run listed the manifests, so a file it may collect is never published. The check is one HEAD of the manifest and of each added file, and one listing of each added index segment and, on a table with Blob columns, each added data file's sidecars, issued together (`TableStore::commit_staged_detached`, `collector::verify_staged_objects`). A served cluster refuses `cleanup` while it serves, so today a served write pays this round trip for a hazard it cannot meet; it stays because writes served through maintenance (`D8`) will meet it, and the store's clock, unlike a monotonic one, counts a suspended process's time |
 | Mutation, load, Blob write, merge or optimize fails before publication, after detached effects | Typed error; no graph movement; the detached staging is unpublished and the collector reclaims it once its recorded authority is gone. The table store marks an opaque error (storage, I/O, internal) of a staged write or a detached commit `CompletionEvidence::Unpublished` at the source, and the mutation, load, Blob, merge and optimize writers mark the steps between (an optimize table's own failure, `BeforeEffect` in planning and `Unpublished` in staging, fails only that table), so a server does not treat that logical error as uncertain; native storage settlement is checked independently, and a typed refusal keeps its shape |
 | A manifest request no re-issue settles | The write is reported in doubt and nothing records it. The version is created only if absent, so the request lands before the branch's next publication or never: that publication either loads it as the head and builds on it, or takes the version first, after which the late request fails its precondition (a race between the two is the ordinary version-CAS retry). The attempt's detached effects stay unreachable unless it lands, and the collector keeps them while their recorded publication authority is current |
 | The publisher fails | Every publisher failure carries its evidence. Its reads, preparation and history archiving, and a manifest request that was never sent (a failed transaction-file put precedes it) or that the store refused outright, are `Unpublished`. A manifest request with an ambiguous answer is re-issued unchanged by the dataset's commit handler until the store answers it; Lance reads a held version back by its transaction. Lance deletes the attempt's transaction file only on a missing version the commit's own request record calls definitive, so a request that may still land keeps the file its manifest would name. A version that may hold the commit after that is read back, and only an outcome the read-back cannot settle is reported in doubt |

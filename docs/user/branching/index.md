@@ -26,7 +26,7 @@ omnigraph branch delete review/abandoned --target ./graph.omni
 ```
 
 `branch list --detailed` (served: `GET /branches?detailed=true`; MCP:
-`branches_list` with `detailed`) adds a `details` array. Per branch it reports
+`branches_list` with `detailed`) adds a `details` array with the current epoch (`writer_epoch`), whether the answering process holds it (`held`),
 `head`, the commit a read sees; `from` and `from_commit_id`, the branch and
 commit it started from, as its create receipt named them (a later merge moves
 the merge base, not these); `created_at`, recorded to the second; and
@@ -89,11 +89,11 @@ after review. Live branches keep the history they depend on from `cleanup`.
 
 ## Branch names
 
-Branch names may contain `/`, but live names must not be path prefixes of one
-another (`review` and `review/alice` cannot coexist); `main` is reserved. A
-parent branch can be deleted while descendants remain. A path segment may not
-end in `.` followed by 26 upper-case letters and digits, the shape reserved for
-Omnigraph's internal per-life branch identity; `release.1.2` is fine.
+A new branch name holds letters, digits (`é` too), `.`, `-`, `_` and `/` in non-empty segments. A `.` segment, `..` anywhere and a trailing `.` are refused.
+The encoded native name can take 211 bytes including its lifetime suffix, allowing up to 184 ASCII letters or digits.
+Live names must not be path prefixes of one another (`review`, `review/alice`);
+`main` is reserved. Deleting a parent keeps its descendants. A segment ending in
+`.` and 26 upper-case letters and digits is reserved; `release.1.2` is fine.
 
 A branch name is used exactly as written, never trimmed: `main ` does not name
 `main`. A name that is empty, has leading or trailing whitespace, or contains a
@@ -114,7 +114,7 @@ process holds proceeds, and that process's next write is refused `branch_deleted
 
 ## Atomicity model
 
-OmniGraph does not provide connection-scoped `BEGIN` and `ROLLBACK`.
+Omnigraph does not provide connection-scoped `BEGIN` and `ROLLBACK`.
 
 | Scope | Guarantee |
 |---|---|
@@ -190,12 +190,10 @@ branch was forked off in `from`, for a commit start the branch that wrote the
 commit, and the commit it starts at in `from_commit_id`. Every receipt carries
 `from_commit_id`: for a start from a branch it is that branch's head when the
 branch was created. A branch starts only at a commit whose whole snapshot is
-still there under the graph's current schema; otherwise nothing is created,
-and the error's `code` is `branch_start_refusal`, with `action: fix`:
+available under the graph's current schema. On a v20 graph, a commit outside the completed cleanup release returns `410 snapshot_released` even while its files still exist. Choose a retained commit. If a cleanup is still deciding whether to release that commit, refresh and retry after cleanup completes. If data is missing for an eligible commit, check the graph and your backup. Other branch-start refusals carry `branch_start_refusal` and `action: fix`.
 
 | `from_commit` names | Answer | `branch_start_refusal.reason` |
 |---|---|---|
-| A commit whose table versions `cleanup` reclaimed, wholly or in a run that stopped part way | `410` | `not_retained`, with the type in `type_name` |
 | A commit written under an earlier schema than the graph's | `409` | `schema_changed` |
 | A commit written before the storage upgrade | `409` | `earlier_storage_format` |
 | A commit of a branch that was deleted, even if a branch has since been created under its name | `409` | `branch_deleted`, with the branch in `branch` |
@@ -207,9 +205,9 @@ later start at the same commit succeeds too.
 
 ### Unpublished commits
 
-A mutation or a merge written `as commit` records its result as an unpublished
-commit: the branch head is unchanged, the result is readable at the commit's
-id (`--snapshot <id>`), and the commit lists with `published: false`.
+A mutation or merge written `as commit` records an unpublished commit and leaves the branch head in place.
+Read it with `--snapshot <id>` or find it in the commit list with `published: false`.
+The direct CLI refuses `--claim` during proposal creation. To take ownership when publishing, pass `--claim` to `commit publish`.
 
 ```gq
 query propose_bob() as commit {

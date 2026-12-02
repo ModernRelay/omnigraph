@@ -158,9 +158,7 @@ jobs:
 
       - name: Install system dependencies
         if: needs.classify_changes.outputs.run_gqt == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       # The `rust-toolchain.toml` pin, not a floating `stable` action (see
       # the `fmt` job in ci.yml): rustc is part of the cache key.
@@ -229,13 +227,15 @@ jobs:
       # Every case that declares the `omnigraph-server` target runs through
       # an in-process server as well; its verdict must equal the in-process
       # one (crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs), and
-      # the served set is totalled and refused when empty (gqt_served_count.rs).
+      # the served set is totalled and refused when empty (gqt_served_count.rs);
+      # the `--- optimize` step, whose served door needs an applied cluster,
+      # runs against a server booted on one (gqt_served_optimize.rs).
       # The crate is tests only, so this cell is the one job that builds it.
       - name: Run the served GQ logic conformance
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'served'
         env:
           RUSTFLAGS: ""
-        run: cargo test -p omnigraph-gqt-served -p omnigraph-cli -p omnigraph-server -p omnigraph-gqt --locked --timings --test gqt_served_conformance --test gqt_served_count -- --nocapture
+        run: cargo test -p omnigraph-gqt-served -p omnigraph-cli -p omnigraph-server -p omnigraph-gqt --locked --timings --test gqt_served_conformance --test gqt_served_count --test gqt_served_optimize -- --nocapture
 
       # `cargo test --no-run` builds the binaries in the same dev-dependency
       # feature world as the two test steps; `cargo build --bins` would resolve

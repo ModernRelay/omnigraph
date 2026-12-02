@@ -21,6 +21,7 @@ mod engine_v2;
 mod engine_v2_memory;
 mod engine_v2_plan_replay;
 mod export;
+mod gcs_storage;
 #[path = "../helpers/mod.rs"]
 mod helpers;
 mod lance_version_columns;
@@ -40,6 +41,8 @@ mod point_in_time;
 mod proptest_equivalence;
 mod recovery;
 mod recovery_probe;
+// Reads the peak resident set through `getrusage`, which Windows lacks.
+#[cfg(unix)]
 mod repro_issue_1442;
 mod repro_issue_563;
 mod repro_issue_703;

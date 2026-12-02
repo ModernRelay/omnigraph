@@ -15,7 +15,10 @@ use crate::branch_rows::BranchRow;
 use crate::error::{OmniError, Result};
 use crate::history::ExtentCache;
 use crate::instrumentation::VersionResolution;
-use crate::layout::{branch_open_error, has_branch_rows, open_manifest_dataset_with_session};
+use crate::layout::{
+    branch_open_error, checkout_manifest_branch, has_branch_rows,
+    open_manifest_dataset_with_session,
+};
 use crate::state::{GraphLineageRow, exact_head, read_manifest_rows_projected};
 
 /// One branch lifetime as its record states it: a `branch` row of main at or
@@ -106,6 +109,8 @@ pub struct GraphBranchListing {
 /// One live graph branch as a detailed listing reports it.
 #[derive(Debug, Clone)]
 pub struct GraphBranchDetail {
+    pub writer_epoch: u64,
+    pub held: bool,
     pub name: String,
     /// The head record of the branch's latest `__manifest` version: its newest
     /// commit, or the commit it was created at while it has written none.
@@ -140,6 +145,17 @@ pub async fn list_graph_branches_detailed(
     control_session: &Arc<lance::session::Session>,
     can_read: &mut (dyn FnMut(&str) -> bool + Send + '_),
 ) -> Result<GraphBranchListing> {
+    list_graph_branches_detailed_for_admission(root_uri, control_session, None, can_read).await
+}
+
+/// Read the current branch claims in the same scan as each head. The row on
+/// the live incarnation and the holder recorded by this admission must agree.
+pub async fn list_graph_branches_detailed_for_admission(
+    root_uri: &str,
+    control_session: &Arc<lance::session::Session>,
+    admission: Option<u64>,
+    can_read: &mut (dyn FnMut(&str) -> bool + Send + '_),
+) -> Result<GraphBranchListing> {
     let root = root_uri.trim_end_matches('/');
     let main = open_manifest_dataset_with_session(root, None, control_session).await?;
     let named = live_named_branches(&main).await?;
@@ -148,9 +164,14 @@ pub async fn list_graph_branches_detailed(
         .collect();
     let mut details = Vec::with_capacity(named.len() + 1);
     if can_read("main") {
-        let head = read_manifest_rows_projected(&main).await?.head;
+        let rows = read_manifest_rows_projected(&main).await?;
+        let (writer_epoch, held) =
+            current_claim(root, None, None, rows.writer_epoch.as_ref(), admission)?;
+        let head = rows.head;
         details.push(GraphBranchDetail {
             name: "main".to_string(),
+            writer_epoch,
+            held,
             head_is_own: Some(exact_head(&head, None).is_some()),
             head: Some(head),
             from: None,
@@ -167,7 +188,7 @@ pub async fn list_graph_branches_detailed(
     let mut reads = futures::stream::iter(admitted)
         .map(|branch| {
             let (main, legacy) = (&main, &legacy);
-            async move { branch_detail(root, main, legacy, branch).await }
+            async move { branch_detail(root, main, legacy, branch, admission).await }
         })
         .buffered(BRANCH_DETAIL_READ_CONCURRENCY);
     while let Some(detail) = reads.next().await {
@@ -181,13 +202,14 @@ async fn branch_detail(
     main: &Dataset,
     legacy: &ExtentCache,
     branch: LiveBranch,
+    admission: Option<u64>,
 ) -> Result<Option<GraphBranchDetail>> {
     let LiveBranch {
         name: logical,
         native,
         lifetime,
     } = branch;
-    match read_branch(root, main, legacy, &logical, &native, &lifetime).await {
+    match read_branch(root, main, legacy, &logical, &native, &lifetime, admission).await {
         Ok(TreeRead::NotReady) if lifetime_is_gone(main, &native).await? => Ok(None),
         Ok(tree) => Ok(Some(detail_of(logical, &lifetime, tree))),
         Err(error) => match lifetime_is_gone(main, &native).await {
@@ -207,6 +229,8 @@ enum TreeRead {
 /// A tree with a head: the head, whether the lifetime wrote it, and the
 /// commit the lifetime started at.
 struct ReadyTree {
+    writer_epoch: u64,
+    held: bool,
     head: GraphLineageRow,
     head_is_own: bool,
     started_at: String,
@@ -222,20 +246,31 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
             .to_string(),
     );
     let created_at_seconds = Some(lifetime.created_at);
-    let (head, head_is_own, from_commit_id, retirement_pending) = match tree {
+    let (head, head_is_own, from_commit_id, retirement_pending, writer_epoch, held) = match tree {
         TreeRead::Ready(ready) => {
             let ReadyTree {
                 head,
                 head_is_own,
                 started_at,
+                writer_epoch,
+                held,
             } = *ready;
-            (Some(head), Some(head_is_own), Some(started_at), false)
+            (
+                Some(head),
+                Some(head_is_own),
+                Some(started_at),
+                false,
+                writer_epoch,
+                held,
+            )
         }
-        TreeRead::NotReady => (None, None, None, false),
-        TreeRead::RetirementPending => (None, None, None, true),
+        TreeRead::NotReady => (None, None, None, false, 0, false),
+        TreeRead::RetirementPending => (None, None, None, true, 0, false),
     };
     GraphBranchDetail {
         name,
+        writer_epoch,
+        held,
         head,
         head_is_own,
         from,
@@ -276,8 +311,9 @@ async fn read_branch(
     logical: &str,
     native: &str,
     lifetime: &BranchLifetime,
+    admission: Option<u64>,
 ) -> Result<TreeRead> {
-    let branch = match main.checkout_branch(native).await {
+    let branch = match checkout_manifest_branch(main, native, VersionResolution::Latest).await {
         Ok(branch) => branch,
         Err(error) => {
             return match branch_open_error(main, VersionResolution::Latest, error, logical) {
@@ -292,10 +328,20 @@ async fn read_branch(
     {
         return Ok(TreeRead::RetirementPending);
     }
-    let head = read_manifest_rows_projected(&branch).await?.head;
+    let rows = read_manifest_rows_projected(&branch).await?;
+    let (writer_epoch, held) = current_claim(
+        root,
+        Some(logical),
+        Some(native),
+        rows.writer_epoch.as_ref(),
+        admission,
+    )?;
+    let head = rows.head;
     if exact_head(&head, Some(native)).is_none() {
         let started_at = head.graph_commit_id.clone();
         return Ok(TreeRead::Ready(Box::new(ReadyTree {
+            writer_epoch,
+            held,
             head,
             head_is_own: false,
             started_at,
@@ -311,8 +357,29 @@ async fn read_branch(
             Some(at) => at.served(Some(native), lifetime.parent_version)?.commit,
         };
     Ok(TreeRead::Ready(Box::new(ReadyTree {
+        writer_epoch,
+        held,
         head,
         head_is_own: true,
         started_at: started_at.graph_commit_id,
     })))
+}
+
+fn current_claim(
+    root: &str,
+    branch: Option<&str>,
+    native: Option<&str>,
+    row: Option<&crate::state::WriterEpochRow>,
+    admission: Option<u64>,
+) -> Result<(u64, bool)> {
+    let Some(row) = row.filter(|row| row.native.as_deref() == native) else {
+        return Ok((0, false));
+    };
+    let held = row.admission == admission
+        && crate::writer_epoch::WriterEpochHolders::of_process().held(
+            &crate::writer_epoch::HolderKey::resolve(root, branch)?,
+            native,
+            admission,
+        ) == Some(row.epoch);
+    Ok((row.epoch, held))
 }

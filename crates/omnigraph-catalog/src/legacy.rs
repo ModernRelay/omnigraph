@@ -33,7 +33,7 @@ use crate::history::{
 };
 use crate::metadata::TableVersionMetadata;
 use crate::migrations::{
-    INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY, UPGRADE_PENDING_KEY,
+    IN_PLACE_UPGRADE_TARGET, INTERNAL_SCHEMA_VERSION_KEY, UPGRADE_PENDING_KEY,
 };
 use crate::record::{RECORD_COLUMN, SCHEMA_CONTENT_COLUMNS};
 use crate::state::{
@@ -488,8 +488,7 @@ pub(crate) fn legacy_version(dataset: &Dataset) -> Option<bool> {
         None => true,
         Some(Ok(stamp)) => {
             stamp < NATIVE_HISTORY_SCHEMA_VERSION
-                || ((NATIVE_HISTORY_SCHEMA_VERSION..=INTERNAL_MANIFEST_SCHEMA_VERSION)
-                    .contains(&stamp)
+                || ((NATIVE_HISTORY_SCHEMA_VERSION..=IN_PLACE_UPGRADE_TARGET).contains(&stamp)
                     && fenced)
         }
         Some(Err(_)) => false,

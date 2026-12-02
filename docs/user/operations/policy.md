@@ -1,6 +1,6 @@
 # Authorization and actors
 
-OmniGraph uses Cedar policy bundles to authorize graph, server, and cluster
+Omnigraph uses Cedar policy bundles to authorize graph, server, and cluster
 configuration actions.
 Policies are declared in `cluster.yaml` and installed by `cluster apply`.
 Servers load applied policies at startup and activate policy changes during
@@ -32,6 +32,12 @@ Graph-scoped actions:
 `GET /graphs/discovery` route: every valid cluster identity can discover all
 applied graph IDs and display names, without gaining permission to read their
 schema or contents. See [signed data credentials](server.md#signed-data-credentials).
+
+On a ready graph, a caller with no graph actions can ask `access` for its
+own empty permission report. An ad-hoc query from that caller receives 403
+before the server reads or parses the request body. Once admitted to the
+graph, the caller gets the usual syntax diagnostics and the server checks
+the permission for the requested operation.
 
 `config_manage` is cluster-scoped. It authorizes configuration changes through
 the identity-authorized cluster API, including stored queries, graph creation,
@@ -221,8 +227,8 @@ With the example graph policy above, `act-alice` gets:
   branch as their target. Schema apply and the
   system-column upgrade target `main` only, and a storage upgrade authorizes
   each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. `branch_claim` is not listed: no command or route
-  performs it in this release.
+  apply possible there. The direct CLI also checks `branch_claim` for an
+  explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.
 

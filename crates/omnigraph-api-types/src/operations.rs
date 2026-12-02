@@ -582,6 +582,17 @@ pub const HTTP_OPERATIONS: &[HttpOperation] = &[
         Surface::bound(&["snapshot"]),
     ),
     operation(
+        "index status",
+        HttpMethod::Get,
+        "/graphs/{graph_id}/index-status",
+        Capability::Read,
+        None,
+        Surface::absent(
+            "Physical index state is operator inspection; an agent reads its effect through queries.",
+        ),
+        Surface::bound(&["index status"]),
+    ),
+    operation(
         "health",
         HttpMethod::Get,
         "/healthz",
@@ -688,6 +699,10 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     cli_only("organization invitations send", MANAGED),
     cli_only("organization invitations resend", MANAGED),
     cli_only("organization invitations revoke", MANAGED),
+    cli_only("organization m2m-applications list", MANAGED),
+    cli_only("organization m2m-applications create", MANAGED),
+    cli_only("organization m2m-applications secret rotate", MANAGED),
+    cli_only("organization m2m-applications delete", MANAGED),
     cli_only("policy validate", APPLIED),
     cli_only("policy test", APPLIED),
     cli_only("policy explain", APPLIED),
@@ -714,7 +729,7 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only(
         "studio",
-        "Opens OmniGraph Studio on an existing server target through a link; it sends no request to the server and is not a graph HTTP command.",
+        "Opens Omnigraph Studio on an existing server target through a link; it sends no request to the server and is not a graph HTTP command.",
     ),
     cli_only("skill export", LOCAL),
     cli_only("skill show", LOCAL),

@@ -638,6 +638,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -645,7 +647,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -757,11 +759,22 @@ pub(crate) async fn build_dataset(
     use omnigraph_gqt_core::{PlainHost, case_session, execute_steps, seed_case};
     let (session, case, registered_identity) = match &plan.dataset {
         DatasetRecipe::Gqt { source } => {
-            let case = source.parse()?;
+            let mut case = source.parse()?;
+            case.materialize_csv_fixtures(scratch)?;
             let fixture = case.fixture.as_ref().ok_or("dataset requires schema")?;
             let db = Omnigraph::init(uri, &fixture.schema)
                 .await
                 .map_err(|e| e.to_string())?;
+            let db = match case.source_policy()? {
+                Some(policy) => {
+                    let db = db
+                        .with_external_blob_policy(policy.clone())
+                        .map_err(|e| format!("fixture source policy: {e}"))?;
+                    case.external_blob_policy = Some(policy);
+                    db
+                }
+                None => db,
+            };
             let session = case_session(db, &case, Engine::V2)?;
             seed_case(&session, fixture, plan.needs_indices).await?;
             (session, case, None)
@@ -819,6 +832,7 @@ pub(crate) async fn build_dataset(
         uri,
         None,
         &PlainHost,
+        &(),
     )
     .await?;
     drop(session);
@@ -834,4 +848,16 @@ pub(crate) async fn build_dataset(
     }
     crate::dataset_identity::validate(&logical, registered_identity.as_deref())?;
     Ok((logical, registered_identity))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        crate::gqt_supervisor::process_group_tests::assert_unreaped_process_group_is_not_gone(
+            wait_for_process_group_gone,
+        );
+    }
 }

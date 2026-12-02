@@ -89,13 +89,28 @@ impl FrozenDirectory {
     }
 
     /// Index every object of `files`, which may be any store whose keys start
-    /// at the directory's root: a local directory, a bucket prefix.
+    /// at the directory's root: a local directory, a bucket prefix. A location
+    /// listed twice, an object and a folder marker of one name in a bucket,
+    /// keeps the entry the store reads there.
     pub async fn over(files: Arc<dyn ObjectStore>) -> Result<Self> {
-        let objects = files
-            .list(None)
-            .map_ok(|meta| (meta.location.clone(), meta))
-            .try_collect()
-            .await?;
+        let mut objects = BTreeMap::new();
+        let mut twice = BTreeSet::new();
+        let mut listed = files.list(None);
+        while let Some(meta) = listed.try_next().await? {
+            let key = meta.location.clone();
+            if objects.insert(key.clone(), meta).is_some() {
+                twice.insert(key);
+            }
+        }
+        for key in twice {
+            match files.head(&key).await {
+                Ok(read) => {
+                    objects.insert(key, read);
+                }
+                Err(Error::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(Self {
             files,
             objects,
@@ -135,6 +150,30 @@ impl FrozenDirectory {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key);
+    }
+
+    /// Whether `other`, whose keys start above the directory, holds under `prefix`
+    /// the first object the directory's own store reads, by the entity tag and size
+    /// of that read. A listed key no request reaches is passed over; `None` for none.
+    pub(crate) async fn shown_by(
+        &self,
+        other: &dyn ObjectStore,
+        prefix: &Path,
+    ) -> Result<Option<bool>> {
+        for key in self.objects.keys() {
+            let own = match self.files.head(key).await {
+                Ok(own) => own,
+                Err(Error::NotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            let at: Path = prefix.parts().chain(key.parts()).collect();
+            return match other.head(&at).await {
+                Ok(seen) => Ok(Some(seen.e_tag == own.e_tag && seen.size == own.size)),
+                Err(Error::NotFound { .. }) => Ok(Some(false)),
+                Err(error) => Err(error),
+            };
+        }
+        Ok(None)
     }
 
     /// The directory's object at `key`, `None` once deleted or never there.
@@ -869,15 +908,24 @@ mod tests {
             .unwrap()
     }
 
+    /// The store key of the file at `path` below `root`: its components joined
+    /// by `/`, which a `Path` does not do on Windows.
+    fn store_key(root: &std::path::Path, path: &std::path::Path) -> String {
+        path.strip_prefix(root)
+            .unwrap()
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     fn directory_files(dir: &tempfile::TempDir) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for entry in walk(dir.path()) {
-            let relative = entry
-                .strip_prefix(dir.path())
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            out.push((relative, std::fs::read_to_string(&entry).unwrap()));
+            out.push((
+                store_key(dir.path(), &entry),
+                std::fs::read_to_string(&entry).unwrap(),
+            ));
         }
         out.sort();
         out
@@ -939,6 +987,8 @@ mod tests {
         );
     }
 
+    // Making a symlink needs `std::os::unix`; Windows asks a privilege for one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn open_refuses_a_symlink_anywhere_under_the_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -1902,7 +1952,7 @@ mod tests {
                 .iter()
                 .map(|p| {
                     (
-                        p.strip_prefix(root).unwrap().to_string_lossy().into_owned(),
+                        super::store_key(root, p),
                         std::fs::read_to_string(p).unwrap(),
                     )
                 })

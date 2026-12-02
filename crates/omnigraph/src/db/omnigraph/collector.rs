@@ -12,6 +12,7 @@ use lance::index::DatasetIndexExt;
 use lance_table::io::commit::ManifestNamingScheme;
 
 use crate::db::commit_graph::{CommitGraph, GraphCommit, Lineage, MergeBaseResolver};
+use crate::db::manifest::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
 use crate::db::manifest::retention::{ManifestTagInventory, incarnation_digest, merge_input_owner};
 use crate::db::manifest::{CatalogSnapshot, CollectorBranch, DatasetEntry, ManifestCoordinator};
 use crate::db::omnigraph::Omnigraph;
@@ -20,7 +21,6 @@ use crate::seams::{decide_seam, fail};
 use crate::storage_layer::SnapshotHandle;
 use crate::table_store::{DeletedIdsRecord, StagingWitness, deleted_ids_record};
 
-use super::optimize::CleanupPolicyOptions;
 use super::promotion::{open_at, table_location};
 
 decide_seam! {
@@ -38,10 +38,397 @@ decide_seam! {
     pub static CLEANUP_COLLECTOR_POST_SNAPSHOT = ("cleanup.collector_post_snapshot", Unreachable, [Fail]);
 }
 
+decide_seam! {
+    /// The preparation is durable. Its successor must still inventory the pins.
+    pub static CLEANUP_POST_RELEASE_PREPARATION = ("cleanup.post_release_preparation", Unreachable, [Fail]);
+}
+
+decide_seam! {
+    /// The release is durable, before any file, tag or tree has been deleted.
+    pub static CLEANUP_POST_RELEASE_COMPLETION = ("cleanup.post_release_completion", Unreachable, [Fail]);
+}
+
+decide_seam! {
+    /// Before a write reads the store time of its detached manifest, in
+    /// `verify_staged_objects`: a failure here is a failed manifest HEAD.
+    pub static STAGED_VERIFY_MANIFEST_HEAD = ("staged_verify.manifest_head", Unreachable, [Fail]);
+}
+
 /// Days an object no listed manifest references must be older than before
 /// the run deletes it: Lance's `UNVERIFIED_THRESHOLD_DAYS`, the window in
 /// which a writer's files still await the manifest that would name them.
+///
+/// Both sides measure it on the store's clock. A run reads that clock before
+/// it lists any table's manifests ([`store_clock`]) and deletes an unnamed
+/// object only when the store dates it more than this before that reading. A
+/// writer, once its detached manifest exists, proves that the store dates
+/// every object the manifest added at most this before the manifest
+/// ([`verify_staged_objects`]). A run that listed before the manifest existed
+/// read its clock earlier still, so it finds every such object younger than
+/// the threshold; a run that lists after it finds the object named. Either
+/// way no run deletes an object a publishable manifest names.
 pub const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
+
+/// Where a run records the store's clock: a fixed name under `main`'s
+/// `__manifest` location, outside every table location and branch tree, so
+/// no orphan rule, fork reconciliation or tree age reads it.
+const STORE_CLOCK_OBJECT: &str = "_omnigraph/collector_clock";
+
+/// Write [`STORE_CLOCK_OBJECT`] under `home` on `store` and return the time
+/// the store gives it: the store's clock, as the run's own PUT then HEAD see
+/// it.
+async fn read_store_clock(
+    store: &lance::io::ObjectStore,
+    home: &object_store::path::Path,
+) -> Result<chrono::DateTime<chrono::Utc>> {
+    let path = probe_join(home, STORE_CLOCK_OBJECT);
+    object_store::ObjectStoreExt::put(
+        store.inner.as_ref(),
+        &path,
+        object_store::PutPayload::from_static(b"collector clock"),
+    )
+    .await
+    .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
+    let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+        .await
+        .map_err(|error| OmniError::storage(lance::Error::from(error)))?;
+    Ok(meta.last_modified)
+}
+
+/// The store a handle's objects live on, as a key: Lance's store prefix
+/// (scheme and bucket or account), which every location on one store shares.
+fn store_key(store: &lance::io::ObjectStore) -> String {
+    store.store_prefix.clone()
+}
+
+/// The clock a collector run dates unreferenced objects by.
+///
+/// A plan reads nothing from the store, so it takes a clock it can name
+/// without a request ([`OrphanClock::Advisory`]); only a sweep, which deletes
+/// on the strength of the dates, takes the store's own
+/// ([`OrphanClock::Stores`]). There is one clock per store: a table's
+/// unreferenced objects are dated by the store that holds them, and a writer
+/// dates its objects on the store of the manifest that names them
+/// ([`verify_staged_objects`]), so each comparison reads one clock.
+pub(crate) enum OrphanClock {
+    /// A plan's reference time, usually the host's clock: it reports what a
+    /// sweep starting then would find and deletes nothing, so no ordering
+    /// argument rests on it.
+    Advisory(chrono::DateTime<chrono::Utc>),
+    /// A sweep's: each store's reading, by [`store_key`], made at most once
+    /// per run and before the run lists any manifest on that store.
+    Stores(HashMap<String, chrono::DateTime<chrono::Utc>>),
+}
+
+impl OrphanClock {
+    /// A plan's clock: `now`, with no store request.
+    pub(crate) fn advisory(now: chrono::DateTime<chrono::Utc>) -> Self {
+        Self::Advisory(now)
+    }
+
+    /// A sweep's clock: reads each store's own the first time a location on
+    /// it is needed.
+    pub(crate) fn stores() -> Self {
+        Self::Stores(HashMap::new())
+    }
+
+    /// The reading for the store holding `dataset`'s location, made now when
+    /// the run holds none for that store. The object is written beside
+    /// `home` when the run reads this store's clock for the first time.
+    async fn reading(
+        &mut self,
+        dataset: &lance::Dataset,
+        home: &object_store::path::Path,
+        cost: &mut CollectorCost,
+    ) -> Result<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::Advisory(now) => Ok(*now),
+            Self::Stores(readings) => {
+                let store = dataset
+                    .object_store(None)
+                    .await
+                    .map_err(OmniError::storage)?;
+                let key = store_key(&store);
+                if let Some(reading) = readings.get(&key) {
+                    return Ok(*reading);
+                }
+                let reading = read_store_clock(&store, home).await?;
+                cost.clock_reads += 1;
+                readings.insert(key, reading);
+                Ok(reading)
+            }
+        }
+    }
+}
+
+/// One object a detached commit added at its table's store.
+enum StagedObject {
+    /// A data, deletion or deleted-ids file.
+    File(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+    ),
+    /// An index segment's directory, with the files its metadata lists when
+    /// it lists them.
+    IndexDirectory(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+        Option<Vec<String>>,
+    ),
+    /// The Blob sidecars of a new data file: whatever its directory holds.
+    Sidecars(
+        std::sync::Arc<lance::io::ObjectStore>,
+        object_store::path::Path,
+    ),
+}
+
+impl StagedObject {
+    fn store(&self) -> &lance::io::ObjectStore {
+        match self {
+            Self::File(store, _) | Self::IndexDirectory(store, _, _) | Self::Sidecars(store, _) => {
+                store
+            }
+        }
+    }
+}
+
+/// Refuse a write whose detached commit names an object `cleanup` may have
+/// collected, or may still collect, as an orphan: `committed` is the version
+/// the write committed on `base` through `transactions`. Every object the
+/// version references that `base` does not must still exist, and the store
+/// must date it at most [`UNVERIFIED_THRESHOLD_DAYS`] before the manifest of
+/// `committed`; see the threshold for why that closes the window between the
+/// staging and the publication. Costs one HEAD for the manifest and for each
+/// new file, and one listing for each new index segment and, on a table with
+/// Blob columns, each new data file's sidecar directory, all at once. Reads
+/// nothing else: what is new comes from the two manifests and the
+/// transactions in memory.
+pub(crate) async fn verify_staged_objects(
+    base: &lance::Dataset,
+    committed: &lance::Dataset,
+    transactions: &[&lance::dataset::transaction::Transaction],
+) -> Result<()> {
+    use lance::dataset::transaction::Operation;
+
+    let mut objects = Vec::new();
+    let mut base_files = HashSet::new();
+    let mut base_deletions = HashSet::new();
+    for fragment in base.manifest().fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            base_files.insert((file.base_id, file.path.clone()));
+        }
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
+            base_deletions.insert(
+                deletion_file_location(base, fragment.id, deletion)
+                    .await?
+                    .1
+                    .to_string(),
+            );
+        }
+    }
+    let has_blob_columns = committed
+        .schema()
+        .fields_pre_order()
+        .any(|field| field.is_blob());
+    for fragment in committed.manifest().fragments.iter() {
+        for file in fragment.referenced_lance_files() {
+            if base_files.contains(&(file.base_id, file.path.clone())) {
+                continue;
+            }
+            let (store, path) = committed
+                .resolve_data_file_location(file)
+                .await
+                .map_err(OmniError::storage)?;
+            if has_blob_columns && let Some(stem) = file.path.strip_suffix(".lance") {
+                let directory = probe_directory(committed, file.base_id, "data")?.join(stem);
+                objects.push(StagedObject::Sidecars(store.clone(), directory));
+            }
+            objects.push(StagedObject::File(store, path));
+        }
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
+            let (store, path) = deletion_file_location(committed, fragment.id, deletion).await?;
+            if !base_deletions.contains(&path.to_string()) {
+                objects.push(StagedObject::File(store, path));
+            }
+        }
+    }
+    for transaction in transactions {
+        let indices: Vec<(Option<u32>, String, Option<Vec<String>>)> = match &transaction.operation
+        {
+            Operation::CreateIndex { new_indices, .. } => new_indices
+                .iter()
+                .map(|index| {
+                    (
+                        index.base_id,
+                        index.uuid.to_string(),
+                        index
+                            .files
+                            .as_ref()
+                            .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                    )
+                })
+                .collect(),
+            Operation::Rewrite {
+                rewritten_indices, ..
+            } => rewritten_indices
+                .iter()
+                .map(|index| {
+                    (
+                        None,
+                        index.new_id.to_string(),
+                        index
+                            .new_index_files
+                            .as_ref()
+                            .map(|files| files.iter().map(|file| file.path.clone()).collect()),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (base_id, uuid, files) in indices {
+            let store = committed
+                .object_store(base_id)
+                .await
+                .map_err(OmniError::storage)?;
+            let directory = probe_directory(committed, base_id, "_indices")?.join(uuid.as_str());
+            objects.push(StagedObject::IndexDirectory(store, directory, files));
+        }
+        if let Some(DeletedIdsRecord::Spilled(relative)) = deleted_ids_record(transaction) {
+            let store = committed
+                .object_store(None)
+                .await
+                .map_err(OmniError::storage)?;
+            objects.push(StagedObject::File(
+                store,
+                probe_join(&location_base(committed), &relative),
+            ));
+        }
+    }
+    if objects.is_empty() {
+        return Ok(());
+    }
+
+    let manifest_store = committed
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
+    // The comparison below reads one clock, the manifest's store. An object
+    // another store holds is dated by a clock the manifest has no order
+    // against, so the write is refused before publication rather than
+    // trusted; every table location of a graph shares its root's store today.
+    let manifest_store_key = store_key(&manifest_store);
+    if let Some(foreign) = objects
+        .iter()
+        .find(|object| store_key(object.store()) != manifest_store_key)
+    {
+        return Err(OmniError::before_effect(OmniError::manifest_internal(
+            format!(
+                "a staged object lives on store '{}', not the manifest's '{}', \
+                 so its age cannot be proven against the manifest's clock",
+                store_key(foreign.store()),
+                manifest_store_key
+            ),
+        )));
+    }
+    let concurrency = manifest_store.io_parallelism().max(1);
+    let manifest_path = committed.manifest_location().path.clone();
+    let named_at = async {
+        // A failed HEAD is a storage error, as the real one below.
+        fail(&STAGED_VERIFY_MANIFEST_HEAD).map_err(|injected| {
+            OmniError::storage(lance::Error::from(object_store::Error::Generic {
+                store: "staged_verify",
+                source: injected.to_string().into(),
+            }))
+        })?;
+        object_store::ObjectStoreExt::head(manifest_store.inner.as_ref(), &manifest_path)
+            .await
+            .map_err(|error| OmniError::storage(lance::Error::from(error)))
+    };
+    // Each object's store time, `None` for one the store no longer holds.
+    let dated = futures::stream::iter(objects.into_iter().map(|object| async move {
+        let head = |store: std::sync::Arc<lance::io::ObjectStore>,
+                    path: object_store::path::Path| async move {
+            match object_store::ObjectStoreExt::head(store.inner.as_ref(), &path).await {
+                Ok(meta) => Ok(vec![(path.to_string(), Some(meta.last_modified))]),
+                Err(object_store::Error::NotFound { .. }) => Ok(vec![(path.to_string(), None)]),
+                Err(error) => Err(OmniError::storage(lance::Error::from(error))),
+            }
+        };
+        match object {
+            StagedObject::File(store, path) => head(store, path).await,
+            StagedObject::IndexDirectory(store, directory, files) => {
+                let listed = list_dated(&store, &directory).await?;
+                let mut dated: Vec<_> = listed
+                    .iter()
+                    .map(|(path, time)| (path.clone(), Some(*time)))
+                    .collect();
+                match files {
+                    Some(files) => {
+                        for file in files {
+                            let path = probe_join(&directory, &file).to_string();
+                            if !listed.iter().any(|(listed, _)| *listed == path) {
+                                dated.push((path, None));
+                            }
+                        }
+                    }
+                    None if dated.is_empty() => dated.push((directory.to_string(), None)),
+                    None => {}
+                }
+                Ok(dated)
+            }
+            StagedObject::Sidecars(store, directory) => Ok(list_dated(&store, &directory)
+                .await?
+                .into_iter()
+                .map(|(path, time)| (path, Some(time)))
+                .collect()),
+        }
+    }))
+    .buffer_unordered(concurrency);
+    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<Result<_>>>());
+    let named_at = named_at?.last_modified;
+    let threshold = chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
+    for result in dated {
+        for (object, written_at) in result? {
+            let expired = match written_at {
+                None => true,
+                Some(written_at) => named_at - written_at > threshold,
+            };
+            if expired {
+                return Err(OmniError::staged_object_expired(
+                    object,
+                    written_at.map(|time| time.to_rfc3339()),
+                    named_at.to_rfc3339(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every object under `directory` with the time the store gives it.
+async fn list_dated(
+    store: &lance::io::ObjectStore,
+    directory: &object_store::path::Path,
+) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
+    let mut entries = store.read_dir_all(directory, None);
+    let mut dated = Vec::new();
+    while let Some(entry) = entries.next().await {
+        match entry {
+            Ok(meta) => dated.push((meta.location.to_string(), meta.last_modified)),
+            Err(lance::Error::NotFound { .. }) => break,
+            Err(error) => return Err(OmniError::storage(error)),
+        }
+    }
+    Ok(dated)
+}
 
 decide_seam! {
     /// Before the first manifest of a table's sweep is deleted (recorded, on
@@ -82,15 +469,20 @@ pub struct CollectorCost {
     /// Listings: per table location its `_versions/` once, then its objects
     /// once for the orphan rule.
     pub listings: u64,
-    /// Table manifests opened: each chain link once for its predecessor, then
-    /// each root, frozen linear version, unpublished manifest and sweep
-    /// candidate once for its paths.
+    /// Table manifests opened: each chain link once, for its predecessor and
+    /// its paths together, then each root, frozen linear version, unpublished
+    /// manifest and sweep candidate the chain walk did not open, once for its
+    /// paths.
     pub table_opens: u64,
-    /// Index sections read: one per marked or examined manifest.
+    /// Index sections read: one per marked or examined manifest, and one more
+    /// per root for the bases it borrows.
     pub index_reads: u64,
     /// Transaction files read for a spilled deleted-ids record: one per
     /// marked or examined manifest that names a transaction.
     pub transaction_reads: u64,
+    /// Store clock readings, a write and a HEAD each: one per run, before any
+    /// table's manifests are listed.
+    pub clock_reads: u64,
 }
 
 /// The `__manifest` versions of one live branch the run's `--keep` and
@@ -203,6 +595,8 @@ pub struct CollectorReport {
     pub branches: Vec<RetainedManifestVersions>,
     pub tables: Vec<TableCollectionPlan>,
     pub cost: CollectorCost,
+    /// The release and proposed roots from the same capture as the sweep.
+    pub(super) release: Option<ReleaseInventory>,
     /// Nonce-owned tags whose target can no longer publish, released only by
     /// destructive cleanup after planning. Inspection never mutates storage.
     pub(crate) expired_merge_input_tags: Vec<String>,
@@ -223,6 +617,32 @@ pub struct CollectorReport {
     /// Native trees outside graph registrations may still have tags or an age floor.
     /// Their file dependencies do not themselves keep an unrooted tree alive.
     pub(crate) auxiliary_file_origins: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReleaseInventory {
+    version: u64,
+    previous: CleanupRelease,
+    roots: ReleaseRoots,
+    pins: BTreeMap<String, ReleaseSnapshot>,
+}
+
+impl ReleaseInventory {
+    async fn capture(main: &CollectorBranch) -> Result<Option<Self>> {
+        let dataset = main.dataset();
+        if crate::db::manifest::migrations::guard_stamp(dataset)?
+            < crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP
+        {
+            return Ok(None);
+        }
+        let branches = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
+        Ok(Some(Self {
+            version: main.head_version(),
+            previous: CleanupRelease::read(dataset).await?,
+            roots: ReleaseRoots::at_registry(&branches),
+            pins: BTreeMap::new(),
+        }))
+    }
 }
 
 impl CollectorReport {
@@ -371,7 +791,7 @@ async fn delete_paths(
     paths: &BTreeSet<String>,
     sizes: &BTreeMap<String, u64>,
 ) -> Result<u64> {
-    let mut bytes = 0;
+    let mut files = Vec::new();
     for path in paths {
         if path.starts_with("base:") {
             continue;
@@ -387,13 +807,52 @@ async fn delete_paths(
             }
             continue;
         }
-        bytes += delete_object(store, &full, sizes.get(path).copied()).await?;
+        let size = match sizes.get(path) {
+            Some(size) => *size,
+            None => match store.size(&full).await {
+                Ok(size) => size,
+                Err(lance::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(OmniError::storage(error)),
+            },
+        };
+        files.push((full, size));
+    }
+    delete_files(store, files).await
+}
+
+/// Delete `files` through one delete stream of the table's store, which S3
+/// sends as `DeleteObjects` requests of up to 1,000 keys and other stores
+/// delete concurrently, in no order: these files belong only to manifests
+/// the sweep removes after them, so any subset a stopped pass leaves is
+/// planned again. Returns the bytes of the files the store reported removed,
+/// at each file's `(path, size)`. An absent file counts nothing only on a
+/// store that reports it absent: S3 `DeleteObjects` and the read-through
+/// store report it removed, so its listed size counts.
+async fn delete_files(
+    store: &lance::io::ObjectStore,
+    files: Vec<(object_store::path::Path, u64)>,
+) -> Result<u64> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let sizes: HashMap<object_store::path::Path, u64> = files.iter().cloned().collect();
+    let locations = futures::stream::iter(files.into_iter().map(|(path, _)| Ok(path))).boxed();
+    let mut removed = store.inner.delete_stream(locations);
+    let mut bytes = 0;
+    while let Some(result) = removed.next().await {
+        match result {
+            Ok(path) => bytes += sizes.get(&path).copied().unwrap_or(0),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(OmniError::storage(lance::Error::from(error))),
+        }
     }
     Ok(bytes)
 }
 
-/// Delete one object and return its size (`known` when the listing gave it);
-/// an absent object was removed by an earlier pass and counts nothing.
+/// Delete one object and return its size (`known` when the listing gave it).
+/// An object an earlier pass removed counts nothing only on a store that
+/// reports it absent: S3 and the read-through store report the delete of an
+/// absent key as done, so a `known` size counts there.
 async fn delete_object(
     store: &lance::io::ObjectStore,
     path: &object_store::path::Path,
@@ -535,23 +994,6 @@ fn probe_directory(
     })
 }
 
-/// The store and path of one data or overlay file of `dataset`, under the
-/// directory Lance's base rule gives it.
-pub(crate) async fn data_file_location(
-    dataset: &lance::Dataset,
-    file: &lance_table::format::DataFile,
-) -> Result<(
-    std::sync::Arc<lance::io::ObjectStore>,
-    object_store::path::Path,
-)> {
-    let store = dataset
-        .object_store(file.base_id)
-        .await
-        .map_err(OmniError::storage)?;
-    let path = probe_directory(dataset, file.base_id, "data")?.join(file.path.as_str());
-    Ok((store, path))
-}
-
 /// The store and path of fragment `fragment_id`'s deletion file, under the
 /// dataset root or its base, which must be a dataset root.
 pub(crate) async fn deletion_file_location(
@@ -626,10 +1068,17 @@ pub(crate) async fn capture_dataset_paths(
     );
     for fragment in dataset.manifest().fragments.iter() {
         for file in fragment.referenced_lance_files() {
-            let (store, path) = data_file_location(dataset, file).await?;
+            let (store, path) = dataset
+                .resolve_data_file_location(file)
+                .await
+                .map_err(OmniError::storage)?;
             snapshot.insert(location, store, path);
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let (store, path) = deletion_file_location(dataset, fragment.id, deletion).await?;
             snapshot.insert(location, store, path);
         }
@@ -828,6 +1277,110 @@ async fn retained_versions(
     Ok((retained, would_prune))
 }
 
+/// Choose the first content publication to retain. A claim, release, or
+/// registration can advance the native version without spending a place in
+/// `--keep`. A clock reversal between commits cannot leave a hole above the
+/// floor. A fork also retains its inherited snapshot on its own tree.
+async fn released_versions(
+    opened: &CollectorBranch,
+    graph: &CommitGraph,
+    keep: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    release: &mut ReleaseInventory,
+    cost: &mut CollectorCost,
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    let versions = opened.version_numbers().await?;
+    fail(&CLEANUP_COLLECTOR_MID_BRANCH_READ)?;
+    let native = opened
+        .dataset()
+        .manifest()
+        .branch
+        .as_deref()
+        .unwrap_or("main");
+    let mut publications = BTreeMap::new();
+    let lineage = graph.lineage().await?;
+    let mut commit = lineage.head();
+    loop {
+        let snapshot = ReleaseSnapshot::from_commit(commit)?;
+        if snapshot.native != native {
+            if !release.previous.completed_retains(&snapshot) {
+                return Err(OmniError::manifest_conflict(format!(
+                    "the fork point of '{native}' was released before this branch was captured"
+                )));
+            }
+            release.roots.bases.insert(snapshot);
+            break;
+        }
+        publications.insert(snapshot.version, snapshot);
+        let Some(parent_id) = commit.parent_commit_id.as_deref() else {
+            break;
+        };
+        let parent = lineage.get_commit(parent_id).ok_or_else(|| {
+            OmniError::manifest_conflict(format!("missing parent '{parent_id}' in '{native}'"))
+        })?;
+        if parent.generation >= commit.generation {
+            return Err(OmniError::manifest_conflict(format!(
+                "invalid generation of parent '{parent_id}' in '{native}'"
+            )));
+        }
+        commit = parent;
+    }
+    let base_version = opened
+        .dataset()
+        .manifest()
+        .branch
+        .as_ref()
+        .and_then(|_| versions.iter().min().copied());
+    let mut retained = BTreeSet::from([opened.head_version()]);
+    retained.extend(base_version);
+    let keep = keep.unwrap_or(1).max(1) as usize;
+    if let Some(floor) = publications
+        .keys()
+        .nth(publications.len().saturating_sub(keep))
+    {
+        let mut floor = *floor;
+        let previous_floor = release
+            .previous
+            .completed
+            .as_ref()
+            .and_then(|completed| completed.roots.floor_version(native))
+            .unwrap_or(0);
+        floor = floor.max(previous_floor);
+        if let Some(cutoff) = cutoff {
+            let undecided: Vec<_> = publications
+                .range(previous_floor..floor)
+                .map(|(version, _)| *version)
+                .filter(|v| Some(*v) != base_version)
+                .collect();
+            cost.manifest_time_reads += undecided.len() as u64;
+            for (version, manifest) in undecided
+                .iter()
+                .zip(opened.read_versions(&undecided).await?)
+            {
+                if manifest.timestamp >= cutoff {
+                    floor = floor.min(*version);
+                }
+            }
+        }
+        let exact = publications.get(&floor).ok_or_else(|| {
+            OmniError::manifest_conflict(format!(
+                "the completed floor of '{native}' is absent from its publication chain"
+            ))
+        })?;
+        release.roots.set_floor(exact.clone());
+        retained.extend(publications.range(floor..).map(|(version, _)| *version));
+    }
+    let listed: BTreeSet<_> = versions.iter().copied().collect();
+    if let Some(missing) = retained.difference(&listed).next() {
+        return Err(OmniError::manifest_conflict(format!(
+            "the retained publication {missing} on '{native}' is missing"
+        )));
+    }
+    Ok(versions
+        .into_iter()
+        .partition(|version| retained.contains(version)))
+}
+
 /// The part of the retention rule that version numbers decide: HEAD, the
 /// newest `keep` and, with `keep_base`, the oldest are retained; the rest,
 /// ascending, are left to the cutoff, and pruned without one.
@@ -957,7 +1510,7 @@ async fn retained_merge_bases(
     db: &Omnigraph,
     branches: &[(Option<String>, CommitGraph, Option<String>)],
     live_count: usize,
-) -> Result<(Vec<GraphCommit>, HashSet<String>)> {
+) -> Result<(BTreeMap<String, (GraphCommit, bool)>, HashSet<String>)> {
     let mut bases = BTreeMap::new();
     let mut imported_owners = HashSet::new();
     let mut retired = None;
@@ -1008,11 +1561,17 @@ async fn retained_merge_bases(
             ))?;
             imported_owners.extend(resolver.retained_import_owners());
             if base.graph_commit_id != source_head && base.graph_commit_id != target_head {
-                bases.insert(base.graph_commit_id.clone(), base);
+                // A tag's lineage can contribute physical roots, but only a
+                // pair of live branches makes its base independently eligible.
+                let independent = right < live_count;
+                let entry = bases
+                    .entry(base.graph_commit_id.clone())
+                    .or_insert((base, false));
+                entry.1 |= independent;
             }
         }
     }
-    Ok((bases.into_values().collect(), imported_owners))
+    Ok((bases, imported_owners))
 }
 
 /// Exact native table tags share one capture across all traced locations.
@@ -1079,47 +1638,37 @@ async fn open_inventory_branch(db: &Omnigraph, branch: Option<&str>) -> Result<C
     })
 }
 
-/// The snapshot a not-ready branch's tree starts from once its create writes
-/// it: the row's parent at `parent_version`, read from `main`'s rows. `None`
-/// when no live row names the branch or its parent has no tree to read.
+/// A not-ready branch has no tree to inspect yet. Its row identifies the
+/// exact parent snapshot even if that parent has since been retired.
 async fn fork_point_snapshot(
     db: &Omnigraph,
     main: &CollectorBranch,
     logical: &str,
-) -> Result<Option<CatalogSnapshot>> {
+) -> Result<crate::db::manifest::retention::PinnedGraphManifest> {
     let rows = crate::db::manifest::BranchRows::decode(main.dataset().manifest())?;
-    let Some(row) = rows.by_logical(logical) else {
-        return Ok(None);
-    };
-    let parent = if row.parent_is_main() {
-        main.clone()
-    } else {
-        let Some(parent) = rows.branch(&row.parent) else {
-            return Ok(None);
-        };
-        match open_inventory_branch(db, Some(parent.logical())).await {
-            Ok(opened)
-                if opened.dataset().manifest().branch.as_deref() == Some(row.parent.as_str()) =>
-            {
-                opened
-            }
-            Ok(_) | Err(OmniError::BranchNotReady { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    };
-    parent.snapshot_at(row.parent_version, &db.history).await
+    let row = rows.by_logical(logical).ok_or_else(|| {
+        OmniError::manifest_conflict(format!("collector lost the fork point of '{logical}'"))
+    })?;
+    let dataset = crate::db::manifest::retention::open_exact_manifest_version(
+        main.dataset(),
+        (!row.parent_is_main()).then_some(row.parent.as_str()),
+        row.parent_version,
+    )
+    .await?;
+    crate::db::manifest::retention::PinnedGraphManifest::from_dataset(db.root_uri(), dataset).await
 }
 
-/// Plan one run over `branches` (every live graph branch), deleting nothing;
-/// a not-ready row names no tree, so its branch contributes its fork point
+/// Plan one run over `branches` (every live graph branch), deleting nothing
+/// and writing nothing: `clock` dates unreferenced objects, and only a sweep
+/// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
 /// alone (RFC "Branch existence in the catalog" §The collector).
 pub(crate) async fn plan_collection(
     db: &Omnigraph,
-    options: &CleanupPolicyOptions,
+    keep_versions: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
     branches: &[Option<String>],
+    clock: &mut OrphanClock,
 ) -> Result<CollectorReport> {
-    let now = crate::dst_clock::now_utc();
-    let cutoff = options.cutoff(|| now)?;
     let mut report = CollectorReport::default();
     let mut views = Vec::new();
     let mut captured_lineages = Vec::new();
@@ -1128,9 +1677,22 @@ pub(crate) async fn plan_collection(
     let mut tables = TableLocations::new();
     let mut table_tags = HashMap::new();
     let main = open_inventory_branch(db, None).await?;
+    report.release = ReleaseInventory::capture(&main).await?;
     let tags = ManifestTagInventory::capture(main.dataset()).await?;
     let mut unattached_reader =
         crate::db::manifest::UnattachedInventoryReader::new(&tags, db.root_uri());
+    // The sweep's clock for main's store, read before any table's manifests
+    // are listed: a detached manifest that is not yet in a listing is written
+    // after this reading, and its writer proved its objects younger than the
+    // threshold then (`verify_staged_objects`). Another store's is read
+    // before the first manifest listing on it.
+    clock
+        .reading(
+            main.dataset(),
+            &location_base(main.dataset()),
+            &mut report.cost,
+        )
+        .await?;
     let registry = main.clone();
     let mut main = Some(main);
     for branch in branches {
@@ -1142,10 +1704,25 @@ pub(crate) async fn plan_collection(
                 Ok(opened) => opened,
                 Err(OmniError::BranchNotReady { .. }) => {
                     let fork_point = fork_point_snapshot(db, &registry, logical).await?;
-                    if let Some(fork_point) = fork_point {
-                        report.cost.manifest_snapshots += 1;
-                        record_roots(db, &fork_point, &mut roots, &mut tables);
+                    if let Some(release) = &mut report.release {
+                        let graph = fork_point.commit_graph(db.root_uri(), &db.history).await?;
+                        let coordinate = ReleaseSnapshot::from_commit(graph.head())?;
+                        if !release.previous.completed_retains(&coordinate) {
+                            return Err(OmniError::manifest_conflict(format!(
+                                "the fork point of '{logical}' was released before this branch was captured"
+                            )));
+                        }
+                        let head = coordinate.commit.clone();
+                        release.roots.bases.insert(coordinate);
+                        // The row has admitted the fork. Finishing its tree
+                        // later cannot introduce a new reachable merge base.
+                        captured_lineages.push((Some(logical.clone()), graph, Some(head)));
                     }
+                    report.cost.manifest_snapshots += 1;
+                    report
+                        .protected_manifest_branches
+                        .extend(fork_point.dataset.manifest().branch.iter().cloned());
+                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1163,14 +1740,30 @@ pub(crate) async fn plan_collection(
                 .insert(incarnation.to_string());
         }
         let head_version = opened.head_version();
-        let (retained, would_prune) = retained_versions(
-            &opened,
-            options.keep_versions,
-            cutoff,
-            branch.is_some(),
-            &mut report.cost,
-        )
-        .await?;
+        let graph = opened.commit_graph(&db.history).await?;
+        let (retained, would_prune) = match &mut report.release {
+            Some(release) => {
+                released_versions(
+                    &opened,
+                    &graph,
+                    keep_versions,
+                    cutoff,
+                    release,
+                    &mut report.cost,
+                )
+                .await?
+            }
+            None => {
+                retained_versions(
+                    &opened,
+                    keep_versions,
+                    cutoff,
+                    branch.is_some(),
+                    &mut report.cost,
+                )
+                .await?
+            }
+        };
         let entries = opened.rows().await?;
         let cut = table_pin_keys(&entries);
         for entry in entries {
@@ -1186,7 +1779,6 @@ pub(crate) async fn plan_collection(
             rows.entry(location).or_default().push(entry);
         }
         let snapshot = opened.snapshot().await?;
-        let graph = opened.commit_graph(&db.history).await?;
         let effective_head = Some(graph.head().graph_commit_id.clone());
         captured_lineages.push((branch.clone(), graph.clone(), effective_head));
         for version in &retained {
@@ -1265,7 +1857,8 @@ pub(crate) async fn plan_collection(
             }
             continue;
         }
-        let dead = if let Some(owner) = merge_input_owner(name)? {
+        let merge_input = merge_input_owner(name)?;
+        let dead = if let Some(owner) = &merge_input {
             if let Some(view) = views
                 .iter_mut()
                 .find(|view| incarnation_digest(&view.identifier) == owner.incarnation_digest)
@@ -1283,17 +1876,39 @@ pub(crate) async fn plan_collection(
         } else {
             false
         };
-        if dead {
+        let released_pin = merge_input.is_some()
+            && report
+                .release
+                .as_ref()
+                .and_then(|inventory| inventory.previous.completed.as_ref())
+                .is_some_and(|completed| {
+                    !completed.may_retain_pin_at(
+                        tag.branch.as_deref().unwrap_or("main"),
+                        tag.version,
+                        name,
+                    )
+                });
+        if dead || released_pin {
             report.expired_merge_input_tags.push(name.clone());
             continue;
         }
         let pinned = tags.snapshot(tag, db.root_uri()).await?;
+        let graph = pinned.commit_graph(db.root_uri(), &db.history).await?;
+        if merge_input.is_some()
+            && let Some(release) = &mut report.release
+        {
+            let snapshot = ReleaseSnapshot::from_commit(graph.head())?;
+            if !release.previous.completed_permits_pin(&snapshot, name) {
+                report.expired_merge_input_tags.push(name.clone());
+                continue;
+            }
+            release.pins.insert(name.clone(), snapshot);
+        }
         report
             .protected_manifest_branches
             .extend(tag.branch.iter().cloned());
         report.cost.manifest_snapshots += 1;
         record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
-        let graph = pinned.commit_graph(db.root_uri(), &db.history).await?;
         let branch = tag
             .branch
             .as_deref()
@@ -1335,7 +1950,16 @@ pub(crate) async fn plan_collection(
     }
     let (bases, imported_owners) = retained_merge_bases(db, &captured_lineages, live_count).await?;
     report.protected_manifest_branches.extend(imported_owners);
-    for base in bases {
+    for (base, independent) in bases.into_values() {
+        if let Some(release) = &mut report.release {
+            let snapshot = ReleaseSnapshot::from_commit(&base)?;
+            if !release.previous.completed_retains(&snapshot) {
+                continue;
+            }
+            if independent {
+                release.roots.bases.insert(snapshot);
+            }
+        }
         let pinned = ManifestCoordinator::pinned_graph_commit_with_session(
             db.root_uri(),
             &base,
@@ -1369,6 +1993,7 @@ pub(crate) async fn plan_collection(
             &mut views,
             &registry,
             &mut table_tags,
+            clock,
             &mut report.cost,
         )
         .await
@@ -1410,6 +2035,70 @@ pub(crate) async fn plan_collection(
     Ok(report)
 }
 
+/// Bind the sweep to the completed release. Each pass captures main, branches
+/// and tags afresh. In particular, only a tag listing begun after a durable
+/// preparation can authorize completion. A successor starts at the same door.
+pub(super) async fn authorize_collection(
+    db: &Omnigraph,
+    keep: Option<u32>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    branches: &[Option<String>],
+) -> Result<CollectorReport> {
+    const MAX_CAPTURES: usize = 5;
+    let mut clock = OrphanClock::stores();
+    let mut published = false;
+    let result = async {
+        for _ in 0..MAX_CAPTURES {
+            let plan = plan_collection(db, keep, cutoff, branches, &mut clock).await?;
+            let coordinator = db.coordinator.load_full();
+            coordinator.check_main_writer().await?;
+            let Some(inventory) = &plan.release else {
+                return Ok(plan);
+            };
+            if plan.tables.iter().any(|table| !table.errors.is_empty()) {
+                // Report the failed locations. This capture cannot authorize
+                // a release or any destructive part of the sweep.
+                return Ok(plan);
+            }
+            let previous = &inventory.previous;
+            if previous.unchanged(&inventory.roots, &inventory.pins)? {
+                return Ok(plan);
+            }
+            let prepared = previous.prepare(inventory.roots.clone())?;
+            let finishing = previous == &prepared;
+            let next = if finishing {
+                prepared.complete(inventory.pins.clone())?
+            } else {
+                prepared
+            };
+            match coordinator
+                .publish_cleanup_release(previous, inventory.version, &next)
+                .await
+            {
+                Ok(()) => published = true,
+                Err(error) if error.is_read_set_changed() => continue,
+                Err(error) => return Err(error),
+            }
+            if finishing {
+                fail(&CLEANUP_POST_RELEASE_COMPLETION)?;
+                return Ok(plan);
+            }
+            fail(&CLEANUP_POST_RELEASE_PREPARATION)?;
+        }
+        Err(OmniError::manifest_conflict(
+            "cleanup release changed during repeated capture; retry cleanup",
+        ))
+    }
+    .await;
+    result.map_err(|error| {
+        if published {
+            error.after_earlier_publication()
+        } else {
+            error
+        }
+    })
+}
+
 /// The version a detached manifest's file name carries. Lance's parser reads
 /// the number before the first dot and ignores the extension, so a staging
 /// name (`d{version}.manifest-{uuid}`) would parse too; only a `.manifest`
@@ -1432,6 +2121,7 @@ async fn trace_table(
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
+    clock: &mut OrphanClock,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
@@ -1446,6 +2136,10 @@ async fn trace_table(
         cost.listings += 1;
     }
     plan.object_base = location_base(handle.dataset()).to_string();
+    // Before this table's manifests are listed: see `UNVERIFIED_THRESHOLD_DAYS`.
+    let store_now = clock
+        .reading(handle.dataset(), &location_base(handle.dataset()), cost)
+        .await?;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
         .live_identifiers()
@@ -1460,8 +2154,6 @@ async fn trace_table(
         .iter()
         .filter_map(|entry| entry.version_metadata.last_linear_version())
         .max();
-    let (published, chain_order) = discover_published(db, &location, rows, &present, cost).await?;
-    plan.published_set = published.clone();
     resolve_roots(
         plan,
         &present,
@@ -1493,18 +2185,25 @@ async fn trace_table(
             ));
         }
     }
-    for root in plan.roots.iter().chain(plan.linear_roots.iter()) {
-        let Some(handle) = open_at(db, &location, *root).await? else {
+    let mut traced = Traced::default();
+    let (published, chain_order) =
+        discover_published(db, plan, rows, &present, &mut traced, cost).await?;
+    plan.published_set = published.clone();
+    let untraced_roots = plan
+        .roots
+        .iter()
+        .filter(|root| !traced.versions.contains(root))
+        .chain(plan.linear_roots.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    for root in untraced_roots {
+        let Some(handle) = open_at(db, &location, root).await? else {
             plan.errors
                 .push(format!("root version {root} listed but not openable"));
             continue;
         };
         cost.table_opens += 1;
-        let paths = referenced_paths(&handle, cost).await?;
-        plan.referenced_paths.extend(paths.iter().cloned());
-        plan.marked_paths.extend(paths);
-        plan.borrowed_origins
-            .extend(borrowed_origins(handle.dataset(), cost).await?);
+        trace_root(plan, &handle, cost).await?;
     }
     let outside = judge_outside(
         db,
@@ -1517,17 +2216,20 @@ async fn trace_table(
         cost,
     )
     .await?;
-    plan_sweep(db, plan, &chain_order, &outside, cost).await?;
+    plan_sweep(db, plan, &chain_order, &outside, traced, cost).await?;
     plan.foreign_versions = foreign_versions(rows, &linear_present, plan.last_linear_version);
-    plan_orphans(handle.dataset(), plan, cost).await?;
+    plan_orphans(handle.dataset(), plan, store_now, cost).await?;
     Ok(())
 }
 
 /// Inventory Blob sidecars of swept data files and unreferenced objects
-/// older than [`UNVERIFIED_THRESHOLD_DAYS`], after tracing every manifest.
+/// older than [`UNVERIFIED_THRESHOLD_DAYS`] before `store_now`, the store's
+/// clock as the run read it before listing the location's manifests, after
+/// tracing every manifest.
 async fn plan_orphans(
     dataset: &lance::Dataset,
     plan: &mut TableCollectionPlan,
+    store_now: chrono::DateTime<chrono::Utc>,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let store = dataset
@@ -1535,7 +2237,7 @@ async fn plan_orphans(
         .await
         .map_err(OmniError::storage)?;
     let base = location_base(dataset);
-    let cutoff = crate::dst_clock::now_utc() - chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
+    let cutoff = store_now - chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
     let mut files = store.read_dir_all(&base, None);
     cost.listings += 1;
     let mut index_dirs: BTreeMap<String, (bool, u64)> = BTreeMap::new();
@@ -1646,16 +2348,44 @@ async fn list_manifests(
     Ok((present, linear_present))
 }
 
+/// Versions this run's trace has opened and read, so each detached manifest
+/// opens once: a chain link's paths are read at the open that finds its
+/// predecessor. `swept_paths` holds the paths of the traced versions that
+/// are not roots, which the sweep judges with the rest.
+#[derive(Default)]
+struct Traced {
+    versions: BTreeSet<u64>,
+    swept_paths: BTreeSet<String>,
+}
+
+/// Mark a root's paths and the native origins it borrows from.
+async fn trace_root(
+    plan: &mut TableCollectionPlan,
+    handle: &SnapshotHandle,
+    cost: &mut CollectorCost,
+) -> Result<()> {
+    let paths = referenced_paths(handle, cost).await?;
+    plan.referenced_paths.extend(paths.iter().cloned());
+    plan.marked_paths.extend(paths);
+    plan.borrowed_origins
+        .extend(borrowed_origins(handle.dataset(), cost).await?);
+    Ok(())
+}
+
 /// The published set (every staged version a registration row ever named that
 /// the listing shows, plus the chain links behind it; a walk ends at a covered
 /// or absent version) and the same set in sweep order, links before tips.
+/// Each version the walk opens is read for its paths at the same open, as a
+/// root when the plan's roots hold it and as a sweep candidate otherwise.
 async fn discover_published(
     db: &Omnigraph,
-    location: &str,
+    plan: &mut TableCollectionPlan,
     rows: &[DatasetEntry],
     present: &BTreeMap<u64, u64>,
+    traced: &mut Traced,
     cost: &mut CollectorCost,
 ) -> Result<(BTreeSet<u64>, Vec<u64>)> {
+    let location = plan.location.clone();
     let mut published = BTreeSet::new();
     let mut order = Vec::new();
     for member in rows
@@ -1665,12 +2395,20 @@ async fn discover_published(
         let mut walk = Vec::new();
         let mut version = member;
         while present.contains_key(&version) && published.insert(version) {
-            let Some(handle) = open_at(db, location, version).await? else {
+            let Some(handle) = open_at(db, &location, version).await? else {
                 published.remove(&version);
                 break;
             };
             walk.push(version);
             cost.table_opens += 1;
+            if plan.roots.contains(&version) {
+                trace_root(plan, &handle, cost).await?;
+            } else {
+                let paths = referenced_paths(&handle, cost).await?;
+                plan.referenced_paths.extend(paths.iter().cloned());
+                traced.swept_paths.extend(paths);
+            }
+            traced.versions.insert(version);
             let link = db.storage().transaction_identity(&handle)?;
             if !link.base_is_detached() {
                 break;
@@ -1839,6 +2577,7 @@ async fn borrowed_origins(
             fragment
                 .deletion_file
                 .iter()
+                .filter(|file| !file.is_inline())
                 .filter_map(|file| file.base_id),
         );
     }
@@ -1997,6 +2736,7 @@ async fn plan_sweep(
     plan: &mut TableCollectionPlan,
     chain_order: &[u64],
     outside: &Outside,
+    traced: Traced,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
@@ -2007,8 +2747,13 @@ async fn plan_sweep(
         .filter(|version| !plan.roots.contains(version))
         .chain(linear_candidates.iter().copied())
         .collect();
-    let mut swept_paths = BTreeSet::new();
+    let mut swept_paths = traced.swept_paths;
     for version in candidates.iter() {
+        // A traced version is a detached chain link, never a linear candidate.
+        if traced.versions.contains(version) {
+            plan.sweep.push(*version);
+            continue;
+        }
         let Some(handle) = open_at(db, &location, *version).await? else {
             continue;
         };
@@ -2081,7 +2826,11 @@ async fn referenced_paths(
                 None => format!("data/{}", file.path),
             });
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let path = lance_table::io::deletion::deletion_file_path(
                 &object_store::path::Path::default(),
                 fragment.id,
@@ -2175,7 +2924,11 @@ mod path_probe_tests {
     use object_store::ObjectStoreExt;
     use std::sync::Arc;
 
-    async fn indexed_dataset(uri: &str, legacy: bool, with_deletion: bool) -> lance::Dataset {
+    async fn indexed_dataset(
+        uri: &str,
+        legacy: bool,
+        deletion_inline_limit: Option<&str>,
+    ) -> lance::Dataset {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Int32,
@@ -2191,8 +2944,14 @@ mod path_probe_tests {
         let mut dataset = lance::Dataset::write(reader, uri, Some(WriteParams::default()))
             .await
             .unwrap();
-        if with_deletion {
+        if let Some(limit) = deletion_inline_limit {
+            dataset
+                .update_config([("lance.deletions.inline_max_bytes", limit)])
+                .await
+                .unwrap();
+            let base = dataset.clone();
             dataset.delete("value = 2").await.unwrap();
+            verify_staged_objects(&base, &dataset, &[]).await.unwrap();
         }
         let index = dataset
             // forbidden-api-allow: test-only native BTree fixture with multiple persisted sibling files
@@ -2230,7 +2989,11 @@ mod path_probe_tests {
             index.files = None;
         }
         let transaction = dataset.read_transaction().await.unwrap();
-        let transaction = transaction.as_ref().map(Into::into);
+        let transaction = transaction
+            .as_ref()
+            .map(TryInto::try_into)
+            .transpose()
+            .unwrap();
         let mut writer = store
             .create(&dataset.manifest_location().path)
             .await
@@ -2266,7 +3029,7 @@ mod path_probe_tests {
         let dir = tempfile::tempdir().unwrap();
         for legacy in [false, true] {
             let uri = dir.path().join(format!("index-{legacy}.lance"));
-            let dataset = indexed_dataset(uri.to_str().unwrap(), legacy, false).await;
+            let dataset = indexed_dataset(uri.to_str().unwrap(), legacy, None).await;
             let index = dataset.load_indices().await.unwrap()[0].clone();
             assert_eq!(index.files.is_none(), legacy);
             let store = dataset.object_store(None).await.unwrap();
@@ -2323,9 +3086,17 @@ mod path_probe_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sources = Vec::new();
         let mut branches = Vec::new();
-        for name in ["first", "second"] {
+        for (name, limit) in [("first", "0"), ("second", "0"), ("inline", "4096")] {
             let uri = dir.path().join(format!("{name}.lance"));
-            let mut source = indexed_dataset(uri.to_str().unwrap(), false, true).await;
+            let mut source = indexed_dataset(uri.to_str().unwrap(), false, Some(limit)).await;
+            assert_eq!(
+                source.manifest().fragments[0]
+                    .deletion_file
+                    .as_ref()
+                    .unwrap()
+                    .is_inline(),
+                limit != "0"
+            );
             let version = source.version().version;
             branches.push(source.create_branch("child", version, None).await.unwrap());
             sources.push(source);
@@ -2348,18 +3119,17 @@ mod path_probe_tests {
             let base = location_base(source);
             let fragment = &source.manifest().fragments[0];
             let data = probe_join(&base.clone().join("data"), &fragment.files[0].path);
-            let deletion = lance_table::io::deletion::deletion_file_path(
-                &base,
-                fragment.id,
-                fragment.deletion_file.as_ref().expect("fixture deletion"),
-            );
+            let deletion = fragment.deletion_file.as_ref().expect("fixture deletion");
+            let deletion = (!deletion.is_inline()).then(|| {
+                lance_table::io::deletion::deletion_file_path(&base, fragment.id, deletion)
+            });
             let index = source.load_indices().await.unwrap()[0].clone();
             let indexed = probe_join(
                 &base.clone().join("_indices").join(index.uuid.to_string()),
                 &index.files.as_ref().expect("modern index inventory")[0].path,
             );
             let store = source.object_store(None).await.unwrap();
-            for path in [data, deletion, indexed] {
+            for path in [data, indexed].into_iter().chain(deletion) {
                 let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
                 store.inner.delete(&path).await.unwrap();
                 let missing = captured.missing_paths().await.unwrap();
@@ -2734,6 +3504,7 @@ mod overlay_retention_tests {
     use crate::db::manifest::{
         DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
     };
+    use crate::db::omnigraph::optimize::CleanupPolicyOptions;
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, Int32Array};
@@ -3047,6 +3818,7 @@ mod native_table_tag_tests {
     use crate::db::manifest::{
         DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
     };
+    use crate::db::omnigraph::optimize::CleanupPolicyOptions;
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, StringArray};
@@ -3381,6 +4153,59 @@ mod unattached_release_order_tests {
         let cyclic = vec![record("c_x", "x", "y", "c"), record("c_y", "y", "x", "c")];
         assert_eq!(unattached_release_order(&cyclic, &[]).len(), 2);
         assert!(unattached_release_order(&cyclic, &[record("c_kept", "z", "x", "c")]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod orphan_clock_tests {
+    use super::*;
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    async fn dataset(uri: &str) -> lance::Dataset {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        // forbidden-api-allow: test-only raw dataset on a chosen store for the clock's per-store reading
+        lance::Dataset::write(reader, uri, None).await.unwrap()
+    }
+
+    /// A sweep reads one clock per store, a plan none: the readings are keyed
+    /// by the store a location lives on, so two locations of one store share
+    /// a reading and a location on another store makes its own.
+    #[tokio::test]
+    async fn a_sweep_reads_one_clock_per_store_and_a_plan_reads_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_a = dataset(dir.path().join("a").to_str().unwrap()).await;
+        let local_b = dataset(dir.path().join("b").to_str().unwrap()).await;
+        let memory = dataset("memory://orphan-clock-test").await;
+
+        let mut sweep = OrphanClock::stores();
+        let mut cost = CollectorCost::default();
+        for (data, expected_reads) in [(&local_a, 1), (&local_b, 1), (&memory, 2), (&local_a, 2)] {
+            sweep
+                .reading(data, &location_base(data), &mut cost)
+                .await
+                .unwrap();
+            assert_eq!(cost.clock_reads, expected_reads);
+        }
+        assert!(
+            dir.path().join("a").join(STORE_CLOCK_OBJECT).exists(),
+            "the sweep wrote the first location's clock object"
+        );
+        assert!(
+            !dir.path().join("b").join(STORE_CLOCK_OBJECT).exists(),
+            "the second location on that store reused the reading"
+        );
+
+        let mut plan = OrphanClock::advisory(chrono::Utc::now());
+        let mut cost = CollectorCost::default();
+        plan.reading(&memory, &location_base(&memory), &mut cost)
+            .await
+            .unwrap();
+        assert_eq!(cost.clock_reads, 0, "a plan makes no store request");
     }
 }
 

@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use serde_json::json;
@@ -59,10 +60,7 @@ fn remote_server_and_cli_end_to_end_flow() {
     let cluster = converged_loaded_cluster(GRAPH_ID, None);
     let server = spawn_server_with_cluster(cluster.path());
     // The served graph's storage root — used for embedded-side cross checks.
-    let served_root = cluster
-        .path()
-        .join("graphs")
-        .join(format!("{GRAPH_ID}.omni"));
+    let served_root = applied_graph_path(cluster.path(), GRAPH_ID);
     let temp = tempfile::tempdir().unwrap();
     let mutation_file = temp.path().join("system-remote-change.gq");
     fs::write(

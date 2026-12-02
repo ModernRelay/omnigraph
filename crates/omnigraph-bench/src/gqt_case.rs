@@ -531,8 +531,8 @@ impl PlannedGqt {
 
     /// `budget` for the measured step, counted past what the step takes by
     /// declaration: a measured block's warmup and duration come first, so the
-    /// case's `timeout_ms` and the scenario's deadline bound the rest of the
-    /// file and the block's drain, whatever run the command line gave it.
+    /// workload's `timeout_ms` bounds the block's drain, whatever run the
+    /// command line gave it.
     pub fn past_declared_run(&self, budget: std::time::Duration) -> std::time::Duration {
         budget
             + self
@@ -573,6 +573,14 @@ impl PlannedGqt {
     pub fn revalidate(&self) -> Result<(), String> {
         validate_definition(&self.definition)?;
         let queries = self.queries.parse()?;
+        if self.definition.protocol.deadline_seconds
+            != Some(budget_seconds(queries.runner.timeout_ms))
+        {
+            return Err(
+                "the frozen plan's budget is not its workload's `timeout_ms` in whole seconds"
+                    .into(),
+            );
+        }
         let dataset = validate_recipe(&self.dataset)?;
         let condition = admit_point_queries(
             &queries,
@@ -654,14 +662,17 @@ fn validate_run(
             .deadline_seconds
             .is_some_and(|x| x == 0 || x > 3600)
     {
-        return Err(
-            "gqt-v1 requires a manual local reset and a null or 1..=3600 second deadline".into(),
-        );
+        return Err("gqt-v1 requires a manual local reset and a 1..=3600 second budget".into());
     }
     if matches!(environment.backend, Backend::S3 { .. })
-        && (environment.target != Target::Engine || protocol.reset != ResetMode::Clone)
+        && !matches!(
+            (environment.target, protocol.reset),
+            (Target::Engine, ResetMode::Clone) | (Target::Server, ResetMode::Rebuild)
+        )
     {
-        return Err("gqt-v1 reaches an S3 store embedded and under reset: clone only".into());
+        return Err(
+            "gqt-v1 reaches an S3 store embedded under reset: clone, or through a server started per repetition under reset: rebuild".into(),
+        );
     }
     match environment.target {
         Target::Engine => {
@@ -729,7 +740,6 @@ pub fn load_with_root(
     definition: GqtCaseV1,
     root: &Path,
 ) -> Result<PlannedGqt, String> {
-    validate_definition(&definition)?;
     let mut points = load_points(path, definition.into(), root)?.plans;
     let point = points.swap_remove(0);
     admit_one_point(&point.queries.parse()?)?;
@@ -761,6 +771,13 @@ pub struct ScenarioPoints {
     pub repetitions: Option<u32>,
 }
 
+/// The scenario's budget, the workload's `timeout_ms` in whole seconds
+/// rounded up: the one number the supervisor holds the measured step to and
+/// the worker holds the file to.
+pub(crate) fn budget_seconds(timeout_ms: u64) -> u64 {
+    timeout_ms.div_ceil(1000)
+}
+
 /// The step a workload's `--- concurrent measured` block is, as a catalog
 /// entry would echo it: its ordinal and its text as written.
 fn measured_block_step(case: &Case) -> Result<MeasuredStep, String> {
@@ -780,6 +797,8 @@ fn measured_block_step(case: &Case) -> Result<MeasuredStep, String> {
 /// Every point of `case`, its inputs resolved against `root`: one per value
 /// its workload sweeps, one for a workload that sweeps nothing.
 pub fn load_points(path: &Path, case: ScenarioCase, root: &Path) -> Result<ScenarioPoints, String> {
+    let mut case = case;
+    case.protocol.deadline_seconds = None;
     case.validate()?;
     let parent = path.parent().ok_or("config path has no parent")?;
     let catalog = root.canonicalize().map_err(|e| e.to_string())?;
@@ -789,7 +808,8 @@ pub fn load_points(path: &Path, case: ScenarioCase, root: &Path) -> Result<Scena
         Some(step) => step,
         None => measured_block_step(&first)?,
     };
-    let definition = case.measuring(step);
+    let mut definition = case.measuring(step);
+    definition.protocol.deadline_seconds = Some(budget_seconds(first.runner.timeout_ms));
     validate_definition(&definition)?;
     let sweep = first.bench.as_ref().and_then(|bench| bench.sweep.as_ref());
     let sources: Vec<FrozenSource> = match sweep {
@@ -1102,6 +1122,7 @@ pub fn override_sources(
     }
     let parsed = plan.queries.parse()?;
     admit_one_point(&parsed)?;
+    plan.definition.protocol.deadline_seconds = Some(budget_seconds(parsed.runner.timeout_ms));
     let dataset = match &plan.dataset {
         DatasetRecipe::Gqt { source } => source.parse()?,
         DatasetRecipe::Registered { preparation, .. } => preparation.parse()?,
@@ -1170,6 +1191,9 @@ pub(crate) fn served_step_refusal(step: &Step, measured: usize) -> Option<String
         StepKind::Concurrent => Some(
             "writes the graph every repetition shares; a measured block runs against a server started per repetition (reset: rebuild)".into(),
         ),
+        StepKind::Optimize => Some(
+            "compacts and republishes the graph every repetition shares; an optimized state is a fixture of its own (a recipe ending in `--- optimize`)".into(),
+        ),
         _ => Some(
             "is not admissible served; reset:none requires every served workload step, including loops and verification, to be a read, an `as commit` write, or the drop of a bound commit".into(),
         ),
@@ -1197,7 +1221,7 @@ pub(crate) fn engine_preparation(
 pub fn explicit_verification(kind: StepKind) -> bool {
     !matches!(
         kind,
-        StepKind::Restart | StepKind::Settings | StepKind::Concurrent
+        StepKind::Restart | StepKind::Optimize | StepKind::Settings | StepKind::Concurrent
     )
 }
 pub(crate) fn admit_environment(case: &Case) -> Result<(), String> {
@@ -1344,7 +1368,6 @@ pub fn explicit_pair(
     selected: MeasuredStep,
     backend: Backend,
     reset: ResetMode,
-    deadline_seconds: Option<u64>,
 ) -> Result<PlannedGqt, String> {
     explicit_pair_in_environment(
         dataset,
@@ -1352,7 +1375,6 @@ pub fn explicit_pair(
         selected,
         GqtEnvironment::embedded(backend),
         reset,
-        deadline_seconds,
     )
 }
 
@@ -1362,10 +1384,11 @@ pub fn explicit_pair_in_environment(
     selected: MeasuredStep,
     environment: GqtEnvironment,
     reset: ResetMode,
-    deadline_seconds: Option<u64>,
 ) -> Result<PlannedGqt, String> {
     let dataset_source = read_source(dataset)?;
     let query_source = read_source(queries)?;
+    let query_case = query_source.parse()?;
+    admit_one_point(&query_case)?;
     let definition = GqtCaseV1 {
         version: 1,
         id: "explicit-gqt-pair".into(),
@@ -1378,7 +1401,7 @@ pub fn explicit_pair_in_environment(
             measured_step: selected,
         },
         protocol: Protocol {
-            deadline_seconds,
+            deadline_seconds: Some(budget_seconds(query_case.runner.timeout_ms)),
             attribution: if environment.target == Target::Server {
                 crate::case::Attribution::Off
             } else {
@@ -1390,8 +1413,6 @@ pub fn explicit_pair_in_environment(
         },
         environment,
     };
-    let query_case = query_source.parse()?;
-    admit_one_point(&query_case)?;
     let dataset_case = dataset_source.parse()?;
     let recipe = DatasetRecipe::Gqt {
         source: dataset_source,

@@ -14,13 +14,15 @@ use omnigraph_compiler::traversal::{EDGE_TYPE_COLUMN, EdgeSelection};
 use omnigraph_compiler::types::Direction;
 
 use crate::cost::{
-    AccessPath, AntiJoinStrategy, CoverageProvenance, EndpointProbe, ExpandCostInputs, ExpandMode,
-    ExpandPolicy, HASH_JOIN_POOL_DIVISOR, HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage,
-    ValidateAccess, ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, chain_rows,
-    choose_access_path, choose_anti_join_strategy, choose_expand_mode, choose_validate_access,
+    AccessCostInputs, AccessPath, AntiJoinStrategy, CSR_BUILD_FACTOR, CoverageProvenance,
+    EndpointProbe, ExpandCostInputs, ExpandMode, ExpandPolicy, HASH_JOIN_POOL_DIVISOR,
+    HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization, ValidateAccess,
+    ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, chain_rows, choose_access_path,
+    choose_anti_join_strategy, choose_expand_mode, choose_materialization, choose_validate_access,
     coverage_validate_access, direction_probe_factor, estimate_rows, executed_hops,
     hydrate_chunk_bytes, scan_row_estimate,
 };
+use crate::decision::CostDecision;
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
 use crate::key_set::{KeySetTree, key_set_tree};
 use crate::logical::{
@@ -93,6 +95,8 @@ pub struct Optimized {
     pub physical: PhysicalPlan,
     pub fired: Vec<&'static str>,
     pub statistics: Vec<StatisticSource>,
+    /// One record per decision a cost rule made.
+    pub decisions: Vec<CostDecision>,
 }
 
 /// Stage 1, pass 1. Build the logical plan an operation means and compute
@@ -1582,6 +1586,7 @@ pub(crate) fn physical_plan_with(
         anti_join_strategy: false,
         csr_cached: false,
         decisions: Vec::new(),
+        records: Vec::new(),
         ranking: None,
         limit: None,
         tracer: std::mem::take(tracer),
@@ -1597,11 +1602,19 @@ pub(crate) fn physical_plan_with(
         access_path,
         anti_join_strategy,
         mut decisions,
+        mut records,
         ..
     } = lowering;
     physical.set_root(root);
-    let late_query =
-        query && materialize_returns_late(&mut physical, plan, source, &mut decisions, tracer)?;
+    let late_query = query
+        && materialize_returns_late(
+            &mut physical,
+            plan,
+            source,
+            &mut decisions,
+            &mut records,
+            tracer,
+        )?;
     let contains_join = physical
         .live()
         .any(|(_, node)| matches!(node, PhysicalNode::ContainsJoin { .. }));
@@ -1638,6 +1651,7 @@ pub(crate) fn physical_plan_with(
         physical,
         fired,
         statistics,
+        decisions: records,
     })
 }
 
@@ -2465,6 +2479,7 @@ fn materialize_returns_late(
     logical: &LogicalPlan,
     source: &dyn PlanSource,
     decisions: &mut Vec<StatisticSource>,
+    records: &mut Vec<CostDecision>,
     tracer: &mut Tracer,
 ) -> Result<bool, PlanError> {
     let root = physical.root();
@@ -2559,9 +2574,6 @@ fn materialize_returns_late(
         }
     }
 
-    let threshold = u64::try_from(limit)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(HYDRATE_ROW_RATIO);
     let mut bindings = Vec::new();
     let mut rewrites: Vec<(NodeId, Vec<String>)> = Vec::new();
     for (binding, columns) in candidates {
@@ -2638,9 +2650,18 @@ fn materialize_returns_late(
                 "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
                 rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
             ),
-            origin: "manifest row count, at most one row under a key equality".to_string(),
+            origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
         });
-        if rows.is_some_and(|rows| rows <= threshold) {
+        let chosen = choose_materialization(rows, limit);
+        records.push(CostDecision::LateMaterialization {
+            rows_of: scan,
+            binding: binding.clone(),
+            chosen,
+            rows,
+            limit,
+            hydrate_row_ratio: HYDRATE_ROW_RATIO,
+        });
+        if chosen == Materialization::Early {
             continue;
         }
         let mut read: Vec<String> = projection
@@ -2792,6 +2813,8 @@ struct Lowering<'a> {
     /// it for free. Lowering order is execution order (inputs first).
     csr_cached: bool,
     decisions: Vec<StatisticSource>,
+    /// One record per decision a cost rule made.
+    records: Vec<CostDecision>,
     /// The ranking lowered below the node being lowered, if any.
     ranking: Option<Ranking>,
     /// The `limit` above the node being lowered: the fetch of the score sort.
@@ -2931,6 +2954,28 @@ impl Lowering<'_> {
         Ok(scan)
     }
 
+    /// The filtered table scan a traversal destination `dst` is read from, a
+    /// `HashJoin` build side with a pushed filter; `None` when the far side
+    /// is unfiltered (narrows nothing) or an id lookup (cannot run first).
+    fn far_scan(&self, dst: &str) -> Option<NodeId> {
+        self.physical.live().find_map(|(_, node)| match node {
+            PhysicalNode::HashJoin { build, binding, .. } if binding == dst => {
+                match self.physical.node(*build) {
+                    Some(PhysicalNode::Scan {
+                        source: ScanInput::Table,
+                        spec,
+                        ranked: None,
+                        ..
+                    }) if spec.binding.as_deref() == Some(dst) && spec.filter.is_some() => {
+                        Some(*build)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
     /// The pre-pass the top-level nodes `top` admit for `binding` (scanned by
     /// `scan`, feeding `feeds`): the `Expand`s leaving it with `min_hops > 0`,
     /// none when an `Expand` introduces it (the gate's shape fence).
@@ -2989,8 +3034,10 @@ impl Lowering<'_> {
                 }
                 Some(PhysicalNode::Expand {
                     src,
+                    dst,
                     edges,
                     min_hops,
+                    max_hops,
                     ..
                 }) if src == binding && *min_hops > 0 => {
                     let Some(member) = edges.named() else {
@@ -2998,9 +3045,11 @@ impl Lowering<'_> {
                             "an unbudgeted prefilter contains an edge selection".to_string(),
                         ));
                     };
+                    let single_hop = *min_hops == 1 && max_hops.unwrap_or(1) == 1;
                     hops.push(Hop {
                         edge_type: member.edge_type.clone(),
                         direction: member.direction,
+                        far: single_hop.then(|| self.far_scan(dst)).flatten(),
                     });
                 }
                 _ => {}
@@ -3181,8 +3230,18 @@ impl Lowering<'_> {
                     self.tracer.record(&[Role::Scan], Rule::Lower, &[]);
                     return Ok(self.physical.add(scan(ScanInput::Table)));
                 };
-                let access = self.access_path(*input, spec)?;
+                let (access, decided) = self.access_path(*input, spec)?;
                 let probe = self.lower(*input)?;
+                if let Some(inputs) = decided {
+                    self.records.push(CostDecision::AccessPath {
+                        rows_of: probe,
+                        binding: spec.binding.clone(),
+                        table: spec.table.type_key.clone(),
+                        chosen: access,
+                        inputs,
+                        hash_join_ratio: HASH_JOIN_RATIO,
+                    });
+                }
                 match access {
                     AccessPath::IdLookup => Ok(self
                         .physical
@@ -3296,6 +3355,18 @@ impl Lowering<'_> {
                 let lowered = self.lower(*input)?;
                 let (mode, frontier_estimate, policy) =
                     self.expand_mode(*input, edges, src_type, *min_hops, *max_hops)?;
+                if let (ExpandPolicy::Costed { inputs }, Some(member)) = (&policy, edges.named()) {
+                    self.records.push(CostDecision::ExpandMode {
+                        rows_of: lowered,
+                        src: src.clone(),
+                        dst: dst.clone(),
+                        edge_type: member.edge_type.clone(),
+                        direction: member.direction.into(),
+                        chosen: mode,
+                        inputs: inputs.clone(),
+                        csr_build_factor: CSR_BUILD_FACTOR,
+                    });
+                }
                 let versions = edges
                     .members()
                     .iter()
@@ -3441,6 +3512,26 @@ impl Lowering<'_> {
                     policy: None,
                 };
                 let (score, scan) = self.rank(lowered, binding, access)?;
+                let top = top_level(&self.physical, lowered);
+                let expanded_from = top.iter().any(|id| {
+                    matches!(self.physical.node(*id), Some(PhysicalNode::Expand { src, .. }) if src == binding)
+                });
+                if expanded_from {
+                    let prefilter = self.prefilter(
+                        &top,
+                        binding,
+                        scan,
+                        vec![scan],
+                        EmptyEligible::ProvenEmpty,
+                    )?;
+                    if let Some(PhysicalNode::Scan {
+                        ranked: Some(ranked),
+                        ..
+                    }) = self.physical.node_mut(scan)
+                    {
+                        ranked.prefilter = Some(prefilter);
+                    }
+                }
                 if let Some(PhysicalNode::Scan {
                     ranked: Some(ranked),
                     ..
@@ -4009,11 +4100,15 @@ impl Lowering<'_> {
         Ok((mode, frontier_estimate, policy))
     }
 
-    /// Pass 9, the access path of a dependent scan: the cost model over the
-    /// input's row-count estimate, the destination table's row count and its
-    /// build-side bytes against the pool; `IdLookup` when a count is unknown.
-    fn access_path(&mut self, input: LogicalId, spec: &ScanSpec) -> Result<AccessPath, PlanError> {
-        let frontier = estimate_rows(self.logical, input, self.source);
+    /// Pass 9, a dependent scan's access path with what the cost model decided
+    /// from: the input's row estimate, the table's rows and its build-side
+    /// bytes against the pool; `IdLookup` and `None` when a count is unknown.
+    fn access_path(
+        &mut self,
+        input: LogicalId,
+        spec: &ScanSpec,
+    ) -> Result<(AccessPath, Option<AccessCostInputs>), PlanError> {
+        let input_rows = estimate_rows(self.logical, input, self.source);
         let node_type = node_type_of(spec, self.source)?;
         let rows = node_type.row_count;
         let build_bytes = rows.and_then(|rows| {
@@ -4026,8 +4121,8 @@ impl Lowering<'_> {
             )
         });
         let budget = self.source.query_memory_pool_bytes() / HASH_JOIN_POOL_DIVISOR;
-        let Some(access) = choose_access_path(frontier, rows, build_bytes, budget) else {
-            return Ok(AccessPath::IdLookup);
+        let Some(access) = choose_access_path(input_rows, rows, build_bytes, budget) else {
+            return Ok((AccessPath::IdLookup, None));
         };
         self.access_path = true;
         self.decisions.push(StatisticSource {
@@ -4038,7 +4133,15 @@ impl Lowering<'_> {
             },
             origin: "projected widths and storage statistics".to_string(),
         });
-        Ok(access)
+        let inputs = input_rows
+            .zip(rows)
+            .map(|(input_rows, table_rows)| AccessCostInputs {
+                input_rows,
+                table_rows,
+                build_bytes,
+                build_bytes_budget: budget,
+            });
+        Ok((access, inputs))
     }
 
     /// Pass 10, the strategy of a correlated block with a key-set tree: the
@@ -4065,7 +4168,14 @@ impl Lowering<'_> {
             value: format!("correlated {correlated} estimated, key_set {key_set} estimated"),
             origin: "row-count estimates of the block's two inner trees".to_string(),
         });
-        choose_anti_join_strategy(correlated, key_set)
+        let chosen = choose_anti_join_strategy(correlated, key_set);
+        self.records.push(CostDecision::AntiJoinStrategy {
+            outer_var: outer_var.to_string(),
+            chosen,
+            correlated_rows: correlated,
+            key_set_rows: key_set,
+        });
+        chosen
     }
 
     fn set_ordered(&mut self, id: NodeId, value: bool) {
@@ -4203,7 +4313,7 @@ pub fn column_statistics_needed(
         else {
             continue;
         };
-        let frontier = estimate_rows(&logical, *input, source);
+        let input_rows = estimate_rows(&logical, *input, source);
         let node_type = node_type_of(spec, source)?;
         let Some(rows) = node_type.row_count else {
             continue;
@@ -4216,7 +4326,7 @@ pub fn column_statistics_needed(
             |_| Some(0),
         );
         if budget == 0
-            || choose_access_path(frontier, Some(rows), minimum, budget)
+            || choose_access_path(input_rows, Some(rows), minimum, budget)
                 != Some(AccessPath::HashJoin)
         {
             continue;
@@ -4228,7 +4338,8 @@ pub fn column_statistics_needed(
             spec.projection.as_deref(),
             |column| source.column_data_bytes(&spec.table.type_key, column),
         );
-        if choose_access_path(frontier, Some(rows), current, budget) != Some(AccessPath::HashJoin) {
+        if choose_access_path(input_rows, Some(rows), current, budget) != Some(AccessPath::HashJoin)
+        {
             tables.insert(spec.table.type_key.clone());
         }
     }
@@ -4719,7 +4830,7 @@ fn query_scan_rows(spec: &ScanSpec, source: &dyn PlanSource) -> (Estimate, Vec<S
             Estimate::Known(rows) => rows.to_string(),
             Estimate::Unknown => "unknown".to_string(),
         },
-        origin: "manifest row count, at most one row under a key equality".to_string(),
+        origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
     }];
     (rows, sources)
 }

@@ -14,6 +14,7 @@ pub mod catalogue;
 pub mod changes;
 #[cfg(test)]
 mod core_tests;
+pub mod cpu_budget;
 pub mod db;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
@@ -61,7 +62,7 @@ pub use blob::{
 pub use changes::EntityKind;
 pub use omnigraph_compiler::settings;
 pub use session::Session;
-pub use table_store::IndexCoverage;
+pub use table_store::{ExternalSourceProbe, IndexCoverage};
 
 /// Result of one mutation together with the exact commit published by it.
 /// `commit` is absent when the mutation changed no entities and published nothing.

@@ -1188,6 +1188,7 @@ fn constant_truth(expr: &datafusion::prelude::Expr) -> Option<Option<bool>> {
         expr,
         &DFSchema::empty(),
         &Default::default(),
+        &Default::default(),
     )
     .ok()?;
     let batch = RecordBatch::try_new_with_options(

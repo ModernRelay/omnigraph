@@ -82,7 +82,12 @@ select scenario IDs without duplicating their definitions. The `run` list is
 the explicit default selection: the repository selects only `local-fast`.
 Large histories and registered FinBench require explicit selection.
 
-- `fixtures/*.gqt` contains schema, seed and preparation/history steps.
+- `fixtures/*.gqt` contains schema, seed and preparation/history steps. A
+  recipe ending in `--- optimize` is the optimized state of the store the
+  recipe before it loads (`tiny_graph_optimized.gqt` beside `tiny_graph.gqt`),
+  so one workload measures both and a report holds them side by side; the
+  step is part of the recipe's identity, and `check` runs it on the empty
+  graph like every other step.
 - `fixtures/finbench/` keeps a registered graph's logical reference and GQT
   preparation together. The invocation supplies its physical source bundle.
 - `workloads/*.gqt` omits schema/seed and contains optional preparation reads,
@@ -90,8 +95,9 @@ Large histories and registered FinBench require explicit selection.
   selected operation is a `--- concurrent measured` block carries its run in a
   `--- bench` section, and its scenario names no `measured_step`
   ([measured blocks](#measured-concurrent-blocks)).
-- `defaults` supplies repetitions, deadline and the embedded protocol settings;
-  a scenario may override them. A served run derives `reset: none` and
+- `defaults` supplies repetitions and the embedded protocol settings; a
+  scenario may override them. The budget is not a catalog setting: it is the
+  workload's `timeout_ms`, one number per benchmark ([the budget](#the-budget)). A served run derives `reset: none` and
   `attribution: off`, which only the scenario's own `protocol` block overrides.
   `--repetitions` changes only sample quantity. No scenario and no default
   names an environment: the run does.
@@ -114,14 +120,14 @@ arguments are relative to the working directory. An explicit `--config` never
 falls back to another config. With no `--config`, the CLI searches the working
 directory and its ancestors for `benchmarks.yaml` or `benchmarks/benchmarks.yaml`.
 
-A minimal config inherits five repetitions, a 60-second deadline, per-phase
-attribution, manual scheduling and a monotonic timer. The environment is the
+A minimal config inherits five repetitions, per-phase attribution, manual
+scheduling and a monotonic timer; its budget is each workload's `timeout_ms`. The environment is the
 run's: `--server` names a server, `--store` a fixture store (a directory or an
 `s3://` prefix, the latter with `--backend`) at the `clone` reset level, whose
 completed records the store keeps and `report` reads back as a series, and
 `--at <ref>` beside it measures a commit's `omnigraph` from the store's
-`builds/`, and `--server-product` beside a local store starts the build's
-`omnigraph-server` for every repetition, at the `rebuild` reset level
+`builds/`, and `--server-product` beside a store of either kind starts the
+build's `omnigraph-server` for every repetition, at the `rebuild` reset level
 ([below](#the-same-block-against-the-builds-server)); and
 without either the host's local default applies (APFS/clonefile on macOS,
 qualified XFS/plain-copy elsewhere), so the one file runs on a macOS
@@ -131,9 +137,45 @@ carries the run's. The resolved backend is part of a scenario's point identity,
 so APFS and XFS runs of one id are distinct points; `branch-merge-d50-process-cold`
 and `branch-merge-d50-history64` (suites `aws-xfs-process-cold` and
 `aws-xfs-history64`) are the lab's XFS points by where the lab runs them.
-`show` reports all effective settings before a run. `deadline_seconds: null`
-removes the measurement deadline; the supervisor remains bounded. Protocol
-fields are `attribution`, `schedule`, `reset` and `timer`.
+`show` reports all effective settings before a run, the budget among them as
+`protocol.deadline_seconds`, read off the workload. Protocol fields a catalog
+sets are `attribution`, `schedule`, `reset` and `timer`.
+
+### The budget
+
+A benchmark's budget is one number, in its workload: the `timeout_ms` of the
+`--- runner` section, the same field a GQT case declares for the corpus
+runner (at most 600000, ten minutes). The harness reads it into the plan's
+`protocol.deadline_seconds` (whole seconds, rounded up) and holds the measured
+step to it, from Begin to Settled, counted past a measured block's declared
+warmup and duration. The phases around the step are not charged to it: the
+fresh process's store open and the setup steps before Begin, and the
+verification reads after Settled, run under the harness's own ceiling, the
+budget past the block's run or 300 seconds, whichever is larger
+(`worker_prepare_timeout` and its siblings are defects, never not-finished
+rows). The worker's own whole-file timer is the three ceilings in a row, built
+from the same whole seconds, so it never fires before the supervisor's. On the
+served and process routes the GQT client's per-request timeout is that ceiling
+too, never the budget, so a request past the budget ends on the supervisor's
+deadline and not on the client. Every workload declares `timeout_ms` (the
+parser requires it). A catalog names no deadline; one that carries
+`deadline_seconds` is refused as an unknown field.
+
+The budget is not a pass or fail line. A scenario whose measured step runs
+past it (`operation_deadline_exceeded` from the supervisor; `gqt_budget_exceeded`
+is the worker's own stop landing in the step, a backstop) is not finished; a
+setup step is not held to it, and a verification step past the harness's
+ceiling after the step settled stays a verification failure. A scenario past
+its budget is recorded as not finished: the `--json` summary
+carries it under `not_finished` with the budget it ran past, the repetitions
+it completed before with their settled times, and the runner's message, the
+human summary prints `<id> not finished within <N> s (...)` after the runs,
+and the run goes on to the next scenario. The run exits 0 when every other
+scenario finished; a wrong row count, a crashed worker or any other defect
+still ends the run nonzero, with the not-finished rows gathered so far in its
+failure document. A not-finished scenario with no completed repetition
+publishes no record; one with a verified prefix publishes it as a `censored`
+record in archive mode, as a failure would.
 
 The internal validated case remains one experiment. Legacy case/suite readers
 and explicit `suite run --dataset ... --queries ...` remain available for
@@ -290,17 +332,17 @@ service time is less than what an arriving caller would have waited
 closed-loop` and `claim_grade: false`, and no number of a measured block is
 a throughput or latency claim.
 
-The scenario's `deadline_seconds` and the workload's `timeout_ms` count past
-the block's warmup and duration: they bound its drain and the rest of the
-file, whatever run the command line gave it. A measured block runs embedded
+The workload's `timeout_ms` counts past the block's warmup and duration: it
+bounds the block's drain and the rest of the file, whatever run the command
+line gave it. A measured block runs embedded
 on a restored store, or against a server the run starts (next section). A
 provisioned server (`--server`) and the `clone` reset level of `--store`
 refuse it, and no driver issues statements at a set rate.
 
 ### The same block against the build's server
 
-`run <scenario> --store <directory> --server-product[=<path>]` plans the
-scenario as a server point at the reset level `rebuild`: every repetition
+`run <scenario> --store <directory | s3://bucket/prefix> --server-product[=<path>]`
+plans the scenario as a server point at the reset level `rebuild`: every repetition
 gets an `omnigraph-server` of its own, started by the bench and stopped when
 the repetition ends. The workload lists `omnigraph-server` among its
 environments; `concurrent-writes` does.
@@ -308,19 +350,22 @@ environments; `concurrent-writes` does.
 ```bash
 target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --product /build/omnigraph --server-product=/build/omnigraph-server   --dataset-cache /qualified/cache --json
 target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --at main=/builds/main/omnigraph --at topic=/builds/topic/omnigraph --server-product   --dataset-cache /qualified/cache --json
+target/release/omnigraph-bench run concurrent-writes --store s3://bucket/prefix --backend backend.json   --product /build/omnigraph --server-product   --dataset-cache /qualified/cache --json
 ```
 
 `--server-product=<path>` names the server binary. Without a value it is
 `omnigraph-server` in the directory of the product binary. Under `--at` only
 that form is accepted and every `--at` names its `omnigraph` as
 `<ref>=<path>`, so each commit runs beside the server of its own build. The
-store is a local directory, the route runs on Unix, and a block holds at most
+store is a local directory or an `s3://` prefix, the latter with `--backend`
+as at the `clone` level; the route runs on Unix, and a block holds at most
 64 sessions.
 
 One repetition, in order:
 
 1. The product's `omnigraph cluster apply` writes a cluster with the
-   fixture's schema into an empty root under the store's `servers/`. Its
+   fixture's schema into an empty root under the store's `servers/`, a
+   directory or a prefix of the bucket. Its
    policy names one actor for the workload's own steps and one per session
    of the block, each with a token made for the repetition.
 2. The bench starts `omnigraph-server` over that root on a loopback port the
@@ -536,7 +581,7 @@ cache outside measurement.
 An explicit pair uses the same resolver, cache, worker, and archive pipeline:
 
 ```bash
-target/release/omnigraph-bench suite run   --dataset benchmarks/fixtures/tiny_graph.gqt   --queries benchmarks/workloads/tiny_restart.gqt   --measured-step 1 --measured-text '--- restart'   --repetitions 5 --deadline-seconds 60 --dataset-cache /qualified/cache
+target/release/omnigraph-bench suite run   --dataset benchmarks/fixtures/tiny_graph.gqt   --queries benchmarks/workloads/tiny_restart.gqt   --measured-step 1 --measured-text '--- restart'   --repetitions 5 --dataset-cache /qualified/cache
 ```
 
 The full D50 suites are `local-smoke` (warm), `aws-xfs-process-cold` (cold,
@@ -578,8 +623,8 @@ A successful record requires the selected expectation and explicit following
 verification expectations. Restart alone is not verification. Any failure
 rejects the repetition. After `Settled`, a later assertion/protocol/exit
 failure may retain closed timing as diagnostic evidence, never as a passing
-sample. A declared deadline is measured separately by the parent from Begin;
-whole-file GQT budgets also apply. Process containment is required before any
+sample. The budget bounds the measured step from Begin, held by the parent;
+the worker's whole-file timer is the harness's ceiling ([The budget](#the-budget)). Process containment is required before any
 active tree or scratch directory can be removed.
 
 ### Registered FinBench merge
@@ -630,6 +675,12 @@ target/release/omnigraph-bench projection list-points \
   --root .bench/projection --limit 100
 ```
 
+The same schema fills a graph of your own: `projection schema` prints it,
+`projection export --store <store> --catalog <dir>` emits the store's records
+and the catalogs' declarations as graph JSONL for `omnigraph load --mode merge`,
+and the stored queries under `crates/omnigraph-bench/projection/queries/`
+read it (the harness README, §The results graph).
+
 Projection responses are bounded pages. When `next_cursor` is present, pass
 that JSON value to the next command with `--cursor`; the cursor remains pinned
 to the immutable generation from which the first page was read. The archive
@@ -646,7 +697,9 @@ Without `--archive`, runner-v1 retains its versioned diagnostic output with
 bounded summary contains the completed count and immutable record receipts,
 not a duplicate raw `runs` array. If a later repetition fails, one or more
 already verified repetitions publish as a permanently claim-ineligible
-`censored` record and the command still fails; rep-zero failures publish
+`censored` record and the command still fails, unless the repetition ran past
+the scenario's budget (see the deadline paragraph above: the scenario is
+recorded as not finished and the run goes on); rep-zero failures publish
 nothing, and `Settled` evidence is never promoted to a sample. A failed
 publication retains only its current complete execution or censored verified
 prefix as state-neutral `unpublished_run` recovery evidence. Resolve any `possibly_published`

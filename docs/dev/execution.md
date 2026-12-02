@@ -15,6 +15,15 @@ A query runs against one resolved `ReadTarget`:
 4. Gather the planning inputs once: bound parameters (`now()` among them),
    constants folded to their values, statistics, settings and the index
    facts the full-text coverage of every ranked property is derived from.
+   The statistics and index facts of a table are functions of its pinned
+   version alone, so a live branch read derives them once per pin and keeps
+   them with the held table handle (`TableHandleCache::derived`): a write,
+   a branch or an index build names another pin and starts from none, and
+   evicting the handle drops them. On a location with no e_tag (a local
+   filesystem) the pin cannot tell a table deleted and recreated at a reused
+   version from the old one; the facts inherit the handle's answer, the
+   `invalidate_all` of a refresh that reloads rows. The cache's byte budget
+   weighs manifests only, so a derived type must stay small.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
@@ -76,7 +85,7 @@ table view.
 
 The key also carries each table's detached pin (`staged_version`), native ref
 and e_tag. Every write makes a new version or a new random detached pin, so a
-later snapshot never matches a stale key, and eviction only frees memory. A
+later snapshot never matches a stale key. Eviction drops the cache's reference. A
 write (mutation, merge) evicts the cached indexes that cover an edge table it
 changed, on any branch; a publish of an unpublished commit evicts those of
 every edge table its commit lists, which is every edge type. A branch create
@@ -96,6 +105,19 @@ only by those four and replaced only by a newer decode. It checks each
 requested table's stamp on every serve, so it stops serving a written edge
 table, but on a handle that writes edges after one artifact load it keeps that
 stale full-catalog topology for the handle's life (at most one).
+
+One artifact load or scan build runs at a time per handle
+(`RuntimeCache::build_gate`). Queries that miss the cache together wait for
+the gate and are then served the index its holder produced, so a scope's edge
+tables are scanned once and not once per query; a miss on one scope also
+waits for a build of another. A build that fails caches nothing and the next
+waiter builds. A historical read (`run_query_at`) takes its index from the
+same cache as a live read. Its key includes every requested edge name, even
+when the table is absent at that snapshot. Successive historical reads can
+leave eight distinct scan-built indexes resident after their queries finish,
+alongside the full-catalog shelf. The entry count bounds neither retained
+bytes nor peak build memory. Evicted indexes also stay live while readers
+hold them. See G15 in the [engine contract](contract.md).
 
 An explicitly bound edge must scan its edge table because topology alone does
 not contain edge properties. Every edge probe (`graph.rs::scan_edges_stream`:
@@ -190,9 +212,14 @@ the in-memory CSR, `csr`) is a plan decision. The planner's
 cost model (`omnigraph_planner::cost`: `choose_expand_mode`,
 `CSR_BUILD_FACTOR`) decides at plan time from the row-count estimate of the
 Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
-to one for equality on an `@key` property, then multiplied per hop by the
-edge type's average fanout and capped at its destination count; this is an
-estimate, not an upper bound),
+to one for equality on an `@key` or unique property and to one part in
+`EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
+one part in the property's distinct count when the source holds one, then
+multiplied per hop by the edge type's average fanout and capped at the
+larger of its edge count and its destination count and at the input's rows
+times that destination count, a dependent scan
+keeping its input's rows scaled by its own bound; this is an estimate, not
+an upper bound),
 the manifest-resident edge and endpoint node counts the engine serves through
 `PlanSource::expand_statistics`, pinned endpoint index coverage, the effective hop count and whether an
 earlier `Expand` or `AntiJoin` of the same plan realized the CSR. The
@@ -249,8 +276,8 @@ outer rows times the correlation binding's fanout, and every destination it
 reaches is looked up once per slice of those rows. When the block's pattern
 touches the outer rows only through the correlation binding's identity, the
 planner also builds a `key_set` tree (`omnigraph_planner` `key_set.rs`): the
-same pattern rooted at the block's most bounded binding (a key or unique
-equality or a list membership on its own scan, below the table's row count),
+same pattern rooted at the block's most bounded binding (a key, unique or
+plain equality or a list membership on its own scan, below the table's row count),
 each `Expand` written toward that root reversed, ending on the correlation
 binding's identity column with no scan of it. An unbound `Expand` emits one row
 per distinct endpoint pair and a bound one one row per edge row, in either
@@ -383,9 +410,10 @@ has no `Aggregate`, and the binding's scan is unique and unranked, or is one
 of the two ranked arm scans of a `RankFuse`, which the pass rewrites together
 so the arms carry ids, scores and the row address into the fusion (a lone
 ranked scan keeps its columns); a binding
-whose scan row estimate (the manifest row count, one row
-under a key equality) is at most `HYDRATE_ROW_RATIO` (4) times `K` keeps its
-columns. A scan below a limit reads more rows than the limit keeps whenever a
+whose scan row estimate (`scan_row_estimate`: the manifest row count, one
+row per bound value of a key or unique property, one in 100 per bound value
+of any other) is at most
+`HYDRATE_ROW_RATIO` (4) times `K` keeps its columns. A scan below a limit reads more rows than the limit keeps whenever a
 sort, a filter or a traversal sits between them, and even a bare scan reads
 ahead of a consumer that stops early: Lance schedules I/O up to the scan's
 I/O buffer before the first batch is consumed. The logical plan keeps the full projection; the physical scan's is
@@ -446,8 +474,9 @@ on `<binding>.<id>`, and probes it with the traversal's rows in their order,
 so nothing materializes the traversal and the output order is the probe
 order; its output has the schema the dependent scan declares (the probe's
 columns without the destination id, then the destination's). The rule:
-`hash_join` when the table's row count is at most `HASH_JOIN_RATIO` (8) times
-the input's row-count estimate and its estimated projected bytes fit one
+`hash_join` when the table's row count is at most `HASH_JOIN_RATIO` (16) times
+the input's row-count estimate (the traversal's output, not the Expand's
+`frontier_estimate`, which is its input) and its estimated projected bytes fit one
 quarter of the query pool. Unknown row or byte estimates select `id_lookup`.
 The byte allowance leaves room for the build-side copy and hash table; it is
 an admission estimate, not a bound on all allocations inside the join. For
@@ -559,9 +588,9 @@ indexes and storage/runtime caches have separate lifetimes.
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
 them with the query's `TaskContext`. `WorkMemory::stream` preserves a declared
-ordering when combining partitions and wraps each scan-plan `SortExec` input in
-`HardCapBatchSizeExec`, capped at one quarter of the query memory budget and at
-most 37.5 MiB.
+ordering when combining partitions and caps each scan-plan `SortExec` input at one quarter of the
+query memory budget and at most 37.5 MiB. Lance splits and deep-copies oversized
+batches. If a single copied row exceeds the cap, the scan reports its measured bytes.
 The outer plan's `SortExec` is omnigraph's and holds its whole input under the
 pool instead. Retained scan batches are admitted through the shared Arrow
 accounting.
@@ -906,6 +935,29 @@ integration tests, are other crates, and it refuses an `explain` statement. `Ses
 report. Every node of the physical explain JSON carries its `id`, the key the
 report rows use, and the key the `ran` lines of a case's `--- expect plan`
 read ([test ownership](test-ownership.md#plan-replay)).
+
+### Cost decision records
+
+A query's cost pass decides through a function of named inputs in
+`omnigraph_planner::cost` (`choose_access_path`, `choose_expand_mode`,
+`choose_materialization`, `choose_anti_join_strategy`) and pushes a
+`CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
+inputs, and `rows_of`, the physical node whose output rows its row estimate
+stands for. A rule that was not asked, or that did not decide, leaves none.
+The records are `Optimized::decisions` and the explain document's
+`decisions`; the bound plan does not carry them, so a replay has none. The
+join rule of a diff or merge plan (`late_materialization_wins`) and a load's
+`choose_validate_access` record nothing. The GQT runner holds the records of
+every inspected query to the document's own physical plan
+(`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
+`Expand`, a `HydrateColumns` binding or a `key_set` block without its record
+fails every case that reaches it. The second arm of an `rrf` plan is a copy
+of the first (`PhysicalPlan::duplicate`), so its nodes stand on the first
+arm's records. A new cost pass takes the same steps: a
+`choose_*` function with no input beside its arguments, a record at the
+decision, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md), and its node in
+that check.
 
 
 

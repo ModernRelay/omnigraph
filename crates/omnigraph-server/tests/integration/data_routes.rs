@@ -877,6 +877,237 @@ async fn assert_admission_open(
     );
 }
 
+/// With `compute_inflight_max` spent, a read, a mutation and a load are each
+/// refused at once with 429 and a message saying the operation did not start,
+/// nothing is charged, and a cheap statement is still served; when the weight
+/// frees, the same requests run. Issue 1608.
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+    let write = json!({
+        "query": MUTATION_QUERIES, "name": "insert_person",
+        "params": {"name": "Cpu", "age": 3}
+    });
+    let load = json!({
+        "branch": "main", "mode": "append",
+        "data": r#"{"type":"Person","data":{"name":"CpuLoad","age":4}}"#
+    });
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::COMPUTE_WEIGHT_OPERATION)
+        .unwrap();
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, refused) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        let message = refused["error"].as_str().unwrap();
+        assert!(
+            message.contains("compute operations in flight") && message.contains("did not start"),
+            "{route}: {refused}"
+        );
+    }
+    // The refusal is typed: its class, capacity and when to come back, with a
+    // `Retry-After` from the class's estimate and not the global default.
+    let response = app
+        .clone()
+        .oneshot(json_post("/query", &read))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let typed: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        typed["compute_refusal"],
+        json!({"class": "serving", "cap": 1, "waited_ms": 0, "retry_after_ms": 1000}),
+        "{typed}"
+    );
+    let (status, _) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a cheap statement needs no compute weight"
+    );
+    assert_eq!(
+        workload.snapshot().compute_count,
+        1,
+        "refusals charged nothing"
+    );
+
+    drop(held);
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, answered) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {answered}");
+    }
+    assert_admission_open(&operations, &workload, "weight released").await;
+}
+
+/// Bulk work (an export, a change baseline) takes compute weight from its own
+/// class: with `bulk_compute_max` spent it waits its bounded time and is then
+/// refused with 429 before it starts, reads keep the rest of the capacity, and
+/// when the weight frees the export streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(2),
+            bulk_compute_max: Some(1),
+            bulk_admission_wait: Duration::from_millis(300),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::ComputeWeight::EXPORT)
+        .unwrap();
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the export waited its bound before it was refused"
+    );
+    let message = refused["error"].as_str().unwrap();
+    assert!(
+        message.contains("bulk compute operations in flight") && message.contains("did not start"),
+        "{refused}"
+    );
+    // Typed as the bulk class, with the time it waited, so a client need not
+    // parse the text to tell it from a serving refusal.
+    let typed = &refused["compute_refusal"];
+    assert_eq!(typed["class"], "bulk", "{refused}");
+    assert_eq!(typed["cap"], 1, "{refused}");
+    assert!(typed["waited_ms"].as_u64().unwrap() >= 300, "{refused}");
+    assert_eq!(typed["retry_after_ms"], 1000, "{refused}");
+    // The read class keeps its share: a read runs while bulk is spent.
+    let (status, answered) = json_response(&app, json_post("/query", &read)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let snapshot = workload.snapshot();
+    assert_eq!(
+        (
+            snapshot.compute_count,
+            snapshot.bulk_compute_count,
+            snapshot.bulk_waiting
+        ),
+        (1, 1, 0),
+        "the refused export charged nothing and left the queue"
+    );
+
+    // A waiting export is served when the weight is released in time.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+    });
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let streamed = consume_export(response.into_body()).await;
+    assert!(!streamed.is_empty());
+    release.await.unwrap();
+    // The producer task drops its weight when it ends, just after the last
+    // chunk is read: wait for it, as for the logical owners.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while workload.snapshot().compute_count != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the export's compute weight is released when its stream ends");
+    assert_admission_open(&operations, &workload, "export finished").await;
+}
+
+/// A budget of one admits no bulk work, and no retry can change that until the
+/// operator sets `bulk_compute_max`: the 429 says `cap: 0`, carries no retry
+/// estimate and no `Retry-After`, so a client that follows the header cannot
+/// loop; and it comes at once, with no wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            bulk_admission_wait: Duration::from_secs(30),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload,
+    );
+    let app = build_app(state);
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no wait can help"
+    );
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        response.headers().get("retry-after").is_none(),
+        "a retry cannot succeed, so there is nothing to follow"
+    );
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        refused["compute_refusal"],
+        json!({"class": "bulk", "cap": 0, "waited_ms": 0}),
+        "{refused}"
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("`bulk_compute_max`"),
+        "{refused}"
+    );
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every
@@ -1782,6 +2013,81 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     assert_eq!(
         db.list_commits(Some("feature-ingest")).await.unwrap().len(),
         commits
+    );
+}
+
+/// A load the engine refuses before its first effect answers a plain code,
+/// with no typed details: a malformed or unknown row, a missing key or a
+/// missing endpoint. Nothing ran, so on either load route the
+/// answer is no effects and a fixed request, never a reconcile, and the head
+/// does not move. After a fork of a missing branch the same refusal follows
+/// that fork's publication, which stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_refused_before_its_first_effect_reports_no_effects() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let ndjson = |query: &str, data: &str| {
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(&format!("/load/ndjson?{query}")))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(data.to_string()))
+            .unwrap()
+    };
+    let refused = [
+        ("{not json", "invalid"),
+        (r#"{"type":"Nope","data":{}}"#, "unknown node type 'Nope'"),
+        (r#"{"type":"Person","data":{"age":3}}"#, "'name'"),
+        (
+            r#"{"edge":"Knows","from":"nobody","to":"nada","data":{}}"#,
+            "'nobody' not found",
+        ),
+    ];
+    for (data, needle) in refused {
+        for request in [
+            ndjson("branch=main&mode=append", data),
+            json_post(
+                "/load",
+                &json!({"branch": "main", "mode": "append", "data": data}),
+            ),
+        ] {
+            let path = request.uri().path().to_string();
+            let (status, body) = json_response(&app, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {data}: {body}");
+            assert_eq!(body["code"], "bad_request", "{path} {data}: {body}");
+            assert!(
+                body["error"].as_str().unwrap().contains(needle),
+                "{path} {data}: {body}"
+            );
+            assert_eq!(
+                body["disposition"],
+                json!({"effects": "none", "action": "fix"}),
+                "{path} {data}: {body}"
+            );
+        }
+    }
+    assert_eq!(main_head_commit_id(&app).await, head);
+
+    let (status, body) = json_response(
+        &app,
+        ndjson("branch=forked&from=main&mode=append", "{not json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["disposition"],
+        json!({"effects": "partial", "action": "fix"}),
+        "the fork published before the rows: {body}"
+    );
+    let (_, branches) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert!(
+        branches["rows"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "forked"})),
+        "{branches}"
     );
 }
 
@@ -2707,6 +3013,192 @@ async fn branch_merge_receipts_keep_own_publication_when_a_later_writer_finishes
     }
 }
 
+/// A client that lost the response to a merge and sends the same merge again
+/// while the first is still running must not merge twice. The first request
+/// is held after its detached table effects, right before it publishes. The
+/// resend is admitted meanwhile and has to wait on the target branch gate the
+/// first holds through publication, then finds the source already merged.
+/// Both publishing routes: a fast-forward (main unmoved) and a three-way merge
+/// (main moved). A `.gqt` concurrent block cannot pin this: its host runs a
+/// session again when its write authority changed, while the server never
+/// retries, and its expect names no merge outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_identical_merges_publish_once_issue_415() {
+    use omnigraph::seams::catalog::{
+        BRANCH_MERGE_POST_PHASE_B_PRE_MANIFEST_COMMIT, GATE_BRANCH_ACQUIRE, GATE_BRANCH_HOLD,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    for outcome in ["fast_forward", "merged"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let (status, body) = json_response(
+            &app,
+            json_post("/mutate", &json!({"query": "branch create feature"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (branch, name, write) in [
+            ("feature", "Source", true),
+            ("main", "Target", outcome == "merged"),
+        ] {
+            if write {
+                let (status, body) = json_response(
+                    &app,
+                    json_post(
+                        "/mutate",
+                        &json!({
+                            "query": MUTATION_QUERIES,
+                            "name": "insert_person",
+                            "params": {"name": name, "age": 31},
+                            "branch": branch
+                        }),
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        }
+        let commits = |app: axum::Router| async move {
+            let request = Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/commits?branch=main"))
+                .body(Body::empty())
+                .unwrap();
+            json_response(&app, request).await.1["commits"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let people = |app: axum::Router| async move {
+            let (status, rows) = json_response(
+                &app,
+                json_post(
+                    "/query",
+                    &json!({"query": "query people() { match { $p: Person } return { $p.name } }"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rows}");
+            rows["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["p.name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let main_before = commits(app.clone()).await;
+        let people_before = people(app.clone()).await;
+        assert!(!people_before.iter().any(|name| name == "Source"));
+
+        // Each request runs on a thread of its own, so a seam decision can
+        // pick out one request's crossings.
+        let spawn_merge = |app: axum::Router| {
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                started.recv().unwrap();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(json_response(
+                        &app,
+                        json_post(
+                            "/branches/merge",
+                            &json!({"source": "feature", "target": "main"}),
+                        ),
+                    ))
+            });
+            (start, thread)
+        };
+
+        let (first_start, first) = spawn_merge(app.clone());
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let hold_guard =
+            BRANCH_MERGE_POST_PHASE_B_PRE_MANIFEST_COMMIT.install(Arc::new(MergeReturnHold {
+                thread: first.thread().id(),
+                hold: hold.clone(),
+            }));
+        first_start.send(()).unwrap();
+        hold.wait_until_reached();
+        assert_eq!(
+            commits(app.clone()).await,
+            main_before,
+            "the held merge has not published"
+        );
+
+        // The resend: count its branch-gate acquisitions and holds. An
+        // acquisition without its hold is a wait on a gate.
+        let (second_start, second) = spawn_merge(app.clone());
+        let second_thread = second.thread().id();
+        let acquires = Arc::new(AtomicU64::new(0));
+        let holds = Arc::new(AtomicU64::new(0));
+        let acquire_guard = GATE_BRANCH_ACQUIRE.observe({
+            let acquires = acquires.clone();
+            move || {
+                if std::thread::current().id() == second_thread {
+                    acquires.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let gate_hold_guard = GATE_BRANCH_HOLD.observe({
+            let holds = holds.clone();
+            move || {
+                if std::thread::current().id() == second_thread {
+                    holds.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let waiting = || acquires.load(Ordering::SeqCst) > holds.load(Ordering::SeqCst);
+        second_start.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !waiting() {
+            assert!(
+                std::time::Instant::now() < deadline && !second.is_finished(),
+                "{outcome}: the resend never waited on a branch gate \
+                 (finished: {})",
+                second.is_finished()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Still waiting a while later: blocked behind the held merge, not
+        // between an acquisition and its hold.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            waiting() && !second.is_finished(),
+            "{outcome}: the resend ran past the target gate while the first merge held it"
+        );
+
+        hold.release();
+        let (status, first_receipt) = first.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        assert_eq!(status, StatusCode::OK, "{outcome}: {first_receipt}");
+        let (status, second_receipt) = second.join().unwrap();
+        drop((hold_guard, acquire_guard, gate_hold_guard));
+        assert_eq!(status, StatusCode::OK, "{outcome}: {second_receipt}");
+
+        assert_eq!(first_receipt["outcome"], outcome, "{first_receipt}");
+        assert_eq!(
+            second_receipt["outcome"], "already_up_to_date",
+            "{outcome}: the resend must find the source merged: {second_receipt}"
+        );
+        assert_eq!(second_receipt["commit"], Value::Null, "{second_receipt}");
+        let main_after = commits(app.clone()).await;
+        assert_eq!(
+            main_after.len(),
+            main_before.len() + 1,
+            "{outcome}: one merge publication"
+        );
+        assert_eq!(main_after[0], first_receipt["commit"]);
+        let people_after = people(app.clone()).await;
+        assert_eq!(
+            people_after.iter().filter(|name| *name == "Source").count(),
+            1,
+            "{outcome}: the merged row lands once: {people_after:?}"
+        );
+        assert_eq!(people_after.len(), people_before.len() + 1);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn branch_statements_dispatch_to_their_route_bodies() {
     let (_temp, app) = app_for_loaded_graph().await;
@@ -2936,6 +3428,11 @@ async fn load_csv_statement_is_denied_served_without_a_policy_and_moves_no_head(
         assert!(
             error.contains("ingress is denied for this graph"),
             "{request}: {error}"
+        );
+        assert_eq!(
+            body["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{request}: {body}"
         );
     }
     assert_eq!(
@@ -3189,9 +3686,15 @@ async fn branch_statement_refusals_name_the_door_and_the_envelope() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parse_error_precedes_policy_denial_on_every_door() {
+    // The writer may change unprotected branches, so its read reaches the
+    // route. The team member likewise reaches the route on protected main.
+    let policy = POLICY_YAML.replace(
+        "  admins: [act-ragnor]\n",
+        "  admins: [act-ragnor]\n  writers: [act-writer]\n",
+    ) + "  - id: writers-change\n    allow:\n      actors: { group: writers }\n      actions: [change]\n      branch_scope: unprotected\n";
     let (_temp, app) = app_for_loaded_graph_with_auth_tokens_and_policy(
-        &[("act-bruno", "team-token"), ("act-nobody", "nobody-token")],
-        POLICY_YAML,
+        &[("act-bruno", "team-token"), ("act-writer", "writer-token")],
+        &policy,
     )
     .await;
     let send = |path: &str, token: &str, body: Value, expected_head: bool| {
@@ -3216,7 +3719,7 @@ async fn parse_error_precedes_policy_denial_on_every_door() {
         "branch": "main"
     });
     let denied = [
-        ("/query", "nobody-token", read.clone(), false),
+        ("/query", "writer-token", read, false),
         ("/mutate", "team-token", write.clone(), false),
         ("/mutate/if-graph-commit", "team-token", write, true),
     ];
@@ -4303,6 +4806,9 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
+            show_row("cpu_threads", "0", "0", "default", "process"),
+            show_row("compute_inflight_max", "0", "0", "default", "process"),
+            show_row("bulk_compute_max", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",
@@ -4574,6 +5080,136 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
         StatusCode::OK,
         "a request may raise an environment default: {body}"
     );
+}
+
+/// `/readyz` counts the declared indexes of the served graphs by state (a load builds none, so a
+/// freshly loaded graph counts `missing`), as counts only: the first request starts a background
+/// probe and answers without waiting, a later one carries the figure, and no graph, type or
+/// property name appears in the unauthenticated body. Rust: the figure is a background derived
+/// view of a served process.
+// contract: E7, maintain:1, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let counts = &ready["index_counts"];
+    assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
+    for state in [
+        "current",
+        "lagging",
+        "incompatible",
+        "unbuildable",
+        "unsupported",
+    ] {
+        assert!(counts[state].is_u64(), "{state}: {ready}");
+    }
+    let text = ready.to_string();
+    for name in ["Person", "Company", "node:", "edge:"] {
+        assert!(
+            !text.contains(name),
+            "/readyz names no schema element ({name}): {text}"
+        );
+    }
+}
+
+/// `GET /graphs/{id}/index-status` reports the state of every declared index of a branch: a read
+/// gated like the others, defaulting to `main`, with a reason and the entities each index covers.
+/// A load builds no index, so the loaded fixture reports `missing`; an unknown branch is a 404.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn index_status_route_reports_declared_index_states_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["graph_branch"], "main");
+    assert!(report["graph_manifest_version"].as_u64().unwrap() > 0);
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty(), "{report}");
+    for index in indexes {
+        let property = index["property"].as_str().unwrap();
+        assert!(
+            !property.starts_with("__") && property != "id",
+            "{property}"
+        );
+    }
+    let person_key = indexes
+        .iter()
+        .find(|index| index["type_key"] == "node:Person")
+        .unwrap_or_else(|| panic!("a Person index is reported: {report}"));
+    assert_eq!(person_key["state"], "missing", "{report}");
+    assert_eq!(person_key["reason"], "not_built");
+    assert_eq!(person_key["entities_indexed"], 0);
+    assert!(person_key["entities_unindexed"].as_u64().unwrap() > 0);
+
+    let (status, again) = get_json(&app, g("/index-status?branch=main")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, report, "a read changes nothing");
+    let (status, refused) = get_json(&app, g("/index-status?branch=nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+}
+
+/// The raw NDJSON load route refuses a source over `load_source_max_bytes` as the one
+/// `load_source_bytes` refusal: from the declared `Content-Length` before the body is polled, and,
+/// for a body that declares nothing true, as it is collected. Both name the setting and the CSV
+/// bulk path and publish nothing. Rust: the declared length and the streamed bytes are transport
+/// facts; the embedded door's counterpart is
+/// `writes.rs::load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collection_issue_1612() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let limit = omnigraph_compiler::settings::SessionSettings::default().load_source_max_bytes();
+    let request = |declared: Option<u64>, body: Vec<u8>| {
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branch=main&mode=append"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson");
+        if let Some(declared) = declared {
+            builder = builder.header("content-length", declared.to_string());
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    for (what, declared, body) in [
+        ("declared", Some(limit + 1), b"{ not json".to_vec()),
+        ("streamed", None, vec![b'x'; limit as usize + 1]),
+    ] {
+        let (status, body) = json_response(&app, request(declared, body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {body}");
+        assert_eq!(
+            body["resource_limit"]["resource"], "load_source_bytes",
+            "{what}: {body}"
+        );
+        assert_eq!(body["resource_limit"]["limit"], limit, "{what}: {body}");
+        let text = body["error"].as_str().unwrap_or_default();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(
+                text.contains(named),
+                "{what}: the refusal names {named}: {body}"
+            );
+        }
+        assert_eq!(
+            main_head_commit_id(&app).await,
+            head,
+            "{what}: nothing published"
+        );
+    }
 }
 
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
@@ -8724,4 +9360,140 @@ async fn removed_routes_and_legacy_query_fields_refuse_without_graph_effects() {
         }
     }
     assert_eq!(main_head_commit_id(&app).await, before);
+}
+
+/// Rewrite every full-text analyzer certificate under `root` to name the previous analyzer
+/// generation (`lance11…` for `lance15…`: the same length, so the certificate's size still matches
+/// its inventory and verification reaches the generation check). This is the state a graph built
+/// by the previous engine generation is in when the current one opens it.
+fn stamp_previous_analyzer_generation(root: &std::path::Path) -> usize {
+    let mut rewritten = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains(omnigraph::FTS_ANALYZER_GENERATION), "{text}");
+                let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+                assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+                fs::write(
+                    &path,
+                    text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+                )
+                .unwrap();
+                rewritten += 1;
+            }
+        }
+    }
+    rewritten
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this build: `index status` and `/readyz` report them `incompatible` (reason, remedy token),
+/// the search is refused with the same verdict, and `index rebuild --kind full-text` makes them
+/// `current` and the search answers. The fixture is the previous generation's certificate, the
+/// one thing that generation leaves behind that this build checks.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    const SEARCH: &str =
+        "query q($q: String) { match { $d: Doc search($d.body, $q) } return { $d.slug } }";
+    let temp = init_graph_with_schema_and_data(
+        "node Doc { slug: String @key body: String @index }",
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    )
+    .await;
+    let graph = graph_path(temp.path());
+    let uri = graph.to_string_lossy().to_string();
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .ensure_indices_as(None)
+        .await
+        .unwrap();
+    let search = json!({"query": SEARCH, "name": "q", "params": {"q": "hello"}});
+
+    // Control: as built, the search answers and nothing is incompatible.
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    drop(app);
+
+    assert!(stamp_previous_analyzer_generation(&graph) >= 2);
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let incompatible: Vec<&Value> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    let mut properties: Vec<&str> = incompatible
+        .iter()
+        .map(|index| index["property"].as_str().unwrap())
+        .collect();
+    properties.sort_unstable();
+    assert_eq!(properties, ["body", "slug"], "{report}");
+    for index in &incompatible {
+        assert_eq!(index["reason"], "full_text_index_rebuild_required");
+        assert_eq!(index["remedy"], "full_text_rebuild");
+        assert!(
+            index["message"]
+                .as_str()
+                .unwrap()
+                .contains("index rebuild --kind full-text"),
+            "{index}"
+        );
+    }
+    let (status, refused) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("full_text_index_rebuild_required"),
+        "{refused}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(ready["index_counts"]["incompatible"], 2, "{ready}");
+    drop(app);
+
+    // The explicit rebuild clears it, and the search answers again.
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .rebuild_full_text_indices_on_as("main", None)
+        .await
+        .unwrap();
+    let app = build_app(AppState::open(uri).await.unwrap());
+    let (_, report) = get_json(&app, g("/index-status")).await;
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|index| index["property"] == "body" || index["property"] == "slug")
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
 }

@@ -32,12 +32,20 @@ pub(crate) enum CommandKind {
     Read,
 }
 
+/// The effect preceding the current embedded write. A claim confirms its
+/// manifest version; building clone storage can leave its marker behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorWrite {
+    StorageSetup,
+    PublishedClaim,
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Evidence {
     kind: CommandKind,
     dispatched: usize,
     writable_open: bool,
-    storage_wrote: bool,
+    prior_write: Option<PriorWrite>,
     last_request_effectful: bool,
     http_status: Option<u16>,
     retry_after: Option<String>,
@@ -56,7 +64,7 @@ tokio::task_local! {
 /// The kind of a command whose failure reports an outcome. Commands with
 /// their own failure reports (`lint`, `queries validate`, the target and
 /// credential commands, the MCP bridge, which answers each relayed request
-/// itself, cluster and managed commands) and maintenance report
+/// itself, cluster and managed commands) and other maintenance commands report
 /// none yet. The match is exhaustive, so a
 /// new command declares how its failure reads.
 pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
@@ -73,6 +81,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         | Command::Changes { .. }
         | Command::Access(_) => Some(Read),
         Command::Load(_) | Command::Mutate(_) => Some(Write),
+        Command::Cleanup(args) if args.confirm => Some(Write),
         Command::Branch { command, .. } => Some(match command {
             // A dry run is a read of both branches; it writes nothing.
             BranchCommand::Merge { dry_run: true, .. } => Read,
@@ -229,12 +238,10 @@ pub(crate) fn writable_open() {
     update(|state| state.writable_open = true);
 }
 
-/// Building the command's storage wrote before the engine ran, as read-through
-/// storage under `--base` writes a new clone root's `__clone/created` marker.
-/// An engine error then covers only the engine's part, so it no longer says
-/// that the command took no effect.
-pub(crate) fn storage_wrote() {
-    update(|state| state.storage_wrote = true);
+/// Record an effect before the next embedded write. An acknowledged claim
+/// follows a completed storage open. A later storage setup can itself fail.
+pub(crate) fn record_prior_write(effect: PriorWrite) {
+    update(|state| state.prior_write = Some(effect));
 }
 
 /// An embedded engine write's own error. The engine refuses with a typed,
@@ -303,8 +310,9 @@ impl Failure {
         // An embedded write's own refusal, before any request, says what the
         // engine did, projected with what the request path would know.
         let embedded = evidence.dispatched == 0;
+        let embedded_step = embedded && evidence.prior_write != Some(PriorWrite::StorageSetup);
         let embedded_precondition =
-            precondition.is_some_and(|value| value.http_status.is_none()) && embedded;
+            precondition.is_some_and(|value| value.http_status.is_none()) && embedded_step;
         // A refusal answers the whole command when its request was the
         // command's only effectful one, or when the command is a read.
         let single = read
@@ -372,11 +380,8 @@ impl Failure {
                 },
             }
         };
-        let served = served.or_else(|| {
-            output
-                .disposition
-                .filter(|_| engine_write && embedded && !evidence.storage_wrote)
-        });
+        let served =
+            served.or_else(|| output.disposition.filter(|_| engine_write && embedded_step));
         let not_started = !contradicted
             && (read
                 || admission.is_some()
@@ -406,8 +411,14 @@ impl Failure {
         {
             // A refusal keeps its code's action when that action is to fix
             // the request or, when nothing ran, to repeat it, as a server's
-            // own disposition does; any other is read again first.
-            match output.code.map(ErrorCode::action) {
+            // own disposition does; any other is read again first. An
+            // embedded query refusal carries its diagnostic without a code,
+            // and the same refusal served is `bad_request`: fix the query.
+            let own = output
+                .code
+                .map(ErrorCode::action)
+                .or(output.diagnostic.as_ref().map(|_| Action::Fix));
+            match own {
                 Some(Action::Fix) => Action::Fix,
                 Some(Action::Retry) if not_started => Action::Retry,
                 _ => Action::Refresh,
@@ -415,7 +426,7 @@ impl Failure {
         } else {
             Action::Reconcile
         };
-        let disposition = served.unwrap_or(DispositionOutput {
+        let mut disposition = served.unwrap_or(DispositionOutput {
             effects: if not_started {
                 Effects::None
             } else {
@@ -423,6 +434,11 @@ impl Failure {
             },
             action,
         });
+        if evidence.prior_write == Some(PriorWrite::PublishedClaim)
+            && disposition.effects == Effects::None
+        {
+            disposition.effects = Effects::Partial;
+        }
         let exit = exit_for(&disposition, conditional);
         let mut output = output;
         output.disposition = Some(disposition);
@@ -462,7 +478,7 @@ fn embedded_write_output(engine: omnigraph::error::OmniError) -> ErrorOutput {
 fn exit_for(disposition: &DispositionOutput, conditional: bool) -> i32 {
     match (disposition.effects, disposition.action) {
         (Effects::None, Action::Retry) => crate::EXIT_RETRY,
-        _ if conditional => crate::EXIT_PRECONDITION_FAILED,
+        (Effects::None, _) if conditional => crate::EXIT_PRECONDITION_FAILED,
         (Effects::Unknown | Effects::Partial, _) => crate::EXIT_OUTCOME_UNKNOWN,
         (Effects::None, _) => 1,
     }
@@ -526,7 +542,7 @@ mod tests {
     /// An embedded load's policy refusal ran nothing, its fork included: the
     /// engine checks policy before any publication. A refusal the engine marks
     /// as following an earlier publication, as a load's refusal after its
-    /// fork is, left that publication standing, and an untyped error after it
+    /// fork is, left that publication standing, and an opaque error after it
     /// may have done more.
     #[test]
     fn an_embedded_compound_write_reports_what_the_engine_did() {
@@ -546,13 +562,18 @@ mod tests {
         );
         assert_eq!(disposition(&alone)["effects"], "none");
         assert_eq!(alone.exit, 1);
-        // A refusal says what to read again; an untyped error must be
+        // A refusal says what to fix or read again; an opaque error must be
         // reconciled against the graph.
         for (after_fork, effects, action) in [
             (
-                OmniError::manifest("not valid graph NDJSON"),
+                OmniError::manifest_internal("staged table commit lost"),
                 "unknown",
                 "reconcile",
+            ),
+            (
+                OmniError::manifest("not valid graph NDJSON"),
+                "partial",
+                "fix",
             ),
             (
                 OmniError::key_conflict("node:Person", "Bob"),
@@ -610,6 +631,38 @@ mod tests {
         assert_ne!(failure.output.code, Some(ErrorCode::OutcomeUnknown));
         assert_eq!(disposition(&failure)["effects"], "none");
         assert_eq!(failure.exit, 1);
+    }
+
+    /// An embedded query refusal carries its diagnostic and no code; it asks
+    /// for the `fix` the same refusal answered as `bad_request` by a server
+    /// asks for, since the same source fails the same way again.
+    #[test]
+    fn an_embedded_query_diagnostic_asks_for_a_fix() {
+        let refused = "query name { match { $p: Person } return { $p.name } }";
+        for kind in [CommandKind::Read, CommandKind::Write] {
+            let error = omnigraph_compiler::query::parser::parse_query(refused).unwrap_err();
+            let failure = Failure::classify(
+                error.into(),
+                Evidence {
+                    kind,
+                    ..Evidence::default()
+                },
+            );
+            assert_eq!(failure.output.code, None);
+            assert_eq!(
+                failure
+                    .output
+                    .diagnostic
+                    .as_ref()
+                    .map(|value| value.code.as_str()),
+                Some("Q002")
+            );
+            assert_eq!(
+                disposition(&failure),
+                serde_json::json!({"effects": "none", "action": "fix"}),
+            );
+            assert_eq!(failure.exit, 1);
+        }
     }
 
     /// A refusal the CLI decides itself takes its code's action, as the same

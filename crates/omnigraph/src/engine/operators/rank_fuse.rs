@@ -147,6 +147,8 @@ fn ranked(
 }
 
 impl ExecutionPlan for RankFuseExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "RankFuseExec"
     }

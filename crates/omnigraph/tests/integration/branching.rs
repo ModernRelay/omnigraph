@@ -284,6 +284,101 @@ async fn branch_create_open_list_and_lazy_branching_work() {
     assert_eq!(count_rows(&main, "node:Person").await, 4);
 }
 
+/// Issue #1538: Lance cuts a dataset location at its first `?` and reads the
+/// rest as a URL query, so a branch of a graph whose root path holds a `?`
+/// lands outside the root, where a copy of the root cannot read it. Every
+/// Windows root once held one, in the verbatim prefix `\\?\C:\…`. Until Lance
+/// reads a local location as a path, such a root is refused before anything
+/// is written.
+#[tokio::test]
+async fn a_root_whose_path_has_a_question_mark_is_refused_before_any_write_issue_1538() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("q?x").join("graph");
+    let error = match Omnigraph::init(root.to_str().unwrap(), TEST_SCHEMA).await {
+        Ok(_) => panic!("init accepted a root holding '?'"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("holds '?'"), "{error}");
+    assert!(
+        fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "nothing is written for a refused root"
+    );
+}
+
+/// Issue #1538: every file of a graph, its branch's included, stays under its
+/// root, whatever the root's spelling holds, and a copy of the root reads the
+/// branch. Lance (13.0.0) opens an empty directory at the percent-encoded
+/// spelling beside a root whose name the URL path encoding escapes (`#`, `%`,
+/// a space, non-ASCII, `[`, `^`, ...): no file lands there, so those roots are
+/// accepted; that directory is the only thing allowed outside.
+#[tokio::test]
+async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_issue_1538() {
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    for name in [
+        "plain",
+        "with space",
+        "h#x",
+        "p%x",
+        "p%25x",
+        "p%3Fx",
+        "\u{e9}t\u{e9}",
+        "br[ack]ets",
+        "a^b`c{d}e|f",
+        "a+b&c=d;e,f",
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(name).join("graph");
+        let uri = root.to_str().unwrap();
+        let main = init_and_load_at(uri, TEST_SCHEMA).await;
+        main.branch_create("feature").await.unwrap();
+        mutate_branch(
+            &main,
+            "feature",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+        drop(main);
+
+        let mut outside = Vec::new();
+        files(parent.path(), &mut outside);
+        outside.retain(|path| !path.starts_with(parent.path().join(name)));
+        assert!(
+            outside.is_empty(),
+            "{name}: files written outside the root: {outside:?}"
+        );
+
+        let copy = tempfile::tempdir().unwrap();
+        let moved = copy.path().join("graph");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&root)
+            .arg(&moved)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let reopened = Omnigraph::open(moved.to_str().unwrap()).await.unwrap();
+        let branches = reopened.branch_list().await.unwrap();
+        assert!(
+            branches.iter().any(|branch| branch == "feature"),
+            "{name}: {branches:?}"
+        );
+        let snapshot = snapshot_branch(&reopened, "feature").await.unwrap();
+        assert!(snapshot.dataset("node:Person").is_some(), "{name}");
+    }
+}
+
 /// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
@@ -4513,7 +4608,7 @@ async fn branch_delete_defers_pin_collection_and_allows_recreate() {
 }
 
 #[tokio::test]
-async fn branch_names_reject_incarnation_shaped_suffixes() {
+async fn branch_create_refuses_names_no_native_ref_can_carry() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -4535,9 +4630,94 @@ async fn branch_names_reject_incarnation_shaped_suffixes() {
             "native refs are not addressable on reads either; got: {err}"
         );
     }
+    // A name no native ref can carry is refused by the branch name as
+    // written, before any effect, on every create route: never with the
+    // storage error about the internal `{name}.{ULID}` ref the caller did
+    // not write.
+    let loaded = newest_commit(&db, "main").await;
+
+    for name in [
+        "sp ace",
+        "x^y",
+        "q?x",
+        "h#x",
+        "a~b",
+        "a%2Fb",
+        "a:b",
+        "a\\b",
+        "a//b",
+        "/a",
+        "a/",
+        "a..b",
+        "end.",
+        "team/end.",
+    ] {
+        let attempts = [
+            ("create", db.branch_create(name).await),
+            (
+                "create from main",
+                db.branch_create_from("main", name).await.map(drop),
+            ),
+            (
+                "create at a commit",
+                db.branch_create_from(
+                    ReadTarget::snapshot(SnapshotId::new(loaded.graph_commit_id.clone())),
+                    name,
+                )
+                .await
+                .map(drop),
+            ),
+        ];
+        for (route, result) in attempts {
+            let (error, evidence) = result
+                .expect_err("a name no native ref can carry is refused")
+                .into_completion_evidence();
+            assert_eq!(
+                evidence,
+                Some(CompletionEvidence::BeforeEffect),
+                "{route} '{name}': {error}"
+            );
+            let OmniError::Manifest(ref manifest) = error else {
+                panic!("{route} '{name}': expected a bad request, got {error:?}");
+            };
+            assert_eq!(
+                manifest.kind,
+                ManifestErrorKind::BadRequest,
+                "{route} '{name}': {error}"
+            );
+            assert!(
+                manifest
+                    .message
+                    .starts_with(&format!("branch name '{name}' ")),
+                "{route} '{name}' must be refused by the name as written; got: {error}"
+            );
+            let names_a_native_ref = manifest.message.match_indices('.').any(|(dot, _)| {
+                let suffix = &manifest.message.as_bytes()[dot + 1..];
+                suffix.len() >= 26
+                    && suffix[..26]
+                        .iter()
+                        .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+            });
+            assert!(
+                !names_a_native_ref && !manifest.message.contains("Ref is invalid"),
+                "{route} '{name}' must not name the internal native ref; got: {error}"
+            );
+        }
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+
+    // Letters and digits of any script, '.', '-', '_' and '/' stay legal.
+    for name in ["é/ü", "team/v1.2-rc_3", ".hidden"] {
+        db.branch_create(name).await.unwrap();
+    }
     // Ordinary dotted names stay legal.
     db.branch_create("release.1.2").await.unwrap();
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "release.1.2"]);
+    let mut listed = db.branch_list().await.unwrap();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![".hidden", "main", "release.1.2", "team/v1.2-rc_3", "é/ü"]
+    );
 }
 
 #[tokio::test]
@@ -4667,11 +4847,11 @@ fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// A tree no row names whose directory is an ancestor of a live branch's tree
-/// (a pre-namespace layout, or a create that crashed before its row) loses
-/// its own layout directories alone: the live descendant reads as before.
+/// A bare prefix has no v20 lifetime. Its layout directories can contain a
+/// live branch created after authorization. Only the retired sibling's
+/// incarnation belongs to the sweep.
 #[tokio::test]
-async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
+async fn cleanup_reclaims_a_retired_sibling_and_preserves_an_unowned_manifest_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
@@ -4684,13 +4864,27 @@ async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
         .unwrap();
     let tree_root = dir.path().join("__manifest/tree");
     let child_tree = tree_root.join(&child_native);
+    db.branch_create("feature/retired").await.unwrap();
+    let retired_native = helpers::native_ref_for(&manifest, "feature/retired")
+        .await
+        .unwrap();
+    let retired_tree = tree_root.join(&retired_native);
+    db.branch_delete("feature/retired").await.unwrap();
+    assert!(retired_tree.join("_versions").is_dir());
+
     let orphan = tree_root.join("feature");
     assert!(
         child_tree.starts_with(&orphan),
         "test setup: the orphan is an ancestor directory"
     );
     copy_dir_all(&child_tree, &orphan);
-    assert!(orphan.join("_versions").is_dir());
+    let foreign_manifest = std::fs::read_dir(orphan.join("_versions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let foreign_bytes = std::fs::read(&foreign_manifest).unwrap();
 
     let rows = db
         .cleanup_as(
@@ -4708,23 +4902,22 @@ async fn cleanup_removes_an_orphan_tree_above_a_live_child_tree() {
         .find(|row| row.type_key == "__manifest")
         .unwrap();
     assert_eq!(manifest_row.manifest_trees_removed, 1);
-    assert_eq!(manifest_row.branch_entries_removed, 0);
+    assert_eq!(manifest_row.branch_entries_removed, 1);
     assert!(
-        !orphan.join("_versions").exists(),
-        "the orphan's layout directories are gone"
+        !retired_tree.exists(),
+        "the retired lifetime is reclaimable"
     );
-    assert!(
-        orphan.is_dir(),
-        "the directory above a live child's tree stays"
-    );
+    assert_eq!(std::fs::read(&foreign_manifest).unwrap(), foreign_bytes);
     assert!(child_tree.join("_versions").is_dir());
     assert_eq!(
         count_rows_branch(&db, "feature/child", "node:Person").await,
         4
     );
-    db.branch_create("feature/new-child").await.unwrap();
+    db.branch_create("feature/_versions/new-child")
+        .await
+        .unwrap();
     assert_eq!(
-        count_rows_branch(&db, "feature/new-child", "node:Person").await,
+        count_rows_branch(&db, "feature/_versions/new-child", "node:Person").await,
         4
     );
 }

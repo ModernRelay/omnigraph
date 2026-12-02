@@ -31,7 +31,7 @@ use crate::storage::{
     storage_kind_for_uri, write_queue_root_identity,
 };
 use crate::storage_layer::SnapshotHandle;
-use crate::table_store::TableStore;
+use crate::table_store::{ExternalSourceProbe, TableStore};
 
 pub(crate) mod collector;
 mod export;
@@ -75,13 +75,14 @@ pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
-    PendingIndex, RebuiltFullTextIndex,
+    IndexRemedy, IndexState, IndexStateCounts, IndexStatus, IndexStatusReport, PendingIndex,
+    RebuiltFullTextIndex,
 };
 
 use super::commit_graph::GraphCommit;
 use super::manifest::{
-    GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange, SchemaContractRow,
-    TableRegistration, TableTombstone,
+    ClaimPublication, GenesisManifestAttempt, HistoryReleaseBytes, ManifestChange,
+    SchemaContractRow, TableRegistration, TableTombstone,
 };
 use super::schema_state::{
     SchemaContractIdentity, render_schema_contract, snapshot_contract_identity,
@@ -157,16 +158,12 @@ enum CreateStart {
 /// once, to prove the commit is retained.
 const BRANCH_START_RETENTION_PROBES: usize = 8;
 
-/// A start at `commit_id` refused because cleanup reclaimed the version of
-/// `entry` the commit pins.
-fn branch_start_not_retained(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
-    OmniError::branch_start_refused(
-        commit_id,
-        BranchStartRefusal::NotRetained {
-            table_key: entry.type_key.clone(),
-            published_dataset_version: entry.published_dataset_version,
-        },
-    )
+/// A retained snapshot is missing the table data it promised its readers.
+fn missing_branch_start_pin(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
+    OmniError::manifest_internal(format!(
+        "retained commit '{commit_id}' is missing data for {} at version {}",
+        entry.type_key, entry.published_dataset_version
+    ))
 }
 
 /// A merge's disposition and the graph commit published by that invocation.
@@ -812,6 +809,27 @@ impl Omnigraph {
         Self::open_with_storage_and_mode(uri, storage_for_uri(uri)?, OpenMode::ReadWrite).await
     }
 
+    /// Bind a freshly opened graph to its cluster ledger generation. All branch
+    /// coordinators and write attempts opened by this handle inherit the binding.
+    /// The embedding host is trusted to own the graph's storage and supply its
+    /// verified ledger generation. Cluster clients use `ClusterAdmission::bind_graph`;
+    /// generations supplied in client requests confer no ownership.
+    pub fn with_writer_admission(mut self, generation: u64) -> Self {
+        let coordinator = self
+            .coordinator
+            .load()
+            .capture_for_branch_control()
+            .with_writer_admission(Some(generation));
+        self.coordinator = Arc::new(ArcSwap::from_pointee(coordinator));
+        *self.merge_authority_cache.get_mut() = None;
+        self
+    }
+
+    /// The admission captured by a managed handle. Standalone opens have none.
+    pub fn writer_admission(&self) -> Option<u64> {
+        self.coordinator.load().writer_admission()
+    }
+
     /// Open within a caller-owned storage lifetime, including all Lance writes.
     pub async fn open_with_io_scope(
         uri: &str,
@@ -1106,6 +1124,14 @@ impl Omnigraph {
     ) -> Result<Self> {
         self.table_store = self.table_store.with_external_blob_policy(policy)?;
         Ok(self)
+    }
+
+    /// Probe one `load csv` source under this handle's external Blob policy:
+    /// the authorization, the `HEAD` and one `GET` of the first byte that a
+    /// load of it would start with, as [`ExternalSourceProbe`] reports them.
+    /// No payload is parsed and the graph is untouched.
+    pub async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        self.table_store.probe_external_source(uri).await
     }
 
     /// Policy-aware Blob materializer for internal rewrite/merge paths that
@@ -1443,6 +1469,17 @@ impl Omnigraph {
         schema_apply::prepare_schema_settlement(self, original, actor).await
     }
 
+    /// Inspect the exact base and candidate of a stopped owner's persisted
+    /// schema operation. Missing evidence returns `Unknown` without publishing.
+    pub async fn inspect_prepared_schema_settlement_as(
+        &self,
+        original: &PreparedSchemaApply,
+        settlement: &PreparedSchemaSettlement,
+        actor: Option<&str>,
+    ) -> Result<SchemaApplySettlement> {
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, false).await
+    }
+
     /// Settle a stopped owner's original schema intent without replaying it.
     /// May publish the persisted neutral fence at the original candidate only.
     /// The caller must exclude cleanup/other writers and establish prior native
@@ -1453,7 +1490,7 @@ impl Omnigraph {
         settlement: &PreparedSchemaSettlement,
         actor: Option<&str>,
     ) -> Result<SchemaApplySettlement> {
-        schema_apply::settle_prepared_schema(self, original, settlement, actor).await
+        schema_apply::settle_prepared_schema(self, original, settlement, actor, true).await
     }
 
     /// Apply a schema migration with an explicit actor for engine-layer
@@ -1600,7 +1637,9 @@ impl Omnigraph {
                 .await?
             }
         };
-        Ok(coordinator.sharing_history(self.history.clone()))
+        Ok(coordinator
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history.clone()))
     }
 
     /// Capture a source after the branch-control gates and schema-state checks.
@@ -3946,13 +3985,16 @@ impl Omnigraph {
         table_ops::graph_index(self).await
     }
 
-    pub(crate) async fn graph_index_for_resolved(
+    /// The graph index of `edge_types` at `snapshot`, from this handle's
+    /// cache: a live target and a historical version whose edge tables are
+    /// the same share one index.
+    pub(crate) async fn graph_index_for_snapshot(
         &self,
-        resolved: &ResolvedTarget,
+        snapshot: &Snapshot,
         edge_types: &std::collections::HashMap<String, (String, String)>,
         system_columns: SystemColumns,
     ) -> Result<Arc<crate::graph_index::GraphIndex>> {
-        table_ops::graph_index_for_resolved(self, resolved, edge_types, system_columns).await
+        table_ops::graph_index_for_snapshot(self, snapshot, edge_types, system_columns).await
     }
 
     /// [`Self::ensure_indices_on_as`] on this handle's current branch,
@@ -3987,6 +4029,75 @@ impl Omnigraph {
         actor: Option<&str>,
     ) -> Result<IndexBuildResult> {
         table_ops::ensure_indices_on_as(self, branch, actor).await
+    }
+
+    /// The status of every declared index of `branch`'s types, from one pinned
+    /// snapshot: for each, a state (`current`, `missing`, `lagging`,
+    /// `incompatible`, `unbuildable` or `unsupported`), a reason, and the
+    /// entities it covers and does not. A read built on the enumeration and
+    /// segment rules `index build` plans with, and on the search gate's own
+    /// verifier for `incompatible`, so the report and the build agree; it
+    /// publishes nothing and starts nothing. A
+    /// load builds no index, so a loaded type reports `missing` until `index
+    /// build` (or a served `optimize`) runs. `only` restricts the report to
+    /// those table keys (`node:Person`). Answers are correct in every state; the
+    /// states differ in cost, and `incompatible` in whether a full-text search
+    /// is served at all.
+    pub async fn index_status(
+        &self,
+        branch: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        table_ops::index_status_on_branch(
+            self,
+            branch.as_deref(),
+            only,
+            table_ops::TrainabilityProbe::Probe,
+        )
+        .await
+    }
+
+    /// [`Self::index_status_unprobed`] read at the graph commit `commit_id`
+    /// (a load's own commit) rather than at the branch head.
+    pub async fn index_status_unprobed_at_commit(
+        &self,
+        branch: &str,
+        commit_id: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        let snapshot = self
+            .snapshot_of(ReadTarget::snapshot(SnapshotId::new(commit_id)))
+            .await?;
+        table_ops::index_status_on_snapshot(
+            self,
+            branch.as_deref(),
+            snapshot,
+            only,
+            table_ops::TrainabilityProbe::Skip,
+        )
+        .await
+    }
+
+    /// [`Self::index_status`] without the trainability probe: a vector
+    /// property whose index is absent reports `missing`, never `unbuildable`,
+    /// because deciding it scans the column. For the paths that run after every
+    /// load and on every readiness refresh, where the report must stay a
+    /// metadata read.
+    pub async fn index_status_unprobed(
+        &self,
+        branch: &str,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let branch = normalize_branch_name(branch)?;
+        table_ops::index_status_on_branch(
+            self,
+            branch.as_deref(),
+            only,
+            table_ops::TrainabilityProbe::Skip,
+        )
+        .await
     }
 
     /// Fully rebuild all declared or existing supported full-text indexes from
@@ -4043,7 +4154,8 @@ impl Omnigraph {
     /// Remove Lance manifests (and the fragments they uniquely own) per the
     /// given [`optimize::CleanupPolicyOptions`]. Destructive to version
     /// history. See [`optimize`] for details. Requires `reclaim` before any
-    /// effect; a run covers every branch, so the check names none.
+    /// effect; a run covers every branch, so the check names none. If main
+    /// is claimed, the handle must hold its current claim to start the sweep.
     pub async fn cleanup_as(
         &self,
         options: optimize::CleanupPolicyOptions,
@@ -4052,16 +4164,22 @@ impl Omnigraph {
         optimize::cleanup_all_datasets(self, options, actor).await
     }
 
-    /// The tracing collector's plan for `options`, deleting nothing and taking
-    /// no writer gate: each live branch is judged from one `__manifest`
-    /// snapshot, and a publication that lands during the run is judged by
-    /// the next one.
+    /// The tracing collector's plan for `options`, deleting nothing, writing
+    /// nothing and taking no writer gate, so read access to the graph is
+    /// enough: each live branch is judged from one `__manifest` snapshot, and
+    /// a publication that lands during the run is judged by the next one.
+    /// Unreferenced objects are dated by this host's clock, not the store's,
+    /// so the plan estimates what a sweep starting now would collect; only a
+    /// sweep (`cleanup_as`) reads the store's clock, which writes one object
+    /// per store.
     pub async fn cleanup_plan(
         &self,
         options: optimize::CleanupPolicyOptions,
     ) -> Result<collector::CollectorReport> {
         let branches = optimize::cleanup_graph_branches(self).await?;
-        collector::plan_collection(self, &options, &branches).await
+        let cutoff = options.cutoff(crate::dst_clock::now_utc)?;
+        let mut clock = collector::OrphanClock::advisory(crate::dst_clock::now_utc());
+        collector::plan_collection(self, options.keep_versions, cutoff, &branches, &mut clock).await
     }
 
     /// The marked paths of `report` that the tables' object stores do not
@@ -4241,6 +4359,22 @@ impl Omnigraph {
         self.branch_create_from_as(from, name, None).await
     }
 
+    pub(crate) fn enforce_branch_create_from(
+        &self,
+        source: &str,
+        target: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::BranchCreate,
+            &omnigraph_policy::ResourceScope::BranchTransition {
+                source: source.to_string(),
+                target: target.to_string(),
+            },
+            actor,
+        )
+    }
+
     /// Create `name` from `from` with an explicit actor for engine-layer
     /// policy enforcement (MR-722 fan-out): a branch, whose head the new
     /// branch starts at, or a published graph commit
@@ -4265,23 +4399,13 @@ impl Omnigraph {
     ) -> Result<BranchCreated> {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
-                self.enforce(
-                    omnigraph_policy::PolicyAction::BranchCreate,
-                    &omnigraph_policy::ResourceScope::BranchTransition {
-                        source: branch.clone(),
-                        target: name.to_string(),
-                    },
-                    actor,
-                )?;
+                self.enforce_branch_create_from(&branch, name, actor)?;
                 CreateStart::Head(branch)
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
-                let scope = omnigraph_policy::ResourceScope::BranchTransition {
-                    source: addressed.target_branch().unwrap_or("main").to_string(),
-                    target: name.to_string(),
-                };
-                match self.enforce(omnigraph_policy::PolicyAction::BranchCreate, &scope, actor) {
+                let source = addressed.target_branch().unwrap_or("main");
+                match self.enforce_branch_create_from(source, name, actor) {
                     Err(OmniError::Policy(_)) if actor.is_some() => {
                         return Err(commit_not_found(&id));
                     }
@@ -4380,9 +4504,23 @@ impl Omnigraph {
                 from,
             },
             (CreateStart::Commit(commit), Some(record)) => {
-                self.prove_commit_start(&source_coord, &record)
-                    .await
-                    .map_err(OmniError::before_effect)?;
+                let point =
+                    super::manifest::cleanup_release::ReleaseSnapshot::from_lineage(&record.commit)
+                        .map_err(OmniError::before_effect)?;
+                if let Err(error) = self.prove_commit_start(&source_coord, &record).await {
+                    // A failed physical probe needs the latest completed decision
+                    // to distinguish reclaimed data from a damaged retained pin.
+                    // A successful probe goes straight to the registration CAS,
+                    // which checks the release against every attempted main head.
+                    source_coord
+                        .captured_manifest_probe()
+                        .current_cleanup_release()
+                        .await
+                        .map_err(OmniError::before_effect)?
+                        .check_completed_snapshot(&point, None)
+                        .map_err(OmniError::before_effect)?;
+                    return Err(error.before_effect());
+                }
                 source_coord
                     .branch_create_at(&target_branch, &record)
                     .await?;
@@ -4501,7 +4639,7 @@ impl Omnigraph {
                 let dataset = match self.table_store.open_at_entry(&entry).await {
                     Ok(dataset) => dataset,
                     Err(OmniError::HistoricalVersionReclaimed { .. }) => {
-                        return Err(branch_start_not_retained(commit_id, &entry));
+                        return Err(missing_branch_start_pin(commit_id, &entry));
                     }
                     Err(error) => return Err(error),
                 };
@@ -4519,7 +4657,7 @@ impl Omnigraph {
             .await?
         {
             None => Ok(()),
-            Some(type_key) => Err(branch_start_not_retained(
+            Some(type_key) => Err(missing_branch_start_pin(
                 commit_id,
                 entries.get(&type_key).ok_or_else(|| {
                     OmniError::manifest_internal(format!(
@@ -4548,9 +4686,10 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
     ) -> Result<BranchListing> {
         self.ensure_schema_state_valid().await?;
-        let listing = crate::db::manifest::list_graph_branches_detailed(
+        let listing = crate::db::manifest::list_graph_branches_detailed_for_admission(
             self.uri(),
             &self.control_session(),
+            self.writer_admission(),
             can_read,
         )
         .await?;
@@ -5136,24 +5275,50 @@ impl Omnigraph {
     /// written. Every claim is a takeover: the engine does not decide that
     /// the previous owner is gone.
     pub async fn claim_branch_writer_as(&self, branch: &str, actor: Option<&str>) -> Result<u64> {
+        self.claim_branch_writer_with_outcome_as(branch, actor)
+            .await
+            .map(|(epoch, _)| epoch)
+    }
+
+    /// Claim the writer epoch as [`Self::claim_branch_writer_as`] does,
+    /// returning the held epoch and whether this call published a new version.
+    pub async fn claim_branch_writer_with_outcome_as(
+        &self,
+        branch: &str,
+        actor: Option<&str>,
+    ) -> Result<(u64, ClaimPublication)> {
         self.enforce(
             omnigraph_policy::PolicyAction::BranchClaim,
             &omnigraph_policy::ResourceScope::TargetBranch(branch.to_string()),
             actor,
         )?;
         let target = normalize_branch_name(branch)?;
-        let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        let _schema_permit = self.write_queue().acquire_schema_exclusive().await?;
         let _branch_guard = self.write_queue().acquire_branch(target.as_deref()).await?;
         let installed = self.coordinator.load_full();
         let mut claimed = self
             .open_coordinator_for_branch(target.as_deref())
             .await
             .map_err(OmniError::before_effect)?;
-        let epoch = claimed.claim_writer_epoch().await;
-        if target.as_deref() == installed.current_branch() {
-            self.install_coordinator(claimed, &installed);
+        let claim = claimed.claim_writer_epoch().await;
+        if target.as_deref() == installed.current_branch()
+            && self.install_coordinator(claimed, &installed)
+        {
+            // A schema publication can win the version the claim first tried,
+            // so the handle serves the schema and tables of the head it now
+            // holds, whether or not the claim landed.
+            self.invalidate_read_caches().await;
+            let reloaded = self.reload_schema_view_from_coordinator().await;
+            if let Ok((_, publication)) = claim {
+                reloaded.map_err(|error| match publication {
+                    ClaimPublication::Published => {
+                        error.before_effect().after_earlier_publication()
+                    }
+                    ClaimPublication::AlreadyHeld => error.before_effect(),
+                })?;
+            }
         }
-        epoch
+        claim
     }
 
     /// Drop the unpublished commit `commit_id`, under `commit_drop` on its
@@ -5835,6 +6000,10 @@ pub struct BranchListing {
 /// lifetime's.
 #[derive(Debug, Clone)]
 pub struct BranchDetail {
+    /// The epoch on the current branch incarnation's latest manifest.
+    pub writer_epoch: u64,
+    /// Whether this handle's admission holds that freshly observed epoch.
+    pub held: bool,
     pub name: String,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. `None` while the branch has
@@ -5878,6 +6047,8 @@ impl BranchDetail {
         });
         Self {
             name: detail.name,
+            writer_epoch: detail.writer_epoch,
+            held: detail.held,
             head,
             from: detail.from,
             from_commit_id: detail.from_commit_id,

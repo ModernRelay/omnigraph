@@ -1,3 +1,5 @@
+mod sort_input;
+
 use crate::storage_layer::WriteBudget;
 use arrow_array::{
     Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray, StructArray, UInt64Array,
@@ -17,6 +19,7 @@ use datafusion::execution::{
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream,
     coalesce_partitions::CoalescePartitionsExec,
+    execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
     sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
     stream::RecordBatchStreamAdapter,
 };
@@ -24,12 +27,14 @@ use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use lance::Dataset;
 use lance::blob::BlobArrayBuilder;
+use lance::dataset::index::DatasetIndexRemapperOptions;
+use lance::dataset::optimize::IndexRemapperOptions;
 use lance::dataset::optimize::{
     CompactionMetrics, CompactionOptions, CompactionPlan, TaskData, plan_compaction,
 };
 use lance::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream, Scanner};
 use lance::dataset::transaction::{
-    Operation, RewriteGroup, Transaction, TransactionBuilder, UpdateMode,
+    Operation, RewriteGroup, RewrittenIndex, Transaction, TransactionBuilder, UpdateMode,
 };
 use lance::dataset::write::merge_insert::inserted_rows::{KeyExistenceFilterBuilder, KeyValue};
 use lance::dataset::write::merge_insert::{
@@ -41,7 +46,7 @@ use lance::dataset::{
 };
 use lance::datatypes::Schema as LanceSchema;
 use lance::index::DatasetIndexExt;
-use lance::index::scalar::IndexDetails;
+use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
 use lance_core::{
     datatypes::BlobHandling,
     utils::{
@@ -50,7 +55,7 @@ use lance_core::{
     },
 };
 use lance_datafusion::exec::{
-    ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
+    ExecutionStatsCallback, ExecutionSummaryCounts, LanceExecutionOptions,
     collect_execution_metrics,
 };
 use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
@@ -134,10 +139,10 @@ fn budgeted_file_writer_options(write_budget: WriteBudget) -> FileWriterOptions 
 pub(crate) const ORDERED_SCAN_MEMORY_BYTES: u64 = 150 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_SCRATCH_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_EXECUTION_BATCH_ROWS: usize = 8_192;
-// Lance uses the same guard below its own SortExecs because a sorter cannot
-// spill its first input batch. One quarter of the production pool is 37.5 MiB,
-// above OmniGraph's 32 MiB logical write envelope while leaving room for sort
-// bookkeeping. Tests with smaller pools derive the same fraction dynamically.
+// The sorter cannot spill its first input batch. One quarter of the
+// production pool is 37.5 MiB, above Omnigraph's 32 MiB logical write
+// envelope while leaving room for sort bookkeeping. Tests with smaller
+// pools derive the same fraction dynamically.
 pub(crate) const ORDERED_SCAN_MAX_INPUT_BATCH_BYTES: u64 = ORDERED_SCAN_MEMORY_BYTES / 4;
 
 /// Soft scanner hints of the streamed id scans behind delete and Overwrite removal.
@@ -160,12 +165,12 @@ pub(crate) fn sort_input_batch_bytes(memory_limit: u64) -> usize {
     (memory_limit / 4).clamp(1, ORDERED_SCAN_MAX_INPUT_BATCH_BYTES) as usize
 }
 
-/// `plan` with a `HardCapBatchSizeExec` of `input_batch_bytes` under every
+/// `plan` with a `SortInputExec` of `input_batch_bytes` under every
 /// `SortExec`, its partitions merged into one stream: in order when the plan
 /// declares an output ordering, otherwise as they arrive.
 ///
-/// DataFusion cannot spill a first `SortExec` input batch larger than its
-/// memory pool; Lance applies the same hard cap below the sorts of MergeInsert.
+/// Lance splits oversized batches. Omnigraph also refuses a single row that
+/// exceeds the cap before DataFusion attempts to reserve it.
 pub(crate) fn cap_sort_inputs_and_merge_partitions(
     plan: Arc<dyn ExecutionPlan>,
     input_batch_bytes: usize,
@@ -177,13 +182,16 @@ pub(crate) fn cap_sort_inputs_and_merge_partitions(
                     .children()
                     .into_iter()
                     .map(|child| {
-                        Arc::new(HardCapBatchSizeExec::new(
+                        Arc::new(sort_input::SortInputExec::new(
                             Arc::clone(child),
                             input_batch_bytes,
                         )) as Arc<dyn ExecutionPlan>
                     })
                     .collect();
-                Ok(Transformed::yes(node.with_new_children(children)?))
+                Ok(Transformed::yes(node.replace_children(
+                    children,
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?))
             } else {
                 Ok(Transformed::no(node))
             }
@@ -243,6 +251,7 @@ pub(crate) const PIPELINED_IO_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 /// ordered plan after `scan_stream_with` chose the ordinary Lance executor.
 pub(crate) struct ScanTuning<'a> {
     scanner: &'a mut Scanner,
+    boolean_full_text: bool,
     full_text_columns: Option<HashSet<String>>,
     /// FTS-index demand of the typed filters set through this surface, unioned
     /// over every `filter_expr` call although Lance keeps only the last filter:
@@ -291,10 +300,18 @@ impl PreparedScan {
         }
         let mut tuning = ScanTuning {
             scanner: &mut scanner,
+            boolean_full_text: false,
             full_text_columns: None,
             filter_demand: FtsFilterDemand::default(),
         };
         configure(&mut tuning)?;
+        // Lance 15's Boolean FTS leaves can consume the same scalar-index
+        // prefilter more than once. With a residual predicate, one leaf can
+        // receive no IDs and discard every match. Evaluate the scalar filter
+        // from rows while retaining the text indexes and eligibility placement.
+        if tuning.boolean_full_text {
+            tuning.scanner.use_scalar_index(false);
+        }
         let full_text_columns = tuning.full_text_columns;
         let filter_demand = tuning.filter_demand;
         Ok(Self {
@@ -390,6 +407,10 @@ impl ScanTuning<'_> {
         } else {
             query.columns()
         };
+        self.boolean_full_text = matches!(
+            query.query,
+            lance_index::scalar::inverted::query::FtsQuery::Boolean(_)
+        );
         self.scanner.full_text_search(query)?;
         self.full_text_columns = Some(columns);
         Ok(self)
@@ -451,45 +472,19 @@ fn mark_ordered_scan_resource_error(
     error: DataFusionError,
     memory_limit: u64,
     scratch_limit: u64,
-    input_batch_limit: u64,
 ) -> DataFusionError {
-    let message = error.to_string();
-    if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
-        let (resource, limit) = if is_scratch_exhaustion(&error) {
-            ("ordered_scan_scratch_bytes", scratch_limit)
-        } else {
-            ("ordered_scan_memory_bytes", memory_limit)
-        };
+    let refused = if is_scratch_exhaustion(&error) {
+        Some(("ordered_scan_scratch_bytes", scratch_limit))
+    } else if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
+        Some(("ordered_scan_memory_bytes", memory_limit))
+    } else {
+        None
+    };
+    if let Some((resource, limit)) = refused {
         return OmniError::resource_limit(resource, limit, limit.saturating_add(1))
             .into_datafusion_external();
     }
-    if message.contains("single row is") && message.contains("maximum allowed batch size") {
-        // Report the byte count Lance actually measured, not a synthetic
-        // `limit + 1`: the measured size is the only evidence that tells a
-        // genuinely oversized decoded row from an inflated shared-buffer
-        // measurement (Lance sizes an un-split single-row batch with
-        // `get_array_memory_size`, which counts shared parent buffers). The
-        // sentinel remains only for an unparseable upstream message.
-        let actual = parse_single_row_batch_bytes(&message)
-            .unwrap_or_else(|| input_batch_limit.saturating_add(1));
-        return OmniError::resource_limit(
-            "ordered_scan_input_batch_bytes",
-            input_batch_limit,
-            actual,
-        )
-        .into_datafusion_external();
-    }
     error
-}
-
-/// Defensively extract `N` from Lance's `"a single row is N bytes which
-/// exceeds the maximum allowed batch size of M bytes"` message. Lance exposes
-/// no typed variant for this hard-cap failure yet; keep the parse tolerant so
-/// an upstream wording drift degrades to the sentinel, never to a panic.
-fn parse_single_row_batch_bytes(message: &str) -> Option<u64> {
-    let after = message.split("single row is ").nth(1)?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 fn collect_ordered_scan_spills(plan: &dyn ExecutionPlan, counts: &mut ExecutionSummaryCounts) {
@@ -657,7 +652,7 @@ fn resolved_data_file_key<'a>(
     dataset: &'a Dataset,
     base_id: Option<u32>,
     path: &'a str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
         Some(base_id) => dataset
@@ -666,15 +661,16 @@ fn resolved_data_file_key<'a>(
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
-    Some((scheme_free_root(root), path))
+    Some((local_location(root), path))
 }
 
 /// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
 /// by a stored base path compares equal; a non-file scheme stays as it is.
-fn scheme_free_root(root: &str) -> &str {
-    root.strip_prefix("file://")
-        .unwrap_or(root)
-        .trim_end_matches('/')
+fn local_location(root: &str) -> String {
+    match crate::storage::LocalRoot::parse_as_written(root) {
+        Ok(local) if omnigraph_storage::names_local_path(root) => local.as_storage_str().to_owned(),
+        _ => root.trim_end_matches('/').to_owned(),
+    }
 }
 
 /// Whether two fragment incarnations hold byte-identical row data: same
@@ -741,24 +737,14 @@ fn data_file_identical(
         }
 }
 
-/// Whether two deletion-file references name the same physical deletion file.
-/// `(read_version, id, file_type, base_id)` pins the uniquely-named file; a
-/// false negative only costs two deletion-vector reads whose content diff
-/// comes back empty (superset-safe).
+/// Equal deletion descriptors refer to identical masks, whether Lance stores
+/// them in the manifest or in a file. Different descriptors are compared by
+/// reading their masks.
 pub(crate) fn deletion_file_identical(
     base_meta: &lance_table::format::Fragment,
     side_meta: &lance_table::format::Fragment,
 ) -> bool {
-    match (&base_meta.deletion_file, &side_meta.deletion_file) {
-        (None, None) => true,
-        (Some(base_file), Some(side_file)) => {
-            base_file.read_version == side_file.read_version
-                && base_file.id == side_file.id
-                && base_file.file_type == side_file.file_type
-                && base_file.base_id == side_file.base_id
-        }
-        _ => false,
-    }
+    base_meta.deletion_file == side_meta.deletion_file
 }
 
 pub(crate) async fn fragment_deletion_vector(
@@ -970,6 +956,7 @@ pub(crate) fn certified_insert_absence_rows(
         new_fragments,
         fields_modified,
         compacted_sstables,
+        mem_wal_dir_id,
         fields_for_preserving_frag_bitmap,
         update_mode,
         inserted_rows_filter,
@@ -983,6 +970,7 @@ pub(crate) fn certified_insert_absence_rows(
         || new_fragments.is_empty()
         || !fields_modified.is_empty()
         || !compacted_sstables.is_empty()
+        || mem_wal_dir_id.is_some()
         || fields_for_preserving_frag_bitmap != expected_schema_preorder_ids
         || update_mode != &Some(UpdateMode::RewriteRows)
         || updated_fragment_offsets.is_some()
@@ -1391,6 +1379,29 @@ async fn commit_detached(
         .map_err(|error| OmniError::storage(error).unpublished())
 }
 
+/// After a detached commit lands, and before anything publishes it: prove
+/// that every object the committed version added on `base` is still on the
+/// store and protected from `cleanup`'s orphan rule
+/// (`collector::verify_staged_objects`). Every table effect of an online
+/// writer passes here, through [`TableStore::commit_staged_detached`] or
+/// [`TableStore::commit_full_text_declarations`]; a refusal leaves the
+/// detached version as unpublished staging and the graph unchanged. The
+/// offline `omnigraph upgrade` conversion of `__manifest` stages and commits
+/// attached, without this check: its graph refuses every other opener, so no
+/// `cleanup` can run between its two steps.
+async fn verify_committed_objects(
+    base: &Dataset,
+    committed: &Dataset,
+    transactions: &[Transaction],
+) -> Result<()> {
+    let transactions: Vec<&Transaction> = transactions.iter().collect();
+    // Whatever stops the check, nothing is published: an opaque failure of
+    // it carries that evidence from here.
+    crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions)
+        .await
+        .map_err(OmniError::unpublished)
+}
+
 /// The columns of `columns` that hold no full-text segment once `effect`
 /// commits on `base` (or on `base` itself, with no effect). Decided from the
 /// base and the operation as Lance's manifest build decides, never by reading
@@ -1584,6 +1595,87 @@ struct PreflightedExternalBlob {
     object_size: u64,
     e_tag: Option<String>,
     version: Option<String>,
+}
+
+/// Why an external object's `HEAD` or `GET` gave no object: the URI resolves
+/// to no store, or the store answered with an error.
+enum ExternalObjectFault {
+    Resolve(String),
+    Store(object_store::Error),
+}
+
+impl ExternalObjectFault {
+    fn text(&self) -> String {
+        match self {
+            Self::Resolve(text) => text.clone(),
+            Self::Store(error) => error.to_string(),
+        }
+    }
+
+    fn into_error(self, uri: &str) -> OmniError {
+        OmniError::external_blob_source(uri, self.text())
+    }
+
+    /// The store's answer as a probe verdict: no object is `Missing`, a
+    /// refused credential or action `Denied`, everything else `Error`.
+    fn into_probe(self) -> ExternalSourceProbe {
+        let text = self.text();
+        match self {
+            Self::Store(object_store::Error::NotFound { .. }) => ExternalSourceProbe::Missing(text),
+            Self::Store(
+                object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. },
+            ) => ExternalSourceProbe::Denied(text),
+            Self::Resolve(_) | Self::Store(_) => ExternalSourceProbe::Error(text),
+        }
+    }
+}
+
+/// What one `load csv` source answers to the engine's probe
+/// ([`TableStore::probe_external_source`]): the policy's authorization, the
+/// `HEAD` every external read starts from, then one `GET` of the first byte
+/// under the `If-Match` and version the load's reads carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalSourceProbe {
+    /// The object is readable: its size, and whether the store named a
+    /// version id that every read of it is pinned to.
+    Readable { size: u64, versioned: bool },
+    /// The policy refused the URI, or the store refused the credential or the
+    /// action; the refusal as the policy or the store worded it.
+    Denied(String),
+    /// The store has no object at the URI.
+    Missing(String),
+    /// The URI resolves to no store, or the store answered otherwise (a
+    /// timeout, an object replaced between the `HEAD` and the `GET`).
+    Error(String),
+}
+
+/// The `HEAD` every external read starts from: the store and path the
+/// registry resolves `normalized` to, then the object's metadata.
+async fn head_external_object(
+    registry: Arc<lance::io::ObjectStoreRegistry>,
+    normalized: NormalizedExternalBlobUri,
+) -> std::result::Result<PreflightedExternalBlob, ExternalObjectFault> {
+    let uri = normalized.as_str().to_string();
+    let (store, path) = lance::io::ObjectStore::from_uri_and_params(
+        registry,
+        &uri,
+        &lance::io::ObjectStoreParams::default(),
+    )
+    .await
+    .map_err(|error| ExternalObjectFault::Resolve(error.to_string()))?;
+    crate::instrumentation::record_external_blob_probe();
+    let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+        .await
+        .map_err(ExternalObjectFault::Store)?;
+    Ok(PreflightedExternalBlob {
+        normalized_uri: normalized,
+        store,
+        path,
+        object_size: meta.size,
+        e_tag: meta.e_tag,
+        version: meta.version,
+    })
 }
 
 /// One external object as a `load csv` statement captured it: the bytes of
@@ -1787,6 +1879,22 @@ impl PreflightedExternalBlob {
         Ok(Arc::<[u8]>::from(bytes.as_ref()))
     }
 
+    /// `range` as one `get_opts` request under the probe's `If-Match` and
+    /// version, the store's answer as given.
+    async fn get_range_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<object_store::GetResult, object_store::Error> {
+        crate::instrumentation::external_payload_read_stall().await;
+        let options = object_store::GetOptions {
+            if_match: self.e_tag.clone(),
+            version: self.version.clone(),
+            range: Some(object_store::GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        self.store.inner.get_opts(&self.path, options).await
+    }
+
     /// `range` as one `get_opts` response under the probe's `If-Match` and
     /// version, its size, validator and range checked against the probe; a
     /// local object's range is one blocking read, never the 8 KiB chunk stream.
@@ -1805,17 +1913,8 @@ impl PreflightedExternalBlob {
         let capacity = usize::try_from(length).map_err(|_| {
             OmniError::external_blob_source(uri, "external Blob range does not fit usize")
         })?;
-        crate::instrumentation::external_payload_read_stall().await;
-        let options = object_store::GetOptions {
-            if_match: self.e_tag.clone(),
-            version: self.version.clone(),
-            range: Some(object_store::GetRange::Bounded(range.clone())),
-            ..Default::default()
-        };
         let response = self
-            .store
-            .inner
-            .get_opts(&self.path, options)
+            .get_range_pinned(range.clone())
             .await
             .map_err(|error| match error {
                 object_store::Error::Precondition { .. }
@@ -2281,28 +2380,10 @@ impl TableStore {
             let registry = Arc::clone(&registry);
             async move {
                 let uri = normalized.as_str().to_string();
-                let (store, path) = lance::io::ObjectStore::from_uri_and_params(
-                    registry,
-                    &uri,
-                    &lance::io::ObjectStoreParams::default(),
-                )
-                .await
-                .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                crate::instrumentation::record_external_blob_probe();
-                let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+                let blob = head_external_object(registry, normalized)
                     .await
-                    .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                Ok::<_, OmniError>((
-                    aliases,
-                    Arc::new(PreflightedExternalBlob {
-                        normalized_uri: normalized,
-                        store,
-                        path,
-                        object_size: meta.size,
-                        e_tag: meta.e_tag,
-                        version: meta.version,
-                    }),
-                ))
+                    .map_err(|fault| fault.into_error(&uri))?;
+                Ok::<_, OmniError>((aliases, Arc::new(blob)))
             }
         }))
         .buffer_unordered(EXTERNAL_BLOB_PROBE_CONCURRENCY)
@@ -2349,6 +2430,43 @@ impl TableStore {
         Ok(ExternalSource {
             blob: Arc::clone(entry),
         })
+    }
+
+    /// One `load csv` source as the loader would meet it, no payload read: the
+    /// policy's authorization, the `HEAD` every external read starts from,
+    /// then one `GET` of the first byte under the `If-Match` and version the
+    /// load's reads carry, so the store authorizes the exact requests a load
+    /// sends. An empty object has no byte to read, so its `HEAD` alone
+    /// answers. Nothing is parsed, staged or written.
+    pub(crate) async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        let normalized = match self.external_blob_policy.authorize(uri) {
+            Ok(normalized) => normalized,
+            Err(error @ OmniError::ExternalBlobPolicy { .. }) => {
+                return ExternalSourceProbe::Denied(error.to_string());
+            }
+            Err(error) if crate::blob::file_target_is_missing(uri) => {
+                return ExternalSourceProbe::Missing(error.to_string());
+            }
+            Err(error) => return ExternalSourceProbe::Error(error.to_string()),
+        };
+        let registry = crate::lance_access::external_source_registry(&self.session);
+        let blob = match head_external_object(registry, normalized).await {
+            Ok(blob) => blob,
+            Err(fault) => return fault.into_probe(),
+        };
+        if blob.object_size > 0 {
+            let bytes = match blob.get_range_pinned(0..1).await {
+                Ok(response) => response.bytes().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = bytes {
+                return ExternalObjectFault::Store(error).into_probe();
+            }
+        }
+        ExternalSourceProbe::Readable {
+            size: blob.object_size,
+            versioned: blob.version.is_some(),
+        }
     }
 
     // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no
@@ -3223,19 +3341,16 @@ impl TableStore {
         let session = SessionContext::new_with_config_rt(session_config, runtime);
         let mut state = session.state();
         if let Some(batch_size) = options.batch_size {
-            state.config_mut().options_mut().execution.batch_size = batch_size;
+            state.config_mut().options_mut().execution.batch_size =
+                datafusion::common::config::ConfigNonZeroUsize::try_new(batch_size)
+                    .map_err(OmniError::datafusion_internal)?;
         }
         let stream = plan
             .execute(0, state.task_ctx())
             .map_err(OmniError::datafusion_internal)?;
         let stream = stream.map(move |result| {
             result.map_err(|error| {
-                mark_ordered_scan_resource_error(
-                    error,
-                    memory_limit,
-                    scratch_limit,
-                    input_batch_limit as u64,
-                )
+                mark_ordered_scan_resource_error(error, memory_limit, scratch_limit)
             })
         });
         let skip_logging = options.skip_logging;
@@ -3345,10 +3460,7 @@ impl TableStore {
 
     /// Whether a foldable index is a vector index.
     pub(crate) fn index_is_vector(index: &IndexMetadata) -> bool {
-        index
-            .index_details
-            .as_ref()
-            .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+        crate::dataset_index::is_vector_index(index)
     }
 
     /// Coverage candidates for ordinary optimize: foldable index names whose
@@ -3358,6 +3470,31 @@ impl TableStore {
     /// it whole (`stage_index_fold`), which leaves one segment either way.
     pub(crate) async fn has_foldable_unindexed_fragments(ds: &Dataset) -> Result<bool> {
         Ok(!Self::foldable_index_lag(ds).await?.is_empty())
+    }
+
+    /// Whether Lance will remap any address-domain segment covered by the
+    /// selected rewrite groups. The row ceiling charges the table before
+    /// staging any fragment or replacement index files.
+    pub(crate) async fn compaction_remaps_index<'a>(
+        ds: &Dataset,
+        source: impl Clone + Iterator<Item = &'a Fragment>,
+    ) -> Result<bool> {
+        if source.clone().next().is_none() {
+            return Ok(false);
+        }
+        Ok(ds
+            .load_indices()
+            .await
+            .map_err(OmniError::storage)?
+            .iter()
+            .any(|index| {
+                !is_system_index(index)
+                    && index.supports_eager_remap()
+                    && index
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_none_or(|bitmap| source.clone().any(|f| bitmap.contains(f.id as u32)))
+            }))
     }
 
     /// The partition count a fold keeps for a vector index: the count Lance
@@ -3814,8 +3951,10 @@ impl TableStore {
     // the caller (typically `MutationStaging` or the loader's accumulator)
     // and committed at end-of-query via `commit_staged`. On failure the
     // fragments remain unreferenced; `cleanup`'s collector deletes them under
-    // its orphan rule once they are older than Lance's unverified-object age
-    // (`collector::UNVERIFIED_THRESHOLD_DAYS`).
+    // its orphan rule once the store dates them older than Lance's
+    // unverified-object age (`collector::UNVERIFIED_THRESHOLD_DAYS`). A write
+    // whose detached commit lands proves its objects younger than that before
+    // it publishes (`verify_committed_objects`).
     //
     // The extracted `Vec<Fragment>` is for read-your-writes within the same
     // query: subsequent ops construct a `Scanner` and call
@@ -4264,6 +4403,7 @@ impl TableStore {
             new_fragments: transaction_fragments.clone(),
             fields_modified: Vec::new(),
             compacted_sstables: Vec::new(),
+            mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap,
             update_mode: Some(UpdateMode::RewriteRows),
             inserted_rows_filter: Some(inserted_rows_filter),
@@ -4519,14 +4659,12 @@ impl TableStore {
             KeyedWriteSemantics::KnownPresentUpdate | KeyedWriteSemantics::KnownPresentColumnPatch
         );
         if !update_only {
-            // Lance's scalar-index v1 route omits the inserted-row key filter.
-            // Every insertion-capable path therefore forces v2 and validates
-            // the exact-id filter below. Update-only staging may use v1 because
-            // DoNothing closes the insertion action and affected_rows owns OCC.
+            // The upsert cost model chose the full-table key join for this
+            // batch. An indexed merge reads every source column of its tail.
             builder.use_index(false);
         }
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
-            // Patch `id` and the source's columns into the fragments holding
+            // Patch the non-key source columns into the fragments holding
             // the matched rows; the columns the source omits are neither read
             // nor written. Lance refuses the mode, rather than falling back,
             // when the source covers every column or carries a Blob.
@@ -4542,9 +4680,7 @@ impl TableStore {
             .map_err(OmniError::lance_stream)?;
 
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
-            let mut uncommitted = uncommitted;
             validate_known_present_column_patch(&uncommitted, merged_rows, context)?;
-            keep_key_index_coverage(&mut uncommitted.transaction, id_field_id, context)?;
             let stats = uncommitted.stats.clone();
             crate::instrumentation::record_stage_known_present_update(merged_rows);
             return Ok((staged_column_patch_result(uncommitted, context)?, stats));
@@ -4863,15 +4999,20 @@ impl TableStore {
             declared_full_text,
         )
         .await?;
+        let base = ds.clone();
+        let effect = staged.transaction.clone();
         let mut dataset =
             commit_detached(ds, staged.transaction, staged.commit_metadata.affected_rows).await?;
+        let mut committed = vec![effect];
         if let Some(mut declaration) = self
             .stage_full_text_declarations(&dataset, &undeclared)
             .await?
         {
             witness.stamp(&mut declaration);
+            committed.push(declaration.clone());
             dataset = commit_detached(Arc::new(dataset), declaration, None).await?;
         }
+        verify_committed_objects(&base, &dataset, &committed).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok((dataset, identity))
     }
@@ -4893,7 +5034,10 @@ impl TableStore {
             return Ok(None);
         };
         witness.stamp(&mut declaration);
+        let base = ds.clone();
+        let committed = declaration.clone();
         let dataset = commit_detached(ds, declaration, None).await?;
+        verify_committed_objects(&base, &dataset, &[committed]).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok(Some((dataset, identity)))
     }
@@ -4984,12 +5128,15 @@ impl TableStore {
         )
         .await
         .map_err(OmniError::storage)?;
-        let dataset = crate::lance_commit::commit_builder(dataset_uri)
+        let dataset =
+            crate::lance_commit::commit_builder(crate::lance_commit::CommitDestination::Uri {
+                uri: dataset_uri,
+                session: self.session.clone(),
+            })
             .with_commit_handler(handler)
             .use_stable_row_ids(true)
             .with_storage_format(LanceFileVersion::V2_2)
             .enable_v2_manifest_paths(true)
-            .with_session(self.session.clone())
             .with_store_params(store_params)
             .with_skip_auto_cleanup(true)
             .with_max_retries(0)
@@ -5106,9 +5253,8 @@ impl TableStore {
             .collect::<HashSet<_>>();
         for fragment in ds.manifest.fragments.iter() {
             if fragment_holds_dropped_column(fragment, &live) && skip.insert(fragment.id) {
-                plan.tasks.push(TaskData {
-                    fragments: vec![fragment.clone()],
-                });
+                plan.tasks
+                    .push(TaskData::rewrite_fragments(vec![fragment.clone()]));
             }
         }
         Ok(plan)
@@ -5120,9 +5266,8 @@ impl TableStore {
     /// plan a run measured against its ceilings is the one it executes; a
     /// plan of another version is refused. The new fragments take ids above
     /// the base's high-water mark, so the commit needs no `ReserveFragments`
-    /// (whose replay would not conflict with its twin). A stable-row-id
-    /// rewrite carries every index's coverage over to the new fragments when
-    /// Lance applies it. `None` when the plan has no task. Every task of a
+    /// (whose replay would not conflict with its twin). Its native address
+    /// remap and replacement index files are staged in that same transaction. `None` when the plan has no task. Every task of a
     /// Blob table is sized before any executes, so a sizing refusal leaves no
     /// rewritten file behind. The tasks run side by side, each holding one
     /// permit of `limit` ([`MaintenanceBudget`]), the run's budget of heavy
@@ -5172,9 +5317,7 @@ impl TableStore {
                         ds.manifest.version
                     ))
                 })?;
-            tasks.push(TaskData {
-                fragments: vec![fragment.clone()],
-            });
+            tasks.push(TaskData::rewrite_fragments(vec![fragment.clone()]));
         }
         let plan = CompactionPlan {
             tasks,
@@ -5182,6 +5325,43 @@ impl TableStore {
             options: CompactionOptions::default(),
         };
         Self::stage_compaction_plan(ds, plan, &MaintenanceBudget::new(1)).await
+    }
+
+    /// Decode one native rewrite task's old-to-new address inputs under the
+    /// run's shared maintenance permit.
+    fn compaction_remap_group(group: &RewriteGroup, addresses: &[u8]) -> Result<GroupInput> {
+        let address_width = |id: u64| {
+            u32::try_from(id).map_err(|_| {
+                OmniError::manifest_internal("compaction exceeds Lance row-address range")
+            })
+        };
+        let new_frags = group
+            .new_fragments
+            .iter()
+            .map(|f| {
+                let rows = f.physical_rows.ok_or_else(|| {
+                    OmniError::manifest_internal(
+                        "compacted fragment is missing its physical row count",
+                    )
+                })?;
+                Ok((address_width(f.id)?, address_width(rows as u64)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GroupInput {
+            rewritten_old_row_addrs: roaring::RoaringTreemap::deserialize_from(addresses).map_err(
+                |error| {
+                    OmniError::manifest_internal(format!(
+                        "invalid compaction row addresses: {error}"
+                    ))
+                },
+            )?,
+            old_frag_ids: group
+                .old_fragments
+                .iter()
+                .map(|f| address_width(f.id))
+                .collect::<Result<Vec<_>>>()?,
+            new_frags,
+        })
     }
 
     /// Execute a compaction plan against `ds` and stage its result as one
@@ -5193,6 +5373,22 @@ impl TableStore {
     ) -> Result<Option<StagedCompaction>> {
         if plan.num_tasks() == 0 {
             return Ok(None);
+        }
+        if !ds.manifest().uses_stable_row_ids() {
+            return Err(OmniError::manifest_internal(format!(
+                "{}: graph compaction requires stable row IDs",
+                ds.uri()
+            )));
+        }
+        if plan.tasks.iter().any(|task| {
+            !matches!(
+                task.kind,
+                lance::dataset::optimize::CompactionTaskKind::RewriteFragments
+            )
+        }) {
+            return Err(OmniError::manifest_internal(
+                "graph compaction requires fragment rewrite tasks",
+            ));
         }
         let has_blob_columns = ds.schema().fields_pre_order().any(|field| field.is_blob());
         let mut tasks = plan.compaction_tasks().collect::<Vec<_>>();
@@ -5233,12 +5429,7 @@ impl TableStore {
             .into_iter()
             .map(|(_, result)| result)
             .collect::<Vec<_>>();
-        if results.iter().any(|result| result.row_addrs.is_some()) {
-            return Err(OmniError::manifest_internal(format!(
-                "compaction of {} produced an address-style rewrite; graph tables use stable row ids",
-                ds.uri()
-            )));
-        }
+        let mut row_addresses = Vec::with_capacity(results.len());
         let mut next_id = ds.manifest().max_fragment_id().map_or(0, |id| id + 1);
         let mut metrics = CompactionMetrics::default();
         let mut groups = Vec::with_capacity(results.len());
@@ -5251,6 +5442,7 @@ impl TableStore {
                 fragment.id = next_id;
                 next_id += 1;
             }
+            row_addresses.push(result.row_addrs);
             removed_fragment_ids.extend(result.original_fragments.iter().map(|f| f.id));
             new_fragments.extend(fresh.iter().cloned());
             groups.push(RewriteGroup {
@@ -5258,11 +5450,57 @@ impl TableStore {
                 new_fragments: fresh,
             });
         }
+        // Lance 15's address-domain indices must move their entries to the
+        // detached rewrite's assigned fragment IDs. Its remapper writes the
+        // replacement index files without publishing. Stable-ID indices keep
+        // their native fragment-coverage update in the same Rewrite.
+        // Lance attaches row addresses to every task when any table index uses
+        // them. Only a segment covering a rewritten fragment needs this work.
+        let source = groups.iter().flat_map(|group| &group.old_fragments);
+        let rewritten_indices = if row_addresses.iter().any(Option::is_some)
+            && Self::compaction_remaps_index(ds, source).await?
+        {
+            limit
+                .run(async {
+                    let remapper = DatasetIndexRemapperOptions::default()
+                        .create_remapper(ds)
+                        .await
+                        .map_err(OmniError::storage)?
+                        .ok_or_else(|| {
+                            OmniError::manifest_internal(
+                                "compaction returned row addresses without an index remapper",
+                            )
+                        })?;
+                    let mut inputs = Vec::new();
+                    for (addresses, group) in row_addresses.into_iter().zip(&groups) {
+                        if let Some(addresses) = addresses {
+                            inputs.push(Self::compaction_remap_group(group, &addresses)?);
+                        }
+                    }
+                    let remap = RowAddrRemap::compact(inputs).map_err(OmniError::storage)?;
+                    Ok(remapper
+                        .remap_indices_with_context(remap, &removed_fragment_ids, &groups)
+                        .await
+                        .map_err(OmniError::storage)?
+                        .into_iter()
+                        .map(|index| RewrittenIndex {
+                            old_id: index.old_id,
+                            new_id: index.new_id,
+                            new_index_details: index.index_details,
+                            new_index_version: index.index_version,
+                            new_index_files: index.files,
+                        })
+                        .collect())
+                })
+                .await?
+        } else {
+            Vec::new()
+        };
         let transaction = Transaction::new(
             ds.version().version,
             Operation::Rewrite {
                 groups,
-                rewritten_indices: Vec::new(),
+                rewritten_indices,
                 frag_reuse_index: None,
             },
             None,
@@ -5780,7 +6018,8 @@ impl TableStore {
     /// remains. Renames and drops stage first, as `Operation::Project`
     /// (Lance's own rename and drop); additions follow, as `Operation::Merge`
     /// over `ds`'s unchanged fragments (Lance's own all-null add). Lance
-    /// refuses a Merge that renames a field, so a table with both kinds
+    /// refuses a Merge that moves a field ID onto an occupied sibling name,
+    /// so a table with both kinds
     /// commits the Project detached and stages the Merge against that
     /// version: at most two commits. `ds` must have the columns the previous
     /// step left (the planned base first), or the step refuses. Neither step
@@ -8500,10 +8739,12 @@ fn validate_known_present_column_patch(
             update_mode,
             inserted_rows_filter,
             updated_fragment_offsets,
+            fields_modified,
             ..
         } if removed_fragment_ids.is_empty()
             && new_fragments.is_empty()
             && !updated_fragments.is_empty()
+            && !fields_modified.is_empty()
             && update_mode == &Some(UpdateMode::RewriteColumns)
             && inserted_rows_filter.is_none()
             && updated_fragment_offsets.is_some() =>
@@ -8514,47 +8755,6 @@ fn validate_known_present_column_patch(
             "{context}: known-present column patch did not stage an in-place RewriteColumns Update"
         ))),
     }
-}
-
-/// Keep the `id` index's coverage of the fragments a column patch touched.
-///
-/// Lance writes every source column into the patch, the join key included,
-/// and lists it in `fields_modified`, which withdraws each touched fragment
-/// from every index over the key (lance 13.0.0 `select_write_sink`: the patch
-/// "would reproduce the key column byte for byte"). The values are byte for
-/// byte the ones the index holds, since the join matched them exactly, and a
-/// patch moves no row, so each row keeps its stable row id: the index entries
-/// stay exact. Removing the key from `fields_modified` keeps the coverage;
-/// the patch's other columns stay listed, so an index over them is withdrawn
-/// as Lance decides. `lance_surface_guards.rs` pins both halves.
-fn keep_key_index_coverage(
-    transaction: &mut Transaction,
-    id_field_id: i32,
-    context: &'static str,
-) -> Result<()> {
-    let Operation::Update {
-        fields_modified, ..
-    } = &mut transaction.operation
-    else {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: a column patch is not an Update"
-        )));
-    };
-    let key = u32::try_from(id_field_id).map_err(|_| {
-        OmniError::manifest_internal(format!("{context}: negative id field id {id_field_id}"))
-    })?;
-    if !fields_modified.contains(&key) {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: the column patch does not list the id field {key} it wrote"
-        )));
-    }
-    fields_modified.retain(|field| *field != key);
-    if fields_modified.is_empty() {
-        return Err(OmniError::manifest_internal(format!(
-            "{context}: the column patch modified no column besides the id"
-        )));
-    }
-    Ok(())
 }
 
 /// The staged packet of a column patch: the patched fragments replace their
@@ -9284,8 +9484,8 @@ mod tests {
         );
         assert_eq!(
             spanning_null.to_data().get_slice_memory_size().unwrap(),
-            10 + 2 * 4 + 1,
-            "the slice size counts the null's bytes"
+            10 + 3 * 4 + 1,
+            "the slice counts both offset boundaries and the null's bytes"
         );
         assert_eq!(column_logical_bytes(&spanning_null), 5 + 3 * 4 + 1);
         let copied = copy_batch_range(
@@ -9296,7 +9496,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             copied.column(0).to_data().get_slice_memory_size().unwrap(),
-            5 + 2 * 4 + 1,
+            5 + 3 * 4 + 1,
             "a copy holds the valid value's bytes alone"
         );
         assert_eq!(
@@ -9874,23 +10074,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn single_row_cap_message_parse_is_defensive() {
-        assert_eq!(
-            parse_single_row_batch_bytes(
-                "External error: a single row is 41943040 bytes which exceeds the maximum \
-                 allowed batch size of 39321600 bytes"
-            ),
-            Some(41_943_040)
-        );
-        assert_eq!(parse_single_row_batch_bytes("a single row is huge"), None);
-        assert_eq!(parse_single_row_batch_bytes("no marker at all"), None);
-    }
-
     /// An indivisible decoded row over the hard cap must surface the byte
-    /// count Lance measured, not the historical `limit + 1` sentinel: the
-    /// measured size is what tells a genuinely wide row from an inflated
-    /// shared-buffer measurement after the fact.
+    /// count of the copied row, including its Arrow overhead. The input has
+    /// two wide rows, so measuring their shared allocation would overreport.
     #[tokio::test]
     async fn ordered_scan_single_row_cap_reports_measured_bytes() {
         const WIDE_BYTES: usize = 3 * 1024 * 1024;
@@ -9901,7 +10087,7 @@ mod tests {
         let ids: Vec<String> = (0..9).rev().map(|row| format!("row-{row}")).collect();
         let payloads: Vec<String> = (0..9)
             .map(|row| {
-                if row == 3 {
+                if row == 3 || row == 6 {
                     "x".repeat(WIDE_BYTES)
                 } else {
                     "tiny".to_string()
@@ -9956,7 +10142,7 @@ mod tests {
                     limit: CAP_BYTES,
                     actual,
                 } if resource == "ordered_scan_input_batch_bytes"
-                    && *actual >= WIDE_BYTES as u64
+                    && (WIDE_BYTES as u64..POOL_BYTES).contains(actual)
             ),
             "hard-cap failure must carry the measured row bytes: {error:?}"
         );

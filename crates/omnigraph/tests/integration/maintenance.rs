@@ -25,7 +25,7 @@ use omnigraph::db::{
     RunCancellation, TableCeilings, TableOptimizeOutcome,
 };
 use omnigraph::db::{CleanupPolicyOptions, MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
-use omnigraph::error::{BranchStartRefusal, CompletionEvidence, OmniError};
+use omnigraph::error::{CompletionEvidence, OmniError};
 use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy};
@@ -33,6 +33,9 @@ use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy
 use crate::helpers::collector::{
     detached_versions, insert_person, insert_scored, keep_one, main_plan, merge_three_chunk_chain,
     pins_in_history, retained_on, staged_since,
+};
+use crate::helpers::cost::{
+    assert_sweep_delete_requests_flat_in_files, measure_cleanup_after_inserts,
 };
 use crate::helpers::{
     MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, count_rows, count_rows_branch, init_and_load,
@@ -723,14 +726,10 @@ async fn optimize_fails_a_table_whose_plan_size_cannot_be_read() {
     }
 }
 
-/// A stable-row-id rewrite carries every BTREE and vector index's coverage to
-/// the new fragments (Lance 13 drops coverage only for zone-map, Bloom and FM
-/// indexes, which the engine does not build), so compaction alone is no index
-/// work: the index-rows ceiling counts only a rebuild the plan already shows,
-/// and the rewrite publishes as one link with no fold after it. A later write
-/// that adds rows is index work again, so the ceiling defers the table again.
+/// A B-tree address remap is index work. Once admitted, it shares the
+/// rewrite's detached publication and keeps full index coverage.
 #[tokio::test]
-async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_lagging_rebuild() {
+async fn optimize_counts_index_remapping_before_writes_and_preserves_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let schema = "node Doc {\n    slug: String @key\n    note: String?\n    n: I64 @index\n    embedding: Vector(4) @index\n}\n";
     let db = helpers::session(
@@ -798,15 +797,47 @@ async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_laggin
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .unwrap();
+    let TableOptimizeOutcome::Deferred(DeferReason::ResourceLimit(exceeded)) = doc.outcome else {
+        panic!("a rewrite that remaps a B-tree must honor its index-row ceiling: {doc:?}");
+    };
+    assert_eq!(exceeded.measure, ResourceMeasure::IndexRows);
+    assert_eq!(exceeded.measured, Some(4));
+    assert_eq!(
+        doc_pin(&db).await,
+        pin,
+        "the ceiling refuses before compaction"
+    );
+    let admitted = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
     assert!(
-        doc.committed(),
-        "a rewrite with no lagging index is not index work: {doc:?}"
+        admitted
+            .datasets
+            .iter()
+            .any(|stat| stat.type_key == "node:Doc" && stat.committed())
     );
     assert_eq!(
         doc_pin(&db).await,
         pin + 1,
         "the rewrite is the table's only link: no fold follows it"
     );
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Doc").await;
+    let mut lookup = table.scan();
+    lookup.filter("n = 2").unwrap().project(&["slug"]).unwrap();
+    let plan = lookup.explain_plan(true).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery"),
+        "the lookup must use the remapped B-tree: {plan}"
+    );
+    let matches = lookup.try_into_batch().await.unwrap();
+    let slugs = matches
+        .column_by_name("slug")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(slugs.iter().collect::<Vec<_>>(), [Some("d2")]);
     let settled = db
         .optimize_as(None, OptimizeRequest::default())
         .await
@@ -3057,13 +3088,13 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
         vec![
             built(
                 "node:Person",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Refreshed
             ),
             built(
                 "node:Tag",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Built
             ),
@@ -3751,7 +3782,7 @@ async fn cleanup_preserves_main_version_pinned_by_live_lazy_branch() {
 /// A branch started at a past commit keeps that commit retained: its first
 /// `__manifest` version is its base, which cleanup always retains with every
 /// table version it pins. A commit whose table versions cleanup reclaimed
-/// starts no branch: the refusal names the reclaimed table, and nothing is
+/// starts no branch: the refusal names the released commit, and nothing is
 /// created.
 #[tokio::test]
 async fn cleanup_retains_the_commit_a_branch_starts_at() {
@@ -3803,10 +3834,7 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
     assert!(
         matches!(
             &refused,
-            OmniError::BranchStartRefused {
-                graph_commit_id,
-                reason: BranchStartRefusal::NotRetained { table_key, .. },
-            } if graph_commit_id == &eve && table_key == "node:Person"
+            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &eve
         ),
         "{refused:?}"
     );
@@ -3914,9 +3942,170 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
     );
     let company = row("node:Company");
     assert!(
-        company.error.is_none(),
-        "the other tables are collected: {company:?}"
+        company
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("another table")),
+        "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
+    assert_eq!(company.manifests_removed, 0);
+    assert_eq!(company.bytes_removed, 0);
+}
+
+/// Bound the tag inventory before opening a body or authorizing any deletion.
+#[tokio::test]
+async fn cleanup_refuses_an_oversized_native_tag_inventory_before_authorizing_issue_1589() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    add_person_fragments(&db).await;
+    let person = node_table_uri(&db, "Person").await;
+    let before = detached_versions(&person).await;
+    let manifest = dir.path().join("__manifest");
+    let uri = manifest.to_str().unwrap();
+    let version = Dataset::open(uri).await.unwrap().version().version;
+    let directory = manifest.join("_refs/tags");
+    std::fs::create_dir_all(&directory).unwrap();
+    let limit = omnigraph_catalog::cleanup_release::MAX_CLEANUP_RELEASE_BYTES;
+    // This body cannot be decoded. The size refusal proves it was never parsed.
+    std::fs::write(directory.join("large.json"), vec![0; limit]).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        matches!(error, OmniError::ResourceLimitExceeded { ref resource, limit: cap, actual }
+        if resource == "cleanup_tag_inventory_bytes" && cap == limit as u64 && actual > cap),
+        "{error}"
+    );
+    assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+    assert_eq!(detached_versions(&person).await, before);
+}
+
+/// A named branch inherits only the release descriptor. The number of retired
+/// lifetimes does not change ordinary manifest or completed-decision size.
+#[tokio::test]
+async fn cleanup_release_does_not_copy_retired_history_into_branch_versions_issue_1589() {
+    const HEAD: &str = "omnigraph.cleanup_release";
+    const BODY: &str = "omnigraph.cleanup_release.body";
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().join("__manifest");
+    let uri = uri.to_str().unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let first = Dataset::open(uri).await.unwrap();
+    let first_head = first.config()[HEAD].clone();
+    db.branch_create("feature").await.unwrap();
+    let main = Dataset::open(uri).await.unwrap();
+    let native = helpers::native_ref_for(&main, "feature").await.unwrap();
+    let branch = main.checkout_branch(&native).await.unwrap();
+    assert_eq!(branch.config()[HEAD], first_head);
+    assert!(
+        branch
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY))
+    );
+
+    let mut sizes = Vec::new();
+    for range in [0..3, 3..5] {
+        for index in range {
+            let name = format!("task-{index}");
+            db.branch_create(&name).await.unwrap();
+            db.branch_delete(&name).await.unwrap();
+        }
+        let reports = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(reports.iter().all(|row| row.error.is_none()), "{reports:?}");
+        let latest = Dataset::open(uri).await.unwrap();
+        let head: serde_json::Value = serde_json::from_str(&latest.config()[HEAD]).unwrap();
+        let version = head["completed"]["version"].as_u64().unwrap();
+        let tx = latest
+            .read_transaction_by_version(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = &tx.transaction_properties.as_ref().unwrap()[BODY];
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(body["roots"]["floors"]["main"].get("native").is_none());
+        assert!(
+            body["roots"]["bases"].as_array().unwrap().is_empty(),
+            "feature's inherited base is covered by the main floor"
+        );
+        assert!(!raw.contains("task-") && body["roots"].get("retired").is_none());
+        eprintln!(
+            "cleanup release: {} descriptor bytes, {} decision bytes",
+            latest.config()[HEAD].len(),
+            raw.len()
+        );
+        sizes.push(raw.len());
+    }
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the decision grew as more branches retired"
+    );
+}
+
+/// An unreadable completed decision cannot authorize the sweep, including
+/// when another ordinary graph publication inherited its descriptor.
+#[tokio::test]
+async fn cleanup_refuses_a_missing_or_corrupt_release_body_before_deletion_issue_1589() {
+    use lance::dataset::transaction::{Operation, Transaction};
+
+    for (body, refusal) in [(None, "body missing"), (Some("{}"), "body digest mismatch")] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        db.cleanup_as(keep_one(), None).await.unwrap();
+        add_person_fragments(&db).await;
+        let person = node_table_uri(&db, "Person").await;
+        let before = detached_versions(&person).await;
+        assert!(
+            before.len() > 1,
+            "the sweep has historical data it could remove"
+        );
+        let uri = dir.path().join("__manifest");
+        let uri = uri.to_str().unwrap();
+        let main = Dataset::open(uri).await.unwrap();
+        let version = main.version().version + 1;
+        // Preserve the graph rows. Forge an otherwise well-formed completed
+        // descriptor at the next version but drop or damage its transaction body.
+        let key = "omnigraph.cleanup_release";
+        let descriptor = &main.config()[key];
+        let encoded: serde_json::Value = serde_json::from_str(descriptor).unwrap();
+        let prior = encoded["completed"]["version"].as_u64().unwrap();
+        let descriptor = descriptor.replace(
+            &format!(r#""version":{prior}"#),
+            &format!(r#""version":{version}"#),
+        );
+        let mut transaction = Transaction::new(
+            version - 1,
+            Operation::Overwrite {
+                fragments: main.fragments().to_vec(),
+                schema: main.schema().clone(),
+                config_upsert_values: Some([(key.to_owned(), descriptor)].into()),
+                initial_bases: None,
+            },
+            None,
+        );
+        transaction.transaction_properties = body.map(|bytes| {
+            Arc::new(
+                [(
+                    "omnigraph.cleanup_release.body".to_owned(),
+                    bytes.to_owned(),
+                )]
+                .into(),
+            )
+        });
+        lance::dataset::CommitBuilder::new(Arc::new(main))
+            .with_max_retries(0)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+        assert_eq!(detached_versions(&person).await, before);
+    }
 }
 
 /// The collector reports linear versions above the last linear version on
@@ -4010,6 +4199,8 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
 
     // Forge an orphaned fork the manifest never knew about.
     let person_uri = node_table_uri(&db, "Person").await;
+    let tagged_ref =
+        std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
@@ -4029,29 +4220,33 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
             b"interrupted deletion residue",
         )
         .unwrap();
-        for directory in [
-            "data",
-            "_versions",
-            "_transactions",
-            "_deletions",
-            "_indices",
+        // Lance 15's high-level branch create rejects layout-directory
+        // components. Construct the actual on-disk residue the collector
+        // can encounter, including one tree still protected by a tag.
+        for (name, tag) in [
+            ("team/data/topic", None),
+            ("team/_versions/topic", None),
+            ("team/_transactions/topic", None),
+            ("team/_deletions/topic", None),
+            ("team/_indices/topic", None),
+            ("protected/data/topic", Some("nested-keep")),
         ] {
-            let branch = format!("team/{directory}/topic");
-            ds.create_branch(&branch, base, None).await.unwrap();
-            let encoded = branch.replace('/', "%2F");
-            std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json")).unwrap();
+            use lance::dataset::refs::BranchIdentifier;
+            let id = BranchIdentifier::new(&BranchIdentifier::main(), base);
+            omnigraph_core::branch_control::install_branch_ref(&ds, name, base, &id, 1)
+                .await
+                .unwrap();
+            omnigraph_core::lance_clone::create_branch_tree(&ds, name, base, None)
+                .await
+                .unwrap();
+            if let Some(tag) = tag {
+                ds.tags().create(tag, (name, base)).await.unwrap();
+            } else {
+                let encoded = name.replace('/', "%2F");
+                std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json"))
+                    .unwrap();
+            }
         }
-        ds.create_branch("protected/data/topic", base, None)
-            .await
-            .unwrap();
-        ds.tags()
-            .create("nested-keep", ("protected/data/topic", base))
-            .await
-            .unwrap();
-        std::fs::remove_file(format!(
-            "{person_uri}/_refs/branches/protected%2Fdata%2Ftopic.json"
-        ))
-        .unwrap();
         ds.create_branch("tagged", base, None).await.unwrap();
         ds.tags().create("keep", ("tagged", base)).await.unwrap();
         assert!(
@@ -4064,6 +4259,22 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         );
     }
 
+    let original_ref = std::fs::read(&tagged_ref).unwrap();
+    std::fs::remove_file(&tagged_ref).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        error.to_string().contains("protected/data/topic"),
+        "{error}"
+    );
+    assert!(
+        std::path::Path::new(&person_uri)
+            .join("tree/protected/data/topic/_versions")
+            .is_dir()
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+    // The tag's exact version and its transitive inputs are readable again
+    // after restoring the original physical identity.
+    std::fs::write(&tagged_ref, original_ref).unwrap();
     db.cleanup_as(
         CleanupPolicyOptions {
             keep_versions: Some(1),
@@ -4109,7 +4320,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         std::path::Path::new(&person_uri)
             .join("tree/protected/data/topic")
             .exists(),
-        "a tag must protect its ambiguous ref-absent native tree"
+        "a tag must protect its native tree under the layout directory"
     );
     ds.tags().delete("nested-keep").await.unwrap();
     assert_eq!(
@@ -4415,6 +4626,28 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         tree.join("_versions").is_dir(),
         "test setup: the create wrote the tree"
     );
+    let native_ref = manifest_uri
+        .join("_refs/branches")
+        .join(format!("{native}.json"));
+    // A materialized tree without its Lance identity must survive a delete.
+    // An interrupted create with no tree is recoverable by delete instead.
+    let bytes = std::fs::read(&native_ref).unwrap();
+    std::fs::remove_file(&native_ref).unwrap();
+    let error = db.branch_delete("feature").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("has stored versions but its native ref could not be verified"),
+        "{error}"
+    );
+    assert!(tree.join("_versions").is_dir());
+    assert_eq!(
+        helpers::native_ref_for(&manifest, "feature")
+            .await
+            .as_deref(),
+        Some(native.as_str())
+    );
+    std::fs::write(&native_ref, bytes).unwrap();
     db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4428,7 +4661,10 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
             .any(|retired| retired == native),
         "the delete retires the row"
     );
-    assert!(tree.exists(), "the tree stays until cleanup");
+    assert!(
+        tree.exists() && native_ref.exists(),
+        "the retired tree stays addressable until cleanup"
+    );
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     let manifest_row = rows
@@ -4442,11 +4678,11 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
             manifest_row.branch_entries_deferred,
             manifest_row.ref_files_unlinked,
         ),
-        (1, 1, 0, 0)
+        (1, 1, 0, 1)
     );
     assert!(
-        !tree.exists(),
-        "no live row names the tree: it is reclaimed"
+        !tree.exists() && !native_ref.exists(),
+        "cleanup reclaims the tree and its Lance identity"
     );
     assert_eq!(
         helpers::branch_rows(&manifest).await.retired().count(),
@@ -4465,6 +4701,11 @@ async fn cleanup_keeps_live_trees_named_through_a_layout_directory() {
     let db = init_and_load(&dir).await;
     let manifest_uri = dir.path().join("__manifest");
     let manifest = Dataset::open(manifest_uri.to_str().unwrap()).await.unwrap();
+    // A bare prefix has no v20 lifetime. Recursive deletion there could
+    // select a valid descendant created by the successor after release.
+    let foreign = manifest_uri.join("tree/foreign/data/external");
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::write(&foreign, b"foreign native residue").unwrap();
     let mut trees = Vec::new();
     for branch in ["a/data/b", "a/_indices/c", "a/data/gone"] {
         db.branch_create(branch).await.unwrap();
@@ -4493,6 +4734,10 @@ async fn cleanup_keeps_live_trees_named_through_a_layout_directory() {
         "the deleted branch's tree and entry, and no live tree"
     );
     assert!(!trees[2].exists(), "the deleted branch's tree is reclaimed");
+    assert!(
+        foreign.is_file(),
+        "an unowned layout prefix cannot be swept recursively"
+    );
     for (branch, tree) in ["a/data/b", "a/_indices/c"].into_iter().zip(&trees) {
         assert!(
             tree.join("_versions").is_dir(),
@@ -5497,10 +5742,10 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
 }
 
 /// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
-/// `--keep N` counts `__manifest` versions, both removal fields carry the
+/// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
-async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
+async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let person_uri = node_table_uri(&db, "Person").await;
@@ -5545,6 +5790,28 @@ async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
     let remaining = detached_versions(&person_uri).await;
     assert!(!remaining.contains(&first), "{remaining:?}");
     assert!(remaining.contains(&second) && remaining.contains(&third));
+
+    let main_uri = dir.path().join("__manifest");
+    let main_uri = main_uri.to_str().unwrap();
+    let released_at = Dataset::open(main_uri).await.unwrap().version().version;
+    for keep in [2, 10] {
+        let policy = CleanupPolicyOptions {
+            keep_versions: Some(keep),
+            older_than: None,
+        };
+        let rows = db.cleanup_as(policy, None).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.error.is_none() && row.manifests_removed == 0),
+            "{rows:?}"
+        );
+        assert_eq!(detached_versions(&person_uri).await, remaining);
+        assert_eq!(
+            Dataset::open(main_uri).await.unwrap().version().version,
+            released_at,
+            "release control versions do not consume keep slots and widening cannot restore a released pin"
+        );
+    }
 
     let row = person(&db.cleanup_as(keep_one(), None).await.unwrap());
     assert_eq!(
@@ -5691,9 +5958,21 @@ async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
         report.cost.table_opens,
         report.cost
     );
+    let listed: u64 = report
+        .tables
+        .iter()
+        .map(|plan| (plan.present_manifests.len() + plan.linear_present.len()) as u64)
+        .sum();
     assert!(
-        report.cost.index_reads <= report.cost.table_opens,
-        "every index read is one of those opens: {:?}",
+        report.cost.table_opens <= listed,
+        "each listed manifest opens at most once, a chain link at the open that finds its predecessor; {} opens exceed the {listed} listed manifests: {:?}. \
+         The bound holds only while no table forks: `table_opens` also counts the opens of native-tree versions that retained forks borrow from, which no plan lists",
+        report.cost.table_opens,
+        report.cost
+    );
+    assert!(
+        report.cost.index_reads <= report.cost.table_opens + pins,
+        "every index read is one of those opens, plus one per root for the bases it borrows: {:?}",
         report.cost
     );
     assert!(
@@ -5781,6 +6060,12 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
         insert_person(&db, "main", name).await;
     }
     db.branch_create("feature").await.unwrap();
+    let main = dir.path().join("__manifest");
+    let registration_version = Dataset::open(main.to_str().unwrap())
+        .await
+        .unwrap()
+        .version()
+        .version;
     for name in ["Ivan", "Judy", "Mallory"] {
         insert_person(&db, "feature", name).await;
     }
@@ -5829,7 +6114,13 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
                 "{branch:?}: the listing names every attached manifest"
             );
             assert!(!pruned.is_empty(), "{branch:?}: {row:?}");
-            pruned_total += pruned.len() as u64;
+            // The registration is a control write on main. It carries no
+            // publication timestamp the age cutoff could select.
+            let mut undecided = pruned.clone();
+            if branch.is_none() {
+                undecided.remove(&registration_version);
+            }
+            pruned_total += undecided.len() as u64;
             let mut kept = retained.clone();
             if branch.is_none() {
                 kept.insert(fork);
@@ -5842,7 +6133,7 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
             );
             let read = aged_read.get(branch).cloned().unwrap_or_default();
             assert!(
-                pruned.is_subset(&read),
+                undecided.is_subset(&read),
                 "{branch:?}: the cutoff reads each undecided version for its time: \
                  read {read:?}, pruned {pruned:?}"
             );
@@ -5959,11 +6250,21 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
     );
 
     std::fs::write(main_manifest(garbage), b"not a manifest").unwrap();
-    assert_eq!(outcome(&plan(keep).await.unwrap()), before);
+    assert_eq!(outcome(&plan(keep.clone()).await.unwrap()), before);
     let error = plan(aged).await.unwrap_err();
     assert!(
         error.storage_failure().is_some(),
         "the cutoff refuses a manifest it cannot decode: {error}"
+    );
+    let retained = before.0[0].0[0];
+    let wrong = retained + 1;
+    std::fs::copy(main_manifest(wrong), main_manifest(retained)).unwrap();
+    let error = plan(keep).await.unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "__manifest version {retained} holds a manifest of version {wrong}"
+        )),
+        "a release cannot claim to retain table pins from another manifest body: {error}"
     );
 }
 
@@ -6124,4 +6425,21 @@ async fn collector_reclaims_blob_sidecars_after_the_last_retained_pin() {
         .await,
         current_payload,
     );
+}
+
+/// Issue 1252: the sweep sends a table's freed files as one delete stream,
+/// which S3 answers as one `DeleteObjects` request per 1,000 objects, and
+/// sends no HEAD for a file whose size its listing gave. The published
+/// manifests stay single deletes, oldest first. So the delete requests beyond
+/// one per manifest stay flat as the files removed grow. The S3 twin is
+/// `write_cost_s3::cleanup_sweep_delete_requests_on_s3_issue_1252`.
+#[tokio::test]
+async fn cleanup_sweep_deletes_files_in_one_stream_per_group_issue_1252() {
+    let mut curve = Vec::new();
+    for commits in [4usize, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        curve.push(measure_cleanup_after_inserts(&db, commits).await);
+    }
+    assert_sweep_delete_requests_flat_in_files(&curve);
 }

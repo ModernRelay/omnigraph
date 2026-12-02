@@ -1,6 +1,8 @@
+#![recursion_limit = "512"]
 mod bench_cli;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,9 +27,9 @@ use omnigraph_bench::registered_fixture::{
     stage_registered_fixture_binding, verify_registered_fixture,
 };
 use omnigraph_bench::{
-    Diagnostic, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun, ResolvedSuite,
-    RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome, execute_run,
-    load_case, load_suite,
+    Diagnostic, NotFinishedRun, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun,
+    ResolvedSuite, RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome,
+    execute_run, load_case, load_suite,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -62,6 +64,8 @@ enum Command {
     List(bench_cli::ListArgs),
     /// Inspect a scenario's effective settings or a workload's operation ordinals.
     Show(bench_cli::ShowArgs),
+    /// Run every step of a suite's or a scenario's workload on a graph built from its fixture without its seed and loads (declared branches keep their recipes), rows ignored: the entry parses, compiles, plans and executes.
+    Check(bench_cli::CheckArgs),
     /// Inspect cache contents without creating, restoring or changing them.
     Cache {
         #[command(subcommand)]
@@ -91,7 +95,7 @@ enum Command {
         #[command(subcommand)]
         command: ArchiveCommand,
     },
-    /// Rebuild and query the disposable OmniGraph telemetry projection.
+    /// Rebuild and query the disposable Omnigraph telemetry projection.
     Projection {
         #[command(subcommand)]
         command: ProjectionCommand,
@@ -535,8 +539,6 @@ struct SuiteRunArgs {
     measured_text: Option<String>,
     #[arg(long, requires = "dataset", conflicts_with = "file")]
     repetitions: Option<u32>,
-    #[arg(long, requires = "dataset", conflicts_with = "file")]
-    deadline_seconds: Option<u64>,
     #[arg(long, requires = "dataset", conflicts_with = "file", value_parser=["apfs","xfs"])]
     filesystem: Option<String>,
     /// Select exactly one case id from the suite.
@@ -625,6 +627,26 @@ enum ProjectionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Emit the results graph's rows, graph JSONL for `omnigraph load --mode merge`,
+    /// from a store's records and the catalogs that declared them.
+    Export {
+        /// The fixture store whose `records/` are read.
+        #[arg(long)]
+        store: String,
+        /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; none means records alone.
+        #[arg(long, value_name = "DIR|FILE")]
+        catalog: Vec<PathBuf>,
+        /// Write the rows to this file, whole and only when the export succeeds; the summary then goes to stdout instead of stderr.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit the summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the results graph's schema, the file `omnigraph init --schema` takes.
+    Schema,
+    /// Print the stored queries as one GQ file; `omnigraph query <name> --query <file>` selects one.
+    Queries,
 }
 
 fn parse_projection_cursor(value: &str) -> Result<ProjectionCursorV1, String> {
@@ -683,6 +705,7 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::List(args) => bench_cli::list(args),
         Command::Show(args) => bench_cli::show(args),
+        Command::Check(args) => Box::pin(bench_cli::check(args)).await,
         Command::Cache { command } => bench_cli::cache(command),
         Command::Init(args) => bench_cli::init(args),
         Command::Help(args) => bench_cli::help(args),
@@ -738,18 +761,6 @@ async fn main() -> ExitCode {
                 Some(path) => omnigraph_bench::gqt_runner::ServerProduct::Path(path),
                 None => omnigraph_bench::gqt_runner::ServerProduct::Beside,
             });
-            if server_product.is_some()
-                && (backend.is_some() || store.as_deref().is_some_and(|s| s.starts_with("s3://")))
-            {
-                return bench_cli::failure(
-                    vec![Diagnostic::error(
-                        "invalid_run_input",
-                        "server-product",
-                        "--server-product starts the server over a cluster root under a local store; an s3:// store and --backend do not apply",
-                    )],
-                    json,
-                );
-            }
             let store_environment = match (&store, &backend) {
                 (Some(store), Some(backend)) if store.starts_with("s3://") => Some(
                     omnigraph_bench::gqt_case::GqtEnvironment::embedded(backend.clone()),
@@ -844,7 +855,9 @@ async fn main() -> ExitCode {
                     ),
                     (None, _) if server_product.is_some() => {
                         omnigraph_bench::catalog::served_environment(
-                            omnigraph_bench::catalog::local_environment().backend,
+                            backend.clone().unwrap_or_else(|| {
+                                omnigraph_bench::catalog::local_environment().backend
+                            }),
                             omnigraph_bench::case::NetworkPosition::SameHost,
                         )
                     }
@@ -1010,6 +1023,153 @@ struct ProjectionFailure {
     error: ProjectionError,
 }
 
+/// Where `projection export` reports. With no `--out` the rows own stdout,
+/// so the summary and every failure take stderr, and a pipe into
+/// `omnigraph load` carries rows alone.
+#[derive(Clone, Copy)]
+enum ExportReport {
+    Stdout,
+    Stderr,
+}
+
+impl ExportReport {
+    fn line(self, text: &str) {
+        match self {
+            Self::Stdout => println!("{text}"),
+            Self::Stderr => eprintln!("{text}"),
+        }
+    }
+
+    fn failure(self, report: &impl Serialize) -> ExitCode {
+        match serde_json::to_string_pretty(report) {
+            Ok(text) => self.line(&text),
+            Err(error) => eprintln!("could not serialize JSON output: {error}"),
+        }
+        ExitCode::FAILURE
+    }
+
+    fn diagnostic(self, diagnostic: Diagnostic, json: bool) -> ExitCode {
+        let diagnostics = vec![diagnostic];
+        if json {
+            self.failure(&ValidationOutcome::<()>::failure(diagnostics))
+        } else {
+            print_diagnostics(&diagnostics)
+        }
+    }
+}
+
+/// `projection export`: the rows to `--out` or stdout, the report to the
+/// other stream.
+async fn run_export(
+    store: String,
+    catalog: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    json: bool,
+) -> ExitCode {
+    let report = if out.is_some() {
+        ExportReport::Stdout
+    } else {
+        ExportReport::Stderr
+    };
+    let catalogs = if catalog.is_empty() {
+        Vec::new()
+    } else {
+        match bench_cli::load_all(&bench_cli::CatalogArgs {
+            config: None,
+            catalog,
+            json,
+        }) {
+            Ok(catalogs) => catalogs,
+            Err(diagnostics) if json => {
+                return report.failure(&bench_cli::failure_report(&diagnostics));
+            }
+            Err(diagnostics) => return print_diagnostics(&diagnostics),
+        }
+    };
+    let fixture_store = match omnigraph_bench::store::FixtureStore::open(&store) {
+        Ok(store) => store,
+        Err(error) => {
+            return report.diagnostic(Diagnostic::error(&error.code, "store", error.message), json);
+        }
+    };
+    let summary = match &out {
+        Some(path) => {
+            let mut rows = Vec::new();
+            let summary =
+                omnigraph_bench::export::export(&fixture_store, &catalogs, &mut rows).await;
+            if summary.is_ok() {
+                if let Err(error) = fs::write(path, &rows) {
+                    return report.diagnostic(
+                        Diagnostic::error(
+                            "export_write_failed",
+                            "out",
+                            format!("{}: {error}", path.display()),
+                        ),
+                        json,
+                    );
+                }
+            }
+            summary
+        }
+        None => {
+            let stdout = std::io::stdout();
+            let mut writer = std::io::BufWriter::new(stdout.lock());
+            let summary =
+                omnigraph_bench::export::export(&fixture_store, &catalogs, &mut writer).await;
+            if let Err(error) = writer.flush() {
+                return report.diagnostic(
+                    Diagnostic::error("export_write_failed", "stdout", error.to_string()),
+                    json,
+                );
+            }
+            summary
+        }
+    };
+    match summary {
+        Ok(summary) => {
+            let text = if json {
+                match serde_json::to_string(&summary) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return report.diagnostic(
+                            Diagnostic::error(
+                                "output_serialization_failed",
+                                "$",
+                                error.to_string(),
+                            ),
+                            json,
+                        );
+                    }
+                }
+            } else {
+                format!(
+                    "exported {} rows: {} catalogs, {} suites, {} scenarios, {} fixtures, {} workloads, {} records ({} legacy skipped, {} unparsed skipped), {} points, {} levels, {} runs ({} without a product commit), {} revisions, {} machines, {} edges",
+                    summary.rows,
+                    summary.catalogs,
+                    summary.suites,
+                    summary.scenarios,
+                    summary.fixtures,
+                    summary.workloads,
+                    summary.records,
+                    summary.legacy_records_skipped,
+                    summary.unparsed_records_skipped,
+                    summary.points,
+                    summary.levels,
+                    summary.runs,
+                    summary.runs_without_commit,
+                    summary.revisions,
+                    summary.machines,
+                    summary.edges
+                )
+            };
+            report.line(&text);
+            ExitCode::SUCCESS
+        }
+        Err(error) if json => report.failure(&ProjectionFailure { ok: false, error }),
+        Err(error) => print_projection_failure(error, false),
+    }
+}
+
 async fn run_projection(command: ProjectionCommand) -> ExitCode {
     match command {
         ProjectionCommand::Rebuild {
@@ -1033,6 +1193,20 @@ async fn run_projection(command: ProjectionCommand) -> ExitCode {
             }
             Err(error) => print_projection_failure(error, json),
         },
+        ProjectionCommand::Schema => {
+            print!("{}", omnigraph_bench::export::RESULTS_SCHEMA);
+            ExitCode::SUCCESS
+        }
+        ProjectionCommand::Queries => {
+            print!("{}", omnigraph_bench::export::results_queries_document());
+            ExitCode::SUCCESS
+        }
+        ProjectionCommand::Export {
+            store,
+            catalog,
+            out,
+            json,
+        } => run_export(store, catalog, out, json).await,
         ProjectionCommand::ListPoints {
             root,
             limit,
@@ -1527,7 +1701,6 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 measured_step,
                 measured_text,
                 repetitions,
-                deadline_seconds,
                 filesystem,
             } = *args;
             let served = match server_args.resolve() {
@@ -1547,6 +1720,7 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 product: None,
                 product_commit: None,
                 server_product: None,
+                content_verified: Default::default(),
             };
             if let Some(file) = file {
                 return run_suite_execution(&file, case.as_deref(), options, archive, json).await;
@@ -1590,7 +1764,6 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 omnigraph_bench::gqt_case::MeasuredStep { ordinal, text },
                 backend,
                 reset,
-                Some(deadline_seconds.unwrap_or(60)),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1952,6 +2125,7 @@ async fn execute_resolved_suite(
                     0,
                     None,
                     &[],
+                    &[],
                     None,
                     Some(&root),
                     &error,
@@ -1993,6 +2167,9 @@ async fn execute_resolved_suite(
     });
     let mut receipts = Vec::with_capacity(selected.len());
     let mut completed_run_count = prior.map_or(0usize, |prior| prior.completed_run_count);
+    let mut not_finished = prior
+        .map(|prior| prior.not_finished.clone())
+        .unwrap_or_default();
     let mut bound_points: std::collections::BTreeSet<_> = diagnostic_runs
         .iter()
         .flatten()
@@ -2004,6 +2181,7 @@ async fn execute_resolved_suite(
             Ok(execution) => execution,
             Err(mut error) => {
                 let partial_run = error.context.gqt_partial_run.as_deref().cloned();
+                let past_budget = NotFinishedRun::classify(run, &error);
                 let censored = if let Some(recording) = recording.as_ref() {
                     match classify_censored_prefix(
                         partial_run.clone().filter(|partial| {
@@ -2024,6 +2202,7 @@ async fn execute_resolved_suite(
                                 completed_run_count,
                                 partial_run.as_ref(),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
@@ -2049,6 +2228,7 @@ async fn execute_resolved_suite(
                                 completed_run_count,
                                 Some(&partial),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
@@ -2057,11 +2237,22 @@ async fn execute_resolved_suite(
                         }
                     }
                 }
+                if let Some(row) = past_budget {
+                    match options.product_commit.as_deref() {
+                        Some(commit) => {
+                            eprintln!("{} {}", &commit[..commit.len().min(12)], row.summary_line())
+                        }
+                        None => eprintln!("{}", row.summary_line()),
+                    }
+                    not_finished.push(row);
+                    continue;
+                }
                 return Err(print_runner_failure(
                     &suite,
                     completed_run_count,
                     diagnostic_runs.as_deref(),
                     &receipts,
+                    &not_finished,
                     recording.as_ref(),
                     &error,
                     json,
@@ -2088,6 +2279,7 @@ async fn execute_resolved_suite(
                         completed_run_count.saturating_add(1),
                         Some(&execution),
                         &receipts,
+                        &not_finished,
                         Some(recording),
                         Some(&recording.archive_root),
                         &error,
@@ -2134,6 +2326,7 @@ async fn execute_resolved_suite(
         local_route: (options.local_route != Default::default())
             .then(|| options.local_route.name()),
         completed_run_count,
+        not_finished,
         runs: diagnostic_runs,
         durable_archive: recording.map(|recording| DurableArchiveOutput {
             archive_format_version: omnigraph_bench::archive::ARCHIVE_FORMAT_VERSION,
@@ -2283,10 +2476,15 @@ async fn run_at(
             Some((reference, path)) => (reference, Some(PathBuf::from(path))),
             None => (spec.as_str(), None),
         };
-        match git_commit(reference) {
-            Ok(commit) => references.push((reference, commit, path)),
-            Err(diagnostic) => return print_cli_failure(diagnostic, json),
-        }
+        let commit = if path.is_some() && full_commit_sha(reference) {
+            reference.to_string()
+        } else {
+            match git_commit(reference) {
+                Ok(commit) => commit,
+                Err(diagnostic) => return print_cli_failure(diagnostic, json),
+            }
+        };
+        references.push((reference, commit, path));
     }
     let mut targets = Vec::new();
     for (reference, commit, path) in references {
@@ -2347,6 +2545,7 @@ async fn run_at(
                 suite_path: suite.suite_path.clone(),
                 local_route: None,
                 completed_run_count: 0,
+                not_finished: Vec::new(),
                 runs: Some(Vec::new()),
                 durable_archive: None,
                 store_records: Some(StoreRecordsOutput {
@@ -2366,6 +2565,7 @@ async fn run_at(
             )
         })
         .collect();
+    let content_verified = omnigraph_bench::store::ContentVerified::default();
     let options_for = |target: &AtOutput| RunOptions {
         dataset_cache: Some(dataset_cache.clone()),
         no_build,
@@ -2376,6 +2576,7 @@ async fn run_at(
         product: Some(target.product.path.clone()),
         product_commit: Some(target.commit.clone()),
         server_product: server_product.clone(),
+        content_verified: content_verified.clone(),
         ..Default::default()
     };
     let selected = match select_runs(&suite, None) {
@@ -2411,7 +2612,10 @@ async fn run_at(
                         at: outputs
                             .into_iter()
                             .map(|(_, target)| target)
-                            .filter(|target| target.output.completed_run_count > 0)
+                            .filter(|target| {
+                                target.output.completed_run_count > 0
+                                    || !target.output.not_finished.is_empty()
+                            })
                             .collect(),
                     };
                     if completed.at.is_empty() {
@@ -2420,7 +2624,7 @@ async fn run_at(
                     if json {
                         for target in &completed.at {
                             eprintln!(
-                                "completed before `{reference}` failed at `{scenario}`: {} {} ({} record(s) put)",
+                                "completed before `{reference}` failed at `{scenario}`: {} {} ({} record(s) put{})",
                                 target.reference,
                                 &target.commit[..12],
                                 target
@@ -2428,7 +2632,8 @@ async fn run_at(
                                     .store_records
                                     .as_ref()
                                     .map(|records| records.records.len())
-                                    .unwrap_or(0)
+                                    .unwrap_or(0),
+                                not_finished_note(&target.output.not_finished)
                             );
                         }
                     } else {
@@ -2494,6 +2699,16 @@ fn print_at_table(output: &AtRunOutput) {
             );
         }
     }
+    for target in &output.at {
+        for run in &target.output.not_finished {
+            println!(
+                "{} {}: {}",
+                target.reference,
+                &target.commit[..12],
+                run.summary_line()
+            );
+        }
+    }
 }
 
 /// The full lowercase commit a ref names in the working directory's repository.
@@ -2501,14 +2716,17 @@ fn git_commit(reference: &str) -> Result<String, Diagnostic> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
         .output()
-        .map_err(|e| Diagnostic::error("invalid_run_input", "at", format!("git: {e}")))?;
+        .map_err(|e| {
+            Diagnostic::error(
+                "invalid_run_input",
+                "at",
+                format!(
+                    "`git` could not be run to resolve `{reference}`: {e}; only a full lowercase commit sha given as `<sha>=<path>` needs no repository"
+                ),
+            )
+        })?;
     let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success()
-        || commit.len() != 40
-        || !commit
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !output.status.success() || !full_commit_sha(&commit) {
         return Err(Diagnostic::error(
             "invalid_run_input",
             "at",
@@ -2519,6 +2737,14 @@ fn git_commit(reference: &str) -> Result<String, Diagnostic> {
         ));
     }
     Ok(commit)
+}
+
+/// Forty lowercase hexadecimal digits, the form `git rev-parse` prints.
+fn full_commit_sha(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// The commit's `omnigraph`: the store's cached build, else built from an
@@ -2994,6 +3220,10 @@ struct SuiteRunOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     local_route: Option<&'static str>,
     completed_run_count: usize,
+    /// The scenarios that ran past their budget, each left where it stopped
+    /// while the suite went on; absent when every selected scenario finished.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_finished: Vec<NotFinishedRun>,
     /// Present only for diagnostic, non-archive execution. Durable archive
     /// records already own the complete raw repetitions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3016,19 +3246,23 @@ struct DurableArchiveOutput {
 
 fn print_execution(output: &SuiteRunOutput) -> ExitCode {
     println!(
-        "completed suite {} ({} run{})",
+        "completed suite {} ({} run{}{})",
         output.suite,
         output.completed_run_count,
         if output.completed_run_count == 1 {
             ""
         } else {
             "s"
-        }
+        },
+        not_finished_note(&output.not_finished)
     );
     if let Some(runs) = &output.runs {
         for run in runs {
             print_run_execution(run);
         }
+    }
+    for run in &output.not_finished {
+        println!("{}", run.summary_line());
     }
     if let Some(archive) = &output.durable_archive {
         println!(
@@ -3104,14 +3338,19 @@ struct RunnerFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RunnerError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_runner_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     completed_runs: Option<&[RunExecution]>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     error: &RunnerError,
     json: bool,
@@ -3126,16 +3365,18 @@ fn print_runner_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: recording.map(|context| context.archive_root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -3147,6 +3388,16 @@ fn print_runner_failure(
         }
     }
     ExitCode::FAILURE
+}
+
+/// `, K not finished` for a line that counts a run's outcomes; empty when
+/// every scenario finished.
+fn not_finished_note(not_finished: &[NotFinishedRun]) -> String {
+    if not_finished.is_empty() {
+        String::new()
+    } else {
+        format!(", {} not finished", not_finished.len())
+    }
 }
 
 #[derive(Debug)]
@@ -3342,14 +3593,19 @@ struct RecordingFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RecordingError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_recording_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     unpublished_run: Option<&RunExecution>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     archive_root: Option<&Path>,
     error: &RecordingError,
@@ -3365,16 +3621,18 @@ fn print_recording_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: archive_root.map(|root| root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -3650,6 +3908,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000001"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &error,
         };
 
@@ -3749,6 +4008,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &recording,
         };
 
@@ -3790,6 +4050,7 @@ mod tests {
             suite_path: PathBuf::from("suite.yaml"),
             local_route: None,
             completed_run_count: 1,
+            not_finished: Vec::new(),
             runs: None,
             store_records: None,
             durable_archive: Some(DurableArchiveOutput {
@@ -3865,6 +4126,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &records,
+            not_finished: &[],
             error: &error,
         };
 
@@ -3886,6 +4148,154 @@ mod tests {
             ],
         );
         assert_json_object_keys(&encoded["error"], &["code", "message"]);
+    }
+
+    #[test]
+    fn not_finished_scenarios_are_in_the_summary_only_when_there_are_any() {
+        let mut output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 1,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            store_records: None,
+            durable_archive: None,
+        };
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert!(encoded.get("not_finished").is_none());
+
+        output.not_finished.push(NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::DeclaredDeadline,
+            budget_seconds: 1,
+            requested_repetitions: 5,
+            completed_repetitions: 2,
+            completed_elapsed_us: vec![412_000, 388_000],
+            code: "operation_deadline_exceeded".to_string(),
+            message: "repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped".to_string(),
+        });
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert_eq!(encoded["completed_run_count"], 1);
+        let rows = encoded["not_finished"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["case_id"], "tiny-slow");
+        assert_eq!(rows[0]["budget"], "declared-deadline");
+        assert_eq!(rows[0]["budget_seconds"], 1);
+        assert_eq!(rows[0]["requested_repetitions"], 5);
+        assert_eq!(rows[0]["completed_repetitions"], 2);
+        assert_eq!(
+            rows[0]["completed_elapsed_us"],
+            serde_json::json!([412_000, 388_000])
+        );
+        assert_eq!(rows[0]["code"], "operation_deadline_exceeded");
+        assert_eq!(
+            output.not_finished[0].summary_line(),
+            "tiny-slow not finished within 1 s (2 of 5 repetitions completed; operation_deadline_exceeded: repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped)"
+        );
+    }
+
+    #[test]
+    fn a_suite_with_every_scenario_finished_has_the_base_key_set() {
+        let output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 2,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            durable_archive: None,
+            store_records: None,
+        };
+        let text = serde_json::to_string(&output).expect("suite output JSON");
+        assert_eq!(
+            text,
+            r#"{"runner_output_version":2,"suite":"suite","suite_path":"suite.yaml","completed_run_count":2,"runs":[]}"#
+        );
+    }
+
+    #[test]
+    fn the_failure_documents_carry_the_not_finished_rows_gathered_before_them() {
+        let rows = [NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::Watchdog,
+            budget_seconds: 3_600,
+            requested_repetitions: 5,
+            completed_repetitions: 0,
+            completed_elapsed_us: Vec::new(),
+            code: "worker_measurement_watchdog_exceeded".to_string(),
+            message: "repetition 1 did not settle".to_string(),
+        }];
+        let error = RunnerError {
+            code: "worker_protocol_error".to_string(),
+            message: "worker sent a malformed frame".to_string(),
+            context: Box::default(),
+        };
+        let failure = RunnerFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            completed_runs: Some(&[]),
+            archive_session_id: None,
+            archive_root: None,
+            published_records: &[],
+            not_finished: &rows,
+            error: &error,
+        };
+        let encoded = serde_json::to_value(failure).expect("runner failure JSON");
+        assert_json_object_keys(
+            &encoded,
+            &[
+                "completed_run_count",
+                "completed_runs",
+                "error",
+                "not_finished",
+                "ok",
+                "runner_output_version",
+                "suite",
+                "suite_path",
+            ],
+        );
+        let row = &encoded["not_finished"].as_array().expect("rows")[0];
+        assert_json_object_keys(
+            row,
+            &[
+                "budget",
+                "budget_seconds",
+                "case_id",
+                "code",
+                "completed_elapsed_us",
+                "completed_repetitions",
+                "message",
+                "requested_repetitions",
+            ],
+        );
+        assert_eq!(row["budget"], "watchdog");
+        assert_eq!(row["budget_seconds"], 3_600);
+
+        let recording = RecordingError::new("archive_write_failed", "disk full");
+        let failure = RecordingFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            unpublished_run: None,
+            archive_session_id: Some("01K00000000000000000000000"),
+            archive_root: Some("archive".to_string()),
+            published_records: &[],
+            not_finished: &rows,
+            error: &recording,
+        };
+        let encoded = serde_json::to_value(failure).expect("recording failure JSON");
+        assert_eq!(encoded["not_finished"][0]["case_id"], "tiny-slow");
+        assert_eq!(encoded["error"]["code"], "archive_write_failed");
+        assert_eq!(not_finished_note(&rows), ", 1 not finished");
+        assert_eq!(not_finished_note(&[]), "");
     }
 
     #[test]

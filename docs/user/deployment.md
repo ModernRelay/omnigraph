@@ -1,13 +1,13 @@
 # Deployment
 
-OmniGraph can keep a cluster on a local filesystem, S3-compatible object
+Omnigraph can keep a cluster on a local filesystem, S3-compatible object
 storage, or Azure Blob Storage. The server always boots from one cluster root
 and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
-Servers use the v0.14 HTTP contract and open graph storage formats v14 to v18. The
-cluster ledger has a separate version: explicitly converting it to v2 preserves
-graph data and history. Start with [Operating a cluster](clusters/index.md) to
+Servers use the v0.14 HTTP contract and open graph storage formats v14 to v20. The
+cluster ledger has a separate version. Fresh bootstrap creates ledger v5.
+Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
 
 ## Binary
@@ -35,12 +35,13 @@ Use `GET /healthz` for process health and `GET /readyz` for readiness:
 It includes the applied `config_digest` it booted from
 (`booted_serving_digest`), the ledger revision, and `served_graph_count`,
 `ready_graph_count`, `loading_graph_count` and `blocked_graph_count`.
+Once its background probe has run it also reports `index_counts`, the declared indexes of the ready graphs' `main` counted by state ([index status](operations/index-status.md)).
 `served_graph_count` counts the whole registry. Graphs closed for a transition also
 contribute to `blocked_graph_count`. Readiness stays 503 while any graph is
 loading. Once startup finishes, it returns 200 when at least one graph is ready
 or the applied inventory is empty, and 503 when all graphs are unavailable or
 shutdown has begun. The listener opens after configuration and
-authorization validation, before graphs open. Healthy graphs become available
+authorization validation. A serving admission claims each graph's `main` before making it writable. Healthy graphs become available
 as they finish loading, while readiness holds aggregate traffic until loading
 finishes. A nonempty cluster with no healthy graph exits with a
 startup error after its opening attempts finish. With `--require-all-graphs`,
@@ -74,9 +75,9 @@ partial convergence and shutdown keep it false; a restart must verify its bindin
 again. Successful apply alone is not activation, which never rewrites the durable
 achieved result or receipt.
 
-Known loading, blocked or transitioning graphs return 503 (`graph_unavailable`) to callers authorized to
-read `main` or list the management inventory; other callers cannot use this response to discover
-them. Unknown graphs return 404. A 503 does not authorize replaying a write.
+Known loading, blocked or transitioning graphs return 503 (`graph_unavailable`) to an admitted identity
+and to a caller holding any permission on the graph or `graph_list`. Any other caller gets 404, as for
+an unknown graph, so it cannot use the response to discover them. A 503 does not authorize replaying a write.
 `omnigraph graphs list --target NAME` displays graph ID, state and URI for a
 registered server or managed target. `--json` preserves the full inventory
 fields. Minimal discovery remains IDs/names only.
@@ -199,13 +200,13 @@ docker run --rm -p 8080:8080 \
   ghcr.io/modernrelay/omnigraph-server:<tag>
 ```
 
-For a local cluster, mount the complete cluster directory and point
-`OMNIGRAPH_CLUSTER` at the mount:
+Mount the whole cluster at its original absolute path inside the container.
+Named branches read inherited data there, and outstanding deployments reconcile there.
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -v /srv/company-brain:/var/lib/omnigraph/cluster \
-  -e OMNIGRAPH_CLUSTER=/var/lib/omnigraph/cluster \
+  -v /srv/company-brain:/srv/company-brain \
+  -e OMNIGRAPH_CLUSTER=/srv/company-brain \
   -e OMNIGRAPH_SERVER_BEARER_TOKEN \
   ghcr.io/modernrelay/omnigraph-server:<tag>
 ```
@@ -222,8 +223,8 @@ a gateway can relay a socket to its loopback listener:
 socat UNIX-LISTEN:/run/omnigraph/server.sock,fork TCP:127.0.0.1:8080
 ```
 
-The version-1 CLI does not accept Unix socket targets; use a registered HTTPS
-endpoint instead. Relay requests and responses unchanged, including
+The CLI's operator configuration (`version: 1`) refuses a `unix://` server
+endpoint; register an HTTPS endpoint instead. Relay requests and responses unchanged, including
 `Omnigraph-Http-Api`. Restrict socket-directory permissions; bearer authentication
 and policy still apply.
 
@@ -271,14 +272,14 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-service":"secret"}' \
 Use the same wrapper with `--mode job` and the same canonical `--root` for
 bootstrap/apply jobs, `cluster upgrade-ledger`, root-addressed reconciliation,
 `cluster force-unlock`, direct graph writers, and maintenance. Root-addressed
-deployment status is read-only and does not need the lease. A v2 cluster's persisted
+deployment status is read-only and does not need the lease. The cluster's persisted
 lock is additional admission; it does not replace the Azure lease or its
 qualification boundary. The container entrypoint wraps an `az://` cluster automatically.
 Replica-count settings are not a correctness fence: the admission lease is.
 
 The checked-in [Azure reference deployment](../../deploy/azure/README.md)
 contains the supported Container Apps topology, validation command, and
-stuck-lease runbook. A stranded Azure lease and a retained v2 cluster lock are
+stuck-lease runbook. A stranded Azure lease and a retained cluster lock are
 separate: complete the lease recovery procedure before starting a wrapped
 cluster-unlock or reconciliation job. Do not break a lease until the owner has
 been identified and stopped.
@@ -286,7 +287,7 @@ been identified and stopped.
 ## Writer topology
 
 Run one mutation-capable writer process per cluster. This includes servers,
-direct CLI writes, deployments, branch controls, and maintenance. On a v2
+direct CLI writes, deployments, branch controls, and maintenance. On a v5
 cluster, supported servers and direct CLI writers acquire the same exclusive
 cluster admission before writable graph work and recheck the applied inventory.
 CLI queries, exports, schema inspection/planning, lint and stored-query
@@ -314,9 +315,9 @@ to obtain the lock ID; unlocking never resolves an uncertain deployment.
 Use the same current toolchain for restart. Older binaries refuse the released
 S3 lock record; do not delete that record to bypass the version check.
 
-A legacy v1 ledger refuses ordinary serving and writes. Stop its previous
-owners and explicitly [convert the ledger](clusters/index.md#direct-deployments-and-conversion)
-before using the current admission protocol.
+Serving and writing require a v5 ledger created on a fresh storage root.
+Use the originating build to operate an existing v1 to v4 cluster.
+[Cluster deployment](clusters/index.md#direct-deployments-and-conversion)
 
 Read replicas and zero-downtime overlapping writer replicas are not currently a
 supported topology. Prefer stop-then-start replacement for a mutation-capable
@@ -345,6 +346,5 @@ Back up the whole cluster root, not selected physical files. Before a release:
 4. upgrade the fleet together;
 5. restart and run representative reads and writes.
 
-Graph-format upgrades and cluster-ledger conversion are separate operations.
-Follow the [storage upgrade guide](operations/upgrade.md) for qualified format
-routes; `cluster upgrade-ledger` never resets or rewrites graph history.
+For supported upgrades to the graph storage format, follow the
+[storage upgrade guide](operations/upgrade.md).

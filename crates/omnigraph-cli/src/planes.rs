@@ -80,7 +80,11 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
                 | CommitCommand::Changes { .. },
         }
         // A server target runs it through served maintenance.
-        | Command::Optimize(_) => Graph {
+        | Command::Optimize(_)
+        // A read of index state, served or direct.
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        } => Graph {
             direct_only: false,
             root: true,
 
@@ -94,7 +98,9 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         Command::Schema {
             command: SchemaCommand::Plan { .. },
         }
-        | Command::Index { .. }
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::RebuildFullTextIndexes(_)
         | Command::Cleanup(_) => Graph {
             direct_only: true,
@@ -198,6 +204,47 @@ pub(crate) fn admits_inline_s3_root(command: &Command) -> bool {
             | Command::Index { .. }
             | Command::Cleanup(_)
             | Command::RebuildFullTextIndexes(_)
+    )
+}
+
+/// The commands that may name an `s3://` graph inline as direct storage: the
+/// reads the embedded client serves, which take no lock and change nothing a
+/// server guards, and the three writes that create and fill a graph nobody
+/// serves (`init`, `schema apply`, `load`), for a graph whose one writer is a
+/// batch loader, such as a benchmark harness publishing its run records.
+/// Every other write on cloud storage still reaches it through a server:
+/// `mutate`, `branch create|delete|merge`, `commit publish|drop`,
+/// `blob put|clear` and `changes` keep the refusal (`scope::resolve`). With
+/// `--graph` the reads and `load` take a cluster root, as the maintenance set
+/// does; `init` and `schema apply` take no `--graph`.
+pub(crate) fn admits_inline_s3_graph(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Query(_)
+            | Command::Export(_)
+            | Command::Snapshot(_)
+            | Command::Diff(_)
+            | Command::Index {
+                command: IndexCommand::Status(_),
+            }
+            | Command::Init(_)
+            | Command::Load(_)
+            | Command::Schema {
+                command: SchemaCommand::Show { .. } | SchemaCommand::Apply { .. }
+            }
+            | Command::Branch {
+                command: BranchCommand::List { .. }
+                    | BranchCommand::Diff { .. }
+                    | BranchCommand::MergeBase { .. }
+            }
+            | Command::Commit {
+                command: CommitCommand::List { .. }
+                    | CommitCommand::Show { .. }
+                    | CommitCommand::Changes { .. }
+            }
+            | Command::Blob {
+                command: BlobCommand::Get { .. } | BlobCommand::Stat { .. }
+            }
     )
 }
 
@@ -324,7 +371,9 @@ fn accepts_actor(command: &Command) -> bool {
         // The bridge asserts the actor on every request it relays.
         Command::Mutate(_)
         | Command::Load(_)
-        | Command::Index { .. }
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::RebuildFullTextIndexes(_)
         | Command::Mcp(_) => true,
         // A cluster graph's applied policy judges maintenance by this actor
@@ -382,6 +431,9 @@ fn accepts_actor(command: &Command) -> bool {
         Command::Catalogue(_)
         | Command::Query(_)
         | Command::Snapshot(_)
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        }
         | Command::Export(_)
         | Command::Diff(_)
         | Command::Changes { .. }
@@ -702,6 +754,7 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
         Command::Index { command } => match command {
             IndexCommand::Build(_) => "index build",
             IndexCommand::Rebuild(_) => "index rebuild",
+            IndexCommand::Status(_) => "index status",
         },
         Command::RebuildFullTextIndexes(_) => "rebuild-full-text-indexes",
         Command::Cleanup(_) => "cleanup",

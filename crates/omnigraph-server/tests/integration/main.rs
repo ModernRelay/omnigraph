@@ -3,8 +3,12 @@
 //! `--test integration <module>::<name>`; `boot_settings` (re-executes its own binary) and
 //! `multi_graph` (exhausts the process-wide export budget) stay their own binaries under tests/.
 
+// The routed test futures contain the same nested query plans as the server.
+#![recursion_limit = "256"]
+
 mod auth_policy;
 mod catalogue_routes;
+mod cpu_budget;
 mod data_routes;
 mod mcp;
 mod openapi;

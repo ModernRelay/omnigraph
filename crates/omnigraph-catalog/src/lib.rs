@@ -16,6 +16,7 @@ pub(crate) use omnigraph_core::{
 };
 pub mod branch_detail;
 pub mod branch_rows;
+pub mod cleanup_release;
 pub mod commit_graph;
 
 mod commit;
@@ -24,7 +25,8 @@ mod row;
 mod schema_publication;
 pub use schema_publication::{
     SchemaPublicationCandidate, SchemaPublicationEvidence, read_schema_publication_at,
-    read_schema_publication_candidate_at,
+    read_schema_publication_candidate_at, read_schema_publication_candidate_with_session,
+    read_schema_publication_with_session,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +36,7 @@ use crate::branch_control::list_live_manifest_branch_contents;
 use crate::commit_graph::{CommitGraph, HistoryCache};
 use crate::error::{OmniError, Result, missing_graph_type_at_snapshot};
 use crate::handle_cache::TableHandleCache;
+use crate::instrumentation::VersionResolution;
 use crate::seams::{decide_seam, fail};
 use datafusion::logical_expr::Expr;
 use lance::Dataset;
@@ -66,7 +69,10 @@ pub mod state;
 pub mod unattached;
 pub mod unpublished;
 mod writer_epoch;
-pub use branch_detail::{GraphBranchDetail, GraphBranchListing, list_graph_branches_detailed};
+pub use branch_detail::{
+    GraphBranchDetail, GraphBranchListing, list_graph_branches_detailed,
+    list_graph_branches_detailed_for_admission,
+};
 pub use branch_names::is_merge_input_tag;
 pub use branch_rows::{BranchRow, BranchRows, TombstoneRow};
 pub use migrations::{
@@ -107,8 +113,8 @@ pub use migrations::stamp_for_system_columns;
 #[cfg(test)]
 use namespace::{branch_manifest_namespace, staged_table_namespace};
 pub use publisher::{
-    CandidateOutcome, GraphHeadExpectation, LineageIntent, PublishPrecondition, RowAttempt,
-    RowIntent, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
+    CandidateOutcome, ClaimPublication, GraphHeadExpectation, LineageIntent, PublishPrecondition,
+    RowAttempt, RowIntent, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
 };
 use publisher::{GraphNamespacePublisher, ManifestBatchPublisher, PublishOutcome};
 pub use state::DatasetEntry;
@@ -844,6 +850,42 @@ impl Snapshot {
         }
     }
 
+    /// The `T` that `derive` computes from the dataset `type_key` pins in this
+    /// snapshot. With read caches (a live branch read) it is computed once per
+    /// pinned version and shared: `derive` must be a pure function of that
+    /// immutable version, and an error is never stored. Without them it runs
+    /// on every call.
+    #[doc(hidden)]
+    pub async fn derived_from_table<T, F, Fut>(&self, type_key: &str, derive: F) -> Result<Arc<T>>
+    where
+        T: std::any::Any + Send + Sync,
+        F: FnOnce(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let entry = self
+            .entries
+            .get(type_key)
+            .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(type_key)))?;
+        let Some(caches) = &self.read_caches else {
+            return Ok(Arc::new(
+                derive(self.open_lance_dataset(type_key).await?).await?,
+            ));
+        };
+        let key = omnigraph_core::handle_cache::TableHandleKey::new(
+            &entry.dataset_path,
+            entry.native_dataset_branch.as_deref(),
+            entry.published_dataset_version,
+            entry.version_metadata.staged_version(),
+            entry.version_metadata.e_tag(),
+        );
+        if let Some(held) = caches.handles.derived::<T>(&key) {
+            return Ok(held);
+        }
+        let derived = Arc::new(derive(self.open_lance_dataset(type_key).await?).await?);
+        caches.handles.set_derived(&key, Arc::clone(&derived));
+        Ok(derived)
+    }
+
     /// Attach per-graph read caches (shared `Session` + handle cache) so this
     /// snapshot's dataset opens reuse handles and the session. Set by
     /// `Omnigraph::resolved_target` for live Branch reads only.
@@ -1159,10 +1201,10 @@ async fn probe_latest_incarnation_by_rows(
         .ok_or_else(|| OmniError::BranchNotFound {
             branch: branch.to_string(),
         })?;
-    let replacement = main
-        .checkout_branch(&row.native)
-        .await
-        .map_err(|error| layout::branch_tree_error(error, branch))?;
+    let replacement =
+        layout::checkout_manifest_branch(&main, &row.native, VersionResolution::Latest)
+            .await
+            .map_err(|error| layout::branch_tree_error(error, branch))?;
     Ok(ManifestIncarnation {
         version: replacement.version().version,
         e_tag: None,
@@ -1342,19 +1384,13 @@ impl CollectorBranch {
             .io_parallelism();
         futures::stream::iter(versions.iter().copied())
             .map(|version| async move {
-                let read = self
-                    .dataset
-                    .checkout_version(version)
-                    .await
-                    .map_err(OmniError::storage)?
-                    .version();
-                if read.version != version {
-                    return Err(OmniError::manifest_internal(format!(
-                        "__manifest version {version} holds a manifest of version {}",
-                        read.version
-                    )));
-                }
-                Ok(read)
+                let dataset = retention::open_exact_manifest_version(
+                    &self.dataset,
+                    self.dataset.manifest().branch.as_deref(),
+                    version,
+                )
+                .await?;
+                Ok(dataset.version())
             })
             .buffered(concurrency.max(1))
             .try_collect()
@@ -1389,11 +1425,12 @@ impl CollectorBranch {
         let branch = self.branch.as_deref();
         // The opened branch checks the version out itself: no reopen from the
         // root, and the version belongs to the incarnation this run holds.
-        let dataset = self
-            .dataset
-            .checkout_version(version)
-            .await
-            .map_err(OmniError::storage)?;
+        let dataset = retention::open_exact_manifest_version(
+            &self.dataset,
+            self.dataset.manifest().branch.as_deref(),
+            version,
+        )
+        .await?;
         let state = graph::version_state(
             &self.root_uri,
             &dataset,
@@ -1609,6 +1646,12 @@ decide_seam! {
 }
 
 decide_seam! {
+    /// The accepted registration's native ref is durable. Its shallow clone
+    /// still has no head, so this branch remains not ready.
+    pub static BRANCH_CREATE_POST_REF = ("branch_create.post_ref", BranchCreate, [Fail]);
+}
+
+decide_seam! {
     /// After a create's tree is written and before main is probed for a
     /// delete that overtook the row: the branch exists; only the probe and
     /// the acknowledgement are lost.
@@ -1644,7 +1687,7 @@ enum ForkPoint {
     Fixed {
         version: u64,
         contract: Option<SchemaContractHead>,
-        commit: String,
+        snapshot: cleanup_release::ReleaseSnapshot,
     },
 }
 
@@ -1680,11 +1723,19 @@ impl CreateRow {
             ForkPoint::Fixed {
                 version,
                 contract,
-                commit,
+                snapshot,
             } => {
+                attempt.release.check_snapshot(snapshot, None)?;
+                if attempt.release.preparing.is_some() {
+                    return Err(OmniError::manifest_read_set_changed(
+                        "cleanup_release",
+                        Some("completed".to_string()),
+                        Some("preparing".to_string()),
+                    ));
+                }
                 if attempt.schema_contract != contract.as_ref() {
                     return Err(OmniError::branch_start_refused(
-                        commit.clone(),
+                        snapshot.commit.clone(),
                         crate::error::BranchStartRefusal::SchemaChanged,
                     ));
                 }
@@ -1760,13 +1811,38 @@ impl ManifestCoordinator {
     fn default_batch_publisher(
         root_uri: &str,
         active_branch: Option<&str>,
+        native: Option<&str>,
         control_session: Arc<lance::session::Session>,
+        admission: Option<u64>,
     ) -> Arc<dyn ManifestBatchPublisher> {
-        Arc::new(GraphNamespacePublisher::new_with_session(
-            root_uri,
-            active_branch,
-            control_session,
-        ))
+        let mut publisher =
+            GraphNamespacePublisher::new_with_session(root_uri, active_branch, control_session);
+        publisher.admission = admission;
+        publisher.captured_native = native.map(str::to_owned);
+        Arc::new(publisher)
+    }
+
+    /// The cluster admission this coordinator's publications must assert.
+    pub fn writer_admission(&self) -> Option<u64> {
+        self.publisher.writer_admission()
+    }
+
+    /// Bind a freshly opened coordinator before sharing it with any writer.
+    /// The publisher keeps the image the open read.
+    pub fn bind_writer_admission(&mut self, generation: u64) {
+        self.publisher = self
+            .publisher
+            .bound_to_admission(self.native_branch.as_deref(), generation)
+            .unwrap_or_else(|| {
+                Self::default_batch_publisher(
+                    &self.root_uri,
+                    self.active_branch.as_deref(),
+                    self.native_branch.as_deref(),
+                    self.dataset.session(),
+                    Some(generation),
+                )
+            });
+        self.main_publisher = std::sync::OnceLock::new();
     }
 
     /// A coordinator of `active_branch` over one opened `__manifest` version,
@@ -1780,8 +1856,13 @@ impl ManifestCoordinator {
             native_branch,
             main,
         } = opened;
-        let publisher =
-            Self::default_batch_publisher(root_uri, active_branch.as_deref(), dataset.session());
+        let publisher = Self::default_batch_publisher(
+            root_uri,
+            active_branch.as_deref(),
+            native_branch.as_deref(),
+            dataset.session(),
+            None,
+        );
         let ManifestRows {
             tables,
             head,
@@ -2785,17 +2866,20 @@ impl ManifestCoordinator {
     }
 
     /// Claim this branch's writer epoch for this process, on the incarnation
-    /// this coordinator captured, and install the version the claim wrote.
-    /// Answers the epoch the process holds from here on; the process that
-    /// already holds the branch gets its epoch back and writes nothing.
+    /// this coordinator captured, and install the version the claim observed or wrote.
+    /// Answers the epoch the process holds and whether this claim wrote a version.
     #[doc(hidden)]
-    pub async fn claim_writer_epoch(&mut self) -> Result<u64> {
-        let publisher::WriterEpochClaim { epoch, published } = self
+    pub async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
+        let publisher::WriterEpochClaim {
+            epoch,
+            publication,
+            published,
+        } = self
             .publisher
             .claim_writer_epoch(&self.branch_identifier)
             .await?;
         self.install_outcome(published, Vec::new());
-        Ok(epoch)
+        Ok((epoch, publication))
     }
 
     /// The version of this process's last publication on this branch while it
@@ -2919,12 +3003,16 @@ impl ManifestCoordinator {
         for native in natives {
             let branch = match &native {
                 None => main.clone(),
-                Some(native) => match main.checkout_branch(native).await {
-                    Ok(branch) => branch,
-                    Err(lance::Error::RefNotFound { .. }) => continue,
-                    Err(error) if layout::tree_never_written(&error) => continue,
-                    Err(error) => return Err(OmniError::storage(error)),
-                },
+                Some(native) => {
+                    match layout::checkout_manifest_branch(&main, native, VersionResolution::Latest)
+                        .await
+                    {
+                        Ok(branch) => branch,
+                        Err(lance::Error::RefNotFound { .. }) => continue,
+                        Err(error) if layout::tree_never_written(&error) => continue,
+                        Err(error) => return Err(OmniError::storage(error)),
+                    }
+                }
             };
             let rows = state::read_manifest_rows_projected(&branch).await?;
             if let Some(record) = rows.record(graph_commit_id) {
@@ -2945,9 +3033,8 @@ impl ManifestCoordinator {
     /// since), or its tree is gone (`cleanup` reclaims a retired branch's tree
     /// after its commits reached `__history`); the hint is then dropped and
     /// the caller looks as before. A deleted branch keeps its hint while its
-    /// tree is on disk: the checkout opens the tree without reading the ref,
-    /// the retired tree still holds the commit and answers it, at one open
-    /// and one scan per lookup, until `cleanup` reclaims it. A stop-gap until a durable
+    /// tree and its native ref are on disk: checkout and one scan answer the
+    /// commit until `cleanup` reclaims the tree and its ref. A stop-gap until a durable
     /// commit-to-branch address (#972) removes both the hint and the scan.
     pub async fn record_in_hinted_branch(
         &self,
@@ -2977,9 +3064,8 @@ impl ManifestCoordinator {
             None => main,
             Some(native) => match main.checkout_branch(native).await {
                 Ok(branch) => branch,
-                // `NotFound`: the tree has no `_versions` listing, as after
-                // `cleanup` reclaims a retired tree. The checkout does not
-                // read the ref.
+                // Cleanup can reclaim a retired tree and its ref. A missing
+                // physical target invalidates the hint, so read settled history.
                 Err(lance::Error::RefNotFound { .. } | lance::Error::NotFound { .. }) => {
                     self.history.forget_block_home(block);
                     return Ok(None);
@@ -3164,7 +3250,7 @@ impl ManifestCoordinator {
         name: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
     ) -> Result<()> {
-        crate::branch_names::ensure_logical_branch_name(name)?;
+        crate::branch_names::ensure_new_branch_name(name).map_err(OmniError::before_effect)?;
         let version = self.version();
         if layout::has_branch_rows(self.main_manifest()) {
             let source = self.dataset.clone();
@@ -3173,7 +3259,7 @@ impl ManifestCoordinator {
                 Some(_) => ForkPoint::Fixed {
                     version,
                     contract: self.known_state.schema_contract.clone(),
-                    commit: self.head().graph_commit_id.clone(),
+                    snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
                 },
             };
             return self.create_branch_by_row(source, fork, name, binding).await;
@@ -3198,7 +3284,7 @@ impl ManifestCoordinator {
         graph_commit_id: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
     ) -> Result<()> {
-        crate::branch_names::ensure_logical_branch_name(name)?;
+        crate::branch_names::ensure_new_branch_name(name).map_err(OmniError::before_effect)?;
         let dataset = if version == self.version() {
             self.dataset.clone()
         } else {
@@ -3230,7 +3316,7 @@ impl ManifestCoordinator {
             let fork = ForkPoint::Fixed {
                 version,
                 contract: rows.schema_contract_head.clone(),
-                commit: graph_commit_id.to_string(),
+                snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
             };
             return self
                 .create_branch_by_row(dataset, fork, name, binding)
@@ -3296,6 +3382,16 @@ impl ManifestCoordinator {
                 .map_err(OmniError::storage)?,
             _ => source,
         };
+        crate::branch_control::install_branch_ref(
+            &source,
+            &native,
+            row.parent_version,
+            &row.identifier,
+            row.created_at,
+        )
+        .await
+        .map_err(OmniError::storage)?;
+        fail(&BRANCH_CREATE_POST_REF)?;
         crate::lance_clone::create_branch_tree(&source, &native, row.parent_version, binding)
             .await
             .map_err(OmniError::storage)?;
@@ -3443,7 +3539,7 @@ impl ManifestCoordinator {
         native: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
     ) -> Result<()> {
-        self.publisher.withdraw_held_version(branch);
+        self.publisher.withdraw_held_version(branch, native);
         crate::branch_control::retire_branch_recoverably(control, native, expected_identifier)
             .await?;
         self.publisher.release_writer_epoch(branch, native);
@@ -3529,13 +3625,19 @@ impl ManifestCoordinator {
         let held = self.native_branch.as_deref() == Some(row.native.as_str());
         let ready = held
             || chain.is_some()
-            || match self.main_manifest().checkout_branch(&row.native).await {
+            || match layout::checkout_manifest_branch(
+                self.main_manifest(),
+                &row.native,
+                VersionResolution::Latest,
+            )
+            .await
+            {
                 Ok(_) => true,
                 Err(error) if layout::tree_has_no_head(&error) => false,
                 Err(error) => return Err(OmniError::storage(error).before_effect()),
             };
         fail(&BRANCH_DELETE_PRE_TOMBSTONE).map_err(OmniError::before_effect)?;
-        self.publisher.withdraw_held_version(name);
+        self.publisher.withdraw_held_version(name, &row.native);
         if ready {
             let tombstone = TombstoneRow {
                 attempt_id: attempt_id.clone(),
@@ -3547,7 +3649,9 @@ impl ManifestCoordinator {
                 (false, None) => Self::default_batch_publisher(
                     &self.root_uri,
                     Some(name),
+                    Some(&row.native),
                     self.dataset.session(),
+                    self.writer_admission(),
                 ),
             };
             let ended = branch_publisher

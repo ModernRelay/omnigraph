@@ -228,3 +228,8 @@ None for this slice. Incremental full-text proof propagation is out of scope.
   UUIDs and certificate bytes, and verify indexed and uncovered rows. This
   does not relax refusal of uncertified Lance 10 artifacts or qualify arbitrary
   rollback across a different analyzer generation.
+- 2026-12-02: Lance 15.0.0 replaces the English stop-word list. A search for
+  `not` now matches “not once seen”, which an index built with the previous
+  analyzer discarded. The generation `lance15.0.0-frostem1.20260821.3-v1`
+  covers fresh and explicitly rebuilt postings and untrained declarations.
+  The native guard checks both indexed and uncovered rows.

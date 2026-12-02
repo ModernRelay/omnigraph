@@ -9,6 +9,7 @@ pub(crate) use crate::commands::studio::StudioArgs;
 pub(crate) use crate::commands::targets::{AccessArgs, CredentialCommand, TargetCommand};
 pub(crate) use crate::managed::args::{
     OrganizationArgs, OrganizationCommand, OrganizationInvitationsCommand,
+    OrganizationM2mApplicationSecretCommand, OrganizationM2mApplicationsCommand,
     OrganizationMembersCommand,
 };
 use clap::{Parser, Subcommand};
@@ -59,6 +60,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) stats: Option<std::path::PathBuf>,
 
+    /// Claim the destination branch before a direct publication, or main before confirmed cleanup.
+    /// On a cluster graph this requires the cluster writer admission and branch_claim.
+    #[arg(long, global = true)]
+    pub(crate) claim: bool,
+
     /// Actor id for direct-engine writes and actor-bound cluster operations;
     /// On a served write, and on every request `mcp` relays, it is an assertion:
     /// the request carries `omnigraph-if-actor`, and the server refuses it
@@ -74,7 +80,8 @@ pub(crate) struct Cli {
     pub(crate) graph: Option<String>,
 
     /// Skip the confirmation prompt for a destructive write (`cleanup`,
-    /// overwrite `load`, `branch delete`) against a non-local scope.
+    /// overwrite `load`, `branch delete`, `organization m2m-applications delete`)
+    /// against a non-local scope.
     /// Without it, a non-local destructive write prompts on a TTY
     /// and refuses (errors) when there is no TTY or `--json` is set.
     #[arg(long, global = true)]
@@ -86,7 +93,7 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Manage people and invitations in the selected organization.
+    /// Manage people, invitations and M2M applications in the selected organization.
     #[command(visible_alias = "org")]
     Organization {
         #[command(flatten)]
@@ -160,7 +167,7 @@ pub(crate) enum Command {
     /// Initialize a new graph from a schema
     Init(InitArgs),
     /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// the current format this binary serves (v18); other formats are rebuilt by export and load
+    /// v19; create a fresh graph and load exported data to use v20
     Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),
@@ -240,7 +247,7 @@ pub(crate) enum Command {
     /// discovers or hosts a server. stdout carries only MCP messages and
     /// diagnostics go to stderr.
     Mcp(McpArgs),
-    /// Open OmniGraph Studio on an existing server target, print its link
+    /// Open Omnigraph Studio on an existing server target, print its link
     /// and exit.
     ///
     /// The `omnigraph-studio://open` link names the target, `--graph` when

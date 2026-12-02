@@ -393,7 +393,7 @@ impl std::fmt::Display for StorageRootConflict {
         match self {
             Self::Overlap { base } => write!(
                 formatter,
-                "external Blob base '{base}' overlaps an OmniGraph storage root; bases must name storage outside every graph and cluster root"
+                "external Blob base '{base}' overlaps an Omnigraph storage root; bases must name storage outside every graph and cluster root"
             ),
             Self::UncomparableRoot { base } => write!(
                 formatter,
@@ -561,6 +561,27 @@ fn policy_error(reason: impl Into<String>) -> OmniError {
     OmniError::external_blob_policy("<redacted>", reason)
 }
 
+/// Whether `uri` names a `file://` target that does not exist: the one
+/// refusal of [`ExternalBlobPolicy::authorize`] that is the object's absence
+/// and not the policy's, since a local target is canonicalized at
+/// authorization where an object store's answers with its `HEAD`. A symlink
+/// to nothing is a target that does not exist.
+pub(crate) fn file_target_is_missing(uri: &str) -> bool {
+    let Ok(candidate) = NormalizedExternalUri::parse(uri, UriRole::Input) else {
+        return false;
+    };
+    if candidate.scheme != "file" {
+        return false;
+    }
+    let Ok(path) = file_path_from_normalized_uri(&candidate.uri()) else {
+        return false;
+    };
+    matches!(
+        std::fs::metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn scope_order(scope: ExternalBlobExecutionScope) -> u8 {
     match scope {
         ExternalBlobExecutionScope::ServerSafe => 0,
@@ -715,7 +736,9 @@ impl NormalizedExternalUri {
         let root_scheme = match kind {
             omnigraph_storage::StorageKind::S3 => "s3",
             omnigraph_storage::StorageKind::Local => "file",
-            omnigraph_storage::StorageKind::Azure => return Ok(Vec::new()),
+            omnigraph_storage::StorageKind::Azure | omnigraph_storage::StorageKind::Gcs => {
+                return Ok(Vec::new());
+            }
         };
         if base_scheme != root_scheme {
             return Ok(Vec::new());
@@ -2052,7 +2075,7 @@ mod tests {
             OmniError::ExternalBlobPolicy { uri, reason } => {
                 assert_eq!(uri, "<redacted>");
                 assert!(
-                    reason.contains("overlaps an OmniGraph storage root"),
+                    reason.contains("overlaps an Omnigraph storage root"),
                     "unexpected reason: {reason}"
                 );
             }
@@ -2117,6 +2140,7 @@ mod tests {
         for scheme in EXTERNAL_BASE_SCHEMES {
             for root in [
                 "az://container/c",
+                "gs://bucket/graph",
                 "memory://graph",
                 "shared-memory://universe/g",
             ] {
@@ -2127,7 +2151,7 @@ mod tests {
                     "{root}"
                 );
             }
-            for root in ["gs://bucket/graph", "og://graph", "S3://bucket/graph"] {
+            for root in ["og://graph", "S3://bucket/graph"] {
                 assert!(
                     matches!(
                         NormalizedExternalUri::storage_root_forms(root, scheme),

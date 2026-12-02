@@ -490,12 +490,14 @@ pub(crate) fn state_resource_digests(state: &ClusterState) -> BTreeMap<String, S
 pub(crate) fn initial_import_state(desired: &DesiredCluster) -> ClusterState {
     ClusterState {
         version: 1,
+        admission_stamp: None,
         ledger_id: None,
         next_sequence: None,
         outstanding: None,
         deployment_results: None,
         state_revision: 0,
         applied_revision: AppliedRevisionState {
+            graph_roots: BTreeMap::new(),
             schema_contracts: None,
             result_revision: None,
             config_digest: Some(desired.config_digest.clone()),
@@ -517,13 +519,28 @@ pub(crate) async fn observe_declared_graphs(
     for graph in &desired.graphs {
         let graph_address = graph_address(&graph.id);
         let schema_address = schema_address(&graph.id);
-        let graph_uri = backend.graph_root(&graph.id);
+        let applied = state
+            .applied_revision
+            .graph_roots
+            .contains_key(&graph.id)
+            .then(|| backend.applied_graph_root(state, &graph.id));
         let observed_at = now_rfc3339();
 
-        match backend.graph_root_exists(&graph_uri).await {
-            Err(error) => {
+        let (graph_uri, exists) = match applied {
+            Some(Ok(uri)) => {
+                let exists = backend
+                    .graph_root_exists(&uri)
+                    .await
+                    .map_err(|err| err.to_string());
+                (Some(uri), exists)
+            }
+            Some(Err(error)) => (None, Err(error.message)),
+            None => (None, Ok(false)),
+        };
+        let uri = match (graph_uri.as_deref(), exists) {
+            (_, Err(error)) => {
                 graph_error_count += 1;
-                let message = format!("could not inspect derived graph root: {error}");
+                let message = format!("could not inspect applied graph root: {error}");
                 set_resource_status(
                     state,
                     &graph_address,
@@ -540,22 +557,22 @@ pub(crate) async fn observe_declared_graphs(
                 );
                 continue;
             }
-            Ok(true) => {}
-            Ok(false) => {
+            (Some(uri), Ok(true)) => uri,
+            (_, Ok(_)) => {
                 state.applied_revision.resources.remove(&graph_address);
                 state.applied_revision.resources.remove(&schema_address);
                 state.observations.insert(
                     graph_address.clone(),
                     graph_observation_json(GraphObservationJson {
                         address: &graph_address,
-                        graph_uri: &graph_uri,
+                        graph_uri: graph_uri.as_deref(),
                         observed_at: &observed_at,
                         exists: false,
                         graph_manifest_version: None,
                         schema_digest: None,
                         desired_schema_digest: &graph.schema_digest,
                         schema_matches_desired: Some(false),
-                        error: Some("derived graph root is missing"),
+                        error: Some("applied graph root is missing"),
                     }),
                 );
                 set_resource_status(
@@ -563,20 +580,20 @@ pub(crate) async fn observe_declared_graphs(
                     &graph_address,
                     ResourceLifecycleStatus::Drifted,
                     "graph_missing",
-                    "derived graph root is missing",
+                    "applied graph root is missing",
                 );
                 set_resource_status(
                     state,
                     &schema_address,
                     ResourceLifecycleStatus::Drifted,
                     "graph_missing",
-                    "derived graph root is missing",
+                    "applied graph root is missing",
                 );
                 continue;
             }
-        }
+        };
 
-        match observe_live_graph(backend, &graph_uri).await {
+        match observe_live_graph(backend, uri).await {
             Ok(observation) => {
                 let schema_matches = observation.schema_digest == graph.schema_digest;
                 state.applied_revision.resources.insert(
@@ -616,7 +633,7 @@ pub(crate) async fn observe_declared_graphs(
                     graph_address.clone(),
                     graph_observation_json(GraphObservationJson {
                         address: &graph_address,
-                        graph_uri: &graph_uri,
+                        graph_uri: graph_uri.as_deref(),
                         observed_at: &observed_at,
                         exists: true,
                         graph_manifest_version: Some(observation.graph_manifest_version),
@@ -652,7 +669,7 @@ pub(crate) async fn observe_declared_graphs(
                     graph_address.clone(),
                     graph_observation_json(GraphObservationJson {
                         address: &graph_address,
-                        graph_uri: &graph_uri,
+                        graph_uri: graph_uri.as_deref(),
                         observed_at: &observed_at,
                         exists: true,
                         graph_manifest_version: None,
@@ -710,7 +727,7 @@ pub(crate) async fn observe_live_graph(
 
 pub(crate) struct GraphObservationJson<'a> {
     address: &'a str,
-    graph_uri: &'a str,
+    graph_uri: Option<&'a str>,
     observed_at: &'a str,
     exists: bool,
     graph_manifest_version: Option<u64>,

@@ -6,14 +6,15 @@ use color_eyre::eyre::{Result, bail};
 use omnigraph::db::CleanupPolicyOptions;
 
 use crate::app::Completion;
+use crate::command_outcome::EngineWrite;
 use crate::helpers::{confirm_destructive, parse_duration_arg, resolve_actor};
 use crate::output::{write_cleanup, write_full_text_rebuild, write_index_build, write_optimize};
 
 pub(crate) mod args;
 mod served;
 pub(crate) use args::{
-    CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, OptimizeArgs,
-    RebuildFullTextIndexesArgs, UpgradeArgs,
+    CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, IndexStatusArgs,
+    OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
 };
 
 /// Only the existing global arguments consumed by this command family.
@@ -117,12 +118,38 @@ pub(crate) async fn run_optimize(
     let db = crate::admission::open_writable(
         &binding,
         async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+        None,
         stderr,
     )
     .await?;
+    crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
     let report = db.optimize_as(actor.as_deref(), request).await?;
     write_optimize(&uri, &report, json, stdout)?;
     Ok(Completion::success())
+}
+
+async fn run_index_status(
+    args: IndexStatusArgs,
+    scope: MaintenanceScope<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    let IndexStatusArgs { branch, json } = args;
+    let client = crate::client::GraphClient::from_target(
+        scope.operator,
+        scope.target,
+        scope.graph,
+        None,
+        stderr,
+    )
+    .await?;
+    let report = client.index_status(&branch).await?;
+    if json {
+        crate::output::write_json(&report, stdout)?;
+    } else {
+        crate::output::write_index_status_human(&report, stdout)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_index(
@@ -132,6 +159,11 @@ pub(crate) async fn run_index(
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
     match command {
+        IndexCommand::Status(args) => {
+            // Boxed: the status read keeps its client and report off the stack
+            // of the command dispatcher's future.
+            Box::pin(run_index_status(args, scope, stdout, stderr)).await?;
+        }
         IndexCommand::Build(IndexBuildArgs { branch, json }) => {
             let uri = crate::scope::direct_graph_uri(scope.target, scope.graph).await?;
             let binding = crate::scope::capture_storage_binding(scope.target)?.for_uri(&uri)?;
@@ -139,9 +171,11 @@ pub(crate) async fn run_index(
             let db = crate::admission::open_writable(
                 &binding,
                 async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+                None,
                 stderr,
             )
             .await?;
+            crate::admission::claim_for_write(&db, &branch, actor.as_deref()).await?;
             let result = db.ensure_indices_on_as(&branch, actor.as_deref()).await?;
             write_index_build(binding.uri(), &result, json, stdout)?;
         }
@@ -197,9 +231,11 @@ pub(crate) async fn rebuild_full_text_indexes(
     let db = crate::admission::open_writable(
         binding,
         async { Ok(omnigraph::storage::storage_for_binding(binding)?) },
+        None,
         stderr,
     )
     .await?;
+    crate::admission::claim_for_write(&db, branch, actor).await?;
     let result = db.rebuild_full_text_indices_on_as(branch, actor).await?;
     write_full_text_rebuild(uri, &result, json, stdout, stderr)
 }
@@ -251,10 +287,15 @@ pub(crate) async fn run_cleanup(
     let db = crate::admission::open_writable(
         &binding,
         async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+        None,
         stderr,
     )
     .await?;
-    let stats = db.cleanup_as(options.clone(), actor.as_deref()).await?;
+    crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
+    let stats = db
+        .cleanup_as(options.clone(), actor.as_deref())
+        .await
+        .engine_write()?;
     write_cleanup(&uri, &options, &policy_desc, &stats, json, stdout)?;
     Ok(Completion::success())
 }
