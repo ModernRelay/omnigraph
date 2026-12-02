@@ -258,6 +258,7 @@ impl<'a> QuerySource<'a> {
             }
             let column_bytes = snapshot
                 .derived_from_table(&type_key, |dataset| async move {
+                    crate::instrumentation::record_table_fact_derivation();
                     if dataset.manifest().data_storage_format.lance_file_format()
                         == ConcreteFileVersion::V1
                     {
@@ -855,6 +856,7 @@ async fn query_table_statistics(
         fail(&QUERY_INDEX_FACTS_PRE_LOAD)?;
         let base = snapshot
             .derived_from_table(&type_key, |dataset| async move {
+                crate::instrumentation::record_table_fact_derivation();
                 let size = dataset
                     .get_fragments()
                     .iter()

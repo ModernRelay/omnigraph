@@ -876,11 +876,11 @@ impl Snapshot {
             entry.version_metadata.staged_version(),
             entry.version_metadata.e_tag(),
         );
-        if let Some(held) = caches.handles.derived::<T>(&key).await {
+        if let Some(held) = caches.handles.derived::<T>(&key) {
             return Ok(held);
         }
         let derived = Arc::new(derive(self.open_lance_dataset(type_key).await?).await?);
-        caches.handles.set_derived(&key, Arc::clone(&derived)).await;
+        caches.handles.set_derived(&key, Arc::clone(&derived));
         Ok(derived)
     }
 
