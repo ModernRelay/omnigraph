@@ -5,7 +5,7 @@ storage, or Azure Blob Storage. The server always boots from one cluster root
 and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
-Servers use the v0.14 HTTP contract and open graph storage formats v14 to v19. The
+Servers use the HTTP contract that `omnigraph version` reports and open graph storage formats v14 to v19. The
 cluster ledger has a separate version. Fresh bootstrap creates ledger v5.
 Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.

@@ -122,21 +122,21 @@ binary. Check `omnigraph version` and the [release notes](../releases/).
 
 ## Client compatibility
 
-Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.14 requires
-HTTP contract `0.14`; the npm `0.13.0` clients are not compatible with it.
-Both `@modernrelay/omnigraph@0.14.0` and
-`@modernrelay/omnigraph-mcp@0.14.0` are published on npm. Install the 0.14.0
-clients alongside the 0.14 server; see the
-[SDK release](https://github.com/ModernRelay/omnigraph-ts/releases/tag/v0.14.0).
-For an existing deployment, follow the
+Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.18 requires
+HTTP contract `0.18`; clients built for an earlier contract, such as the npm
+`0.14.0` packages, are refused and must be upgraded. Install
+`@modernrelay/omnigraph` and `@modernrelay/omnigraph-mcp` at the version that
+speaks `0.18` alongside the 0.18 server; see the
+[SDK releases](https://github.com/ModernRelay/omnigraph-ts/releases).
+An existing 0.13 deployment also follows the
 [0.13 → 0.14 checklist](operations/upgrade-0.14.md), including configuration
 and command replacements.
 
 The Python client is [`omnigraph`](https://pypi.org/project/omnigraph/) on
 PyPI ([source](https://github.com/ModernRelay/omnigraph-python)). Its
 major.minor is the HTTP contract it speaks, and it refuses any other; its patch
-number is its own and does not track the server's. For the 0.14 server, install
-it with `pip install "omnigraph>=0.14,<0.15"`.
+number is its own and does not track the server's. For the 0.18 server, install
+it with `pip install "omnigraph>=0.18,<0.19"`.
 
 You can use the released CLI, the [HTTP API](operations/server.md), or the
 server's built-in [MCP endpoint and CLI stdio bridge](operations/mcp.md)
@@ -193,7 +193,7 @@ prints:
 ```text
 omnigraph 0.16.0
 internal-schema 17 (serves v14 to v17)
-http-contract 0.14
+http-contract 0.18
 commit 00b8cca842f2bf009bebeefcf765672b5ff64b26
 ```
 
@@ -207,7 +207,7 @@ CLI and a server can be compared before either connects to the other.
   "version": "0.16.0",
   "channel": "stable",
   "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
-  "http_contract": "0.14",
+  "http_contract": "0.18",
   "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 17,

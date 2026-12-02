@@ -29,7 +29,16 @@ import urllib.error
 import urllib.request
 
 BIN = os.environ.get("OMNIGRAPH_BIN_DIR", "target/debug")
-HTTP_CONTRACT = "0.14"
+
+
+def http_contract():
+    """The `Omnigraph-Http-Api` value the built CLI sends: its one source."""
+    out = subprocess.run([os.path.join(BIN, "omnigraph"), "version", "--json"],
+                         check=True, capture_output=True, text=True).stdout
+    return json.loads(out)["http_contract"]
+
+
+HTTP_CONTRACT = http_contract()
 POOL_VARIABLES = (
     "OMNIGRAPH_CPU_THREADS",
     "TOKIO_WORKER_THREADS",

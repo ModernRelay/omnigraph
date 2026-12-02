@@ -82,7 +82,7 @@ facts; the OpenAPI owner tests their published description.
 ## Compatibility and coverage
 
 Changing an operationId or schema name changes generated SDK source even when
-the wire is unchanged. The released 0.14 contract uses `actor_id` in access
+the wire is unchanged. Since contract 0.14, access results use `actor_id` in access
 results and the `listing` enum for commit lists.  Retired `unpublished` and `unattached` query keys are refused
 even when false; they
 cannot silently select history. MCP has its own tool-schema migration and
