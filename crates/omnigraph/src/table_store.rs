@@ -4147,6 +4147,7 @@ impl TableStore {
         // read every id. Lance plans the probe's IN list once per uncovered
         // fragment, so the probe runs only while those copies hold no more
         // ids than one keyed batch (#1225).
+        let mut indexed_insert_route = false;
         let tail = match semantics {
             KeyedWriteSemantics::Upsert => {
                 crate::dataset_index::key_column_uncovered_tail(&ds, system_columns.id)
@@ -4175,13 +4176,21 @@ impl TableStore {
                     .await;
             }
             let covered = ds.fragments().len().saturating_sub(tail.fragments);
-            if present == source_ids.len()
-                && tail.fragments < covered
+            let tail_is_bounded = tail.fragments < covered
                 && tail
                     .data_file_bytes
-                    .is_some_and(|bytes| bytes <= KNOWN_PRESENT_TAIL_MAX_BYTES)
-            {
-                semantics = KeyedWriteSemantics::KnownPresentUpdate;
+                    .is_some_and(|bytes| bytes <= KNOWN_PRESENT_TAIL_MAX_BYTES);
+            if tail_is_bounded {
+                if present == source_ids.len() {
+                    semantics = KeyedWriteSemantics::KnownPresentUpdate;
+                } else {
+                    // A mixed batch. Lance 15's indexed merge route records
+                    // the inserted-key conflict filter as the full-table join
+                    // does (lance-format/lance#10606), so the route is a cost
+                    // choice only, and `validate_exact_id_filter` still
+                    // refuses a staged write that lacks the filter.
+                    indexed_insert_route = true;
+                }
             }
         }
 
@@ -4205,6 +4214,7 @@ impl TableStore {
                 stream,
                 merged_rows,
                 semantics,
+                indexed_insert_route,
                 id_field_id,
                 system_columns,
                 "stage_keyed_write",
@@ -4636,6 +4646,7 @@ impl TableStore {
         stream: SendableRecordBatchStream,
         merged_rows: u64,
         semantics: KeyedWriteSemantics,
+        indexed_insert_route: bool,
         id_field_id: i32,
         system_columns: SystemColumns,
         context: &'static str,
@@ -4662,9 +4673,10 @@ impl TableStore {
             semantics,
             KeyedWriteSemantics::KnownPresentUpdate | KeyedWriteSemantics::KnownPresentColumnPatch
         );
-        if !update_only {
+        if !update_only && !indexed_insert_route {
             // The upsert cost model chose the full-table key join for this
-            // batch. An indexed merge reads every source column of its tail.
+            // batch: the id BTREE leaves an unbounded tail uncovered, and an
+            // indexed merge reads every source column of that tail.
             builder.use_index(false);
         }
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
@@ -4699,6 +4711,9 @@ impl TableStore {
             crate::instrumentation::record_stage_known_present_update(merged_rows);
         } else {
             crate::instrumentation::record_stage_merge_insert(merged_rows);
+            if indexed_insert_route {
+                crate::instrumentation::record_stage_indexed_merge_insert();
+            }
         }
         Ok((staged_keyed_merge_result(uncommitted, context)?, stats))
     }
