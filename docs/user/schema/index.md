@@ -1,6 +1,6 @@
 # Schema Language (`.pg`)
 
-A schema declares the node and edge types a graph accepts. OmniGraph validates
+A schema declares the node and edge types a graph accepts. Omnigraph validates
 the same schema and constraints for mutation queries, loads, and branch merges.
 Actor attribution on a commit does not create a graph node. Applications may
 declare their own `Actor`, `OmniActor`, or other provenance types; these are
@@ -59,7 +59,7 @@ letter (`worksAt` for `WorksAt`); lookup is otherwise case-insensitive.
 Property names starting with `_` are reserved for system columns and are
 rejected when a schema is admitted. The reserved namespace covers Lance's
 virtual system columns (`_rowid`, `_rowaddr`, `_rowoffset`,
-`_row_created_at_version`, `_row_last_updated_at_version`) and OmniGraph's
+`_row_created_at_version`, `_row_last_updated_at_version`) and Omnigraph's
 own implicit stored columns, spelled `__id` on nodes and edges and
 `__src`/`__dst` on edges for newly created graphs.
 Supported existing graphs without the `system-columns` feature keep the earlier spellings `id`, `src`,
@@ -126,6 +126,19 @@ edge-property declarations are accepted as schema intent but do not currently
 create a property index. Edge endpoints are indexed independently for traversal.
 See [Search](../search/index.md#indexes).
 
+### Edge endpoints
+
+Every edge's `from` and `to` must name an existing node of the declared type.
+A write is refused when it would leave an edge whose endpoint does not exist:
+an edge it writes, or, in a node `overwrite` load, a committed edge of a type
+the batch does not replace whose node the batch leaves out. The refusal names
+the edge type and the missing endpoint, and says when the edge is a committed
+one, such as `edge type 'Knows': __dst 'Bob' not found in Person; the write
+removes that node and keeps this committed edge`. To drop such a node in an
+overwrite, put the edge's type in the same batch without that edge. A [branch
+merge](../branching/merge.md#conflicts) lists such an edge as an `orphan_edge`
+conflict with its id.
+
 ### Edge cardinality
 
 `@card(min..max)` counts, for each node of the edge's source type, the edges of
@@ -147,6 +160,13 @@ edges.
 Schema apply refuses a new edge type with a non-zero minimum whose source node
 type already exists (`OG-MF-107`): its existing nodes have none of the new
 edges. Declare such an edge with its source type, or without a minimum.
+
+Schema apply widens an existing edge type's range in place: lowering `min`, or
+raising or removing `max`, as in `@card(1..1)` to `@card(0..1)`, rewrites no
+data, because every stored count inside the old range is also inside the new
+one. The new range holds from the next write. Raising `min` or lowering `max`
+is refused, because the stored counts would need a check that apply does not
+make.
 
 Earlier Omnigraph versions did not count inserted source nodes, so a graph they
 wrote can hold nodes below the minimum. Each is counted the next time a write
@@ -185,7 +205,7 @@ is always a user property of that name.
   created by this binary.
 
 For hand-authored load data, omit a keyed node's or keyed edge's top-level `id`
-and let OmniGraph derive it; a supplied id on a keyed edge must equal the
+and let Omnigraph derive it; a supplied id on a keyed edge must equal the
 derived id exactly. Export includes ids so a graph can be rebuilt without losing edge
 references.
 
@@ -254,7 +274,7 @@ same accepted source again leaves the graph unchanged.
 
 Changes such as adding a required property to existing entities (add it nullable,
 then promote it), changing a property
-type (except enum widening and making a property required), changing edge endpoints or cardinality, adding an
+type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
 node's implemented interfaces, adding a constraint other than `@index` and a node's `@unique`,
 removing a constraint from a property that stays, and adding, removing or
@@ -285,7 +305,7 @@ cannot be undone. See [optimize](../operations/maintenance.md#optimize) and
 [cleanup](../operations/maintenance.md#cleanup).
 
 Cluster-managed graphs change schema through `omnigraph cluster apply`. Direct
-schema apply and the server schema-apply endpoint refuse cluster-managed graphs.
+`omnigraph schema apply` refuses them.
 
 ## Diagnostic codes
 
@@ -294,9 +314,6 @@ code rather than the message text.
 
 | Code | Meaning |
 |---|---|
-| `OG-DS-102` | Drop a node type that contains entities. |
-| `OG-DS-103` | Drop an edge type that contains entities. |
-| `OG-DS-104` | Drop a populated property. |
 | `OG-MF-103` | Add a required property to a populated type. |
 | `OG-MF-104` | Make a property required while a stored row holds a null (reported by `schema apply`). |
 | `OG-MF-106` | Change a property's type, including enum narrowing or renaming. |

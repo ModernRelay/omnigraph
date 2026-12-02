@@ -24,11 +24,8 @@ use omnigraph::db::{
     OptimizeCancellation, OptimizeLimits, OptimizePublication, OptimizeRequest, ResourceMeasure,
     RunCancellation, TableCeilings, TableOptimizeOutcome,
 };
-use omnigraph::db::{
-    CleanupPolicyOptions, MergeOutcome, Omnigraph, ReadTarget, RepairAction, RepairClassification,
-    SnapshotId,
-};
-use omnigraph::error::{BranchStartRefusal, CompletionEvidence, OmniError};
+use omnigraph::db::{CleanupPolicyOptions, MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
+use omnigraph::error::{CompletionEvidence, OmniError};
 use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy};
@@ -36,6 +33,9 @@ use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy
 use crate::helpers::collector::{
     detached_versions, insert_person, insert_scored, keep_one, main_plan, merge_three_chunk_chain,
     pins_in_history, retained_on, staged_since,
+};
+use crate::helpers::cost::{
+    assert_sweep_delete_requests_flat_in_files, measure_cleanup_after_inserts,
 };
 use crate::helpers::{
     MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, count_rows, count_rows_branch, init_and_load,
@@ -151,7 +151,7 @@ async fn optimize_on_empty_graph_returns_stats_per_table_with_no_changes() {
     // One outcome per node and edge table, in type-key order; `__manifest`
     // is not a table the run optimizes.
     let keys = report
-        .tables
+        .datasets
         .iter()
         .map(|s| s.type_key.as_str())
         .collect::<Vec<_>>();
@@ -162,7 +162,7 @@ async fn optimize_on_empty_graph_returns_stats_per_table_with_no_changes() {
         "a full-catalog run visits tables in key order"
     );
     assert_eq!(keys.len(), 4);
-    for s in &report.tables {
+    for s in &report.datasets {
         assert_eq!(s.outcome, TableOptimizeOutcome::Unchanged, "{s:?}");
         assert_eq!(s.fragments_removed, 0, "{} should not remove", s.type_key);
         assert_eq!(s.fragments_added, 0, "{} should not add", s.type_key);
@@ -196,16 +196,16 @@ async fn optimize_stops_at_the_gate_hold_and_resumes_at_the_first_deferred_table
 
     let first = db.optimize_as(None, bounded()).await.unwrap();
     let keys = first
-        .tables
+        .datasets
         .iter()
         .map(|s| s.type_key.clone())
         .collect::<Vec<_>>();
     assert_eq!(keys.len(), 4, "every table is reported: {first:?}");
     assert!(
-        !matches!(first.tables[0].outcome, TableOptimizeOutcome::Deferred(_)),
+        !matches!(first.datasets[0].outcome, TableOptimizeOutcome::Deferred(_)),
         "the first table always runs: {first:?}"
     );
-    for stat in &first.tables[1..] {
+    for stat in &first.datasets[1..] {
         assert_eq!(
             stat.outcome,
             TableOptimizeOutcome::Deferred(DeferReason::GateHoldLimit),
@@ -224,7 +224,7 @@ async fn optimize_stops_at_the_gate_hold_and_resumes_at_the_first_deferred_table
         .await
         .unwrap();
     let visited = second
-        .tables
+        .datasets
         .iter()
         .map(|s| s.type_key.as_str())
         .collect::<Vec<_>>();
@@ -249,8 +249,28 @@ async fn optimize_stops_at_the_gate_hold_and_resumes_at_the_first_deferred_table
         )
         .await
         .unwrap();
-    assert_eq!(wrapped.tables[0].type_key, keys[0]);
+    assert_eq!(wrapped.datasets[0].type_key, keys[0]);
     assert_eq!(wrapped.resume_at, None);
+
+    // A hold longer than the clock can represent bounds nothing: the run
+    // visits every table instead of failing on the deadline's arithmetic
+    // after it took the writer gates.
+    let unbounded = db
+        .optimize_as(
+            None,
+            omnigraph::db::OptimizeRequest::default()
+                .with_limits(OptimizeLimits::default().with_max_gate_hold(Duration::MAX)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbounded.datasets.len(), 4, "{unbounded:?}");
+    for stat in &unbounded.datasets {
+        assert!(
+            !matches!(stat.outcome, TableOptimizeOutcome::Deferred(_)),
+            "{stat:?}"
+        );
+    }
+    assert_eq!(unbounded.resume_at, None);
 }
 
 /// A table list runs only those tables, in its order, and neither reads nor
@@ -264,7 +284,7 @@ async fn optimize_table_list_runs_only_those_tables_and_refuses_bad_requests() {
         .await
         .unwrap();
     let keys = all
-        .tables
+        .datasets
         .iter()
         .map(|s| s.type_key.clone())
         .collect::<Vec<_>>();
@@ -272,12 +292,12 @@ async fn optimize_table_list_runs_only_those_tables_and_refuses_bad_requests() {
     let listed = db
         .optimize_as(
             None,
-            omnigraph::db::OptimizeRequest::default().with_tables([&keys[2], &keys[0]]),
+            omnigraph::db::OptimizeRequest::default().with_datasets([&keys[2], &keys[0]]),
         )
         .await
         .unwrap();
     let visited = listed
-        .tables
+        .datasets
         .iter()
         .map(|s| s.type_key.as_str())
         .collect::<Vec<_>>();
@@ -290,13 +310,13 @@ async fn optimize_table_list_runs_only_those_tables_and_refuses_bad_requests() {
         .optimize_as(
             None,
             omnigraph::db::OptimizeRequest::default()
-                .with_tables([&keys[2], &keys[0]])
+                .with_datasets([&keys[2], &keys[0]])
                 .with_limits(OptimizeLimits::default().with_max_gate_hold(Duration::ZERO)),
         )
         .await
         .unwrap();
     assert_eq!(
-        bounded.tables[1].outcome,
+        bounded.datasets[1].outcome,
         TableOptimizeOutcome::Deferred(DeferReason::GateHoldLimit),
         "{bounded:?}"
     );
@@ -306,11 +326,11 @@ async fn optimize_table_list_runs_only_those_tables_and_refuses_bad_requests() {
         .graph_commit_id
         .clone();
     for request in [
-        omnigraph::db::OptimizeRequest::default().with_tables(["node:Missing"]),
-        omnigraph::db::OptimizeRequest::default().with_tables([&keys[0], &keys[0]]),
-        omnigraph::db::OptimizeRequest::default().with_tables(Vec::<String>::new()),
+        omnigraph::db::OptimizeRequest::default().with_datasets(["node:Missing"]),
+        omnigraph::db::OptimizeRequest::default().with_datasets([&keys[0], &keys[0]]),
+        omnigraph::db::OptimizeRequest::default().with_datasets(Vec::<String>::new()),
         omnigraph::db::OptimizeRequest::default()
-            .with_tables([&keys[0]])
+            .with_datasets([&keys[0]])
             .with_start_at(keys[1].clone()),
         omnigraph::db::OptimizeRequest::default()
             .with_concurrency(omnigraph::db::OptimizeConcurrency::new(0, 1)),
@@ -382,7 +402,7 @@ async fn optimize_calls_before_publish_once_with_the_nonce_its_commit_answers() 
             .map(|stat| (stat.type_key.clone(), stat.outcome))
             .collect::<Vec<_>>()
     };
-    assert_eq!(outcomes(&publication.tables), outcomes(&report.tables));
+    assert_eq!(outcomes(&publication.datasets), outcomes(&report.datasets));
 
     // A run that stages no table publishes nothing and never calls the hook.
     let (hook, seen) = recording_hook();
@@ -455,7 +475,7 @@ async fn optimize_cancelled_before_it_starts_publishes_nothing() {
     assert_eq!(report.cancellation, RunCancellation::Cancelled);
     assert!(
         report
-            .tables
+            .datasets
             .iter()
             .all(|stat| stat.outcome == TableOptimizeOutcome::Deferred(DeferReason::Cancelled)),
         "{report:?}"
@@ -503,7 +523,7 @@ async fn optimize_finishes_a_cancellation_that_arrives_after_its_last_check() {
     assert!(report.graph_commit_id.is_some(), "{report:?}");
     assert!(
         report
-            .tables
+            .datasets
             .iter()
             .any(|stat| stat.type_key == "node:Person" && stat.committed()),
         "{report:?}"
@@ -541,15 +561,26 @@ async fn optimize_defers_a_table_over_a_ceiling_and_writes_nothing_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     add_person_fragments(&db).await;
+    // Alice shares her fragment with the other loaded rows, so deleting her
+    // writes a deletion file; deleting a row that is a fragment of its own
+    // would drop the fragment and leave none.
     mutate_main(
         &db,
         MUTATION_QUERIES,
         "remove_person",
-        &helpers::params(&[("$name", "Eve")]),
+        &helpers::params(&[("$name", "Alice")]),
     )
     .await
     .unwrap();
     let pin = person_pin(&db).await;
+    let person = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    assert!(
+        person
+            .get_fragments()
+            .iter()
+            .any(|fragment| fragment.metadata().deletion_file.is_some()),
+        "test precondition: the plan holds a deletion file"
+    );
 
     for (ceilings, measure) in [
         (
@@ -578,7 +609,7 @@ async fn optimize_defers_a_table_over_a_ceiling_and_writes_nothing_for_it() {
             .await
             .unwrap();
         let person = report
-            .tables
+            .datasets
             .iter()
             .find(|stat| stat.type_key == "node:Person")
             .unwrap();
@@ -609,7 +640,7 @@ async fn optimize_defers_a_table_over_a_ceiling_and_writes_nothing_for_it() {
         .await
         .unwrap();
     let person = report
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Person")
         .unwrap();
@@ -620,13 +651,85 @@ async fn optimize_defers_a_table_over_a_ceiling_and_writes_nothing_for_it() {
     );
 }
 
-/// A stable-row-id rewrite carries every BTREE and vector index's coverage to
-/// the new fragments (Lance 13 drops coverage only for zone-map, Bloom and FM
-/// indexes, which the engine does not build), so compaction alone is no index
-/// work: the index-rows ceiling counts only a rebuild the plan already shows,
-/// and the rewrite publishes as one link with no fold after it.
+/// A size the run cannot read while it measures a plan is not a ceiling the
+/// plan passed: the table fails with the storage error, as it does for any
+/// other read of its planning, instead of being deferred as a resource limit
+/// with the cause dropped. Nothing is written for it, and the other tables
+/// still run.
 #[tokio::test]
-async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_lagging_rebuild() {
+async fn optimize_fails_a_table_whose_plan_size_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    add_person_fragments(&db).await;
+    // Alice shares her fragment with the other loaded rows, so deleting her
+    // writes a deletion file instead of dropping a whole fragment.
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "remove_person",
+        &helpers::params(&[("$name", "Alice")]),
+    )
+    .await
+    .unwrap();
+    let pin = person_pin(&db).await;
+    // The plan's deletion file records no size, so the byte measure asks
+    // storage for it: take the file away.
+    let deletions =
+        std::path::PathBuf::from(node_table_uri(&db, "Person").await).join("_deletions");
+    let removed = std::fs::read_dir(&deletions)
+        .unwrap()
+        .map(|entry| std::fs::remove_file(entry.unwrap().path()).unwrap())
+        .count();
+    assert!(removed > 0, "test precondition: Person has a deletion file");
+
+    // No plan passes this ceiling; it only makes the run measure.
+    let report = db
+        .optimize_as(
+            None,
+            OptimizeRequest::default().with_limits(
+                OptimizeLimits::default()
+                    .with_table_ceilings(TableCeilings::default().with_source_bytes(u64::MAX)),
+            ),
+        )
+        .await
+        .unwrap();
+    let person = report
+        .datasets
+        .iter()
+        .find(|stat| stat.type_key == "node:Person")
+        .unwrap();
+    assert_eq!(person.outcome, TableOptimizeOutcome::Failed, "{person:?}");
+    let failure = person.failure.as_ref().expect("the cause is reported");
+    assert_eq!(
+        failure.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect),
+        "{failure}"
+    );
+    assert!(
+        failure.to_string().contains("optimize: size of")
+            && failure.to_string().contains("_deletions"),
+        "{failure}"
+    );
+    assert!(
+        failure
+            .storage_failure()
+            .is_some_and(|failure| failure.kind == omnigraph::error::StorageFailureKind::NotFound),
+        "{failure:?}"
+    );
+    assert_eq!(person_pin(&db).await, pin, "nothing was written for Person");
+    for stat in report
+        .datasets
+        .iter()
+        .filter(|stat| stat.type_key != "node:Person")
+    {
+        assert_ne!(stat.outcome, TableOptimizeOutcome::Failed, "{stat:?}");
+    }
+}
+
+/// A B-tree address remap is index work. Once admitted, it shares the
+/// rewrite's detached publication and keeps full index coverage.
+#[tokio::test]
+async fn optimize_counts_index_remapping_before_writes_and_preserves_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let schema = "node Doc {\n    slug: String @key\n    note: String?\n    n: I64 @index\n    embedding: Vector(4) @index\n}\n";
     let db = helpers::session(
@@ -655,7 +758,7 @@ async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_laggin
         .await
         .unwrap();
     assert!(
-        settled.tables.iter().all(|stat| !stat.committed()),
+        settled.datasets.iter().all(|stat| !stat.committed()),
         "test precondition: {settled:?}"
     );
     let ds = snapshot_main(&db)
@@ -690,32 +793,124 @@ async fn optimize_rewrite_keeps_index_coverage_so_index_rows_count_only_a_laggin
         .await
         .unwrap();
     let doc = report
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .unwrap();
+    let TableOptimizeOutcome::Deferred(DeferReason::ResourceLimit(exceeded)) = doc.outcome else {
+        panic!("a rewrite that remaps a B-tree must honor its index-row ceiling: {doc:?}");
+    };
+    assert_eq!(exceeded.measure, ResourceMeasure::IndexRows);
+    assert_eq!(exceeded.measured, Some(4));
+    assert_eq!(
+        doc_pin(&db).await,
+        pin,
+        "the ceiling refuses before compaction"
+    );
+    let admitted = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
     assert!(
-        doc.committed(),
-        "a rewrite with no lagging index is not index work: {doc:?}"
+        admitted
+            .datasets
+            .iter()
+            .any(|stat| stat.type_key == "node:Doc" && stat.committed())
     );
     assert_eq!(
         doc_pin(&db).await,
         pin + 1,
         "the rewrite is the table's only link: no fold follows it"
     );
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Doc").await;
+    let mut lookup = table.scan();
+    lookup.filter("n = 2").unwrap().project(&["slug"]).unwrap();
+    let plan = lookup.explain_plan(true).await.unwrap();
+    assert!(
+        plan.contains("ScalarIndexQuery"),
+        "the lookup must use the remapped B-tree: {plan}"
+    );
+    let matches = lookup.try_into_batch().await.unwrap();
+    let slugs = matches
+        .column_by_name("slug")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(slugs.iter().collect::<Vec<_>>(), [Some("d2")]);
     let settled = db
         .optimize_as(None, OptimizeRequest::default())
         .await
         .unwrap();
     assert!(
-        settled.tables.iter().all(|stat| !stat.committed()),
+        settled.datasets.iter().all(|stat| !stat.committed()),
         "every index still covers every fragment: {settled:?}"
     );
+
+    // A write that inserts rows, or rewrites a row (a merge of an existing
+    // key moves it to a new fragment), leaves a fragment outside the id
+    // index, so the table has index work again and the ceiling counts its
+    // live rows on every run until a run without it folds the index, as
+    // docs/user/operations/recorded-operations.md (Table ceilings and the
+    // byte budget) says. Both writes leave 5 live rows.
+    for (write, slug, n) in [("insert", "d4", 4), ("upsert", "d1", 10)] {
+        db.load_jsonl(
+            &serde_json::json!({
+                "type": "Doc",
+                "data": {"slug": slug, "n": n, "embedding": [n as f32, 0.0, 0.0, 0.0]},
+            })
+            .to_string(),
+            LoadMode::Merge,
+        )
+        .await
+        .unwrap();
+        let pin = doc_pin(&db).await;
+        for _ in 0..2 {
+            let report = db
+                .optimize_as(
+                    None,
+                    OptimizeRequest::default().with_limits(
+                        OptimizeLimits::default()
+                            .with_table_ceilings(TableCeilings::default().with_index_rows(1)),
+                    ),
+                )
+                .await
+                .unwrap();
+            let doc = report
+                .datasets
+                .iter()
+                .find(|stat| stat.type_key == "node:Doc")
+                .unwrap();
+            let TableOptimizeOutcome::Deferred(DeferReason::ResourceLimit(exceeded)) = doc.outcome
+            else {
+                panic!("an {write} is index work again: {doc:?}");
+            };
+            assert_eq!(exceeded.measure, ResourceMeasure::IndexRows);
+            assert_eq!(exceeded.measured, Some(5), "the table's live rows");
+            assert_eq!(report.resume_at, None);
+            assert_eq!(doc_pin(&db).await, pin, "a deferred table writes nothing");
+        }
+        let report = db
+            .optimize_as(None, OptimizeRequest::default())
+            .await
+            .unwrap();
+        assert!(
+            report
+                .datasets
+                .iter()
+                .any(|stat| stat.type_key == "node:Doc" && stat.committed()),
+            "a run without the ceiling optimizes it after the {write}: {report:?}"
+        );
+    }
 }
 
 /// The run budget stops the run at the first table that would pass it:
 /// that table and every later one are deferred, and the next run resumes
-/// there.
+/// there. With no table byte ceiling set, the budget is also that ceiling: a
+/// table larger than the budget is deferred `resource_limit` on every run,
+/// writes nothing and never moves the resume position, as
+/// docs/user/operations/recorded-operations.md (Table ceilings and the byte
+/// budget) says.
 #[tokio::test]
 async fn optimize_byte_budget_defers_the_tables_after_it_and_resumes_there() {
     let dir = tempfile::tempdir().unwrap();
@@ -747,7 +942,7 @@ async fn optimize_byte_budget_defers_the_tables_after_it_and_resumes_there() {
     .await
     .unwrap_err();
     let measured = seen.lock().unwrap()[0]
-        .tables
+        .datasets
         .iter()
         .filter_map(|stat| Some((stat.type_key.clone(), stat.source_bytes?)))
         .collect::<Vec<_>>();
@@ -759,6 +954,43 @@ async fn optimize_byte_budget_defers_the_tables_after_it_and_resumes_there() {
         ["node:Company", "node:Person"],
         "{measured:?}"
     );
+
+    // A budget below every table's bytes, with no table ceiling: each table
+    // is over the ceiling the budget implies, run after run.
+    let below = measured[0].1.min(measured[1].1) - 1;
+    let pin = person_pin(&db).await;
+    for _ in 0..2 {
+        let report = db
+            .optimize_as(
+                None,
+                OptimizeRequest::default()
+                    .with_limits(OptimizeLimits::default().with_run_source_bytes(below)),
+            )
+            .await
+            .unwrap();
+        let mut checked = 0;
+        for stat in &report.datasets {
+            if !["node:Company", "node:Person"].contains(&stat.type_key.as_str()) {
+                continue;
+            }
+            let TableOptimizeOutcome::Deferred(DeferReason::ResourceLimit(exceeded)) = stat.outcome
+            else {
+                panic!("{stat:?}");
+            };
+            assert_eq!(exceeded.measure, ResourceMeasure::SourceBytes);
+            assert_eq!(exceeded.ceiling, below, "the budget is the ceiling");
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "{report:?}");
+        assert_eq!(report.resume_at, None, "{report:?}");
+        assert_eq!(report.graph_commit_id, None, "{report:?}");
+        assert_eq!(
+            person_pin(&db).await,
+            pin,
+            "a deferred table is not written"
+        );
+    }
+
     // Each table fits alone, both together do not.
     let budget = measured[0].1.max(measured[1].1);
     let limits = OptimizeLimits::default().with_run_source_bytes(budget);
@@ -769,7 +1001,7 @@ async fn optimize_byte_budget_defers_the_tables_after_it_and_resumes_there() {
         .unwrap();
     let outcome = |report: &omnigraph::db::OptimizeReport, key: &str| {
         report
-            .tables
+            .datasets
             .iter()
             .find(|stat| stat.type_key == key)
             .unwrap()
@@ -972,7 +1204,7 @@ async fn optimize_after_load_then_again_is_idempotent() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     for s in &second {
         assert_eq!(
             s.fragments_removed, 0,
@@ -1040,7 +1272,7 @@ async fn optimize_preserves_manifest_registry_fragments() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap();
-    let stats = &report.tables;
+    let stats = &report.datasets;
     let after = Dataset::open(&manifest_uri).await.unwrap();
     let after_files: BTreeSet<_> = after
         .fragments()
@@ -1275,7 +1507,7 @@ node Doc {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
 
     // Postcondition: optimize_indices folded the scalar tail in, but preserves
     // the existing FTS artifact instead of merging uncertified postings.
@@ -1308,7 +1540,7 @@ node Doc {
             .optimize_as(None, omnigraph::db::OptimizeRequest::default())
             .await
             .unwrap()
-            .tables;
+            .datasets;
         let doc = repeated
             .iter()
             .find(|stat| stat.type_key == "node:Doc")
@@ -1484,17 +1716,16 @@ node Tag {\n    slug: String @key\n}\n";
     );
 
     let doc = stats
-        .tables
+        .datasets
         .iter()
         .find(|s| s.type_key == "node:Doc")
         .expect("Doc stat present");
     let tag = stats
-        .tables
+        .datasets
         .iter()
         .find(|s| s.type_key == "node:Tag")
         .expect("Tag stat present");
     // Lance 10's null/empty-safe blob-v2 compaction uses the ordinary path.
-    assert_eq!(doc.skipped(), None, "blob table must no longer be skipped");
     assert!(doc.committed(), "blob table compaction must be published");
     assert!(
         doc.fragments_removed >= 2 && doc.fragments_added >= 1,
@@ -1503,7 +1734,6 @@ node Tag {\n    slug: String @key\n}\n";
         doc.fragments_removed,
         doc.fragments_added
     );
-    assert_eq!(tag.skipped(), None, "non-blob table must not be skipped");
     assert!(tag.committed(), "plain table compaction must be published");
 
     // Both productive tables share one graph visibility point. Physical
@@ -1624,11 +1854,10 @@ async fn optimize_compacts_large_blob_rows_in_bounded_batches() {
         "the task runs with the batch derived from its largest row"
     );
     let doc = stats
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .expect("Doc stat present");
-    assert_eq!(doc.skipped(), None);
     assert!(
         doc.committed(),
         "the Blob table compaction must be published"
@@ -1782,7 +2011,7 @@ async fn optimize_sizes_a_blob_batch_by_the_sum_of_a_rows_blob_columns() {
         "the batch is derived from the row's 2 MiB, not from its largest 1 MiB column"
     );
     let doc = stats
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .expect("Doc stat present");
@@ -1869,7 +2098,7 @@ async fn optimize_compacts_blob_fragments_with_deleted_rows() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     let doc = stats
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
@@ -1948,7 +2177,7 @@ async fn optimize_sizes_each_compaction_task_from_its_own_fragments() {
         "the second task is sized by its own 64 KiB row, not the first task's 1 MiB row"
     );
     let doc = stats
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .expect("Doc stat present");
@@ -2027,7 +2256,7 @@ async fn optimize_does_not_size_a_blob_batch_by_external_references() {
         .await
         .unwrap();
     let doc = bounded
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .unwrap();
@@ -2056,7 +2285,7 @@ async fn optimize_does_not_size_a_blob_batch_by_external_references() {
         "a 1 MiB external reference must not lower the batch to 32 rows"
     );
     let doc = stats
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Doc")
         .expect("Doc stat present");
@@ -2176,7 +2405,7 @@ async fn optimize_then_cleanup_erases_dropped_property_values() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables
+        .datasets
     {
         assert!(!stat.committed(), "test precondition: {stat:?}");
     }
@@ -2231,7 +2460,7 @@ async fn optimize_then_cleanup_erases_dropped_property_values() {
     .unwrap();
     let stat = |key: &str| {
         stats
-            .tables
+            .datasets
             .iter()
             .find(|stat| stat.type_key == key)
             .unwrap()
@@ -2286,7 +2515,7 @@ async fn optimize_then_cleanup_erases_dropped_property_values() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables
+        .datasets
     {
         assert!(
             !stat.committed(),
@@ -2381,7 +2610,7 @@ async fn optimize_publishes_compaction_to_manifest_so_schema_apply_succeeds() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     let person = stats
         .iter()
         .find(|s| s.type_key == "node:Person")
@@ -2445,12 +2674,11 @@ async fn optimize_compacts_the_pin_under_foreign_head_drift() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     let person = stats
         .iter()
         .find(|s| s.type_key == "node:Person")
         .expect("Person stat present");
-    assert_eq!(person.skipped(), None);
     assert!(
         person.committed(),
         "optimize compacts the multi-fragment pin"
@@ -2466,11 +2694,11 @@ async fn optimize_compacts_the_pin_under_foreign_head_drift() {
     assert_eq!(count_rows(&db, "node:Person").await, rows_before);
 }
 
-/// The repair report names linear commits above the last linear version as
-/// `foreign_drift` and publishes nothing, and writers stage on the pin
+/// The collector's plan names linear commits above the last linear version
+/// as foreign and publishes nothing, and writers stage on the pin
 /// regardless: a strict schema apply still succeeds.
 #[tokio::test]
-async fn repair_report_names_foreign_drift_without_adopting_it() {
+async fn foreign_drift_is_listed_without_publishing_and_schema_apply_stages_on_the_pin() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir
         .path()
@@ -2482,24 +2710,20 @@ async fn repair_report_names_foreign_drift_without_adopting_it() {
     let (pin_before, head_before, _) = forge_person_compaction_drift(&db, &root).await;
 
     let commits_before = db.list_commits(None).await.unwrap();
-    let stats = db.repair_report_as(None).await.unwrap();
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
     assert_eq!(
         db.list_commits(None).await.unwrap(),
         commits_before,
-        "the repair report publishes nothing"
+        "the collector's plan publishes nothing"
     );
-    let person = stats
-        .datasets
-        .iter()
-        .find(|s| s.type_key == "node:Person")
-        .expect("Person repair stat present");
-    assert_eq!(person.classification, RepairClassification::ForeignDrift);
-    assert_eq!(person.action, RepairAction::NoOp);
-    assert_eq!(person.lance_head_version, head_before);
-    assert!(
-        person.operations.len() == 1 && person.operations[0].contains("foreign linear version"),
-        "foreign drift names the linear versions above the last linear version: {:?}",
-        person.operations
+    let person = main_plan(&report, "node:Person");
+    let last_linear = person
+        .last_linear_version
+        .expect("every registration records its last linear version");
+    assert_eq!(
+        person.foreign_versions,
+        (last_linear + 1..=head_before).collect::<Vec<_>>(),
+        "the plan names every linear version above the last linear version"
     );
 
     let (pin_after, head_after, _) = person_pin_and_head(&db, &root).await;
@@ -2515,12 +2739,17 @@ async fn repair_report_names_foreign_drift_without_adopting_it() {
         .await
         .expect("strict schema apply stages on the pin under foreign drift");
     assert!(result.applied);
+    let (_, head_after_apply, _) = person_pin_and_head(&db, &root).await;
+    assert_eq!(
+        head_after_apply, head_before,
+        "the schema apply neither moves nor adopts the foreign HEAD"
+    );
 }
 
-/// A foreign raw delete is reported as `foreign_drift`, never adopted, and
-/// reads still resolve the pin.
+/// A foreign raw delete is listed by the collector, never adopted, and reads
+/// still resolve the pin.
 #[tokio::test]
-async fn repair_report_never_adopts_a_foreign_delete() {
+async fn a_foreign_delete_is_listed_by_the_collector_and_never_adopted() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir
         .path()
@@ -2531,14 +2760,13 @@ async fn repair_report_never_adopts_a_foreign_delete() {
     let db = init_and_load(&dir).await;
     let (pin_before, head_before, _) = forge_person_delete_drift(&db, &root).await;
 
-    let stats = db.repair_report_as(None).await.unwrap();
-    let person = stats
-        .datasets
-        .iter()
-        .find(|s| s.type_key == "node:Person")
-        .expect("Person repair stat present");
-    assert_eq!(person.classification, RepairClassification::ForeignDrift);
-    assert_eq!(person.action, RepairAction::NoOp);
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    let person = main_plan(&report, "node:Person");
+    assert!(
+        person.foreign_versions.contains(&head_before),
+        "the foreign delete is listed: {:?}",
+        person.foreign_versions
+    );
 
     let (pin_after, head_after, _) = person_pin_and_head(&db, &root).await;
     assert_eq!(pin_after, pin_before);
@@ -2552,9 +2780,9 @@ async fn repair_report_never_adopts_a_foreign_delete() {
 
 /// A never-written table's linear creation pin under a foreign linear commit:
 /// the write stages a detached pin on the pin, the foreign HEAD stays, and
-/// repair reports it as `foreign_drift` without publishing.
+/// the collector lists it as foreign without publishing.
 #[tokio::test]
-async fn write_on_a_never_written_table_succeeds_over_foreign_drift_and_repair_reports_it() {
+async fn write_on_a_never_written_table_succeeds_over_foreign_drift_and_the_collector_lists_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::session(
         Omnigraph::init(dir.path().to_str().unwrap(), TEST_SCHEMA)
@@ -2597,15 +2825,13 @@ async fn write_on_a_never_written_table_succeeds_over_foreign_drift_and_repair_r
         "the write neither moves nor adopts the foreign HEAD"
     );
 
-    let stats = db.repair_report_as(None).await.unwrap();
-    let company = stats
-        .datasets
-        .iter()
-        .find(|s| s.type_key == "node:Company")
-        .expect("Company repair stat present");
-    assert_eq!(company.classification, RepairClassification::ForeignDrift);
-    assert_eq!(company.action, RepairAction::NoOp);
-    assert_eq!(company.lance_head_version, forged_head);
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    let company = main_plan(&report, "node:Company");
+    assert_eq!(
+        company.foreign_versions,
+        vec![forged_head],
+        "the foreign commit above the creation pin is listed"
+    );
     assert_eq!(
         helpers::pinned_version(&db, "main", "node:Company").await,
         pin
@@ -2862,13 +3088,13 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
         vec![
             built(
                 "node:Person",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Refreshed
             ),
             built(
                 "node:Tag",
-                "__id",
+                "@id",
                 BuiltIndexKind::Btree,
                 BuiltIndexAction::Built
             ),
@@ -2951,6 +3177,148 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
         db.list_commits(Some("feature")).await.unwrap(),
         feature_commits
     );
+}
+
+/// An `update` of an indexed vector column that leaves a Blob unassigned is
+/// a column patch, which withdraws every fragment it touches from the vector
+/// index. When that leaves the index covering no fragment, Lance reports no
+/// statistics for it, so it has no partition count to keep: `index build`
+/// and `optimize` rebuild it as a new declared vector index is built, and
+/// build the other indexes of the type, instead of failing the whole batch
+/// on every run (findings queue
+/// `og-stress-vector-index-after-column-patch-blocks-index-build`).
+#[tokio::test]
+async fn index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty() {
+    use lance::index::DatasetIndexExt;
+    use omnigraph::db::{BuiltIndex, BuiltIndexAction, BuiltIndexKind};
+
+    const SCHEMA: &str = "node D {\n    slug: String @key\n    n: I64?\n    s: String?\n    b: Blob?\n    v: Vector(4)? @index\n}\n";
+    const UPDATE: &str = r#"
+query patch($v: Vector(4)?) {
+    update D set { v: $v } where slug in ["k5", "k2"]
+}
+"#;
+    // The vector index's segments, how many of them cover no fragment, and
+    // how many current fragments they leave uncovered.
+    async fn vector_index(db: &Omnigraph) -> (usize, usize, usize) {
+        let ds = helpers::open_pinned_dataset_for_test(db, "main", "node:D").await;
+        let field = ds.schema().field("v").unwrap().id;
+        let indices = ds.load_indices().await.unwrap();
+        let segments = indices
+            .iter()
+            .filter(|index| index.fields == [field])
+            .collect::<Vec<_>>();
+        let empty = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.is_empty())
+            })
+            .count();
+        let uncovered = ds
+            .get_fragments()
+            .iter()
+            .filter(|fragment| {
+                !segments.iter().any(|segment| {
+                    segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bitmap| bitmap.contains(fragment.id() as u32))
+                })
+            })
+            .count();
+        (segments.len(), empty, uncovered)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+    db.load_jsonl(
+        concat!(
+            r#"{"type":"D","data":{"slug":"k2","v":null}}"#,
+            "\n",
+            r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
+        ),
+        LoadMode::Merge,
+    )
+    .await
+    .unwrap();
+    db.optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(vector_index(&db).await, (1, 0, 0));
+
+    mutate_main(
+        &db,
+        UPDATE,
+        "patch",
+        &helpers::vector_param("v", &[2.0, 1.0, 0.5, 0.0]),
+    )
+    .await
+    .unwrap();
+    let (segments, empty, uncovered) = vector_index(&db).await;
+    assert_eq!(segments, 1, "the patch keeps the index's definition");
+    assert_eq!(empty, 1, "the patch leaves no segment covering a fragment");
+    assert!(uncovered > 0, "the patch withdraws the fragment it touched");
+
+    let built = db.ensure_indices_on_as("main", None).await.unwrap();
+    assert!(
+        built.indexes.contains(&BuiltIndex {
+            type_key: "node:D".to_string(),
+            property: "v".to_string(),
+            kind: BuiltIndexKind::Vector,
+            action: BuiltIndexAction::Refreshed,
+        }),
+        "{:?}",
+        built.indexes
+    );
+    assert_eq!(vector_index(&db).await, (1, 0, 0));
+
+    // The same state reached again, then folded by optimize.
+    mutate_main(
+        &db,
+        UPDATE,
+        "patch",
+        &helpers::vector_param("v", &[0.0, 1.0, 2.0, 3.0]),
+    )
+    .await
+    .unwrap();
+    let (segments, empty, uncovered) = vector_index(&db).await;
+    assert_eq!(
+        (segments, empty),
+        (1, 1),
+        "the patch empties the index again"
+    );
+    assert_ne!(uncovered, 0);
+    let optimized = db
+        .optimize_as(None, OptimizeRequest::default())
+        .await
+        .unwrap();
+    for table in &optimized.datasets {
+        assert_ne!(
+            table.outcome,
+            TableOptimizeOutcome::Failed,
+            "{}: {:?}",
+            table.type_key,
+            table.failure
+        );
+    }
+    assert_eq!(vector_index(&db).await, (1, 0, 0));
+
+    let rows = helpers::query_main(
+        &db,
+        "query near($q: Vector(4)) { match { $d: D } return { $d.slug } order { nearest($d.v, $q) } limit 1 }",
+        "near",
+        &helpers::vector_param("q", &[0.0, 1.0, 2.0, 3.0]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.num_rows(), 1);
 }
 
 /// A branch rebuild stages a detached pin on the inherited location; main's
@@ -3227,6 +3595,27 @@ async fn cleanup_without_any_policy_option_errors() {
         msg.contains("keep_versions") && msg.contains("older_than"),
         "error should name the two policy fields, got: {msg}"
     );
+
+    // An age the calendar cannot subtract is refused, not a panic, by both
+    // the plan and the run.
+    let unrepresentable = CleanupPolicyOptions {
+        keep_versions: None,
+        older_than: Some(Duration::from_secs(u64::MAX)),
+    };
+    for err in [
+        db.cleanup_plan(unrepresentable.clone())
+            .await
+            .expect_err("plan must refuse"),
+        db.cleanup_as(unrepresentable, None)
+            .await
+            .expect_err("cleanup must refuse"),
+    ] {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("earliest representable time"),
+            "error should name the unrepresentable age, got: {msg}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3393,7 +3782,7 @@ async fn cleanup_preserves_main_version_pinned_by_live_lazy_branch() {
 /// A branch started at a past commit keeps that commit retained: its first
 /// `__manifest` version is its base, which cleanup always retains with every
 /// table version it pins. A commit whose table versions cleanup reclaimed
-/// starts no branch: the refusal names the reclaimed table, and nothing is
+/// starts no branch: the refusal names the released commit, and nothing is
 /// created.
 #[tokio::test]
 async fn cleanup_retains_the_commit_a_branch_starts_at() {
@@ -3445,10 +3834,7 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
     assert!(
         matches!(
             &refused,
-            OmniError::BranchStartRefused {
-                graph_commit_id,
-                reason: BranchStartRefusal::NotRetained { table_key, .. },
-            } if graph_commit_id == &eve && table_key == "node:Person"
+            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &eve
         ),
         "{refused:?}"
     );
@@ -3556,9 +3942,170 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
     );
     let company = row("node:Company");
     assert!(
-        company.error.is_none(),
-        "the other tables are collected: {company:?}"
+        company
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("another table")),
+        "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
+    assert_eq!(company.manifests_removed, 0);
+    assert_eq!(company.bytes_removed, 0);
+}
+
+/// Bound the tag inventory before opening a body or authorizing any deletion.
+#[tokio::test]
+async fn cleanup_refuses_an_oversized_native_tag_inventory_before_authorizing_issue_1589() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    add_person_fragments(&db).await;
+    let person = node_table_uri(&db, "Person").await;
+    let before = detached_versions(&person).await;
+    let manifest = dir.path().join("__manifest");
+    let uri = manifest.to_str().unwrap();
+    let version = Dataset::open(uri).await.unwrap().version().version;
+    let directory = manifest.join("_refs/tags");
+    std::fs::create_dir_all(&directory).unwrap();
+    let limit = omnigraph_catalog::cleanup_release::MAX_CLEANUP_RELEASE_BYTES;
+    // This body cannot be decoded. The size refusal proves it was never parsed.
+    std::fs::write(directory.join("large.json"), vec![0; limit]).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        matches!(error, OmniError::ResourceLimitExceeded { ref resource, limit: cap, actual }
+        if resource == "cleanup_tag_inventory_bytes" && cap == limit as u64 && actual > cap),
+        "{error}"
+    );
+    assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+    assert_eq!(detached_versions(&person).await, before);
+}
+
+/// A named branch inherits only the release descriptor. The number of retired
+/// lifetimes does not change ordinary manifest or completed-decision size.
+#[tokio::test]
+async fn cleanup_release_does_not_copy_retired_history_into_branch_versions_issue_1589() {
+    const HEAD: &str = "omnigraph.cleanup_release";
+    const BODY: &str = "omnigraph.cleanup_release.body";
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().join("__manifest");
+    let uri = uri.to_str().unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let first = Dataset::open(uri).await.unwrap();
+    let first_head = first.config()[HEAD].clone();
+    db.branch_create("feature").await.unwrap();
+    let main = Dataset::open(uri).await.unwrap();
+    let native = helpers::native_ref_for(&main, "feature").await.unwrap();
+    let branch = main.checkout_branch(&native).await.unwrap();
+    assert_eq!(branch.config()[HEAD], first_head);
+    assert!(
+        branch
+            .read_transaction()
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY))
+    );
+
+    let mut sizes = Vec::new();
+    for range in [0..3, 3..5] {
+        for index in range {
+            let name = format!("task-{index}");
+            db.branch_create(&name).await.unwrap();
+            db.branch_delete(&name).await.unwrap();
+        }
+        let reports = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(reports.iter().all(|row| row.error.is_none()), "{reports:?}");
+        let latest = Dataset::open(uri).await.unwrap();
+        let head: serde_json::Value = serde_json::from_str(&latest.config()[HEAD]).unwrap();
+        let version = head["completed"]["version"].as_u64().unwrap();
+        let tx = latest
+            .read_transaction_by_version(version)
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = &tx.transaction_properties.as_ref().unwrap()[BODY];
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(body["roots"]["floors"]["main"].get("native").is_none());
+        assert!(
+            body["roots"]["bases"].as_array().unwrap().is_empty(),
+            "feature's inherited base is covered by the main floor"
+        );
+        assert!(!raw.contains("task-") && body["roots"].get("retired").is_none());
+        eprintln!(
+            "cleanup release: {} descriptor bytes, {} decision bytes",
+            latest.config()[HEAD].len(),
+            raw.len()
+        );
+        sizes.push(raw.len());
+    }
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the decision grew as more branches retired"
+    );
+}
+
+/// An unreadable completed decision cannot authorize the sweep, including
+/// when another ordinary graph publication inherited its descriptor.
+#[tokio::test]
+async fn cleanup_refuses_a_missing_or_corrupt_release_body_before_deletion_issue_1589() {
+    use lance::dataset::transaction::{Operation, Transaction};
+
+    for (body, refusal) in [(None, "body missing"), (Some("{}"), "body digest mismatch")] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        db.cleanup_as(keep_one(), None).await.unwrap();
+        add_person_fragments(&db).await;
+        let person = node_table_uri(&db, "Person").await;
+        let before = detached_versions(&person).await;
+        assert!(
+            before.len() > 1,
+            "the sweep has historical data it could remove"
+        );
+        let uri = dir.path().join("__manifest");
+        let uri = uri.to_str().unwrap();
+        let main = Dataset::open(uri).await.unwrap();
+        let version = main.version().version + 1;
+        // Preserve the graph rows. Forge an otherwise well-formed completed
+        // descriptor at the next version but drop or damage its transaction body.
+        let key = "omnigraph.cleanup_release";
+        let descriptor = &main.config()[key];
+        let encoded: serde_json::Value = serde_json::from_str(descriptor).unwrap();
+        let prior = encoded["completed"]["version"].as_u64().unwrap();
+        let descriptor = descriptor.replace(
+            &format!(r#""version":{prior}"#),
+            &format!(r#""version":{version}"#),
+        );
+        let mut transaction = Transaction::new(
+            version - 1,
+            Operation::Overwrite {
+                fragments: main.fragments().to_vec(),
+                schema: main.schema().clone(),
+                config_upsert_values: Some([(key.to_owned(), descriptor)].into()),
+                initial_bases: None,
+            },
+            None,
+        );
+        transaction.transaction_properties = body.map(|bytes| {
+            Arc::new(
+                [(
+                    "omnigraph.cleanup_release.body".to_owned(),
+                    bytes.to_owned(),
+                )]
+                .into(),
+            )
+        });
+        lance::dataset::CommitBuilder::new(Arc::new(main))
+            .with_max_retries(0)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert_eq!(Dataset::open(uri).await.unwrap().version().version, version);
+        assert_eq!(detached_versions(&person).await, before);
+    }
 }
 
 /// The collector reports linear versions above the last linear version on
@@ -3652,6 +4199,8 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
 
     // Forge an orphaned fork the manifest never knew about.
     let person_uri = node_table_uri(&db, "Person").await;
+    let tagged_ref =
+        std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
@@ -3671,29 +4220,33 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
             b"interrupted deletion residue",
         )
         .unwrap();
-        for directory in [
-            "data",
-            "_versions",
-            "_transactions",
-            "_deletions",
-            "_indices",
+        // Lance 15's high-level branch create rejects layout-directory
+        // components. Construct the actual on-disk residue the collector
+        // can encounter, including one tree still protected by a tag.
+        for (name, tag) in [
+            ("team/data/topic", None),
+            ("team/_versions/topic", None),
+            ("team/_transactions/topic", None),
+            ("team/_deletions/topic", None),
+            ("team/_indices/topic", None),
+            ("protected/data/topic", Some("nested-keep")),
         ] {
-            let branch = format!("team/{directory}/topic");
-            ds.create_branch(&branch, base, None).await.unwrap();
-            let encoded = branch.replace('/', "%2F");
-            std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json")).unwrap();
+            use lance::dataset::refs::BranchIdentifier;
+            let id = BranchIdentifier::new(&BranchIdentifier::main(), base);
+            omnigraph_core::branch_control::install_branch_ref(&ds, name, base, &id, 1)
+                .await
+                .unwrap();
+            omnigraph_core::lance_clone::create_branch_tree(&ds, name, base, None)
+                .await
+                .unwrap();
+            if let Some(tag) = tag {
+                ds.tags().create(tag, (name, base)).await.unwrap();
+            } else {
+                let encoded = name.replace('/', "%2F");
+                std::fs::remove_file(format!("{person_uri}/_refs/branches/{encoded}.json"))
+                    .unwrap();
+            }
         }
-        ds.create_branch("protected/data/topic", base, None)
-            .await
-            .unwrap();
-        ds.tags()
-            .create("nested-keep", ("protected/data/topic", base))
-            .await
-            .unwrap();
-        std::fs::remove_file(format!(
-            "{person_uri}/_refs/branches/protected%2Fdata%2Ftopic.json"
-        ))
-        .unwrap();
         ds.create_branch("tagged", base, None).await.unwrap();
         ds.tags().create("keep", ("tagged", base)).await.unwrap();
         assert!(
@@ -3706,6 +4259,22 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         );
     }
 
+    let original_ref = std::fs::read(&tagged_ref).unwrap();
+    std::fs::remove_file(&tagged_ref).unwrap();
+    let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+    assert!(
+        error.to_string().contains("protected/data/topic"),
+        "{error}"
+    );
+    assert!(
+        std::path::Path::new(&person_uri)
+            .join("tree/protected/data/topic/_versions")
+            .is_dir()
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+    // The tag's exact version and its transitive inputs are readable again
+    // after restoring the original physical identity.
+    std::fs::write(&tagged_ref, original_ref).unwrap();
     db.cleanup_as(
         CleanupPolicyOptions {
             keep_versions: Some(1),
@@ -3751,7 +4320,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         std::path::Path::new(&person_uri)
             .join("tree/protected/data/topic")
             .exists(),
-        "a tag must protect its ambiguous ref-absent native tree"
+        "a tag must protect its native tree under the layout directory"
     );
     ds.tags().delete("nested-keep").await.unwrap();
     assert_eq!(
@@ -4041,100 +4610,188 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
     );
 }
 
-/// The archive begins a retirement age window, then leaves with its unneeded tree.
-/// Native lifecycle contents and filesystem timestamps require the Rust owner.
+/// A delete retires the row and leaves the tree to `cleanup`, which removes
+/// the tree no live row names, then the retired entry, and counts both on the
+/// `__manifest` row. The directory layout and the row set need the Rust owner.
 #[tokio::test]
-async fn cleanup_reclaims_retirement_archive_after_the_age_window() {
+async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
     let manifest_uri = dir.path().join("__manifest");
     let manifest = Dataset::open(manifest_uri.to_str().unwrap()).await.unwrap();
-    let native = manifest
-        .list_branches()
-        .await
-        .unwrap()
-        .into_keys()
-        .find(|name| name.starts_with("feature."))
-        .unwrap();
-    let live_ref = manifest_uri
+    let native = helpers::native_ref_for(&manifest, "feature").await.unwrap();
+    let tree = manifest_uri.join("tree").join(&native);
+    assert!(
+        tree.join("_versions").is_dir(),
+        "test setup: the create wrote the tree"
+    );
+    let native_ref = manifest_uri
         .join("_refs/branches")
         .join(format!("{native}.json"));
-    let mut contents: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&live_ref).unwrap()).unwrap();
-    contents["create_at"] = serde_json::json!(0);
-    std::fs::write(&live_ref, serde_json::to_vec(&contents).unwrap()).unwrap();
-    let tree = manifest_uri.join("tree").join(&native);
-    let mut paths = vec![tree.clone(), live_ref.clone()];
-    while let Some(path) = paths.pop() {
-        if path.is_dir() {
-            paths.extend(
-                std::fs::read_dir(&path)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path()),
-            );
-        } else {
-            std::fs::File::open(path)
-                .unwrap()
-                .set_times(
-                    std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH),
-                )
-                .unwrap();
-        }
-    }
-    db.branch_delete("feature").await.unwrap();
-    assert!(!live_ref.exists());
-    let archive = tree.join("_omnigraph_retired_branch.json");
-    let retired: lance::dataset::refs::BranchContents =
-        serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
+    // A materialized tree without its Lance identity must survive a delete.
+    // An interrupted create with no tree is recoverable by delete instead.
+    let bytes = std::fs::read(&native_ref).unwrap();
+    std::fs::remove_file(&native_ref).unwrap();
+    let error = db.branch_delete("feature").await.unwrap_err();
     assert!(
-        retired
-            .metadata
-            .contains_key("omnigraph.retired_manifest_branch")
+        error
+            .to_string()
+            .contains("has stored versions but its native ref could not be verified"),
+        "{error}"
     );
+    assert!(tree.join("_versions").is_dir());
+    assert_eq!(
+        helpers::native_ref_for(&manifest, "feature")
+            .await
+            .as_deref(),
+        Some(native.as_str())
+    );
+    std::fs::write(&native_ref, bytes).unwrap();
+    db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
             .await
             .is_none()
     );
     assert!(
-        std::fs::metadata(&archive).unwrap().modified().unwrap()
-            > std::time::SystemTime::UNIX_EPOCH,
-        "retirement writes a recent archive even when the tree is old"
-    );
-    db.cleanup_as(
-        CleanupPolicyOptions {
-            keep_versions: None,
-            older_than: Some(Duration::from_secs(30 * 24 * 60 * 60)),
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        archive.exists(),
-        "an old branch's recent retirement starts its explicit age window"
+        helpers::branch_rows(&manifest)
+            .await
+            .retired()
+            .any(|retired| retired == native),
+        "the delete retires the row"
     );
     assert!(
-        tree.exists(),
-        "the recent retirement metadata must protect the aged physical tree"
+        tree.exists() && native_ref.exists(),
+        "the retired tree stays addressable until cleanup"
     );
-    db.cleanup_as(
-        CleanupPolicyOptions {
-            keep_versions: None,
-            older_than: Some(Duration::ZERO),
-        },
-        None,
-    )
-    .await
-    .unwrap();
+    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    let manifest_row = rows
+        .iter()
+        .find(|row| row.type_key == "__manifest")
+        .unwrap();
+    assert_eq!(
+        (
+            manifest_row.manifest_trees_removed,
+            manifest_row.branch_entries_removed,
+            manifest_row.branch_entries_deferred,
+            manifest_row.ref_files_unlinked,
+        ),
+        (1, 1, 0, 1)
+    );
     assert!(
-        !archive.exists(),
-        "unneeded retirement evidence is reclaimed after its age window"
+        !tree.exists() && !native_ref.exists(),
+        "cleanup reclaims the tree and its Lance identity"
     );
+    assert_eq!(
+        helpers::branch_rows(&manifest).await.retired().count(),
+        0,
+        "the retired entry leaves main once its tree is gone"
+    );
+    assert_eq!(count_rows_branch(&db, "main", "node:Person").await, 4);
+}
+
+/// A branch named through a Lance layout directory (`a/data/b`) keeps its tree
+/// in `cleanup`: its objects belong to the row's native name, never to the
+/// shorter name before the layout segment; a deleted one is still reclaimed.
+#[tokio::test]
+async fn cleanup_keeps_live_trees_named_through_a_layout_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let manifest_uri = dir.path().join("__manifest");
+    let manifest = Dataset::open(manifest_uri.to_str().unwrap()).await.unwrap();
+    // A bare prefix has no v20 lifetime. Recursive deletion there could
+    // select a valid descendant created by the successor after release.
+    let foreign = manifest_uri.join("tree/foreign/data/external");
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::write(&foreign, b"foreign native residue").unwrap();
+    let mut trees = Vec::new();
+    for branch in ["a/data/b", "a/_indices/c", "a/data/gone"] {
+        db.branch_create(branch).await.unwrap();
+        insert_person(&db, branch, "on-branch").await;
+        let native = helpers::native_ref_for(&manifest, branch).await.unwrap();
+        trees.push(manifest_uri.join("tree").join(&native));
+    }
+    db.branch_delete("a/data/gone").await.unwrap();
+    assert!(
+        trees.iter().all(|tree| tree.join("_versions").is_dir()),
+        "test setup: each create wrote its tree, and the delete leaves it to cleanup"
+    );
+
+    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    let manifest_row = rows
+        .iter()
+        .find(|row| row.type_key == "__manifest")
+        .unwrap();
+    assert_eq!(
+        (
+            manifest_row.manifest_trees_removed,
+            manifest_row.branch_entries_removed,
+        ),
+        (1, 1),
+        "the deleted branch's tree and entry, and no live tree"
+    );
+    assert!(!trees[2].exists(), "the deleted branch's tree is reclaimed");
+    assert!(
+        foreign.is_file(),
+        "an unowned layout prefix cannot be swept recursively"
+    );
+    for (branch, tree) in ["a/data/b", "a/_indices/c"].into_iter().zip(&trees) {
+        assert!(
+            tree.join("_versions").is_dir(),
+            "the live branch '{branch}' keeps its tree"
+        );
+        assert_eq!(count_rows_branch(&db, branch, "node:Person").await, 5);
+    }
+}
+
+/// A handle that found a commit on a branch looks there first for the other
+/// commits of its history block. Once the branch is deleted and `cleanup`
+/// reclaims its tree, that branch has no `_versions` listing: the lookup must
+/// drop the hint and answer from `__history`, where the deletion archived the
+/// branch's commits. A warm handle across `cleanup` is not a `.gqt` step.
+#[tokio::test]
+async fn commit_lookup_past_a_reclaimed_branch_tree_reads_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("feature").await.unwrap();
+    for name in ["First", "Second"] {
+        let person = mixed_params(&[("$name", name)], &[("$age", 30)]);
+        helpers::mutate_branch(&db, "feature", MUTATION_QUERIES, "insert_person", &person)
+            .await
+            .unwrap();
+    }
+    let commits = db.list_commits(Some("feature")).await.unwrap();
+    let (second, first) = (commits[0].clone(), commits[1].clone());
+
+    let reader = helpers::session(Omnigraph::open(uri).await.unwrap());
+    assert_eq!(
+        reader.get_commit(&first.graph_commit_id).await.unwrap(),
+        first,
+        "test setup: the scan finds the commit on `feature` and remembers its block there"
+    );
+    let manifest = Dataset::open(&format!("{uri}/__manifest")).await.unwrap();
+    let native = helpers::native_ref_for(&manifest, "feature").await.unwrap();
+    let tree = dir.path().join("__manifest/tree").join(&native);
+    db.branch_delete("feature").await.unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(
         !tree.exists(),
-        "unneeded native history is reclaimed with its archive"
+        "test setup: cleanup reclaimed the deleted branch's tree"
+    );
+
+    assert_eq!(
+        reader.get_commit(&second.graph_commit_id).await.unwrap(),
+        second,
+        "the hinted branch's tree is gone: the lookup reads `__history`"
+    );
+    assert_eq!(
+        reader.get_commit(&first.graph_commit_id).await.unwrap(),
+        first,
+        "and keeps reading it once the hint is dropped"
     );
 }
 
@@ -4682,7 +5339,9 @@ async fn collector_retains_malformed_witnesses_after_retirement_history_is_gone(
         .await
         .unwrap();
     let native = helpers::native_ref_for(&manifest, "retired").await.unwrap();
-    let identity = manifest.branches().get(&native).await.unwrap().identifier;
+    let identity = helpers::branch_identifier_for(&manifest, "retired")
+        .await
+        .unwrap();
     assert_ne!(identity, BranchIdentifier::main());
     db.branch_delete("retired").await.unwrap();
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
@@ -5083,10 +5742,10 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
 }
 
 /// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
-/// `--keep N` counts `__manifest` versions, both removal fields carry the
+/// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
-async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
+async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let person_uri = node_table_uri(&db, "Person").await;
@@ -5131,6 +5790,28 @@ async fn cleanup_on_a_detached_only_graph_counts_manifest_versions_for_keep() {
     let remaining = detached_versions(&person_uri).await;
     assert!(!remaining.contains(&first), "{remaining:?}");
     assert!(remaining.contains(&second) && remaining.contains(&third));
+
+    let main_uri = dir.path().join("__manifest");
+    let main_uri = main_uri.to_str().unwrap();
+    let released_at = Dataset::open(main_uri).await.unwrap().version().version;
+    for keep in [2, 10] {
+        let policy = CleanupPolicyOptions {
+            keep_versions: Some(keep),
+            older_than: None,
+        };
+        let rows = db.cleanup_as(policy, None).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.error.is_none() && row.manifests_removed == 0),
+            "{rows:?}"
+        );
+        assert_eq!(detached_versions(&person_uri).await, remaining);
+        assert_eq!(
+            Dataset::open(main_uri).await.unwrap().version().version,
+            released_at,
+            "release control versions do not consume keep slots and widening cannot restore a released pin"
+        );
+    }
 
     let row = person(&db.cleanup_as(keep_one(), None).await.unwrap());
     assert_eq!(
@@ -5277,9 +5958,21 @@ async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
         report.cost.table_opens,
         report.cost
     );
+    let listed: u64 = report
+        .tables
+        .iter()
+        .map(|plan| (plan.present_manifests.len() + plan.linear_present.len()) as u64)
+        .sum();
     assert!(
-        report.cost.index_reads <= report.cost.table_opens,
-        "every index read is one of those opens: {:?}",
+        report.cost.table_opens <= listed,
+        "each listed manifest opens at most once, a chain link at the open that finds its predecessor; {} opens exceed the {listed} listed manifests: {:?}. \
+         The bound holds only while no table forks: `table_opens` also counts the opens of native-tree versions that retained forks borrow from, which no plan lists",
+        report.cost.table_opens,
+        report.cost
+    );
+    assert!(
+        report.cost.index_reads <= report.cost.table_opens + pins,
+        "every index read is one of those opens, plus one per root for the bases it borrows: {:?}",
         report.cost
     );
     assert!(
@@ -5367,6 +6060,12 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
         insert_person(&db, "main", name).await;
     }
     db.branch_create("feature").await.unwrap();
+    let main = dir.path().join("__manifest");
+    let registration_version = Dataset::open(main.to_str().unwrap())
+        .await
+        .unwrap()
+        .version()
+        .version;
     for name in ["Ivan", "Judy", "Mallory"] {
         insert_person(&db, "feature", name).await;
     }
@@ -5415,7 +6114,13 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
                 "{branch:?}: the listing names every attached manifest"
             );
             assert!(!pruned.is_empty(), "{branch:?}: {row:?}");
-            pruned_total += pruned.len() as u64;
+            // The registration is a control write on main. It carries no
+            // publication timestamp the age cutoff could select.
+            let mut undecided = pruned.clone();
+            if branch.is_none() {
+                undecided.remove(&registration_version);
+            }
+            pruned_total += undecided.len() as u64;
             let mut kept = retained.clone();
             if branch.is_none() {
                 kept.insert(fork);
@@ -5428,7 +6133,7 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
             );
             let read = aged_read.get(branch).cloned().unwrap_or_default();
             assert!(
-                pruned.is_subset(&read),
+                undecided.is_subset(&read),
                 "{branch:?}: the cutoff reads each undecided version for its time: \
                  read {read:?}, pruned {pruned:?}"
             );
@@ -5545,11 +6250,21 @@ async fn cleanup_plans_from_the_manifest_listing_issue_644() {
     );
 
     std::fs::write(main_manifest(garbage), b"not a manifest").unwrap();
-    assert_eq!(outcome(&plan(keep).await.unwrap()), before);
+    assert_eq!(outcome(&plan(keep.clone()).await.unwrap()), before);
     let error = plan(aged).await.unwrap_err();
     assert!(
         error.storage_failure().is_some(),
         "the cutoff refuses a manifest it cannot decode: {error}"
+    );
+    let retained = before.0[0].0[0];
+    let wrong = retained + 1;
+    std::fs::copy(main_manifest(wrong), main_manifest(retained)).unwrap();
+    let error = plan(keep).await.unwrap_err();
+    assert!(
+        error.to_string().contains(&format!(
+            "__manifest version {retained} holds a manifest of version {wrong}"
+        )),
+        "a release cannot claim to retain table pins from another manifest body: {error}"
     );
 }
 
@@ -5710,4 +6425,21 @@ async fn collector_reclaims_blob_sidecars_after_the_last_retained_pin() {
         .await,
         current_payload,
     );
+}
+
+/// Issue 1252: the sweep sends a table's freed files as one delete stream,
+/// which S3 answers as one `DeleteObjects` request per 1,000 objects, and
+/// sends no HEAD for a file whose size its listing gave. The published
+/// manifests stay single deletes, oldest first. So the delete requests beyond
+/// one per manifest stay flat as the files removed grow. The S3 twin is
+/// `write_cost_s3::cleanup_sweep_delete_requests_on_s3_issue_1252`.
+#[tokio::test]
+async fn cleanup_sweep_deletes_files_in_one_stream_per_group_issue_1252() {
+    let mut curve = Vec::new();
+    for commits in [4usize, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = init_and_load(&dir).await;
+        curve.push(measure_cleanup_after_inserts(&db, commits).await);
+    }
+    assert_sweep_delete_requests_flat_in_files(&curve);
 }

@@ -23,12 +23,34 @@ Machine results remain on stdout.
 A registered direct target declares `scope: graph` or `scope: root`; a root or
 server requires `--graph` or its own `default_graph` for graph operations. No
 request discovers a graph to select automatically. Inline addresses are local paths or `file://` URIs, plus
-[S3 cluster roots](../operations/s3-cluster-roots.md) for deployment, recovery and maintenance commands. Register remote
-endpoints; other cloud-direct and catalogue targets are unsupported. Use `./name` for a
+an `s3://` address in two cases: a [cluster root](../operations/s3-cluster-roots.md) for the deployment, recovery and maintenance commands, and a [graph](../operations/s3-cluster-roots.md#inline-s3-graphs) for the direct reads and for `init`, `schema apply` and `load`.
+Register remote endpoints; every other cloud-direct address, `az://` included, and catalogue targets are unsupported. Use `./name` for a
 relative filesystem address; a bare name selects a registered target.
-`init --schema graph.pg ./graph.omni` remains a creation convenience and refuses `--target`.
+`init --schema graph.pg` takes the graph URI positionally (`./graph.omni`) or with `--target`, and refuses both together.
 
-`--as ACTOR` attributes supported direct operations. A served target derives its
+`--base URI` opens a direct graph target as a graph shallow clone of the graph
+at `URI`: a read falls through to the base where the target has no object of its
+own, every write lands in the target, and the base is never written. Both are
+local directories or `s3://` prefixes of one endpoint (an S3 pair reads the
+standard `AWS_*` environment, and the clone's `s3://` prefix is named inline as
+the target, the one inline `s3://` graph the CLI admits); a target that contains
+its base, or lies inside it, is refused, also when the two `s3://` bucket names
+address one bucket or the target's bucket holds a copy of the base under the
+base's key. An `s3://` target or base must name one object key in one
+spelling, as every `s3://` root must ([storage](../clusters/config.md#storage)).
+The option applies to `query`, `mutate`, `load`, `branch`,
+`commit`, `changes`, `diff`, `snapshot`, `export`, `blob` and `schema show`;
+maintenance and schema changes keep the one root they are given. A fresh target
+directory or prefix is a new clone; the same target again shows the clone's own
+state. Nothing in the target records its base, so pass the same `--base` on
+every open of that target; a clone root opened without `--base` is refused,
+since its marker says it is a clone and not which base it was cloned from.
+A target that already holds objects but no clone marker, an ordinary graph
+for example, is refused under `--base` before anything is written.
+
+`--as ACTOR` attributes supported direct operations; on a cluster graph the
+applied graph policy judges them by it ([direct writes](../operations/policy.md#actor-identity)).
+A served target derives its
 actor from its credential and sends `--as` as the `Omnigraph-If-Actor` assertion,
 exiting 4 on a mismatch ([Assert the actor](../operations/server.md#assert-the-actor));
 a managed target refuses it. `--yes` supplies noninteractive consent for destructive
@@ -41,10 +63,10 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `init` | Create an empty graph from a `.pg` schema | direct |
 | `catalogue` | Query this binary's engine registries with `-e` or `--query`; optional `--json` | local, no operator config or graph storage |
 | `query` | Run a read query, or a branch read (`branch list`, `diff`, `merge-base`, `merge … dry run`), `show`, or `explain` statement | direct or served |
-| `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create`, `branch delete`, `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
+| `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
 | `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
-| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start and times, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
+| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
@@ -59,7 +81,6 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging BTREE and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |
 | `index rebuild --kind full-text` | Replace full-text indexes on one branch; `rebuild-full-text-indexes` is its deprecated spelling | direct |
-| `repair` | Report each table's Lance history against its registration (`no_drift` or `foreign_drift`) | direct |
 | `cleanup` | Delete table versions that no retained graph commit pins, under an explicit retention policy ([Maintenance](../operations/maintenance.md#cleanup)) | direct |
 | `graphs list` | List graph metadata or minimal identity discovery | served |
 | `queries list` | List stored queries: a cluster root's registry (`--graph` narrows it to one graph), or one served graph's catalog, whose `--json` is the body of `GET /graphs/{id}/queries` | cluster or served |
@@ -78,7 +99,9 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
 | `studio` | Open Omnigraph Studio on a server target through an `omnigraph-studio://open` link and print it; no request or credential; `--json` adds the `binding` and `home` digests ([Open Studio](studio.md)) | server |
 | `alias` | Invoke a personal stored-query alias bound to one target | served |
+| `organization list` | List the organizations you are an active member of, marking the profile's ([your organizations](managed-team.md#find-your-organizations)) | profile |
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
+| `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
 | `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 1`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
 
@@ -97,11 +120,18 @@ params; see [Work with branches](index.md#work-with-branches)), or one
 `explain` statement, `query -e 'explain query q() { … }'`, answering the plan
 as rows under the query's own target and params; see [Explain](../queries/explain.md).
 
-Read output supports `table`, `json`, `jsonl`, `csv`, `kv`, and `toon`. With no
+Read output supports `table`, `json`, `jsonl`, `csv`, `kv`, `toon`, and, for
+`query`, `arrow`. With no
 `--format`, no `--json`, and no `defaults.output`, a read prints a table. `--json` is the
 stable machine-readable form for commands that do not use `--format`. Result
 cells use the [JSON result spelling](../queries/index.md#json-result-spelling);
-`table`, `csv`, and `kv` print strings unquoted. `--format json` prints the
+`table` and `kv` print strings unquoted. CSV writes a null as an empty field
+and an empty string as `""`, and quotes fields containing a comma, double
+quote, or line break, so [`load csv`](../mutations/index.md#csv-loading)
+reads a null back as null and the string `null` as that string. `load csv`
+also reads `""` as null, because it has no spelling for an empty string, and
+it skips empty lines, so a null row of a one-column result is not loaded back.
+`--format json` prints the
 envelope pretty and the `rows` array compact. `--format toon` encodes that same
 document as [TOON](https://github.com/toon-format/spec) (specification 4.4,
 comma delimiter, two-space indent). `rows` declares its fields once when every
@@ -110,6 +140,37 @@ non-uniform and TOON repeats every key. Numbers use TOON's canonical spelling,
 so an integral value is `1` where the JSON writer may spell `1.0`. The CLI ends
 the TOON document with a newline. The HTTP API returns JSON. A refusal follows
 [Diagnostics](../queries/diagnostics.md).
+
+`query --format arrow` writes the result's columns and rows to stdout as one
+[Arrow IPC stream](https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format),
+which Arrow readers such as pyarrow and Polars read. Each column keeps its
+declared Arrow type, and a null stays a null. The stream holds the result
+alone: the `graph_commit_id`, target and `ranking` of the JSON document are not
+in it. Only a query that this process runs on a direct target, including an
+`explain` statement, has result batches to write. Three cases refuse `arrow`
+before the read runs, and exit 1: a served target, whose server answers JSON
+(refused before its credential is read); a control statement such as
+`branch list` or `show`; and a stdout that is a terminal, so redirect it, for
+example `> result.arrow`. Stdout therefore holds the whole stream, or, when a
+write to it fails, part of one and a nonzero exit. `alias` and
+`defaults.output` do not offer `arrow`. To stream a whole branch, use
+[`export`](#commands), which writes JSONL.
+
+### Invocation statistics
+
+`--stats PATH` writes one JSON document when the invocation ends, a refusal
+before the command dispatches included: `stats_version` (`1`), `elapsed_ms`
+(the invocation from target resolution to its last byte of output), `exit_code`
+(the code the process exits with), `storage` with the logical object-store
+calls the engine issued on the `manifest` and `table` planes of a direct target
+(`get`, `put`, `put_part`, `head`, `list`, `delete`, `copy`, `rename`,
+`multipart_complete`, `multipart_abort`; every direct target counts, a local
+directory included; a served target issues none in this process, so both planes
+read zero there), and `peak_rss_bytes` where the platform reports it. One
+logical call may fan out into several requests below the engine, so these are
+never request or cost counts. The document is the whole invocation, not one
+statement, and a document that cannot be written fails the command after it
+ran, so a write it carried has committed.
 
 ### Machine-readable read and write positions
 
@@ -126,7 +187,6 @@ that changes no entities returns `"commit": null`. On every target `load --json`
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
-Verified conditional mismatches exit 4, embedded or served, when nothing else in the command ran.
 
 ### Conditional mutations
 
@@ -138,9 +198,9 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 
 `--if-commit` runs the mutation only while the target branch is still at that
 commit. Any intervening commit on the branch invalidates the condition, even
-when it changed unrelated data. A mismatch has no effect and exits with code
-4, against a server or embedded; JSON output includes `precondition_failure` with `expected` and optional
-`actual` commit ids. Re-read and decide again instead of retrying blindly.
+when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
+If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
+JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
 
 ## Storage upgrade
 
@@ -150,18 +210,20 @@ omnigraph upgrade --target ./graph.omni --json
 omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
 ```
 
-`omnigraph upgrade --target ADDRESS`
-converts a standalone v8, v9 (release 0.11.x) or v13 graph to v17, offline and
-in place, keeping branches and commit history, and stamps a v14, v15 or v16 graph
-to v17 with one metadata-only commit per live branch; stop every process using
-the graph and retain a verified whole-root backup first. `--check` writes
-nothing; `--to-format` accepts 17 only. `check_passed`, `already_current` (a
-v17 graph) and `completed` exit 0; `check_failed` (`unsupported_source` for any
-other format below 14, `newer_than_binary` above 17, `unsupported_target`)
-and `recovery_required` (a pending attempt, finished as `recovery.action` says,
-or leftover recovery files) exit 1. The report names the formats, the route,
-the `work` counts, findings and the recovery action. Server and cluster
-addressing are refused; see [storage upgrade](../operations/upgrade.md#storage-upgrade).
+`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
+0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
+For v14 through v18 it stamps each live branch below v19 in one metadata-only
+commit. When crossing v18, `main` records the branch catalog before the command
+keeps the native refs that address those branches. Stop every process using the graph and retain a
+verified whole-root backup first. `--check` writes nothing. In-place conversion targets 19. A freshly created v20 graph also accepts an explicit target of 20.
+
+`check_passed`, `already_current` (a fresh v20 graph, or a fully stamped v19 graph)
+and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
+(other formats below 14), `newer_than_binary` (above 20) or `unsupported_target`.
+`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
+or leftover recovery files. The report includes the formats, route, `work`
+counts, findings and recovery action. Upgrade requires a standalone graph
+address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 `schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
 
 ## Load modes

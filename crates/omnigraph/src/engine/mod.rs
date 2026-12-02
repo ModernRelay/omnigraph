@@ -21,8 +21,8 @@ use omnigraph_compiler::settings::SessionSettings;
 use omnigraph_compiler::types::Direction;
 use omnigraph_compiler::types::ScalarType;
 use omnigraph_planner::{
-    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, NodeId,
-    OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankKind, RankScope,
+    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, GatePolicy,
+    NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankKind, RankScope,
 };
 
 use crate::db::{DatasetEntry, Omnigraph, Snapshot};
@@ -279,14 +279,18 @@ struct Fusion<'p> {
     prefilter: &'p Prefilter,
 }
 
-/// The ranked scans of `plan` the run's gates and ladder act on.
+/// The ranked scans of `plan` the run's gates and ladder act on; `bm25` is
+/// the standalone `bm25` scan with a declared pre-pass, which gets the gate
+/// and no ladder.
 struct RankedScans<'p> {
     nearest: Option<NearestScan<'p>>,
+    bm25: Option<NearestScan<'p>>,
     fusion: Option<Fusion<'p>>,
 }
 
 fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
     let mut nearest = None;
+    let mut bm25 = None;
     let mut arms = [false, false];
     let mut fuse = None;
     for (id, node) in plan.live() {
@@ -309,6 +313,12 @@ fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
                         prefilter: ranked.prefilter.as_ref(),
                         overfetch: &ranked.overfetch,
                     });
+                } else if ranked.kind == RankKind::Bm25 && ranked.prefilter.is_some() {
+                    bm25 = Some(NearestScan {
+                        id,
+                        prefilter: ranked.prefilter.as_ref(),
+                        overfetch: &ranked.overfetch,
+                    });
                 }
             }
             RankScope::Primary => arms[0] = true,
@@ -317,11 +327,32 @@ fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
     }
     RankedScans {
         nearest,
+        bm25,
         fusion: match (arms, fuse) {
             ([true, true], Some((id, prefilter))) => Some(Fusion { id, prefilter }),
             _ => None,
         },
     }
+}
+
+/// The ids each hop's filtered far scan keeps, one entry per hop of
+/// `prefilter` (`None` for a hop read unfiltered or whose far set outgrew
+/// the policy's id bound), read before the gate decides.
+async fn far_sets(
+    lowering: &Lowering<'_>,
+    prefilter: &Prefilter,
+    ctx: &QueryContext,
+    policy: GatePolicy,
+) -> Result<Vec<Option<Vec<String>>>> {
+    let cap = usize::try_from(policy.max_ids).unwrap_or(usize::MAX);
+    let mut sets = Vec::with_capacity(prefilter.hops.len());
+    for hop in &prefilter.hops {
+        sets.push(match hop.far {
+            Some(node) => Box::pin(lowering.far_scan_ids(node, ctx, cap)).await?,
+            None => None,
+        });
+    }
+    Ok(sets)
 }
 
 /// The rows the query's `limit` clause admits: the `Limit` at the plan's
@@ -554,9 +585,15 @@ async fn execute_with_context(
     let mut executed = ExecutionReport::default();
     let policy = bound.plan.assumptions().gate_policy;
     let lowering = Lowering::new(&bound, context);
-    let RankedScans { nearest, fusion } = ranked_scans(&bound.plan);
+    let RankedScans {
+        nearest,
+        bm25,
+        fusion,
+    } = ranked_scans(&bound.plan);
     if let Some(Fusion { id, prefilter }) = fusion {
-        let (eligible, verdict) = Box::pin(rrf_prefilter_gate(context, prefilter, policy)).await;
+        let far = far_sets(&lowering, prefilter, ctx, policy).await?;
+        let (eligible, verdict) =
+            Box::pin(rrf_prefilter_gate(context, prefilter, &far, policy)).await;
         let plan = if eligible.is_some() {
             "prefilter"
         } else {
@@ -592,13 +629,18 @@ async fn execute_with_context(
     }
 
     let mut pass = Pass::default();
-    if let Some(NearestScan {
-        id,
-        prefilter: Some(prefilter),
-        ..
-    }) = &nearest
-    {
-        let (plan, verdict) = Box::pin(nearest_prefilter_gate(context, prefilter, policy)).await;
+    for scan in [&nearest, &bm25] {
+        let Some(NearestScan {
+            id,
+            prefilter: Some(prefilter),
+            ..
+        }) = scan
+        else {
+            continue;
+        };
+        let far = far_sets(&lowering, prefilter, ctx, policy).await?;
+        let (plan, verdict) =
+            Box::pin(nearest_prefilter_gate(context, prefilter, &far, policy)).await;
         let (taken, next) = match plan {
             NearestGatePlan::Prefilter(ids) => ("prefilter", pass.prefiltered(*id, ids)),
             NearestGatePlan::Postfilter => ("postfilter", pass),
@@ -873,6 +915,7 @@ mod traversal_admission_tests {
             hops: vec![Hop {
                 edge_type: "Knows".into(),
                 direction: Direction::Out,
+                far: None,
             }],
             feeds,
             on_empty: omnigraph_planner::EmptyEligible::ProvenEmpty,

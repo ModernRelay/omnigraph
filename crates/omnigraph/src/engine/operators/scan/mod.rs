@@ -181,6 +181,8 @@ impl DisplayAs for ScanExec {
 }
 
 impl ExecutionPlan for ScanExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ScanExec"
     }

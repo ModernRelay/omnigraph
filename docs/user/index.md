@@ -1,6 +1,6 @@
-# OmniGraph user guide
+# Omnigraph user guide
 
-OmniGraph is a typed property-graph engine with atomic graph commits,
+Omnigraph is a typed property-graph engine with atomic graph commits,
 versioned branches, full-text and vector search, and local or object-storage
 deployment.
 
@@ -13,7 +13,7 @@ deployment.
 ## Model and data
 
 - [Schema language](schema/index.md)
-- [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
+- [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
 - [Traversal patterns and edge selections](queries/traversal.md)
 - [Diagnostics](queries/diagnostics.md)
 - [Mutations and loading](mutations/index.md) and [conditional mutations](mutations/conditional.md)
@@ -34,10 +34,13 @@ deployment.
 - [Operator profiles, targets and credentials](cli/targets.md)
 - [Open Studio on a server target](cli/studio.md)
 - [Managed data credentials and queries](cli/managed-data.md)
+- [Sign in to a managed profile](cli/login.md)
 - [Managed creation, configuration and deletion](cli/managed-lifecycle.md)
 - [Managed organization members and invitations](cli/managed-team.md)
+- [Managed M2M applications for unattended workloads](cli/managed-m2m-applications.md)
 - [HTTP server](operations/server.md)
 - [MCP](operations/mcp.md)
+- [Connect Claude to Omnigraph Cloud](operations/claude.md)
 - [Troubleshooting](operations/troubleshooting.md)
 
 ## Operate a deployment
@@ -49,6 +52,11 @@ deployment.
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
 - [Maintenance](operations/maintenance.md)
+- [Index status](operations/index-status.md)
+- [CPU budget](operations/cpu-budget.md)
+- [Compute admission](operations/compute-admission.md)
+- [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
+- [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
 - [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements

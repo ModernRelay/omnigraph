@@ -21,9 +21,7 @@ means the data request was not sent. HTTP discovery refusals retain their status
 
 ## HTTP errors
 
-Each `code` is sent under the statuses `ErrorCode` in `openapi.json` names
-beside its meaning: one, except `branch_start_refusal`, which is `409`, or `410`
-for `not_retained`.
+The `ErrorCode` schema in `openapi.json` lists each code together with its HTTP status.
 
 | Status | Meaning | Usual action |
 |---:|---|---|
@@ -33,14 +31,14 @@ for `not_retained`.
 | 404 | Graph, query, branch, entity, or route is unavailable | Check the name and applied cluster revision; stored-query denials may also appear as 404 |
 | 405 | The path is served, but not with this method (`method_not_allowed`) | Use a method the `Allow` header lists |
 | 408 | The request body did not arrive before its deadline (`request_timeout`) | Send the request again; nothing was admitted |
-| 409 | Concurrent change, duplicate ID, merge conflict, existing resource, incompatible full-text index, a branch whose writer epoch refuses the writing process (`writer_fenced`), or a commit no branch can start at (`branch_start_refusal`) | Inspect structured details; not every conflict is retryable |
-| 410 | Required change-feed history was reclaimed, or the commit a branch start names (`branch_start_refusal`, `not_retained`) | Capture and durably install a new baseline, then resume from its terminal cursor; start the branch at a retained commit |
+| 409 | Concurrent change, duplicate ID, merge conflict, existing resource, incompatible full-text index, a branch whose writer epoch refuses the writing process (`writer_fenced`), a write whose staged file `cleanup` may have collected (`staged_object_expired`), a `branch create` of a name a branch holds (`branch_exists`), a branch that was deleted (`branch_deleted`) or whose create wrote no tree (`branch_not_ready`), or a commit no branch can start at (`branch_start_refusal`) | Inspect structured details; not every conflict is retryable. A not-ready branch is removed by `branch delete`; a deleted branch's retirement is finished by the next `branch delete` |
+| 410 | Required change-feed history was reclaimed, or a completed cleanup release excludes a fork or merge input (`snapshot_released`) | Capture and durably install a new baseline, then resume from its terminal cursor; choose a retained input for a fork or merge |
 | 412 | Blob entity-tag or graph-commit precondition failed (`precondition_failed`), or `Omnigraph-If-Actor` named another actor than the credential (`actor_mismatch`) | For `precondition_failed`, refresh the Blob ETag (a Blob write's `blob_precondition_failure` names the current one), or re-read the branch and retry the mutation with its current graph commit. For `actor_mismatch` nothing ran: use the named actor's credential or correct the header; retrying unchanged fails again |
 | 413 | Request or operation exceeded a bounded resource limit (`payload_too_large`) | Split or reduce the operation using the reported limit. Blob limits are listed in [Blob limits](../blobs.md#limits) |
 | 415 | The body's content type is not one the route accepts (`unsupported_media_type`) | Send JSON with `Content-Type: application/json`, or the type the route names |
 | 416 | Blob byte range is outside the value (`range_not_satisfiable`) | Use the returned length to choose a valid range |
 | 424 | An allowed external Blob source could not be read | Restore source availability or correct its URI/credentials |
-| 429 | Server or per-actor admission limit reached | Use the whole-command disposition below before retrying; preserve `Retry-After` |
+| 429 | Server or per-actor admission limit reached, or [`compute_inflight_max`](compute-admission.md) or its bulk share is reached (`the operation did not start`; an `export` waits up to 10 seconds first, and a refused `optimize` ends its record `failed`) | Use the whole-command disposition below before retrying; preserve `Retry-After` |
 | 500 | Server or stored-data integrity failure | Check server logs; do not assume partial success. A Blob delivery, change-route or streamed-response failure logs its error class (`error_variant`, and `storage_kind` for a storage failure), never its storage path; see below |
 | 503 | Admission is closed, the server's OIDC identity snapshot has expired, or the graph is not served (`service_unavailable`, `graph_unavailable`, both with `Retry-After`), or a published schema change requires completion (`recovery_required`) | Inspect the structured error; generic 503 is not permission to repeat a write |
 
@@ -84,32 +82,36 @@ the request it answered by the first row that matches:
 |---|---|---|
 | Any error before the request submitted a write | `none` | the refusal's own |
 | A write whose completion the server could not settle; `code` becomes `outcome_unknown` unless the action is `recover` | `unknown` | `reconcile`, or `recover` |
-| A refusal before the write started (`401`, `403`, `412`, `429`, `api_contract_mismatch`, `actor_mismatch`), a typed refusal of its one publication (a merge, key, read-set or dataset-version conflict, a writer-epoch refusal, a resource limit, an external Blob source, a query diagnostic), or a failure the engine proved published nothing, such as a storage failure before publication; `code` is kept | `none`, or `partial` when an earlier step of the write published, such as a load that forked its missing branch | the refusal's own |
-| Any other error after a write, which may follow its publication; `code` is kept | `unknown` | `reconcile`, or `recover` |
+| A refusal before the write started (`401`, `403`, `412`, `429`, `api_contract_mismatch`, `actor_mismatch`), a refusal the engine gives before its one publication, with or without details (a malformed, unknown or invalid row, a missing edge endpoint, a source or Blob URI the external Blob policy refuses, a merge, key, read-set or dataset-version conflict, a writer-epoch refusal, a resource limit, an external Blob source, a query diagnostic), or a failure the engine proved published nothing, such as a storage failure before publication; `code` is kept | `none`, or `partial` when an earlier step of the write published, such as a load that forked its missing branch | the refusal's own |
+| Any other error after a write, one the engine cannot type as a refusal, which may follow its publication; `code` is kept | `unknown` | `reconcile`, or `recover` |
 
 A refusal's own action follows its code: `recover` for a recovery intent or a
 full-text index to build, `retry` for `too_many_requests`,
-`service_unavailable`, `graph_unavailable` and `request_timeout`, `fix` for
+`service_unavailable`, `graph_unavailable`, `request_timeout` and
+`staged_object_expired`, `fix` for
 `unauthorized`, `bad_request`, `api_contract_mismatch`, `actor_mismatch`,
 `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
-`branch_start_refusal`, `payload_too_large`, `unsupported_media_type` and
+`branch_start_refusal`, `snapshot_released`, `payload_too_large`, `unsupported_media_type` and
 `range_not_satisfiable`, and
 `refresh` for the rest: `forbidden`, `precondition_failed`, `conflict`,
-`writer_fenced`, `external_blob_source`, `change_feed_gap` and `internal`. A write the server
+`writer_fenced`, `branch_exists`, `branch_deleted`, `branch_not_ready`,
+`external_blob_source`, `change_feed_gap` and `internal`. A write the server
 could not settle answers `500`.
 
 The CLI reports the server's disposition when that request was the command's
 only effectful one, and otherwise its own account of the whole command, so a
 lost response is `unknown` with `reconcile`. A read command changes nothing, so
-its failure always has `effects: none`. JSON mode writes the failure to stdout,
-or to stderr when part of the result, such as a streamed page, already reached
-stdout. Stdout then keeps the bytes already written, which can end inside an
+its failure has `effects: none`; `branch merge --dry-run` is such a read. A reply
+that contradicts its request (a merge receipt for another branch, a dry-run answer
+saying no dry run ran) is `unknown` with `reconcile` whatever the command. JSON
+mode writes the failure to stdout, or to stderr when part of the result, such as
+a streamed page, already reached stdout. Stdout then keeps the bytes already written, which can end inside an
 unfinished object, as for `diff`, `branch diff`, `commit changes` and
 `changes poll` with `--json` when they follow every page, and the failure
-document is on stderr. Human mode prints the `disposition` line on
-stderr. A target refusal on these commands exits 1 with `action: fix`. HTTP
-failures also retain `http_status` and, when present, the original
-`retry_after` string.
+document is on stderr. Human mode prints the `disposition` line on stderr. A
+target refusal on these commands, such as a target that holds no graph
+(`not_found`, `effects: none`), exits 1 with `action: fix`. HTTP failures also
+retain `http_status` and, when present, the original `retry_after` string.
 
 This includes `commit publish` and `commit drop`, as well as their `mutate`
 statement forms. If a response or result output is lost, inspect the commit's
@@ -134,7 +136,7 @@ exit follows from the disposition:
 | 64 | The argument parser refused the command line before anything ran (`EX_USAGE`); an addressing refusal inside a command, such as two scope flags, exits 1. |
 
 Maintenance commands (`init`, `upgrade`, `optimize`, `index build`, `index rebuild`,
-`repair`, `cleanup`, `schema upgrade-system-columns`), `cluster`, `policy`,
+`cleanup`, `schema upgrade-system-columns`), `cluster`, `policy`,
 `target`, `credentials`, `mcp`, `studio` and the managed commands keep their own exits for now:
 their exit 1 does not by itself say that nothing changed, so read their report;
 `mcp` answers each relayed request with its own disposition.
@@ -165,9 +167,9 @@ The disposition covers the entire command. A later refused subrequest cannot
 undo an earlier branch creation, load or publication. An embedded write's own
 refusal says what the engine did, projected as a server would project it: a
 policy refusal precedes every publication, a `load --from` fork included, so it
-has `effects: none` on both planes. The engine marks an error that follows a
-fork which did publish: a typed refusal then has `effects: partial` on both
-planes, and an error the engine cannot prove wrote nothing has `unknown`. A
+has `effects: none` on both planes, as does a `load csv` source over a storage
+root. After a fork that published, a typed refusal has `effects: partial` on
+both planes, and an error the engine cannot prove wrote nothing has `unknown`. A
 `load --from` onto a branch that already exists forks nothing. Any later
 failure, such as rendering a committed receipt, stays `unknown`.
 Disconnecting an admitted HTTP write does not cancel it: the server keeps
@@ -203,7 +205,7 @@ A `409` is not one universal retry signal:
 
 ### Writer epoch
 
-A branch at storage format v17 carries a writer epoch, a number that starts at
+A branch at storage format v17 or later carries a writer epoch, a number that starts at
 0. A claim raises it by one and makes the claiming process the branch's
 owner; a claim by the process that already holds the epoch writes nothing.
 From then on, every publication to the branch, which is how a mutation, a
@@ -216,25 +218,27 @@ keep answering reads from before the claim until a write of its own is refused.
 The refusal is HTTP 409, `code: "writer_fenced"` and
 `writer_fenced: { "held": …, "read": …, "current": … }`: `current` is the
 branch's epoch, `held` the refused process's own and absent when it holds
-none, `read` the epoch a refused claim read. Nothing was written. Deleting
+none, `read` the epoch a refused claim read. If the branch proves that a
+later cluster admission took over, `current_admission` names its generation
+and `admission` names the refused handle’s generation when present. The
+displaced server closes write admission across its graphs. Deleting
 the branch is not refused: an owner whose branch another process deleted
 keeps answering reads from the deleted branch until its own next write
 there.
 
-No CLI command or HTTP route claims a branch in this release. Only a program
-that embeds the engine does, through `Omnigraph::claim_branch_writer`, under
-the [`branch_claim`](policy.md#actions) action, and only on a branch at
-storage format v17: below it the claim is refused and names
-`omnigraph upgrade`. A branch nobody claimed stays at epoch 0 and accepts
-every writer as before. A process holds its claim until it exits or another
-process claims the branch, so an owner that restarts claims again before it
-writes. The epoch of a claimed branch never goes back: after the owner exits,
-every writer is refused until a process claims the branch again. The graph
-records the epoch and not its holder, so no command names the process that
-holds a branch. So `omnigraph-server` and direct CLI commands cannot write a
-claimed branch in this release; write to it through the embedding program
-that holds it. A branch deleted and created again under its name starts at
-epoch 0.
+A cluster server claims each graph's `main` before opening it to writes.
+A successor that claims `main` preserves graph commits that landed before
+its claim. The storage precondition rejects a delayed publication that
+arrives afterward. If a writer reports `writer_fenced`, inspect
+`branch list --detailed` through the successor. Its `writer_epoch` is the
+epoch on that branch, and `held` says whether the answering process holds it.
+
+For intentional direct maintenance on a stopped cluster, use `--claim`
+on the publishing command. It runs under the actor's
+[`branch_claim`](policy.md#actions) permission. The claim ends with that
+command's process. A new admission must claim again. A standalone engine
+can claim a branch explicitly through `Omnigraph::claim_branch_writer`.
+A recreated branch starts at epoch 0.
 
 Writes are atomic at the graph-commit boundary. A normal validation, conflict,
 or limit error does not mean that a subset became visible. When
@@ -278,9 +282,18 @@ between graph roots.
   and apply them. An invalid applied binding keeps its graph blocked;
   if every graph is blocked, startup fails with `cluster_no_healthy_graphs`. See
   [External Blob references](../clusters/config.md#external-blob-references).
+- `invalid_storage_root` or `target_invalid` with "an s3 path must name one
+  object key": the `s3://` root is refused before any request. When the
+  message names two keys (a space, a non-ASCII letter, a brace, a quote, a
+  trailing space, or an escape Lance decodes, such as `%41`), Omnigraph and
+  Lance would split its objects. When it says the root names no key (a query,
+  a fragment, an empty segment, a trailing control character), choose a plain
+  prefix. When it names another spelling (a dot segment, `%2e%2e` included, a
+  port, user information, a tab or newline), use that one. For a cluster an earlier release created at such a root, see
+  [S3 roots that name two keys](upgrade.md#s3-roots-that-name-two-keys).
 - `external_blob_storage_root_uncomparable`: the cluster storage root is
-  spelled with a path component an external Blob base cannot express (an empty
-  component, or a percent sign in a local path), so a base of the same storage
+  spelled with a path component an external Blob base cannot express (a
+  backslash, or a percent sign in a local path), so a base of the same storage
   kind cannot be proven to lie outside it. Moving the base does not help:
   correct the declaration or remove the allow-list before applying. Graph roots
   remain fixed. Validation refuses the base, and an invalid applied
@@ -290,7 +303,7 @@ See [Operating a cluster](../clusters/index.md).
 
 ## Maintenance failures
 
-If `optimize`, `index build`, `index rebuild`, `repair`, `cleanup` or `upgrade` cannot
+If `optimize`, `index build`, `index rebuild`, `cleanup` or `upgrade` cannot
 write or flush its output, the CLI returns a failure without repeating the
 operation. An output failure does not undo completed work. Inspect the graph's
 state before another attempt; for an interrupted upgrade, follow the
@@ -299,34 +312,14 @@ state before another attempt; for an interrupted upgrade, follow the
 - Recovery required: reopen the graph read-write or restart its server. A
   graph carrying a sidecar from a release before 0.12 must first be opened
   read-write with that release (`omnigraph snapshot <graph>` is such an open).
-- Foreign drift: `repair` reports Lance commits above a table's last linear
-  version as `foreign_drift`; no read or write uses them and no command
-  adopts them (below).
+- Foreign versions: `cleanup` lists Lance commits Omnigraph did not write
+  under `foreign_versions`; no read or write uses them. See
+  [foreign versions](cleanup-foreign-versions.md).
 - Cleanup row with `error`: the collector's trace of that table did not
   finish, so nothing of that table was deleted; fix the named cause and
   rerun. Other tables are collected and the command exits 0.
 - Azure admission failure: inspect the lease owner before using the admission
   tool's break-glass flow.
-
-### Foreign drift
-
-`omnigraph repair` classifies a graph table as `foreign_drift` when its
-Lance linear history carries commits above the table's recorded last linear
-version (`omnigraph.last_linear_version` on the registration). Every
-OmniGraph write is a detached commit that a graph commit pins, so such a
-commit came from something else writing the table directory directly. The
-condition is per table.
-
-- Queries, mutations, loads, merges, index builds, schema apply, optimize
-  and cleanup are unaffected: none of them resolves the linear HEAD.
-- `repair` prints the last linear version, the HEAD and the count of foreign
-  versions, takes no action and exits 0. The removed confirmation flags are rejected; repair never adopts the foreign commit.
-- `cleanup` never deletes a foreign version or its files; the table's result
-  row lists them under `foreign_versions`.
-
-There is no command to run before writing: the write path has no
-precondition on a table's linear history. To discard the foreign commits,
-export the graph and load it into a new one.
 
 See [Maintenance](maintenance.md) and [Deployment](../deployment.md).
 
@@ -337,7 +330,6 @@ omnigraph version
 omnigraph snapshot --target ./graph.omni --json
 omnigraph commit list --target ./graph.omni --json
 omnigraph cluster status --target ./company-brain --json
-omnigraph repair --target ./graph.omni --json
 ```
 
 For server requests, retain the HTTP status, response body, request path,

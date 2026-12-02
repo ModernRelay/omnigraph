@@ -155,11 +155,12 @@ async fn retained_outcome(
     original: &PreparedSchemaApply,
     settlement: &PreparedSchemaSettlement,
 ) -> Result<SchemaApplySettlement> {
-    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version,
         original.authority.head_commit_id.as_deref(),
         None,
+        &db.control_session(),
     )
     .await?
     else {
@@ -172,11 +173,12 @@ async fn retained_outcome(
     {
         return Ok(SchemaApplySettlement::Unknown);
     }
-    let Some(candidate) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(candidate) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version + 1,
         original.graph_commit_id(),
         settlement.graph_commit_id(),
+        &db.control_session(),
     )
     .await?
     else {
@@ -274,11 +276,12 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
     original: &PreparedSchemaApply,
     settlement: &PreparedSchemaSettlement,
     actor: Option<&str>,
+    publish_fence: bool,
 ) -> Result<SchemaApplySettlement> {
     prepared::authorize(db, actor)?;
     original.validate_structure(db)?;
     settlement.validate(original)?;
-    let _schema_gate = db.write_queue().acquire_schema_exclusive().await;
+    let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
     if original.is_noop() {
         return Ok(if live_base(db, original).await?.is_some() {
             SchemaApplySettlement::NoOp {
@@ -291,7 +294,7 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
         });
     }
     let outcome = retained_outcome(db, original, settlement).await?;
-    if outcome != SchemaApplySettlement::Unknown {
+    if !publish_fence || outcome != SchemaApplySettlement::Unknown {
         return Ok(outcome);
     }
     let Some(snapshot) = live_base(db, original).await? else {
@@ -299,11 +302,12 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
     };
     // A missing retained base cannot authorize a fence, even if a cached live
     // handle appears to match. Re-read the exact base before publication below.
-    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version,
         original.authority.head_commit_id.as_deref(),
         None,
+        &db.control_session(),
     )
     .await?
     else {
@@ -321,8 +325,8 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
         .datasets()
         .map(|entry| (entry.type_key.clone(), entry.native_dataset_branch.clone()))
         .collect::<Vec<_>>();
-    let _branch_gate = db.write_queue().acquire_branch(None).await;
-    let _table_gates = db.write_queue().acquire_many(&keys).await;
+    let _branch_gate = db.write_queue().acquire_branch(None).await?;
+    let _table_gates = db.write_queue().acquire_many(&keys).await?;
     if live_base(db, original).await?.is_none() {
         return retained_outcome(db, original, settlement).await;
     }

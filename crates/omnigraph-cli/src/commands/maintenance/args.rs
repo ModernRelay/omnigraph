@@ -10,6 +10,14 @@ pub(crate) enum IndexCommand {
     /// Full-text coverage and vector properties without vectors stay pending;
     /// `index rebuild --kind full-text` refreshes full-text coverage.
     Build(IndexBuildArgs),
+    /// Report each declared index's state (current, missing, lagging,
+    /// incompatible or unbuildable) and the entities it covers
+    ///
+    /// A read: it builds nothing. A load builds no index, so loaded types
+    /// report `missing` until `index build` (a served cluster: its `optimize`
+    /// operation) runs. An incompatible full-text index needs
+    /// `index rebuild --kind full-text`. Works against a server.
+    Status(IndexStatusArgs),
     /// Rebuild one kind of index from a branch's current rows
     ///
     /// `--kind full-text` uses the default English analyzer and replaces any
@@ -20,6 +28,15 @@ pub(crate) enum IndexCommand {
 #[derive(Debug, Args)]
 pub(crate) struct IndexBuildArgs {
     /// Branch whose indexes to build; other branches and historical snapshots are unchanged
+    #[arg(long, default_value = "main")]
+    pub(crate) branch: String,
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct IndexStatusArgs {
+    /// Branch whose indexes to report
     #[arg(long, default_value = "main")]
     pub(crate) branch: String,
     #[arg(long)]
@@ -60,10 +77,16 @@ pub(crate) struct UpgradeArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct OptimizeArgs {
-    /// Only these tables, in this order: `node:<Type>` or `edge:<Type>`,
+    /// Only these datasets, in this order: `node:<Type>` or `edge:<Type>`,
     /// comma-separated or repeated. Default: every table on main.
     #[arg(long, value_delimiter = ',')]
-    pub(crate) tables: Vec<String>,
+    pub(crate) datasets: Vec<String>,
+    /// Direct targets: start a full-catalog run at this table (`node:<Type>`
+    /// or `edge:<Type>`) and wrap around, so every table is still visited
+    /// once. Pass the `resume_at` a bounded run reported to continue where
+    /// it stopped; a server keeps that position itself.
+    #[arg(long, value_name = "TABLE")]
+    pub(crate) start_at: Option<String>,
     /// Stop starting tables once the run has held main's writer gates this
     /// long, and report the rest deferred. The first table always runs.
     /// Accepts Go-style durations: `30s`, `5m`.
@@ -74,7 +97,8 @@ pub(crate) struct OptimizeArgs {
     #[arg(long)]
     pub(crate) no_wait: bool,
     /// Server targets: observe the operation with this id instead of
-    /// submitting a new one.
+    /// submitting a new one. It ran with what it was submitted with, so
+    /// `--datasets` and `--max-gate-hold` are refused beside it.
     #[arg(long, value_name = "ID")]
     pub(crate) operation: Option<String>,
     /// Server targets: stop waiting after this long (`10m`); the operation
@@ -95,12 +119,6 @@ pub(crate) struct RebuildFullTextIndexesArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct RepairArgs {
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct CleanupArgs {
     /// Number of recent graph commits to keep on every live branch. Either
     /// `--keep` or `--older-than` (or both) must be set.
@@ -110,7 +128,9 @@ pub(crate) struct CleanupArgs {
     /// durations: `7d`, `24h`, `90m`. At least one of --keep / --older-than.
     #[arg(long)]
     pub(crate) older_than: Option<String>,
-    /// Required to actually run; without it, prints what would be removed
+    /// Required to actually run. Without it, cleanup only echoes the
+    /// retention policy and exits before opening the graph; it lists no
+    /// candidates.
     #[arg(long)]
     pub(crate) confirm: bool,
     #[arg(long)]

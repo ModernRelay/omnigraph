@@ -58,6 +58,8 @@ use crate::environment::LocalEnvironmentEvidence;
 #[cfg(test)]
 use crate::environment::verify_local_environment;
 #[cfg(test)]
+use crate::executable::Executable;
+#[cfg(test)]
 use crate::fixture_worker::supervise_fixture_build;
 use crate::gqt_protocol::{
     WorkerBuildV1, digest_worker_executable, open_and_digest_worker_executable,
@@ -1537,10 +1539,12 @@ fn validate_production_reset(case: &crate::legacy::case::CaseV1) -> RunnerResult
             "unsupported_runner_axis",
             "plain-copy requires verified Linux XFS instance-store NVMe with the process-fresh, preparation-only, page-cache-uncontrolled cache declaration",
         )),
-        ResetMode::None | ResetMode::S3Versioning => Err(RunnerError::new(
-            "unsupported_runner_axis",
-            "runner-v1 does not implement S3 reset",
-        )),
+        ResetMode::None | ResetMode::S3Versioning | ResetMode::Clone | ResetMode::Rebuild => {
+            Err(RunnerError::new(
+                "unsupported_runner_axis",
+                "runner-v1 implements the restore levels only",
+            ))
+        }
     }
 }
 
@@ -1672,7 +1676,7 @@ async fn execute_owned_run(
                 )
             })?;
             let handoff = supervise_fixture_build(
-                &executable.executable,
+                &Executable::at(&executable.executable),
                 &run.case,
                 &active_root,
                 &template_root,
@@ -1704,10 +1708,13 @@ async fn execute_owned_run(
                         RunnerError::new("fixture_handoff_failed", error.to_string())
                     })?,
                 ),
-                ResetMode::None | ResetMode::S3Versioning => {
+                ResetMode::None
+                | ResetMode::S3Versioning
+                | ResetMode::Clone
+                | ResetMode::Rebuild => {
                     return Err(RunnerError::new(
                         "unsupported_runner_axis",
-                        "local runner cannot accept an S3 reset handoff",
+                        "the local runner accepts a restore level's handoff only",
                     ));
                 }
             };
@@ -2333,7 +2340,7 @@ fn run_supervised_repetitions(
             ));
         }
         let result = supervise_repetition(SupervisionInput {
-            worker_executable: worker.executable.clone(),
+            worker_executable: Executable::at(&worker.executable),
             expected_worker_executable_sha256: worker.executable_sha256.clone(),
             expected_machine: attested_machine.clone(),
             fixture_manifest_sha256: fixture_stamp.manifest_sha256.clone(),

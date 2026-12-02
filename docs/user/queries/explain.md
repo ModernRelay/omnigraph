@@ -64,8 +64,10 @@ traversal path the planner chose), `alternatives` (the modes the run may
 switch to: the other mode when the cost model chose and may re-decide from
 the observed frontier or a warm CSR; empty when
 the mode was pinned or chosen without statistics), `frontier_estimate`
-(the row-count estimate it chose from, `null` when the snapshot holds no
-statistics). For budgeted expansion, this is the input row-count estimate.
+(the row-count estimate of the Expand's input, the frontier its first hop
+starts from, which the mode was chosen from; `null` when the snapshot holds
+no statistics; the hop's own output estimate, which the destination's access
+path is chosen from, is not a field).
 It records `edges` as an object with `kind` (`named`, `alternation`, or `wildcard`)
 and `members`, an array of `{ "edge_type": "Knows", "direction": "out" }`
 objects. Directions are `out`, `in`, or `both`; names are canonical schema names.
@@ -103,8 +105,8 @@ cut by the `Limit` above the `Sort`) and `row_tiebreak`. A physical `AntiJoin`
 row (a correlated block: `not`, `exists`, `count` and the column aggregates)
 carries `strategy`: `correlated` when its second input starts from the outer
 rows through an `OuterReference`, `key_set` when the block's pattern runs once
-from its own most bounded binding (a key or unique equality or a list
-membership) and ends on the correlation binding, whose identity keeps or drops
+from its own most bounded binding (an equality or a list membership on one of
+its properties) and ends on the correlation binding, whose identity keeps or drops
 each outer row. The planner chooses `key_set` only for a block that reads
 nothing of the outer rows but that identity, and only when its row estimate is
 lower; it then records the pass `anti_join_strategy` and the statistic
@@ -137,7 +139,8 @@ states. Then one
 `plan` row per optimizer pass that fired (`node` `pass`), and one per
 remaining field of the explain document: `route` (the engine route the plan
 describes), `logical_hash` (the structural hash of the logical plan),
-`explain_version`, `operation`, and the statistics used by planning; then
+`explain_version`, `operation`, the statistics used by planning and
+`decisions`, its [cost decisions](cost-decisions.md) when it made any; then
 `validation`, what plan acceptance checked: `{"scope": "exact_subset"}` when
 the query is a member of the exact fragment (one binding, Boolean, integer and
 String filters, an optional leading `bm25()`, property sort keys, a limit and a
@@ -147,8 +150,9 @@ against the query's requirements alone. A plan that fails acceptance is never
 explained: the query fails as it would fail to run. The
 last `plan` row is `assumptions`, what the planner read to build the plan,
 as one JSON object: `params`, the names of the parameters it read (never a
-value); `settings`, each setting it read with its spelling (`traversal`,
-`ann_nprobes`); `env`, each environment variable it read with the value it
+value); `settings`, each setting it read with its spelling (`ann_nprobes`;
+`traversal` is the internal traversal pin, which has no public setting and
+reads `auto`); `env`, each environment variable it read with the value it
 resolved (`OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`,
 `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS`, when the query traverses); `gate_policy`,
 the `rrf_plan` mode and the prefilter gate's admission thresholds;
@@ -262,6 +266,19 @@ Missing metrics are absent, not zero; an attempt without metrics has no row.
 Timings include waits, overlap and accumulate across concurrent partitions;
 their sum is not query latency. Diagnostics may vary on replay and do not
 change probe decisions, result ordering or replay policy.
+
+An operator that wrote scratch files reports `node` `spill`, one row per
+pass that spilled:
+
+| `detail` key | Meaning |
+|---|---|
+| `id`, `rung` | the plan node and overfetch pass |
+| `spill_count` | the spill files the node's operator wrote, including a sort it ran itself, such as the pair sort of a bound-edge `Expand` |
+| `spilled_bytes` | the bytes of those files as written; spill files are zstd-compressed, and the query's scratch quota counts these bytes |
+| `spilled_rows` | the rows written to them |
+
+A pass with no spill has no row. Whether an operator spills depends on the
+query's memory budget, so these rows can differ between runs of one plan.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

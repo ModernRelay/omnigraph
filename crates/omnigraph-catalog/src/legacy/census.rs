@@ -23,7 +23,7 @@ use crate::history::{
     self, HistoryRecord, LegacyChain, LegacyLayout, LegacyObjects, LegacyWriterKind,
     MAX_RECORD_BYTES, RecordSource,
 };
-use crate::migrations::{INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY};
+use crate::migrations::{IN_PLACE_UPGRADE_TARGET, INTERNAL_SCHEMA_VERSION_KEY};
 use crate::state::{
     CommitBuffer, GraphLineageRow, ManifestRows, SchemaContractRow, TableRow, TableState,
     commit_bytes,
@@ -1441,7 +1441,7 @@ pub async fn materialize(
     Ok(())
 }
 
-/// The rows a live ref is converted to, under the stamp this binary writes:
+/// The rows a live ref is converted to, under the in-place upgrade target:
 /// the `table` rows of `head`, its commit as the head row, an empty buffer,
 /// and the schema contract the commit names, read from its archive. `metadata`
 /// is the schema metadata of the converted version and carries that stamp.
@@ -1451,7 +1451,7 @@ pub async fn conversion_batch(
     head: &HistoryRecord,
     metadata: HashMap<String, String>,
 ) -> Result<(SchemaRef, RecordBatch)> {
-    let served = INTERNAL_MANIFEST_SCHEMA_VERSION.to_string();
+    let served = IN_PLACE_UPGRADE_TARGET.to_string();
     if metadata.get(INTERNAL_SCHEMA_VERSION_KEY) != Some(&served) {
         return Err(OmniError::manifest_internal(format!(
             "conversion rows are written under stamp {served}, the metadata carries {:?}",
@@ -1477,6 +1477,7 @@ pub async fn conversion_batch(
         schema_contract: Some(contract),
         registry: Default::default(),
         writer_epoch: None,
+        branch_rows: Default::default(),
     };
     let schema = crate::record::manifest_storage_schema(metadata);
     let batch = crate::record::compact_to_storage(&rows.to_batch()?, &schema)?;

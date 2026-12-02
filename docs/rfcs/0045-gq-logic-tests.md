@@ -472,7 +472,18 @@ server API (Execution routes, below) is refused: the pin is a task-local seam of
 A file starts with required `--- runner` (Explicit execution environments),
 optionally followed by `--- schema` and then `--- seed`, then zero or more
 steps. Schema and seed must both be present or both absent; neither may occur
-after a step. Without them, execution requires an existing store supplied
+after a step. A `--- branches generate: v1 seed: <u64> count: <n> prefix:
+<name> [from: <branch>]` section may follow the seed, once: it declares
+`count` branches named `<prefix>0` to `<prefix><count-1>`, forked from
+`from` (default `main`) after the seed loads and each appended with the
+section's table recipe, `${branch}` in it bound to the branch's name, an
+empty body forking bare branches. Declared branches are fixture, not steps:
+built before step 1 on every route, with no ordinal, label, expectation,
+report row or measure row, so a case that needs N branches before the step
+it measures declares them rather than looping `branch create`. The grammar
+and limits are the [generated fixture
+contract](../../crates/omnigraph-gqt/README.md#generated-fixtures-and-loads).
+Without schema and seed, execution requires an existing store supplied
 through `omnigraph-gqt --store <URI>`. With them, `--store` is refused.
 Dataset-only and restart-only files are admitted. The corpus supplies no
 store and refuses files without schema and seed. External stores require
@@ -610,6 +621,12 @@ in Seams at an explicit step. A step is one of:
   there is no row expect on a mutate step.
 - `--- restart`, body empty: drop the store handle and reopen it from the
   same URI before the next step.
+- `--- optimize`, body empty: run the engine's optimize on `main` before the
+  next step, the run `omnigraph optimize` makes; against a server, the
+  recorded optimize operation submitted and waited for. The run publishes one
+  maintenance commit on `main` when it compacts or catches an index up, so a
+  branch created before the step merges back three-way. No expect follows
+  it: a failed run fails the step, and the steps after it pin what changed.
 - A settings step (a `--- mutate` whose body is a `set ...;` statement) and a
   show step (a `--- query` whose body is `show ...;`) take no `via`: their
   headers stay bare, a `via` on them is refused with the grammar, they
@@ -689,9 +706,10 @@ an empty seed loads nothing, and an empty `expect unordered` or
 `expect ordered` body asserts an empty result, the green state of a
 query-wrongly-returns-rows regression. A bare `--- expect`, and a query
 or mutate step without an expect, are refused: a step whose outcome
-nobody asserts hides regressions. `--- restart` alone carries no expect
-(its assertion is the survival the following steps pin), and an expect
-section after `--- restart` is refused. Unknown section names are
+nobody asserts hides regressions. `--- restart` and `--- optimize` alone
+carry no expect (their assertion is what the following steps pin: the
+survival of a reopen, the state an optimize run leaves), and an expect
+section after either is refused. Unknown section names are
 refused (Compatibility owns the evolution rationale), and a known section
 out of position (a `--- params` not directly following a query or mutate
 section, an `--- expect` with no step to bind to, a second `--- params`
@@ -720,7 +738,8 @@ outside a params or expect body (a query, mutate or cli body, a seed row, a
 header line), loop or no loop, is refused, and inside a params or expect
 body every `${...}` must name the enclosing loop's variable (no enclosing
 loop, or any other name, is refused); no escape syntax exists for a
-literal `${`.
+literal `${`. The one fixture exception is `${branch}` in a `--- branches`
+recipe, bound to each declared branch's name (the file structure above).
 
 Commit bindings (RFC "Unpublished graph commits") are the one exception
 to the statement-body fence. `--- bind commit $name`, an empty section
@@ -869,6 +888,7 @@ cannot establish it.
 | `in-memory-object-store` | An injected object store whose contents live in process memory. |
 | `s3-compatible` | An explicitly configured S3-compatible service. |
 | `azure-blob-storage` | An explicitly configured Azure Blob service or emulator. |
+| `google-cloud-storage` | An explicitly configured Google Cloud Storage bucket, or under `omnigraph-engine-dst` a simulated one that conditions writes on the object generation. |
 
 These names are GQT configuration values. `StorageAdapter` is the existing
 Rust interface, and `ObjectStorageAdapter` provides these storage
@@ -1165,18 +1185,28 @@ route refuses `--- restart` as `unsupported_capability: restart` until a
 handle-reopen control is qualified. Process restart
 is a distinct step under the sequential server lifecycle steps below; modeled
 server restart belongs to the Deterministic server execution proposal.
+`--- optimize` against the server is the recorded optimize operation
+submitted under the run's token and read until its record is terminal, the
+one step whose served door is an operation record rather than a request's
+answer; it needs the server's operation routes, an applied cluster and an
+actor granted `maintain`.
 Randomized fault discovery remains outside this format extension; a named
 multi-session interleaving is the `--- concurrent` block below.
 
 ### Concurrent block
 
-A `--- concurrent` section runs two to four labeled GQ statements at the
-same time on the case's one handle, under the DST runner only, in an order
-the block names. It is one step of the case, with one ordinal, and the
-steps before and after it stay sequential.
+A concurrent section runs two to four labeled GQ statements at the same
+time on the case's one handle, and its header says which block it is:
+`--- concurrent scripted` is a scripted block, its last line the `order:`
+script, under the DST runner only, in the order the script names;
+`--- concurrent` is a free-running block (below), which takes no `order:`
+line and every host runs. A scripted block without its script and a
+free-running block with one are refused, never read as the other block. It
+is one step of the case, with one ordinal, and the steps before and after
+it stay sequential.
 
 ```text
---- concurrent
+--- concurrent scripted
 w1: query add_bob() { insert Person { name: "bob" } }
 r1: query all() { match { $p: Person } return { $p.name } }
 order: w1 park put __manifest/_versions/, r1 start, r1, w1 put __manifest/_versions/
@@ -1185,18 +1215,54 @@ w1: ok
 r1: ok
 ```
 
-A session line is `<label>[ on <branch>]: <statement>` at column 0, its
-statement continuing on the lines that follow up to the next session line
-or `order:` (a column-0 line shaped `word: …` opens a session); the label
-is `[a-z][a-z0-9]*`, unique in the block and not one of the reserved
+A session line is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
+its statement continuing on the lines that follow up to the next session
+line or `order:` (a column-0 line shaped `word: …` opens a session); the
+label is `[a-z][a-z0-9]*`, unique in the block and not one of the reserved
 `setup`, `runner`, `step`, `order`; the branch is `main` when unspelled,
-and the statement is one query or mutation declaration with no parameters
-(`show`, branch, settings and `explain` statements are refused). Every
-session is a `Session` over the case handle, so the sessions share the
-handle's in-process locks the way a server's requests do, and a `#
+and the statement is one query or mutation declaration with no parameters,
+a `branch merge <source> into <target>`, or a `load generate:` recipe
+(`show`, settings, `explain` and the other branch statements are refused).
+Every session is a `Session` over the case handle, so the sessions share
+the handle's in-process locks the way a server's requests do, and a `#
 traversal:` pin applies to every session.
 
-`order:` is the block's last line: comma-separated entries, each one of
+A worker count `x<n>` declares `n` sessions under one label, `<label>.0`
+to `<label>.<n-1>`, each with the same statement; on the session line,
+`${worker}` is the worker's index, in the `on <branch>` operand or in the
+statement, and nothing else is bound there; inside a dealt recipe (below)
+it is refused, since the recipe is one text shared by the label's workers.
+The parser takes any count; a host with a scripted clock (the plain host,
+the DST runner) admits at most 8 workers under one label, a measuring host
+sets its own bound. A block declares at most four labels and at least two
+sessions in all (two labels, or one label with `x2` or more). A counted
+label belongs to a free-running block: a script names sessions one by one.
+
+A `load generate: v1 seed: <u64> mode: <append|merge>` statement, its
+recipe on the indented lines that follow (one node table with a `kind: key`
+column and no `blob` column, `rows:` at least the worker count), is a dealt
+stream: the host hands worker `w` on its run `s` the row at index `w + n·s`,
+so keys are disjoint by construction and no key scheme is written. After
+the block every dealt row is read back by its key on the case session, as a
+node match through GQ (the reason for the table and column bounds), and
+compared column by column with the row the recipe generated; a missing or
+changed row fails the block. The check needs no line in the file. A dealt
+session whose expect is an `error:` is not read back: it loaded nothing the
+file claims.
+
+A session's authority conflicts are the times its write was prepared again
+after `ReadSetChanged`: inside the engine (the pre-effect reprepares behind
+an acknowledged write, read off the engine's probe) and by the host, which
+runs a statement the engine still answers with `ReadSetChanged` again, up
+to 32 times. `<label>: ok` means every worker of the label ended ok after
+its retries. The count has one meaning on every host and is a measurement,
+never an oracle: under DST it differs between two replays of one seed (the
+hop through Lance's CPU pool is the one-tick window below), so it sits with
+the grants and wall times in the block's measurement detail, not in the
+replay-compared evidence row, and no expect line names it; a measuring host
+reports it beside its throughput.
+
+`order:` is a scripted block's last line: comma-separated entries, each one of
 
 - `<label> start`: the session's statement begins; the runner holds the
   session before it, so a session can be made to begin inside another's
@@ -1228,9 +1294,52 @@ manifest `put` is safe to park at; a read's `__manifest` listing is under
 the coordinator read lock and is not). The `--- expect` after the block is
 bare and its body names each session once, `<label>: ok` or
 `<label>: error: <needle>`, compared as a mutate or query step's `ok` and
-`error:` are; rows are not compared inside a block.
+`error:` are, and names a counted label once for all its workers; rows are
+not compared inside a block.
 
-The paused clock is the block's one subtlety: the runtime advances it to
+**Free-running block.** A `--- concurrent` block names no interleaving,
+and each host gives it the meaning it can: the plain host
+runs the case once per session order of the block, every order when the
+block has at most three sessions and six seeded orders above that, the
+declaration order first, each pass on a fresh store, the sessions one after
+another in that order, so the block's expects and every step after it must
+hold whoever goes first and the block is a logic test of order-invariance
+(the case's `timeout_ms` is the budget of one pass, so the corpus run and
+the DST replay multiply it by the pass count; a case with several
+free-running blocks runs the largest block's pass count, a smaller block
+cycling its own orders through the passes); the DST runner runs every session once at
+the same time, the seed deciding
+the interleaving, so the block is the interleaving search a scripted block
+never is, recorded in the same `concurrent_block` evidence row; a measuring
+host (`omnigraph-bench`) runs every session's statement repeatedly for a
+declared duration on a real clock. The file says who does what; the host
+says how many times and on which clock. A scripted block runs under the DST
+runner only, as before.
+
+**Measured block.** `--- concurrent measured` is the free-running block a
+measuring host times, and a `--- bench` section directly after `--- runner`
+says how: `duration_seconds` (1 to 3600), optionally `warmup_seconds` (0 to
+3600), `repetitions`, and `sweep: { <NAME>: [<n>, ...] }`, one upper-case
+name with 1 to 16 rising values up to 4096. The two require each other, a
+case holds one measured block, and a `rate:` key is refused: it belongs to
+an open-loop driver no host runs yet. `${<NAME>}` anywhere in the file
+outside the section reads as one value of the sweep, replaced before
+anything is parsed, so `writer x${W}` is a worker count: a measuring host
+runs the case once per value, and a host with a scripted clock runs the
+block once, as any free-running block, at the first value. Under
+`omnigraph-bench` every worker loops its statement on a task of its own,
+over a clone of the case session, through the warmup and then the duration;
+a statement belongs to the measured window when it started inside it, a
+failed statement stops every worker and fails the run, and a dealt session
+takes the next row of its recipe on every run. After the workers stop, a
+fresh handle reads every acknowledged dealt key in one scan of its table
+and compares a bounded sample of the rows column by column. The driver is
+closed-loop, each worker issuing its next statement when the last one is
+acknowledged, so its service times carry coordinated omission: every
+observation states `driver: closed-loop` and `claim_grade: false`, and
+no number of it is a throughput or latency claim.
+
+The paused clock is a scripted block's one subtlety: the runtime advances it to
 the earliest pending timer whenever it is idle, and never while a task of
 its blocking pool runs, so while a session waits on the script the other
 sessions' modeled request costs elapse, a commit backoff fires at its
@@ -1263,11 +1372,19 @@ beside a write is a number a case can state. Once a block is starved its
 sessions drain, and the requests they make from then on are in phase
 `after_abort`, never in the session's own phases.
 
-The block names interleavings only. It does not choose them: a case whose
-sessions run by seed alone, with no `order:` line, is refused, because that
-is the DST fleet's job. Store requests are the only points a v1 entry can
-name; engine seams and in-process gates as entries, control statements as
-sessions, and sessions on separate handles are later amendments.
+A scripted block names interleavings; a free-running block searches them
+by seed, the DST fleet's job, which the first form of this section refused
+(2026-11-19 amendment: `--- concurrent` is the free-running block and the
+scripted block is spelled `--- concurrent scripted`, `x<n>`, `${worker}`,
+the dealt stream and its readback, `branch merge` as a session, the
+authority conflict count as a measurement, the plain host's pass per
+session order; a second amendment the same day: `--- concurrent measured`
+and the `--- bench` section).
+Store requests
+are the only points a v1 entry can name; engine seams and in-process gates
+as entries, the other control statements as sessions, an open-loop driver
+with a `rate:` per label, a scripted block on a real clock, and sessions on
+separate handles are later amendments.
 
 ### Sequential server lifecycle steps
 
@@ -2179,6 +2296,15 @@ supersedes their implicit execution and ambient-budget rules and assigns the
 complete corpus to the separate configured `GQ Logic Tests` context. Their
 historical command and configuration descriptions are not migration aliases.
 
+- 2026-11-29, the `--- optimize` step: the format admits the engine's
+  optimize run between steps, bare like `--- restart`, with no expect and
+  the steps after it pinning what changed. In process it is
+  `Omnigraph::optimize_as` on `main` with the default request; served, the
+  recorded operation submitted and waited for. Added sentences in §File
+  format, §Execution semantics and §Explicit execution environments; no
+  sentence replaced. First customer: the benchmark lab's optimized
+  fixtures, one recipe per state of the store (loaded, optimized), the
+  same workload on both.
 - 2026-09-28, the `--- concurrent` block: the format admits NAMED
   multi-session interleavings, two to four sessions on the case handle
   under the DST runner with an `order:` line over store requests and

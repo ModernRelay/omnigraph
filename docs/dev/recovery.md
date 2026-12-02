@@ -9,16 +9,17 @@ normal open never installs a contract from root files. No writer arms a
 recovery sidecar, classifier, roll-forward, rollback, `Restore` compensation or
 recovery audit ([RFC 0067](../rfcs/0067-detached-table-commits.md)). Table pins
 are not promoted onto linear history
-([Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md)). This
-build has no storage conversion and refuses a graph that carries a pending one.
+([Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md)). Ordinary open neither starts nor resumes a storage
+conversion and refuses a graph that carries a pending one; the offline
+`omnigraph upgrade` owns it ([Pending storage conversion](#pending-storage-conversion)).
 
 ## What a crash can leave
 
 | Interrupted | What is on storage | Who finishes it |
 |---|---|---|
-| Before the manifest commit | Unreferenced detached Lance versions and possibly an unregistered original empty added-type dataset | A replay-safe caller retries from a fresh capture. A durably accepted prepared schema invocation instead retains its original identity and uses settlement below. The collector reclaims detached versions only when their recorded publication authority is gone. Added-type retry preserves the existing path and qualifies its original Create as described in [writes.md](writes.md) |
+| Before the manifest commit | Unreferenced detached Lance versions and possibly an unregistered original empty added-type dataset | A replay-safe caller retries from a fresh capture. A durably accepted prepared schema invocation instead retains its original identity and uses settlement below. The collector reclaims detached versions only when their recorded publication authority is gone, and staged files no manifest names only by their age on the store's clock; a write whose commit names an object the store no longer holds, or dates past that age, refuses before publication ([writes.md](writes.md#failure-outcomes)). Added-type retry preserves the existing path and qualifies its original Create as described in [writes.md](writes.md) |
 | After the manifest commit | Complete table pins and the accepted contract row in the branch's `__manifest` | No durable installation remains. Reads open the published pins and contract; refresh rebuilds disposable memory |
-| During a storage conversion run by another executable | `UPGRADE_PENDING_KEY` on main's `__manifest` | The executable that started the conversion, while the root remains offline; this build refuses the graph |
+| During an `omnigraph upgrade` conversion | `UPGRADE_PENDING_KEY` on main's `__manifest` and the state the step table below lists | `omnigraph upgrade` rerun offline: this executable resumes an intent it owns, and an intent it cannot read is finished by the executable that started it. Ordinary open refuses the graph |
 
 ## Pins
 
@@ -36,10 +37,9 @@ leaves a table effect nothing to finish, so no writer, `cleanup` or open runs
 a reconciler over pins.
 
 A linear commit above `omnigraph.last_linear_version` is foreign: no read or
-write resolves it, `repair` reports the table as `foreign_drift` and never
-adopts it (`repair.rs`, `judge_against_last_linear_version`), and the
-collector deletes neither its manifest nor its files and lists it under
-`foreign_versions`.
+write resolves it and nothing adopts it, and the collector deletes neither its
+manifest nor its files and lists it under `foreign_versions`
+(`collector.rs`, `foreign_versions`), which `cleanup` reports per table.
 
 ## Schema contract publication
 
@@ -56,10 +56,13 @@ A durably recorded version-2 prepared schema intent fixes numeric manifest base
 contention. Its ordinary read-only reconciliation reports exact publication or
 `Unknown`; unknown is not permission to reissue it. After prior-owner and
 accepted-I/O quiescence, an authorized recovery owner persists the engine's
-neutral settlement intent before invocation. `settle_prepared_schema_as` can
-prove nonpublication from a verified occupant of `M + 1` or its own exact fence
-receipt. It adds no schema/data changes, never adopts foreign schema, and never
-rebases either contender. Missing evidence stays unresolved, while a stale
+neutral settlement intent before invocation. The cluster's reconciliation
+then reads with `inspect_prepared_schema_settlement_as`, which publishes
+nothing, and proves nonpublication from a verified occupant of `M + 1`: while
+that version is free, the reconciler's claim of `main` under its own admission
+takes it. `settle_prepared_schema_as`, which publishes the exact fence receipt
+instead, remains for a program that embeds the engine. Neither adds
+schema/data changes, adopts foreign schema, or rebases either contender. Missing evidence stays unresolved, while a stale
 no-op certificate can be refused without a fence. Version-1 prepared intents
 are rejected. See [writes.md](writes.md#mutation-and-load) for the two engine
 APIs and [control-plane.md](control-plane.md#deployment-ledger) for their
@@ -79,7 +82,7 @@ do not introduce historical schema-language semantics. See
 
 ## Pending storage conversion
 
-The offline upgrade to stamp 17, from stamp 8, 9 or 13, sets `UPGRADE_PENDING_KEY`
+The offline upgrade to stamp 19, from stamp 8, 9 or 13, sets `UPGRADE_PENDING_KEY`
 (`omnigraph:storage_upgrade_pending`) on main's `__manifest` from its fence
 commit to its activation commit; the value is the `UpgradeIntent`, whose
 `source_format` names the route. Ordinary
@@ -92,8 +95,8 @@ instead of adopting it. Never remove the key by hand.
 A stamp-8 or stamp-9 source has one stop of its own before the fence,
 `source_recovery_required` and writing nothing: a `.staging` copy of
 `_schema.pg`, `_schema.ir.json` or `__schema_state.json` at the graph root,
-the unfinished schema apply of release 0.11.x, or a recovery sidecar, each
-with or without a live `__schema_apply_lock__` ref beside it. A read-write
+the unfinished schema apply of release 0.11.x, with
+or without a live `__schema_apply_lock__` ref beside it. A read-write
 open by 0.11.x (`omnigraph snapshot` is one) removes the sidecar and finishes
 or rolls back an apply whose live and staging schemas imply different table
 sets; when both imply the same table set (a property-only apply) 0.11.x
@@ -118,9 +121,10 @@ the contract's columns with each registered table's Lance columns before any
 write, so root objects restored from a backup older than a property-only
 apply are `unsupported_source`, not a contract of every commit.
 
-The upgrade owns its own recovery; no other writer resumes it. Every durable
-effect is either create-only under `__history/` (`put_if_absent`, equal bytes
-accepted again) or one zero-retry Lance commit on one ref, and the intent
+The upgrade owns its own recovery; no other writer resumes it. Every durable effect is either create-only under
+`__history/` (`put_if_absent`, equal bytes accepted again), one zero-retry
+Lance commit on one ref, or, on a stamp-8 or stamp-9 source, the idempotent
+retirement of a leftover `__schema_apply_lock__` ref, and the intent
 binds the whole plan before the first of them, so a rerun reads where the
 attempt stopped:
 
@@ -153,17 +157,22 @@ file under `__recovery/` can only come from an earlier build that stopped
 mid-write. This build cannot interpret it, so a read-write open
 refuses the graph, naming the operation ids, until the build
 that wrote the sidecar has opened the graph read-write and finished its own
-recovery. A read-only open never looks at `__recovery/`: reads are pinned to
-published manifest versions, which a sidecar-era writer never moved before
-its own publication.
+recovery. A read-only open never looks at
+`__recovery/`: reads are pinned to published manifest versions, which a
+sidecar-era writer never moved before its own publication. Cluster deployment
+asks without opening the graph: `Omnigraph::ensure_no_pending_recovery`
+refuses on any `.json` under `__recovery/`, malformed ones included, under a
+bounded listing.
 
 ## Ordering and visibility
 
 Accepted-view captures never treat a warm coordinator or cache as current
 authority. Writers retain the gate order of schema, branch, then sorted
 tables, and revalidate the complete captured authority before publication.
-Adopting a changed contract invalidates derived handles. A retried write is a
-new attempt with a new lineage commit; nothing replays on the caller's behalf.
+Adopting a changed contract invalidates derived handles. A write sent back before any effect is prepared again from
+its request by the engine, boundedly ([writes](writes.md#mutation-and-load)).
+After a detached effect nothing replays on the caller's behalf: a caller's
+retry is a new attempt with a new lineage commit.
 
 ## Liveness
 
@@ -221,31 +230,57 @@ make that entire entrypoint read-only.
 
 ## Graph branch controls
 
-Native branch create/delete residue is different from a data-table effect.
-An unreferenced clone-only tree is reclaimable only when no physical
-`BranchContents` exists, including a logically retired native ref. No table
-fork is created for a graph branch: a branch write stages detached on the
-dataset and native ref its inherited registration names. A fork a branch
-created before format v11 is garbage once no registration references it and
-the graph branch incarnation in its name is gone; explicit cleanup reclaims
-it after proving that live table pins, tags and Lance ancestry no longer
-require it. An old owner's absence from the logical branch list alone is not
-proof.
+At or above the branch-row stamp (storage format 18) a graph branch exists as
+a `branch` row of `main`'s catalog, carried in `main`'s version file and
+published through the publisher as a strict zero-retry overwrite of `main`'s
+version (RFC 2026-11-19, "Branch existence in the catalog"). Create publishes
+the row, writes its native Lance ref with create-if-absent, then shallow-clones
+the fork point. A process that dies before the clone leaves a not-ready branch: listed by name,
+refusing reads and writes with `branch_not_ready`, retired by `branch delete`
+in one commit on `main` (no tombstone, since no chain exists), and left alone
+by `cleanup`, which keeps its fork point's tree while the row names it. Delete
+publishes a tombstone on the branch's own chain, settles its history, then
+publishes the retired row (`-` under the branch's key) on `main`. A crash
+between the two leaves a tombstoned branch that refuses reads and writes with
+`branch_deleted` and lists as retirement pending; the next `branch delete`
+finishes it, since a delete that finds its tombstone already landed completes
+the retirement. Two creates of one name race on `main`'s version: the loser
+reloads, finds the name live and refuses `branch_exists` before it has written
+a native ref or tree. The
+collector reclaims every tree under `__manifest/tree/` that no live row names
+by `remove_dir_all` of that tree alone, keeps a tree a tag pins, a not-ready
+row's fork point and every tree a kept head's `base_paths` reach, and removes
+a retired row's entry through `UpdateConfig` once its tree is reclaimed,
+deferring an entry a concurrent publication conflicts with. The row and the
+retired row assert `main`'s writer epoch, the tombstone asserts none: a
+process that claimed `main` is the one that creates and deletes branches, and
+`branch create` or `branch delete` run beside it is refused `writer_fenced`.
+The upgrade's stamp route writes a row per live ref in `main`'s stamp commit
+and preserves the physical refs for Lance checkout. A missing native ref on
+an existing tree is a storage error. Restore from a verified backup or use
+the originating binary to export a graph created with ref-less trees.
 
-Graph-branch deletion writes the reserved `omnigraph.retired_manifest_branch`
-metadata value through Lance's public `Branches::replace_metadata`, preserving
-unrelated metadata. The versioned marker binds the native name and identifier;
-unknown fields, versions, or mismatched identity fail closed. Retirement then
-archives the exact `BranchContents` inside the native tree before unlinking the
-active ref. A retry validates that identity in the ref or archive; bare absence
-is not proof of completed retirement. Required native history remains readable
-through the archive, while branch-name reads and writes require an unretired
-ref. Existing process-local branch controls serialize retirement; they are not
-distributed fencing. Explicit cleanup reclaims unneeded table forks and retired
-manifest trees with their archives after checking native dependencies, tags,
-table roots and historical merge-base providers. Delayed staging is classified
-from a complete post-list identity inventory and final capture validation.
-The v8 storage fence keeps older binaries from exposing retired branches.
+Below the stamp a native ref carries graph branch authority. Deletion writes the reserved
+`omnigraph.retired_manifest_branch` metadata value through Lance's public
+`Branches::replace_metadata`, preserving unrelated metadata; the versioned
+marker binds the native name and identifier, and unknown fields, versions, or
+mismatched identity fail closed. Retirement then archives the exact
+`BranchContents` inside the native tree and keeps the marked ref while its tree is retained. A
+retry validates that identity in the ref or archive; bare absence is not proof
+of completed retirement. The marked ref opens required native history. Branch-name reads and writes require an unretired ref. Explicit
+cleanup reclaims unneeded table forks and retired manifest trees with their
+archives after checking native dependencies, tags, table roots and historical
+merge-base providers; delayed staging is classified from a complete post-list
+identity inventory and final capture validation. The v8 storage fence keeps
+older binaries from exposing retired branches.
+
+Under either protocol no table fork is created for a graph branch: a branch
+write stages detached on the dataset and native branch its inherited
+registration names. A fork a branch created before format v11 is garbage once
+no registration references it and the graph branch incarnation in its name is
+gone; explicit cleanup reclaims it after proving that live table pins, tags
+and Lance ancestry no longer require it. An old owner's absence from the
+logical branch list alone is not proof.
 
 ## Test ownership
 
@@ -262,6 +297,9 @@ The v8 storage fence keeps older binaries from exposing retired branches.
   visibility, a partial legacy write completed on retry, a resume after the
   directory running no census, and the `recovery_required` reports for a
   foreign intent, a changed source and a modified legacy object.
+- `crates/omnigraph/tests/integration/recovery_probe.rs` owns the no-open
+  sidecar probe: unknown sidecars and an inventory at its listing bound both
+  refuse without a write.
 - `crates/omnigraph/tests/integration/recovery.rs` owns manifest-only contract admission,
   ignored orphan schema artifacts, read-only opens without writes, and legacy
   sidecars refusing read-write but not read-only open.

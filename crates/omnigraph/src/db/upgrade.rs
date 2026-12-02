@@ -14,7 +14,7 @@ use std::sync::Arc;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use lance::Dataset;
-use lance::dataset::refs::{BranchContents, Ref};
+use lance::dataset::refs::{BranchContents, BranchIdentifier, Ref};
 use lance::dataset::transaction::{Operation, Transaction, UpdateMap};
 use lance::dataset::{InsertBuilder, WriteMode, WriteParams};
 use lance::session::Session;
@@ -28,21 +28,26 @@ use crate::branch_control::retire_branch_recoverably;
 use crate::branch_names::{ensure_logical_branch_name, logical_branch_name};
 use crate::db::legacy_sidecars::pending_legacy_sidecars;
 use crate::db::manifest::history::{self, HistoryRecord, LegacyDirectory, LegacyLayout};
-use crate::db::manifest::layout::open_manifest_dataset_native_with_session;
+use crate::db::manifest::layout::{
+    checkout_manifest_branch, open_manifest_dataset_native_with_session,
+};
 use crate::db::manifest::legacy::{
     self, CensusError, CensusHead, CensusInput, CensusRef, HeadScan, LegacyCensus,
     LegacyManifestSource, LegacyPlan, MAX_CENSUS_CELLS, MAX_CENSUS_SNAPSHOT_BYTES,
     RootContractSource, SourceRole, Stamp13Source,
 };
 use crate::db::manifest::migrations::{
-    INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY, MAX_BRANCHES, MAX_INTENT_BYTES,
-    MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION, SourceBranch, SourceLock, UPGRADE_PENDING_KEY,
-    UPGRADE_PROTOCOL, UPGRADE_RECEIPT_KEY, UPGRADE_SOURCE_FORMATS, UpgradeIntent,
-    UpgradeSchemaContract, UpgradeSource, branch_completed, fence_operation, guard_stamp,
-    intent_from, read_stamp, receipt, recovery_guidance, stamp_operation,
+    IN_PLACE_UPGRADE_TARGET, INTERNAL_MANIFEST_SCHEMA_VERSION, INTERNAL_SCHEMA_VERSION_KEY,
+    MAX_BRANCHES, MAX_INTENT_BYTES, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION, SourceBranch,
+    SourceLock, UPGRADE_PENDING_KEY, UPGRADE_PROTOCOL, UPGRADE_RECEIPT_KEY, UPGRADE_SOURCE_FORMATS,
+    UpgradeIntent, UpgradeSchemaContract, UpgradeSource, branch_completed, fence_operation,
+    guard_stamp, intent_from, read_stamp, receipt, recovery_guidance, stamp_rows_operation,
 };
-use crate::db::manifest::retention::retired_manifest_branches;
+use crate::db::manifest::retention::{RetiredManifestBranches, retired_manifest_branch_inventory};
 use crate::db::manifest::state::{SchemaContractRow, TablePin, TableState, read_converted_state};
+use crate::db::manifest::{
+    BranchRow, BranchRows, MAIN_BRANCH_HEAD_KEY, branch_rows::retired_entry, has_branch_rows,
+};
 use crate::db::manifest::{DatasetEntry, TableIdentity, TableRegistration, open_dataset_entry};
 use crate::db::omnigraph::{fixup_physical_schemas, schema_for_table_key, schema_table_key};
 use crate::error::{OmniError, Result};
@@ -54,7 +59,7 @@ mod root_schema;
 /// What a report names when the run stopped before the stamp of the source
 /// told the route: the pending intent is unreadable, or main carries a stamp
 /// no route converts.
-const UNROUTED_HANDLER: &str = "history-lance-files-to-v17";
+const UNROUTED_HANDLER: &str = "history-lance-files-to-v19";
 /// The logical name of the ref a 0.11.x schema apply holds while it runs.
 const SCHEMA_APPLY_LOCK_BRANCH: &str = "__schema_apply_lock__";
 /// The release whose roots are stamped 8 or 9, as a refusal names it.
@@ -63,7 +68,7 @@ const ROOT_CONTRACT_RELEASE: &str = "omnigraph 0.11.x";
 /// The name of the route from `source`, as a report carries it.
 fn handler(source: UpgradeSource) -> String {
     format!(
-        "history-lance-files-v{}-to-v{INTERNAL_MANIFEST_SCHEMA_VERSION}",
+        "history-lance-files-v{}-to-v{IN_PLACE_UPGRADE_TARGET}",
         source.stamp()
     )
 }
@@ -76,7 +81,7 @@ fn handler_or_unrouted(routed: Option<UpgradeSource>) -> String {
 /// The name of the stamp-only route a served lower stamp takes, as a report
 /// carries it.
 fn stamp_handler() -> String {
-    format!("stamp-v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION}-to-v{INTERNAL_MANIFEST_SCHEMA_VERSION}")
+    format!("stamp-v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION}-to-v{IN_PLACE_UPGRADE_TARGET}")
 }
 
 /// The rows one head of `__manifest` may hold.
@@ -175,6 +180,10 @@ pub struct UpgradeWork {
     /// The tables of main's head opened to compare their columns with the
     /// contract at the graph root; zero on the route whose contract is a row.
     pub table_opens: u64,
+    /// The branch rows and retired rows main's stamp commit carried, one per
+    /// ref the source held, on the route that raises main to the branch-row
+    /// stamp.
+    pub rows_written: u64,
 }
 
 impl UpgradeWork {
@@ -195,6 +204,7 @@ impl UpgradeWork {
             census_cells: counts.census_cells,
             legacy_bytes: counts.legacy_bytes,
             table_opens: 0,
+            rows_written: 0,
         }
     }
 
@@ -292,9 +302,7 @@ impl UpgradeReport {
             location,
             graph_identity: None,
             observed_format: None,
-            target_format: options
-                .to_format
-                .unwrap_or(INTERNAL_MANIFEST_SCHEMA_VERSION),
+            target_format: options.to_format.unwrap_or(IN_PLACE_UPGRADE_TARGET),
             target_defaulted: options.to_format.is_none(),
             route: Vec::new(),
             completed_handlers: Vec::new(),
@@ -541,15 +549,26 @@ async fn run(
         );
         return Ok(());
     }
-    if report.target_format != INTERNAL_MANIFEST_SCHEMA_VERSION {
+    if report.observed_format == Some(INTERNAL_MANIFEST_SCHEMA_VERSION) && pending.is_none() {
+        if options.to_format.is_none() || report.target_format == INTERNAL_MANIFEST_SCHEMA_VERSION {
+            report.target_format = INTERNAL_MANIFEST_SCHEMA_VERSION;
+            report.outcome = UpgradeOutcome::AlreadyCurrent;
+        } else {
+            report.finding("unsupported_target", format!(
+                "this graph already uses v{INTERNAL_MANIFEST_SCHEMA_VERSION}; it accepts only that target"
+            ));
+        }
+        return Ok(());
+    }
+    if report.target_format != IN_PLACE_UPGRADE_TARGET {
         let [oldest, older, newest] = UPGRADE_SOURCE_FORMATS;
         report.finding(
             "unsupported_target",
             format!(
                 "this binary converts storage formats v{oldest}, v{older} and v{newest} to \
-                 v{INTERNAL_MANIFEST_SCHEMA_VERSION}, stamps \
-                 v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION} to v{INTERNAL_MANIFEST_SCHEMA_VERSION} \
-                 and serves both; `--to-format` accepts {INTERNAL_MANIFEST_SCHEMA_VERSION} only"
+                 v{IN_PLACE_UPGRADE_TARGET}, stamps \
+                 v{MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION} to v{IN_PLACE_UPGRADE_TARGET} \
+                 in place; create a fresh graph to use v{INTERNAL_MANIFEST_SCHEMA_VERSION}"
             ),
         );
         return Ok(());
@@ -772,7 +791,7 @@ async fn run(
                 protocol: UPGRADE_PROTOCOL,
                 attempt,
                 source_format: source.stamp(),
-                target_format: INTERNAL_MANIFEST_SCHEMA_VERSION,
+                target_format: IN_PLACE_UPGRADE_TARGET,
                 graph_identity: contract.head.schema_identity_domain.clone(),
                 branches,
                 retire,
@@ -781,6 +800,14 @@ async fn run(
             };
             let json = intent_json(&intent)?;
             if options.check {
+                let main = open_with_session(root, None, &session).await?;
+                report.work.rows_written = rows_of_refs(
+                    &main,
+                    &intent.attempt,
+                    retired_manifest_branch_inventory(&main).await?,
+                )
+                .await?
+                .len() as u64;
                 report.outcome = UpgradeOutcome::CheckPassed;
                 return Ok(());
             }
@@ -875,7 +902,15 @@ async fn run(
     )
     .await?;
     fail(&UPGRADE_BEFORE_ACTIVATION)?;
-    publish_activation(open_with_session(root, None, &session).await?).await?;
+    let main = open_with_session(root, None, &session).await?;
+    let rows = rows_of_refs(
+        &main,
+        &intent.attempt,
+        retired_manifest_branch_inventory(&main).await?,
+    )
+    .await?;
+    report.work.rows_written = rows.len() as u64;
+    publish_activation(main, rows).await?;
     report.last_durable_completed_boundary = Some("activated".into());
     fail(&UPGRADE_AFTER_ACTIVATION)?;
     report.outcome = UpgradeOutcome::Completed;
@@ -1303,6 +1338,18 @@ fn authorize(
 
 /// The live refs of the source pinned at their heads, by native name, main last.
 async fn inventory(main: &Dataset) -> Result<Vec<SourceBranch>> {
+    let live = live_refs(main).await?;
+    let mut branches = Vec::with_capacity(live.len() + 1);
+    for (native, contents) in live {
+        branches.push(pinned_ref(main, native, contents.parent_version).await?);
+    }
+    branches.push(main_source(main));
+    Ok(branches)
+}
+
+/// The live refs of the source by native name, sorted, bounded by
+/// [`MAX_BRANCHES`].
+async fn live_refs(main: &Dataset) -> Result<Vec<(String, BranchContents)>> {
     let live = crate::branch_control::list_live_manifest_branch_contents(main).await?;
     if live.len() >= MAX_BRANCHES {
         return Err(invalid(format!(
@@ -1313,30 +1360,103 @@ async fn inventory(main: &Dataset) -> Result<Vec<SourceBranch>> {
     }
     let mut live: Vec<_> = live.into_iter().collect();
     live.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut branches = Vec::with_capacity(live.len() + 1);
-    for (native, contents) in live {
-        let head = main
-            .checkout_branch(&native)
-            .await
-            .map_err(OmniError::storage)?;
-        branches.push(SourceBranch {
-            identity: crate::branch_control::dataset_branch_identifier(&head)
-                .await
-                .map_err(OmniError::storage)?,
-            version: head.version().version,
-            parent_version: contents.parent_version,
-            native: Some(native),
-        });
-    }
-    branches.push(SourceBranch {
-        native: None,
-        identity: crate::branch_control::dataset_branch_identifier(main)
+    Ok(live)
+}
+
+/// A live ref of the source pinned at its head, its identity read from the ref.
+async fn pinned_ref(main: &Dataset, native: String, parent_version: u64) -> Result<SourceBranch> {
+    let head = main
+        .checkout_branch(&native)
+        .await
+        .map_err(OmniError::storage)?;
+    Ok(SourceBranch {
+        identity: crate::branch_control::dataset_branch_identifier(&head)
             .await
             .map_err(OmniError::storage)?,
+        version: head.version().version,
+        parent_version,
+        native: Some(native),
+    })
+}
+
+fn main_source(main: &Dataset) -> SourceBranch {
+    SourceBranch {
+        native: None,
+        identity: BranchIdentifier::main(),
         version: main.version().version,
         parent_version: 0,
-    });
+    }
+}
+
+/// Ready live branches in a catalog that already records branch lifetimes.
+async fn registered_stamp_branches(main: &Dataset) -> Result<Vec<SourceBranch>> {
+    let rows = BranchRows::decode(main.manifest())?;
+    let mut branches = Vec::with_capacity(rows.live_count() + 1);
+    for row in rows.live() {
+        let head = match checkout_manifest_branch(
+            main,
+            &row.native,
+            crate::instrumentation::VersionResolution::Latest,
+        )
+        .await
+        {
+            Ok(head) => head,
+            Err(lance::Error::NotFound { .. }) => continue,
+            Err(error) => return Err(OmniError::storage(error)),
+        };
+        branches.push(SourceBranch {
+            identity: row.identifier.clone(),
+            version: head.version().version,
+            parent_version: row.parent_version,
+            native: Some(row.native.clone()),
+        });
+    }
+    branches.push(main_source(main));
     Ok(branches)
+}
+
+/// The rows the commit raising main to the branch-row stamp carries (RFC
+/// "Branch existence in the catalog" §Upgrade): a `branch` row per live ref
+/// under `attempt`, a retired row per retired ref, whose tree the collector then reclaims.
+async fn rows_of_refs(
+    main: &Dataset,
+    attempt: &str,
+    retired_refs: RetiredManifestBranches,
+) -> Result<Vec<(String, String)>> {
+    if let Some(name) = &retired_refs.first_archive_without_ref {
+        return Err(OmniError::manifest_conflict(missing_retired_address(name)));
+    }
+    let mut rows: Vec<(String, String)> = live_refs(main)
+        .await?
+        .into_iter()
+        .map(|(native, contents)| {
+            BranchRow {
+                native,
+                identifier: contents.identifier,
+                parent: contents
+                    .parent_branch
+                    .unwrap_or_else(|| MAIN_BRANCH_HEAD_KEY.to_string()),
+                parent_version: contents.parent_version,
+                created_at: contents.create_at,
+                attempt_id: attempt.to_string(),
+            }
+            .entry()
+        })
+        .collect();
+    let mut retired: Vec<String> = retired_refs.contents.into_keys().collect();
+    retired.sort();
+    rows.extend(retired.iter().map(|native| retired_entry(native)));
+    Ok(rows)
+}
+
+/// The logical name two of `branches` carry, whose rows no open would decode.
+fn shared_logical_name(branches: &[SourceBranch]) -> Option<&str> {
+    let mut logical_names = HashSet::from(["main"]);
+    branches
+        .iter()
+        .filter_map(|branch| branch.native.as_deref())
+        .map(logical_branch_name)
+        .find(|logical| !logical_names.insert(*logical))
 }
 
 /// The refs the census reads: the pinned live refs with the ref each forked
@@ -1432,7 +1552,7 @@ fn verify_source_head(
         )));
     }
     let stamp = match fenced {
-        true => INTERNAL_MANIFEST_SCHEMA_VERSION,
+        true => IN_PLACE_UPGRADE_TARGET,
         false => source.stamp(),
     };
     if read_stamp(dataset) != Some(stamp) {
@@ -1546,6 +1666,14 @@ async fn preflight_refs(
     Ok(findings)
 }
 
+fn missing_retired_address(name: &str) -> String {
+    format!(
+        "retired branch '{name}' has an archive but no matching native ref. On the original \
+         stopped graph or a restored pre-upgrade backup, run cleanup with the binary that wrote \
+         it and rerun the upgrade check. If the branch is still retained, export with that binary"
+    )
+}
+
 /// The census input within `bounds`, or what exceeds them: the retired ref
 /// count before any retired head is opened, then every live and retired head.
 /// An unfenced refusal of a retired ref carries [`RETIRED_REMEDY`].
@@ -1561,15 +1689,18 @@ async fn bounded_input(
         true => "",
         false => RETIRED_REMEDY,
     };
-    let retired_refs = retired_manifest_branches(main).await?;
-    if retired_refs.len() > bounds.retired_refs {
+    let retired = retired_manifest_branch_inventory(main).await?;
+    if retired.contents.len() > bounds.retired_refs {
         return Ok(Err(vec![format!(
             "the graph holds {} retired refs, one storage upgrade reads at most {}{remedy}",
-            retired_refs.len(),
+            retired.contents.len(),
             bounds.retired_refs
         )]));
     }
-    let input = census_input(main, branches, retire, attempt, retired_refs).await?;
+    if let Some(name) = &retired.first_archive_without_ref {
+        return Ok(Err(vec![missing_retired_address(name)]));
+    }
+    let input = census_input(main, branches, retire, attempt, retired.contents).await?;
     let live = input.live.iter().map(|source| (source, "", ""));
     let retired = input
         .retired
@@ -1847,9 +1978,10 @@ async fn fence_main_with_session(
     }
 }
 
-/// The stamp-only route (RFC "Unpublished graph commits"): one metadata
-/// commit per live ref still stamped below the binary's, main first; the
-/// stamps are the resume state, so a rerun answers `AlreadyCurrent` when done.
+/// The stamp-only route (RFC "Unpublished graph commits"; RFC "Branch existence
+/// in the catalog" §Upgrade): a metadata commit per branch stamped below the
+/// binary's, main first with the rows of every ref. Lance keeps using each
+/// native ref to address its manifest tree.
 async fn stamp_live_refs(
     root: &str,
     main: &Dataset,
@@ -1859,12 +1991,25 @@ async fn stamp_live_refs(
     report: &mut UpgradeReport,
 ) -> Result<()> {
     let session = main.session();
-    let mut refs = inventory(main).await?;
+    let attempt = crate::branch_names::mint_incarnation();
+    let (mut refs, rows) = if has_branch_rows(main) {
+        (registered_stamp_branches(main).await?, Vec::new())
+    } else {
+        let retired = retired_manifest_branch_inventory(main).await?;
+        if let Some(name) = &retired.first_archive_without_ref {
+            report.finding("unsupported_source", missing_retired_address(name));
+            return Ok(());
+        }
+        (
+            inventory(main).await?,
+            rows_of_refs(main, &attempt, retired).await?,
+        )
+    };
     refs.rotate_right(1);
     let mut behind = Vec::new();
     for branch in &refs {
         let dataset = open_with_session(root, branch.native.as_deref(), &session).await?;
-        if read_stamp(&dataset).is_some_and(|stamp| stamp < INTERNAL_MANIFEST_SCHEMA_VERSION) {
+        if read_stamp(&dataset).is_some_and(|stamp| stamp < IN_PLACE_UPGRADE_TARGET) {
             behind.push((branch, dataset));
         }
     }
@@ -1872,15 +2017,29 @@ async fn stamp_live_refs(
         report.outcome = UpgradeOutcome::AlreadyCurrent;
         return Ok(());
     }
+    if let Some(logical) = shared_logical_name(&refs) {
+        report.finding(
+            "unsupported_source",
+            format!("two live refs carry the logical branch name '{logical}'"),
+        );
+        return Ok(());
+    }
     authorize(&refs, actor, policy)?;
     report.route.push(stamp_handler());
     report.work.live_refs = refs.len() as u64;
+    let main_behind = behind.iter().any(|(branch, _)| branch.native.is_none());
+    let mut rows = main_behind.then_some(rows);
+    report.work.rows_written = rows.as_ref().map_or(0, |rows| rows.len() as u64);
     if options.check {
         report.outcome = UpgradeOutcome::CheckPassed;
         return Ok(());
     }
     for (branch, dataset) in behind {
-        publish_stamp(dataset, INTERNAL_MANIFEST_SCHEMA_VERSION).await?;
+        let rows = match branch.native {
+            None => rows.take().unwrap_or_default(),
+            Some(_) => Vec::new(),
+        };
+        publish_stamp(dataset, IN_PLACE_UPGRADE_TARGET, rows).await?;
         report.last_durable_completed_boundary =
             Some(format!("stamped:{}", named(branch.native.as_deref())));
     }
@@ -1889,10 +2048,19 @@ async fn stamp_live_refs(
     Ok(())
 }
 
-/// One metadata-only commit that stamps a ref `target` and changes nothing
-/// else, never retried: the version number is the CAS.
-async fn publish_stamp(dataset: Dataset, target: u32) -> Result<Dataset> {
-    let transaction = Transaction::new(dataset.version().version, stamp_operation(target), None);
+/// One metadata-only commit that stamps a chain `target`, with `rows` in
+/// main's config map when the stamp makes them the branch set, and changes
+/// nothing else, never retried: the version number is the CAS.
+async fn publish_stamp(
+    dataset: Dataset,
+    target: u32,
+    rows: Vec<(String, String)>,
+) -> Result<Dataset> {
+    let transaction = Transaction::new(
+        dataset.version().version,
+        stamp_rows_operation(target, rows),
+        None,
+    );
     crate::lance_commit::commit_builder(Arc::new(dataset))
         .with_max_retries(0)
         .with_skip_auto_cleanup(true)
@@ -1915,9 +2083,15 @@ async fn publish_fence(dataset: Dataset, intent: String, target: u32) -> Result<
         .map_err(OmniError::storage)
 }
 
-async fn publish_activation(dataset: Dataset) -> Result<Dataset> {
+/// The commit that lifts main's fence, carrying `rows`, the branch set of the
+/// converted root, in its config map.
+async fn publish_activation(dataset: Dataset, rows: Vec<(String, String)>) -> Result<Dataset> {
+    let config_updates = (!rows.is_empty()).then(|| UpdateMap {
+        update_entries: rows.into_iter().map(Into::into).collect(),
+        replace: false,
+    });
     let operation = Operation::UpdateConfig {
-        config_updates: None,
+        config_updates,
         table_metadata_updates: None,
         field_metadata_updates: HashMap::new(),
         schema_metadata_updates: Some(UpdateMap {

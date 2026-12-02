@@ -229,6 +229,8 @@ impl DisplayAs for HydrateExec {
 }
 
 impl ExecutionPlan for HydrateExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "HydrateExec"
     }

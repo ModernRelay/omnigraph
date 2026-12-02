@@ -428,22 +428,19 @@ impl Drop for EnvGuard {
 // ─── Vector search (nearest) ────────────────────────────────────────────────
 
 /// The #567 fixture shared by the `issue_567_*` probe-ladder tests: 20,000
-/// docs on a line, `keep` on the last thousand, the middle 3,000 deleted,
-/// then the optimize that splits one IVF_FLAT partition into several.
+/// docs on a line, `keep` on the last thousand, 3,000 deleted rows,
+/// and an IVF_FLAT index with evenly spaced centroids.
 #[cfg(feature = "failpoints")]
 const ISSUE_567_ROWS: usize = 20_000;
 #[cfg(feature = "failpoints")]
 const ISSUE_567_DELETED: usize = 3_000;
 #[cfg(feature = "failpoints")]
 const ISSUE_567_EDGE_DOCS: usize = 5;
-/// Docs that carry a `Far` edge and `far: true`: five, split across the
-/// optimized index's two partitions (four low on the line, one high). See
-/// `ISSUE_567_FAR_QUERY`.
+/// The five rows admitted by either the `Far` edges or `far: true`.
 #[cfg(feature = "failpoints")]
 const ISSUE_567_FAR_DOCS: [usize; 5] = [0, 2_000, 4_000, 6_000, 15_000];
-/// Query point for the far docs: inside the high partition, near its
-/// centroid, so Lance's initial probe reads that partition alone and the
-/// late search emits the four low docs at `_distance = +inf`.
+/// Far from the low-numbered admitted rows, so id order differs from distance
+/// order and an initial probe of nearby partitions can miss admitted rows.
 #[cfg(feature = "failpoints")]
 const ISSUE_567_FAR_QUERY: [f32; 4] = [13_300.0, 0.0, 0.0, 0.0];
 #[cfg(feature = "failpoints")]
@@ -550,11 +547,11 @@ async fn publish_foreign_vector_index(
         .unwrap();
 }
 
-/// A four-partition IVF index on fixed centroids (the engine builds one-partition
+/// An IVF index on fixed centroids (the engine builds one-partition
 /// flat ones), built on the `node:Doc` pin restored onto the linear HEAD and
 /// published through the failpoint hook; a delete then tombstones rows under it.
 #[cfg(feature = "failpoints")]
-async fn issue_567_partitioned_docs(uri: &str) -> Session {
+async fn issue_567_partitioned_docs(uri: &str, partitions: usize) -> Session {
     let mut lines = (0..ISSUE_567_ROWS)
         .map(|row| {
             let keep = row >= 19_000;
@@ -601,7 +598,6 @@ query delete_middle() {
     let db = session(Omnigraph::init(uri, schema).await.unwrap());
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
     db.ensure_indices_as(None).await.unwrap();
-    let partitions = 4usize;
     let step = ISSUE_567_ROWS as f32 / partitions as f32;
     let mut values = Vec::with_capacity(partitions * 4);
     for partition in 0..partitions {
@@ -655,7 +651,7 @@ async fn issue_567_bounded_nearest_and_rrf_retry_after_partitioned_ivf_underfill
 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri).await;
+    let db = issue_567_partitioned_docs(uri, 4).await;
     let db = with_setting(&db, "ann_nprobes", "1");
 
     use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
@@ -885,7 +881,7 @@ async fn issue_567_unfiltered_nearest_climbs_the_ladder_to_the_whole_corpus() {
 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri).await;
+    let db = issue_567_partitioned_docs(uri, 4).await;
     let db = with_setting(&db, "ann_nprobes", "1");
 
     let probes = QueryIoProbes::default();
@@ -952,7 +948,7 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri).await;
+    let db = issue_567_partitioned_docs(uri, 4).await;
     let db = with_setting(&db, "ann_nprobes", "1");
 
     let probes = QueryIoProbes::default();
@@ -1017,7 +1013,7 @@ async fn issue_567_ladder_stops_when_the_prefilter_admits_fewer_rows_than_k() {
 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri).await;
+    let db = issue_567_partitioned_docs(uri, 4).await;
 
     let probes = QueryIoProbes::default();
     let result = with_query_io_probes(probes.clone(), async {
@@ -1102,8 +1098,8 @@ async fn issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order() {
     use omnigraph::instrumentation::{QueryIoProbes, RrfGatePlan, with_query_io_probes};
 
     let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri).await;
+    let uri = dir.path().join("four.omni");
+    let db = issue_567_partitioned_docs(uri.to_str().unwrap(), 4).await;
     let q = vector_param("$q", &ISSUE_567_FAR_QUERY);
     let mut expected = ISSUE_567_FAR_DOCS
         .iter()
@@ -1178,49 +1174,70 @@ async fn issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order() {
         "an exhausted scan never enters the overfetch loop"
     );
 
-    let probes = QueryIoProbes::default();
-    let flagged = with_query_io_probes(probes.clone(), async {
-        query_main(&db, ISSUE_567_QUERIES, "nearest_far_flag", &q).await
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        result_slugs(&flagged),
-        expected,
-        "the `where`-admitted rows come back in exact nearest order after the flat rescan"
-    );
-    assert_eq!(
-        probes
-            .ann_rescans
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "one rescan: the IVF scan held +inf rows"
-    );
-    assert_eq!(
-        probes
-            .ann_flat_rescans
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "and it was the flat rescan"
-    );
-    assert_eq!(
-        probes.ann_rung_partitions_searched.lock().unwrap().len(),
-        1,
-        "the IVF rung reported its counters; the flat rung has none"
-    );
-    assert_eq!(
-        probes
-            .ann_scan_rows
-            .load(std::sync::atomic::Ordering::Relaxed),
-        ISSUE_567_FAR_DOCS.len() as u64,
-        "the flat rescan holds every admitted row"
-    );
-    assert_eq!(
-        probes
-            .ann_overfetches
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    // Lance 15 probes all four partitions directly. With 32, the distant
+    // admitted rows lie outside the initial probe, so Lance returns them at
+    // +inf and the engine must rescan flat to order them.
+    let wide_uri = dir.path().join("wide.omni");
+    let wide = issue_567_partitioned_docs(wide_uri.to_str().unwrap(), 32).await;
+    for (db, partitions, initial_probes, flat_rescans) in
+        [(&db, 4, 4..=4, 0), (&wide, 32, 1..=31, 1)]
+    {
+        let probes = QueryIoProbes::default();
+        let flagged = with_query_io_probes(probes.clone(), async {
+            query_main(db, ISSUE_567_QUERIES, "nearest_far_flag", &q).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result_slugs(&flagged),
+            expected,
+            "the `where`-admitted rows come back in exact nearest order for a {partitions}-partition index"
+        );
+        assert_eq!(
+            probes
+                .ann_rescans
+                .load(std::sync::atomic::Ordering::Relaxed),
+            flat_rescans,
+            "retries for a {partitions}-partition index"
+        );
+        assert_eq!(
+            probes
+                .ann_flat_rescans
+                .load(std::sync::atomic::Ordering::Relaxed),
+            flat_rescans,
+            "flat rescans for a {partitions}-partition index"
+        );
+        let rungs = probes.ann_rung_partitions_searched.lock().unwrap();
+        assert_eq!(
+            rungs.len(),
+            1,
+            "one indexed scan reports partition counters"
+        );
+        assert_eq!(
+            probes
+                .ann_partitions_ranked
+                .load(std::sync::atomic::Ordering::Relaxed),
+            partitions
+        );
+        assert!(
+            initial_probes.contains(&rungs[0]),
+            "initial probe read {} of {partitions} partitions, expected {initial_probes:?}",
+            rungs[0]
+        );
+        assert_eq!(
+            probes
+                .ann_scan_rows
+                .load(std::sync::atomic::Ordering::Relaxed),
+            ISSUE_567_FAR_DOCS.len() as u64,
+            "the final scan holds every admitted row"
+        );
+        assert_eq!(
+            probes
+                .ann_overfetches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
 }
 
 /// Follow-up to #591 (issue #567): the maximum-probe guard's uncapped retry

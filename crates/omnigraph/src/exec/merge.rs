@@ -22,12 +22,13 @@ const MERGE_STAGE_DIR_ENV: &str = "OMNIGRAPH_MERGE_STAGING_DIR";
 const DELETE_FILTER_IN: &str = " IN (";
 const DELETE_FILTER_SEPARATOR: &str = ", ";
 const DELETE_FILTER_SUFFIX: &str = ")";
-/// The unified validator currently consumes one cross-table `ChangeSet`, so
-/// projected scalar deltas must remain resident until evaluation completes.
-/// Keep that operation-wide retained input bounded independently of the
-/// per-transaction keyed-write chunks.
+/// The merge validator streams the delta and keeps only what its cross-row
+/// checks judge across the whole delta at once, derived from the key columns
+/// of the rows and the removed ids ([`MergeValidationBudget`]). Those stay
+/// resident until judgment ends, so the keys' operation-wide total is limited
+/// independently of the per-transaction keyed-write chunks.
 const MERGE_VALIDATION_MAX_BYTES: u64 = KEYED_WRITE_MAX_BYTES;
-const MERGE_VALIDATION_RESOURCE: &str = "branch-merge retained validation delta bytes";
+const MERGE_VALIDATION_RESOURCE: &str = "branch-merge retained validation key bytes";
 /// Maximum detached chunk commits one table may chain in a single merge. The
 /// writer rejects a larger plan before its first effect, which bounds the
 /// chain `walk_chain` follows.
@@ -90,6 +91,22 @@ fn captured_merge_target_ref(txn: &WriteTxn) -> Result<Option<&str>> {
             ))
         }),
     }
+}
+
+/// The release already admitted this snapshot. A missing table version is
+/// storage damage, unless the durable graph authority says it was released.
+async fn open_merge_input(snapshot: &Snapshot, table_key: &str) -> Result<Dataset> {
+    snapshot
+        .open_lance_dataset(table_key)
+        .await
+        .map_err(|error| match error {
+            OmniError::HistoricalVersionReclaimed {
+                published_dataset_version,
+            } => OmniError::manifest_internal(format!(
+                "retained merge input '{table_key}' is missing version {published_dataset_version}"
+            )),
+            error => error,
+        })
 }
 
 /// Open an existing physical target without consulting the handle's binding.
@@ -598,7 +615,7 @@ impl OrderedTableCursor {
         id_col: &'static str,
     ) -> Result<Self> {
         let dataset = match snapshot.dataset(table_key) {
-            Some(_) => Some(snapshot.open_lance_dataset(table_key).await?),
+            Some(_) => Some(open_merge_input(snapshot, table_key).await?),
             None => None,
         };
         Self::from_dataset_with(
@@ -1016,8 +1033,8 @@ async fn try_proven_pure_insert_history(
     let history_timing = crate::instrumentation::start_merge_timing(
         crate::instrumentation::MergeTimingPhase::ProvenInsertHistory,
     );
-    let base = base_snapshot.open_lance_dataset(table_key).await?;
-    let source = source_snapshot.open_lance_dataset(table_key).await?;
+    let base = open_merge_input(base_snapshot, table_key).await?;
+    let source = open_merge_input(source_snapshot, table_key).await?;
     if !opened_at_pin(&source, source_entry)
         || !opened_at_pin(&base, base_entry)
         || !source.manifest.uses_stable_row_ids()
@@ -1260,6 +1277,7 @@ mod pure_insert_certificate_tests {
                 new_fragments: vec![fragment],
                 fields_modified: Vec::new(),
                 compacted_sstables: Vec::new(),
+                mem_wal_dir_id: None,
                 fields_for_preserving_frag_bitmap: PREORDER_FIELDS.to_vec(),
                 update_mode: Some(UpdateMode::RewriteRows),
                 inserted_rows_filter: Some(filter.build()),
@@ -2642,11 +2660,11 @@ async fn plan_lineage_merge(
     }
 
     let base = match base_entry {
-        Some(_) => Some(base_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(base_snapshot, table_key).await?),
         None => None,
     };
     let source = match source_entry {
-        Some(_) => Some(source_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(source_snapshot, table_key).await?),
         None => None,
     };
     // A target that pins the base's exact table state (an adopt: only the
@@ -2654,7 +2672,7 @@ async fn plan_lineage_merge(
     let target_is_base = same_manifest_state(base_entry, target_entry);
     let target = match target_entry {
         Some(_) if target_is_base => base.clone(),
-        Some(_) => Some(target_snapshot.open_lance_dataset(table_key).await?),
+        Some(_) => Some(open_merge_input(target_snapshot, table_key).await?),
         None => None,
     };
 
@@ -3376,12 +3394,29 @@ fn classify_merge_conflict(
     }
 }
 
-/// Operation-wide budget for the scalar delta retained by merge validation.
+/// Operation-wide budget for what merge validation keeps of the delta.
 ///
-/// Physical merge staging is chunked, but the unified validator evaluates one
-/// cross-table `ChangeSet`. Without a second aggregate ceiling, many valid
-/// chunks (or many candidate tables) could be collected back into an unbounded
-/// resident delta before the first effect.
+/// The validator sweeps each candidate's delta from storage once, a batch at
+/// a time ([`crate::validate::load::Sweep`]), and lets every batch go: a value
+/// only a row-local check reads (a wide description, an enum or `@range`
+/// column) is judged in its batch and never retained, and vectors and Blobs
+/// are never read. What stays until judgment ends is what the cross-row
+/// checks judge across the whole delta at once: the key columns a fact is
+/// extracted from (the ids, each uniqueness group's values, an edge's source
+/// and endpoints) and the removed ids. This budget charges those columns'
+/// value bytes as each batch is swept
+/// ([`crate::validate::load::Sweep::fact_bytes`]), and each removed id as it
+/// is copied, so a delta whose keys exceed it is refused before the first
+/// effect. It limits the keys validation takes in, not the memory it uses:
+/// the facts built from the keys (owned strings, hash entries, a copy per
+/// check that reads them) take a multiple of the keys' bytes, proportional to
+/// them but not bounded by this count.
+///
+/// The ceiling is fixed: it limits what validation keeps, not a write, so
+/// `write_max_bytes` (which a pointer adoption that writes no row does not
+/// meet) does not move it. It applies to the whole delta since the merge
+/// base, however the source's commits were chunked; a larger delta merges in
+/// stages, through a branch at an intermediate source commit merged first.
 #[derive(Debug)]
 struct MergeValidationBudget {
     retained_bytes: u64,
@@ -3413,16 +3448,6 @@ impl MergeValidationBudget {
         Ok(())
     }
 
-    /// Charge the exact projected Arrow allocation before the batch is pushed
-    /// into the retained `ChangeSet`.
-    fn reserve_projected_batch(&mut self, batch: &RecordBatch) -> Result<u64> {
-        let bytes = u64::try_from(batch.get_array_memory_size()).map_err(|_| {
-            OmniError::manifest_internal("branch merge validation batch bytes exceed u64")
-        })?;
-        self.reserve(bytes)?;
-        Ok(bytes)
-    }
-
     /// Deleted IDs are cloned from the already-bounded physical delete plan
     /// into the validator's logical delta. Charge their owned UTF-8 payload and
     /// `String` slot so delete-only candidates cannot bypass the aggregate cap.
@@ -3451,133 +3476,126 @@ fn retain_deleted_ids_for_validation(
     Ok(())
 }
 
-async fn scan_adopt_delta_for_validation(
-    db: &Omnigraph,
-    delta: &AdoptDelta,
-    projection: &[&str],
-    budget: &mut MergeValidationBudget,
-    change: &mut crate::validate::TableChange,
-) -> Result<()> {
-    if let Some(table) = &delta.inserts {
-        scan_staged_for_validation(db, table, projection, budget, &mut change.added).await?;
-    }
-    if let Some(table) = &delta.upserts {
-        scan_staged_for_validation(db, table, projection, budget, &mut change.changed).await?;
-    }
-    retain_deleted_ids_for_validation(&delta.deleted_ids, budget, &mut change.deleted_ids)?;
-    Ok(())
+/// Where merge validation reads rows of one table's delta: a staged delta
+/// dataset, or the source interval proven to hold only fenced inserts. The
+/// rows stay in storage until the sweep reads them.
+#[derive(Clone, Copy)]
+enum ValidationRows<'c> {
+    Staged(&'c StagedTable),
+    ProvenInserts(&'c ProvenPureInsertAdopt),
 }
 
-/// Build the validator's per-table changes from candidate deltas and proven inserts.
-async fn build_merge_changeset(
-    db: &Omnigraph,
-    catalog: &Catalog,
-    candidates: &HashMap<String, CandidateTableState>,
-) -> Result<crate::validate::ChangeSet> {
-    let mut changeset = crate::validate::ChangeSet::new();
-    let mut validation_budget = MergeValidationBudget::default();
+impl ValidationRows<'_> {
+    /// The exact rows the source holds, known before it is read.
+    fn rows(self) -> u64 {
+        match self {
+            Self::Staged(table) => table.row_count,
+            Self::ProvenInserts(proven) => proven.inserted_rows,
+        }
+    }
+}
+
+/// One table's delta as merge validation judges it: the rows the result adds
+/// and the rows it changes, both read from storage when the sweep reaches
+/// them, and the ids it removes.
+struct ValidationDelta<'c> {
+    table_key: String,
+    added: Vec<ValidationRows<'c>>,
+    changed: Vec<ValidationRows<'c>>,
+    deleted_ids: Vec<String>,
+}
+
+impl ValidationDelta<'_> {
+    fn added_rows(&self) -> u64 {
+        self.added.iter().map(|rows| rows.rows()).sum()
+    }
+
+    fn changed_rows(&self) -> u64 {
+        self.changed.iter().map(|rows| rows.rows()).sum()
+    }
+}
+
+/// Every candidate's delta in the judge's order ([`crate::validate::plan::judgment_rank`]), with
+/// its removed ids copied out of the physical delete plan and charged; a
+/// table that adds, changes and removes nothing is left out.
+fn merge_validation_deltas<'c>(
+    candidates: &'c HashMap<String, CandidateTableState>,
+    budget: &mut MergeValidationBudget,
+) -> Result<Vec<ValidationDelta<'c>>> {
+    use crate::validate::plan::judgment_rank;
     // The shared-budget failure and the validator's observable traversal must
     // not depend on HashMap iteration order.
     let mut ordered_table_keys = candidates.keys().collect::<Vec<_>>();
-    ordered_table_keys.sort();
+    ordered_table_keys.sort_by(|a, b| judgment_rank(a).cmp(&judgment_rank(b)));
+    let mut deltas = Vec::new();
     for table_key in ordered_table_keys {
         let candidate = candidates.get(table_key).ok_or_else(|| {
             OmniError::manifest_internal(format!(
                 "branch merge validation candidate '{table_key}' disappeared"
             ))
         })?;
-        // Validation reads only id/src/dst + scalar constraint columns; project
-        // out Vector/Blob so the change-set never holds embeddings (holding the
-        // delta with embeddings would re-introduce the memory pressure the
-        // streaming append exists to avoid).
-        let projection = validation_projection(catalog, table_key);
-        let projection: Vec<&str> = projection.iter().map(String::as_str).collect();
-        let mut change = crate::validate::TableChange::default();
+        let mut delta = ValidationDelta {
+            table_key: table_key.clone(),
+            added: Vec::new(),
+            changed: Vec::new(),
+            deleted_ids: Vec::new(),
+        };
+        let mut row_delta = |inserts: &'c Option<StagedTable>,
+                             changed: &'c Option<StagedTable>,
+                             deleted: &'c DeleteIdChunks,
+                             delta: &mut ValidationDelta<'c>|
+         -> Result<()> {
+            delta
+                .added
+                .extend(inserts.as_ref().map(ValidationRows::Staged));
+            delta
+                .changed
+                .extend(changed.as_ref().map(ValidationRows::Staged));
+            retain_deleted_ids_for_validation(deleted, budget, &mut delta.deleted_ids)
+        };
         match candidate {
             CandidateTableState::AdoptSourceState {
                 validation_delta: None,
             } => continue,
             CandidateTableState::AdoptSourceState {
-                validation_delta: Some(AdoptValidation::RowDelta(delta)),
-            } => {
-                scan_adopt_delta_for_validation(
-                    db,
-                    delta,
-                    &projection,
-                    &mut validation_budget,
-                    &mut change,
-                )
-                .await?;
-            }
-            CandidateTableState::AdoptWithDelta(delta) => {
-                scan_adopt_delta_for_validation(
-                    db,
-                    delta,
-                    &projection,
-                    &mut validation_budget,
-                    &mut change,
-                )
-                .await?;
-            }
+                validation_delta: Some(AdoptValidation::RowDelta(adopt)),
+            } => row_delta(
+                &adopt.inserts,
+                &adopt.upserts,
+                &adopt.deleted_ids,
+                &mut delta,
+            )?,
+            CandidateTableState::AdoptWithDelta(adopt) => row_delta(
+                &adopt.inserts,
+                &adopt.upserts,
+                &adopt.deleted_ids,
+                &mut delta,
+            )?,
             CandidateTableState::AdoptSourceState {
                 validation_delta: Some(AdoptValidation::PureInserts(proven)),
-            } => {
-                scan_proven_pure_inserts_for_validation(
-                    table_key,
-                    proven,
-                    &projection,
-                    &mut validation_budget,
-                    &mut change.added,
-                )
-                .await?;
-            }
+            } => delta.added.push(ValidationRows::ProvenInserts(proven)),
             CandidateTableState::AdoptPureInserts(proven) => {
-                scan_proven_pure_inserts_for_validation(
-                    table_key,
-                    proven,
-                    &projection,
-                    &mut validation_budget,
-                    &mut change.added,
-                )
-                .await?;
+                delta.added.push(ValidationRows::ProvenInserts(proven))
             }
-            CandidateTableState::RewriteMerged(staged) => {
-                if let Some(table) = &staged.inserts {
-                    scan_staged_for_validation(
-                        db,
-                        table,
-                        &projection,
-                        &mut validation_budget,
-                        &mut change.added,
-                    )
-                    .await?;
-                }
-                if let Some(table) = &staged.updates {
-                    scan_staged_for_validation(
-                        db,
-                        table,
-                        &projection,
-                        &mut validation_budget,
-                        &mut change.changed,
-                    )
-                    .await?;
-                }
-                retain_deleted_ids_for_validation(
-                    &staged.deleted_ids,
-                    &mut validation_budget,
-                    &mut change.deleted_ids,
-                )?;
-            }
+            CandidateTableState::RewriteMerged(staged) => row_delta(
+                &staged.inserts,
+                &staged.updates,
+                &staged.deleted_ids,
+                &mut delta,
+            )?,
         }
-        changeset.insert(table_key.as_str().to_string(), change);
+        if delta.added_rows() == 0 && delta.changed_rows() == 0 && delta.deleted_ids.is_empty() {
+            continue;
+        }
+        deltas.push(delta);
     }
-    Ok(changeset)
+    Ok(deltas)
 }
 
 /// Columns validation needs from a staged delta: `id` (+ `src`/`dst` for edges)
 /// plus scalar/enum property columns. Vector and Blob columns are excluded — no
-/// constraint reads them, and keeping them out of the change-set keeps validation
-/// memory bounded regardless of embedding width.
+/// constraint reads them, and leaving them out of every validation read keeps
+/// a swept batch's size independent of embedding width and Blob payloads.
 fn validation_projection(catalog: &Catalog, table_key: &str) -> Vec<String> {
     use omnigraph_compiler::types::{PropType, ScalarType};
     let is_heavy = |ty: &PropType| matches!(ty.scalar, ScalarType::Vector(_) | ScalarType::Blob);
@@ -3608,76 +3626,52 @@ fn validation_projection(catalog: &Catalog, table_key: &str) -> Vec<String> {
     cols
 }
 
-/// Scan a staged delta table for validation, projected to the constraint columns
-/// (no embeddings) and kept batch-shaped — never concatenated into one batch, so
-/// it does not reintroduce the whole-delta materialization the streaming append
-/// avoids. Empty batches are dropped.
-async fn scan_staged_for_validation(
-    db: &Omnigraph,
-    table: &StagedTable,
-    projection: &[&str],
-    budget: &mut MergeValidationBudget,
-    output: &mut Vec<RecordBatch>,
-) -> Result<()> {
-    let snapshot = SnapshotHandle::new(table.dataset.clone());
-    let mut stream = db
-        .storage()
-        .scan_stream_bounded(
-            &snapshot,
-            Some(projection),
-            None,
-            None,
-            false,
-            KEYED_WRITE_MAX_ROWS,
-            KEYED_WRITE_MAX_BYTES,
-        )
-        .await?;
-    while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let projected_bytes = u64::try_from(batch.get_array_memory_size()).map_err(|_| {
-            OmniError::manifest_internal("branch merge validation batch bytes exceed u64")
-        })?;
-        crate::instrumentation::record_merge_validation_batch(projected_bytes);
-        // Charge before `output.push`: rejection never retains the batch that
-        // crosses the shared operation-wide ceiling.
-        budget.reserve_projected_batch(&batch)?;
-        output.push(batch);
-    }
-    Ok(())
-}
-
-/// Project the source rows proven to have been created in `(base, source]`
-/// directly into the merge validator.  This is a narrow scalar scan (vectors
-/// and blobs are projected out), while the later physical publish performs one
-/// independent wide stream into Lance's native filtered merge transaction.
-async fn scan_proven_pure_inserts_for_validation(
+/// Stream one source of a table's delta rows for validation, projected to the
+/// constraint columns (no embeddings or Blobs) in row- and byte-bounded
+/// batches, and hand each non-empty batch to `sweep` in the source's order.
+/// No batch is kept here: `sweep` extracts what it needs and the batch is
+/// dropped before the next one is read. The rows read must be exactly the
+/// rows the source declared, which validation was planned with.
+///
+/// A proven-insert source is a narrow scalar scan of the certified source
+/// interval; the later physical publish performs one independent wide stream
+/// into Lance's native filtered merge transaction.
+async fn sweep_validation_rows(
     table_key: &str,
-    proven: &ProvenPureInsertAdopt,
+    rows: ValidationRows<'_>,
     projection: &[&str],
-    budget: &mut MergeValidationBudget,
-    output: &mut Vec<RecordBatch>,
+    mut sweep: impl FnMut(&RecordBatch) -> Result<()>,
 ) -> Result<()> {
-    let mut stream = match &proven.interval {
-        crate::table_store::ProvenInsertInterval::Fragments { fragments, .. } => {
-            let fragments = fragments.clone();
-            crate::table_store::TableStore::scan_stream_with(
-                &proven.source,
-                Some(projection),
-                None,
-                None,
-                false,
-                move |scanner| {
-                    scanner.with_fragments(fragments);
-                    scanner.batch_size(KEYED_WRITE_MAX_ROWS);
-                    scanner.batch_size_bytes(KEYED_WRITE_MAX_BYTES);
-                    Ok(())
-                },
-            )
-            .await?
-        }
+    // Lance decodes and fetches ahead of the consumer outside any budget,
+    // by default up to 32 MiB per I/O thread; cap both as an engine read
+    // does (`ScanTuning::pipelined`), so the sweep holds about one batch in
+    // flight, not the delta.
+    let (dataset, fragments) = match rows {
+        ValidationRows::Staged(table) => (&table.dataset, None),
+        ValidationRows::ProvenInserts(proven) => match &proven.interval {
+            crate::table_store::ProvenInsertInterval::Fragments { fragments, .. } => {
+                (&proven.source, Some(fragments.clone()))
+            }
+        },
     };
+    let mut stream = crate::table_store::TableStore::scan_stream_with(
+        dataset,
+        Some(projection),
+        None,
+        None,
+        false,
+        move |scanner| {
+            if let Some(fragments) = fragments {
+                scanner.with_fragments(fragments);
+            }
+            scanner.batch_size(KEYED_WRITE_MAX_ROWS);
+            scanner.batch_size_bytes(KEYED_WRITE_MAX_BYTES);
+            scanner.pipelined();
+            Ok(())
+        },
+    )
+    .await?;
+    let proven = matches!(rows, ValidationRows::ProvenInserts(_));
     let mut observed_rows = 0_u64;
     while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
         if batch.num_rows() == 0 {
@@ -3686,42 +3680,45 @@ async fn scan_proven_pure_inserts_for_validation(
         let batch_bytes = u64::try_from(batch.get_array_memory_size()).map_err(|_| {
             OmniError::manifest_internal("branch merge validation batch bytes exceed u64")
         })?;
-        if batch.num_rows() > KEYED_WRITE_MAX_ROWS {
+        if proven && batch.num_rows() > KEYED_WRITE_MAX_ROWS {
             return Err(OmniError::resource_limit(
                 format!("branch-merge pure-insert validation batch entities for {table_key}"),
                 KEYED_WRITE_MAX_ROWS as u64,
                 batch.num_rows() as u64,
             ));
         }
-        if batch_bytes > KEYED_WRITE_MAX_BYTES {
-            return Err(OmniError::resource_limit(
-                format!("branch-merge pure-insert validation batch bytes for {table_key}"),
-                KEYED_WRITE_MAX_BYTES,
-                batch_bytes,
-            ));
-        }
+        // No byte bound per batch, on either route: the sweep frees the batch
+        // once its facts are extracted, `MergeValidationBudget` limits the
+        // keys it keeps, and the scanner's byte size is a target that cannot
+        // split a row. A row wider than 32 MiB was written under a raised
+        // `write_max_bytes`; a merge that writes it again bounds it by its own
+        // captured allowance, and one that adopts the table by pointer writes
+        // no row.
         observed_rows = observed_rows
             .checked_add(batch.num_rows() as u64)
             .ok_or_else(|| {
-                OmniError::manifest_internal(
-                    "branch merge pure-insert validation row count overflow",
-                )
+                OmniError::manifest_internal("branch merge validation row count overflow")
             })?;
         crate::instrumentation::record_merge_validation_batch(batch_bytes);
-        budget.reserve_projected_batch(&batch)?;
-        output.push(batch);
+        sweep(&batch)?;
     }
-    if observed_rows != proven.inserted_rows {
-        return Err(OmniError::manifest_internal(format!(
-            "branch merge pure-insert validation for '{table_key}' observed {observed_rows} rows against a provenance proof for {}",
-            proven.inserted_rows
-        )));
+    if observed_rows != rows.rows() {
+        return Err(OmniError::manifest_internal(match rows {
+            ValidationRows::Staged(_) => format!(
+                "branch merge validation for '{table_key}' read {observed_rows} rows of a staged delta of {}",
+                rows.rows()
+            ),
+            ValidationRows::ProvenInserts(_) => format!(
+                "branch merge pure-insert validation for '{table_key}' observed {observed_rows} rows against a provenance proof for {}",
+                rows.rows()
+            ),
+        }));
     }
     Ok(())
 }
 
 /// Whether certified pure inserts into node types constrained only by `@key` discharge
-/// every check a fast forward's `ChangeSet` would run: the target holds the base's rows,
+/// every check a fast forward's validation sweep would run: the target holds the base's rows,
 /// and edges keep validation for their cross-table checks.
 fn proven_fast_forward_needs_no_validation(
     catalog: &Catalog,
@@ -4359,6 +4356,65 @@ mod chain_limit_tests {
         );
     }
 
+    /// A planned chunk the scan returns as two batches over one decode
+    /// buffer, the second a null whose offsets span the first row's bytes,
+    /// is rebuilt with the first row's bytes alone: `concat` would copy the
+    /// null's span too and double the chunk (#1427).
+    #[tokio::test]
+    async fn staged_publication_copies_no_bytes_a_null_spans_issue_1427() {
+        use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+
+        const VALUE: usize = 1024 * 1024;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("wide", arrow_schema::DataType::Utf8, true),
+        ]));
+        let shared = Buffer::from(vec![b'w'; 2 * VALUE]);
+        let wide = |offsets: Vec<i32>, valid: bool| {
+            Arc::new(arrow_array::StringArray::new(
+                OffsetBuffer::new(offsets.into()),
+                shared.clone(),
+                Some(NullBuffer::from(vec![valid])),
+            )) as arrow_array::ArrayRef
+        };
+        let span = i32::try_from(VALUE).unwrap();
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["big"])),
+                wide(vec![0, span], true),
+            ],
+        )
+        .unwrap();
+        let second = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["small"])),
+                wide(vec![span, 2 * span], false),
+            ],
+        )
+        .unwrap();
+        let reader = arrow_array::RecordBatchIterator::new([Ok(first), Ok(second)], schema.clone());
+        let mut stream = lance_datafusion::utils::reader_to_stream(Box::new(reader));
+        let chunk =
+            next_exact_staged_chunk(&mut stream, &mut None, &schema, 2, WriteBudget::default())
+                .await
+                .unwrap();
+        let wide = chunk
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        assert_eq!(chunk.num_rows(), 2);
+        assert_eq!(wide.value(0).len(), VALUE);
+        assert!(wide.is_null(1));
+        assert_eq!(
+            wide.value_offsets()[2] as usize,
+            VALUE,
+            "the null's span was copied into the chunk"
+        );
+    }
+
     #[test]
     fn branch_merge_delete_ids_split_on_row_and_escaped_byte_bounds() {
         let mut row_bounded = DeleteIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
@@ -4773,11 +4829,15 @@ async fn next_exact_staged_chunk(
             *carry = Some(batch.slice(take, batch.num_rows() - take));
         }
     }
+    // A scan can return a null whose offsets span a neighbour's bytes in a
+    // shared decode buffer. `concat` copies every slot's offset range and
+    // would carry those bytes into the chunk, past the bound its rows were
+    // planned under; a copy (`copy_batch_range`) holds valid values alone.
     let chunk = if slices.len() == 1 {
         let slice = slices.pop().expect("one slice");
         let usage = crate::table_store::write_batch_bytes(&slice)?;
         let retained = slice.get_array_memory_size() as u64;
-        let logical = crate::table_store::batch_slice_memory_size(&slice, 0, slice.num_rows())?;
+        let logical = crate::table_store::batch_logical_bytes(&slice);
         if !partial_batch
             && usage.rows <= write_budget.bytes()
             && usage.payload <= write_budget.bytes()
@@ -4786,12 +4846,15 @@ async fn next_exact_staged_chunk(
         {
             slice
         } else {
-            let indices = UInt64Array::from_iter_values(0..slice.num_rows() as u64);
-            arrow_select::take::take_record_batch(&slice, &indices)
-                .map_err(OmniError::arrow_internal)?
+            crate::table_store::copy_batch_range(&slice, 0, slice.num_rows())?
         }
     } else {
-        arrow_select::concat::concat_batches(schema, &slices).map_err(OmniError::arrow_internal)?
+        let compact = slices
+            .iter()
+            .map(|slice| crate::table_store::copy_batch_range(slice, 0, slice.num_rows()))
+            .collect::<Result<Vec<_>>>()?;
+        drop(slices);
+        arrow_select::concat::concat_batches(schema, &compact).map_err(OmniError::arrow_internal)?
     };
     let usage = crate::table_store::write_batch_bytes(&chunk)?;
     let chunk_bytes = usage.rows;
@@ -5163,7 +5226,31 @@ async fn publish_adopted_delta(
     Ok((update, chain))
 }
 
-fn ensure_merge_target_authority_unchanged(
+/// Refuses a merge whose input `captured` no longer reads as it did: its
+/// authority (branch incarnation, exact graph head, accepted schema) or its
+/// graph state (schema contract and every table's pin) differs from `live`.
+/// The manifest version is not compared: a publication that changed none of
+/// these, such as a branch row a create or delete adds to `main`'s catalog,
+/// leaves the merge's plan exact, and the publisher's CAS asserts the same
+/// head and the pins the plan read.
+fn ensure_merge_input_unchanged(
+    member: &str,
+    captured: &WriteTxn,
+    live_authority: &crate::db::WriteAuthorityToken,
+    live: &Snapshot,
+) -> Result<()> {
+    ensure_merge_authority_unchanged(captured, live_authority)?;
+    if !same_graph_state(&captured.base, live) {
+        return Err(OmniError::manifest_read_set_changed(
+            member.to_string(),
+            Some(captured.base.graph_manifest_version().to_string()),
+            Some(live.graph_manifest_version().to_string()),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_merge_authority_unchanged(
     captured: &WriteTxn,
     live: &crate::db::WriteAuthorityToken,
 ) -> Result<()> {
@@ -5240,6 +5327,20 @@ decide_seam! {
     /// boundary to prove a raw source-table ref delete/recreate cannot pass as
     /// the native incarnation whose immutable rows were proven.
     pub static BRANCH_MERGE_POST_CANDIDATE_VALIDATION = ("branch_merge.post_candidate_validation", BranchMerge, [Fail]);
+}
+
+decide_seam! {
+    /// All inputs were eligible at capture, before the first tag PUT. A
+    /// collector may complete a release while those PUTs are delayed.
+    pub static BRANCH_MERGE_PRE_INPUT_TAGS = ("branch_merge.pre_input_tags", BranchMerge, [Fail]);
+}
+
+decide_seam! {
+    /// The merge's input `__manifest` versions are tagged (unless this is a
+    /// dry run, which tags nothing), before the probe that proves them
+    /// current, so a publication parked here makes the input-capture check
+    /// take its stale path.
+    pub static BRANCH_MERGE_POST_INPUT_TAGS_PRE_PROBE = ("branch_merge.post_input_tags_pre_probe", BranchMerge, [Fail]);
 }
 
 decide_seam! {
@@ -5420,7 +5521,7 @@ impl Omnigraph {
         let _schema_permit = if dry_run {
             None
         } else {
-            Some(self.write_queue().acquire_schema_shared().await)
+            Some(self.write_queue().acquire_schema_shared().await?)
         };
         // The target gate is held through publication: it keeps a target
         // delete/recreate from reusing the name underneath the plan (ABA) and
@@ -5434,15 +5535,15 @@ impl Omnigraph {
         let (source_gate, _target_gate) = if dry_run {
             (None, None)
         } else if source_branch <= target_branch {
-            let source_gate = queue.acquire_branch(source_branch.as_deref()).await;
+            let source_gate = queue.acquire_branch(source_branch.as_deref()).await?;
             (
                 Some(source_gate),
-                Some(queue.acquire_branch(target_branch.as_deref()).await),
+                Some(queue.acquire_branch(target_branch.as_deref()).await?),
             )
         } else {
-            let target_gate = queue.acquire_branch(target_branch.as_deref()).await;
+            let target_gate = queue.acquire_branch(target_branch.as_deref()).await?;
             (
-                Some(queue.acquire_branch(source_branch.as_deref()).await),
+                Some(queue.acquire_branch(source_branch.as_deref()).await?),
                 Some(target_gate),
             )
         };
@@ -5481,6 +5582,13 @@ impl Omnigraph {
             });
         }
         let head_is_base = base_commit.graph_commit_id == target_head_commit_id;
+        use crate::db::manifest::cleanup_release::ReleaseSnapshot;
+        let source_input = ReleaseSnapshot::from_commit(source_commits.graph.head())?;
+        let target_input = ReleaseSnapshot::from_commit(target_commits.graph.head())?;
+        let base_input = ReleaseSnapshot::from_commit(&base_commit)?;
+        let inputs = std::iter::once(&source_input)
+            .chain(std::iter::once(&target_input))
+            .chain((!head_is_base).then_some(&base_input));
         let merged_parent =
             source_commits.into_records(&base_commit.graph_commit_id, &target_commits);
         if merged_parent.head.commit.graph_commit_id != source_head_commit_id {
@@ -5497,12 +5605,54 @@ impl Omnigraph {
             &witness,
         );
         let preparation = async {
-            // A dry run holds its inputs only as this read's snapshots: a
-            // cleanup that reclaims one mid-run surfaces as a typed gap,
-            // never as a tag the run left behind.
+            // Resolve eligibility from lineage before opening a historical base.
+            // This remains decisive even if its version still happens to open.
+            let current_release = || source_txn.manifest_probe.current_cleanup_release();
+            let release = current_release().await?;
+            for input in inputs.clone() {
+                release.check_snapshot(input, None)?;
+            }
             if !dry_run {
-                input_guard.pin(source_txn.manifest_probe.dataset()).await?;
-                input_guard.pin(target_txn.manifest_probe.dataset()).await?;
+                fail(&BRANCH_MERGE_PRE_INPUT_TAGS)?;
+                for input in inputs.clone() {
+                    if let Err(error) = input_guard.pin(input).await {
+                        // A sweep may have reclaimed the input while the PUT was
+                        // in flight. Check its authority before diagnosing damage.
+                        current_release().await?.check_snapshot(input, None)?;
+                        return Err(error);
+                    }
+                }
+            }
+            fail(&BRANCH_MERGE_POST_INPUT_TAGS_PRE_PROBE)?;
+            if !dry_run {
+                // A cleanup may have prepared or completed after the first
+                // read. Only this read, after every tag PUT, admits the pins.
+                let release = current_release().await?;
+                for (input, tag) in inputs.clone().zip(input_guard.tag_names()) {
+                    release.check_snapshot(input, Some(tag))?;
+                }
+            }
+            // The tags must name inputs that are still what the merge reads.
+            // A control publication can move a probed head without changing its
+            // graph snapshot. In that case compare both heads, schemas and pins.
+            if !source_txn.manifest_probe.is_current().await?
+                || !target_txn.manifest_probe.is_current().await?
+            {
+                let (live_source_authority, live_source, live_target_authority, live_target) = self
+                    .revalidate_merge_inputs(&source_txn, &target_txn)
+                    .await?;
+                ensure_merge_input_unchanged(
+                    "branch_merge_input_capture",
+                    &source_txn,
+                    &live_source_authority,
+                    &live_source,
+                )?;
+                ensure_merge_input_unchanged(
+                    "branch_merge_input_capture",
+                    &target_txn,
+                    &live_target_authority,
+                    &live_target,
+                )?;
             }
             let base_snapshot = if head_is_base {
                 target_txn.base.clone()
@@ -5513,20 +5663,8 @@ impl Omnigraph {
                     &self.control_session(),
                 )
                 .await?;
-                if !dry_run {
-                    input_guard.pin(&base.dataset).await?;
-                }
                 Snapshot::wrap(base.snapshot)
             };
-            if !source_txn.manifest_probe.is_current().await?
-                || !target_txn.manifest_probe.is_current().await?
-            {
-                return Err(OmniError::manifest_read_set_changed(
-                    "branch_merge_input_capture",
-                    None,
-                    None,
-                ));
-            }
             fail(&BRANCH_MERGE_POST_AUTHORITY_CAPTURE)?;
             Ok(base_snapshot)
         }
@@ -5546,12 +5684,11 @@ impl Omnigraph {
         // The captured transaction supplies every physical and publish target.
         let target_was_active = self.active_branch().await == target_branch;
         let publication = if as_commit {
-            let source_manifest = source_txn.manifest_probe.dataset();
             crate::db::omnigraph::Publication::Propose(Some(
                 crate::db::manifest::UnpublishedMergeInputs {
                     source_branch: source_branch.clone().unwrap_or_else(|| "main".to_string()),
-                    source_native: source_manifest.manifest().branch.clone(),
-                    source_manifest_version: source_manifest.version().version,
+                    source_native: (source_input.native != "main").then_some(source_input.native),
+                    source_manifest_version: source_input.version,
                     source_head_commit_id: source_head_commit_id.clone(),
                     merge_base_commit_id: base_commit.graph_commit_id.clone(),
                     input_tags: input_guard.tag_names().to_vec(),
@@ -5964,10 +6101,16 @@ impl Omnigraph {
             let validation_timing = crate::instrumentation::start_merge_timing(
                 crate::instrumentation::MergeTimingPhase::CandidateValidation,
             );
-            let changeset = build_merge_changeset(self, catalog, &candidates).await?;
-            plans = self
-                .validate_merge_candidates(target_txn, &changeset, write_budget)
-                .await?;
+            // Boxed, as the per-table stage futures are: the sweep's stream
+            // and the judge are deep futures, kept off the merge future's
+            // frame.
+            plans = Box::pin(self.validate_merge_candidates(
+                target_txn,
+                catalog,
+                &candidates,
+                write_budget,
+            ))
+            .await?;
             validation_timing.finish();
         }
         fail(&BRANCH_MERGE_POST_CANDIDATE_VALIDATION)?;
@@ -6006,7 +6149,7 @@ impl Omnigraph {
         );
         let merge_branches = [target_branch.map(str::to_string)];
         let merge_queue_keys = self.table_queue_keys_for_branches(&merge_branches, catalog);
-        let _merge_queue_guards = self.write_queue().acquire_many(&merge_queue_keys).await;
+        let _merge_queue_guards = self.write_queue().acquire_many(&merge_queue_keys).await?;
 
         // Re-read both inputs against one accepted schema contract. Target
         // authority remains exact; source head movement is harmless, but its
@@ -6017,20 +6160,17 @@ impl Omnigraph {
             live_target_authority,
             fresh_target_snapshot,
         ) = self.revalidate_merge_inputs(source_txn, target_txn).await?;
-        ensure_merge_target_authority_unchanged(target_txn, &live_target_authority)?;
-        if target_snapshot.graph_manifest_version()
-            != fresh_target_snapshot.graph_manifest_version()
-        {
-            return Err(OmniError::manifest_read_set_changed(
-                format!("branch_merge_target:{}", target_branch.unwrap_or("main")),
-                Some(target_snapshot.graph_manifest_version().to_string()),
-                Some(fresh_target_snapshot.graph_manifest_version().to_string()),
-            ));
-        }
-        // The comparison above checked the complete target authority
-        // (branch incarnation, exact graph head, and schema identity), not only
-        // this numeric manifest version. This is the same coarse token
-        // mutation/load publish under.
+        // The target must be what the plan read: its authority (branch
+        // incarnation, exact graph head, schema identity), the same token
+        // mutation and load publish under, and every table's pin. Its
+        // manifest version may have moved by a publication that changed
+        // none of them, such as a branch row in `main`'s catalog.
+        ensure_merge_input_unchanged(
+            &format!("branch_merge_target:{}", target_branch.unwrap_or("main")),
+            target_txn,
+            &live_target_authority,
+            &fresh_target_snapshot,
+        )?;
 
         // Source is an immutable input, not part of the target CAS. A later
         // source-head advance is therefore harmless, but delete/recreate ABA is
@@ -6191,7 +6331,7 @@ impl Omnigraph {
                 crate::instrumentation::MergeTimingPhase::PhysicalPublish,
             );
             let mut updates = Vec::new();
-            let mut changed_edge_tables = false;
+            let mut changed_edge_tables: Vec<String> = Vec::new();
             for table_key in &ordered_table_keys {
                 let Some(candidate_state) = candidates.get(table_key) else {
                     continue;
@@ -6281,7 +6421,7 @@ impl Omnigraph {
                     fail(&BRANCH_MERGE_POST_TABLE_EFFECT)?;
                 }
                 if table_key.starts_with("edge:") {
-                    changed_edge_tables = true;
+                    changed_edge_tables.push(table_key.clone());
                 }
                 updates.push(update);
             }
@@ -6317,9 +6457,8 @@ impl Omnigraph {
         })
         .await?;
 
-        if changed_edge_tables {
-            self.invalidate_graph_index().await;
-        }
+        self.invalidate_graph_index_for(changed_edge_tables.iter().map(String::as_str))
+            .await;
 
         Ok(MergeResult {
             outcome: if is_fast_forward {
@@ -6335,44 +6474,49 @@ impl Omnigraph {
     /// The merge delta judged against the target through every candidate
     /// table's `Validate` node, planned at the target's pinned version; every
     /// violation is a [`MergeConflict`], the documents go to the receipt.
+    ///
+    /// Each table's delta rows are streamed from storage through one sweep,
+    /// added rows before changed ones, in the judge's table order, and each
+    /// batch is let go once its facts are extracted; what the sweep keeps is
+    /// charged to the [`MergeValidationBudget`] as it is taken.
     async fn validate_merge_candidates(
         &self,
         target_txn: &WriteTxn,
-        changeset: &crate::validate::ChangeSet,
+        catalog: &Catalog,
+        candidates: &HashMap<String, CandidateTableState>,
         write_budget: WriteBudget,
     ) -> Result<Vec<omnigraph_planner::Explain>> {
-        use crate::validate::load::{JudgedSide, LoadAdmission, RepeatRule, Report, WriteJudge};
-        use crate::validate::plan::{WriteTable, judgment_rank, plan_write};
+        use crate::validate::load::{
+            JudgedSide, LoadAdmission, RepeatRule, Report, Sweep, WriteJudge,
+        };
+        use crate::validate::plan::{WriteTable, plan_write};
         use omnigraph_compiler::ir::{DeltaClass, WriteKind};
         use omnigraph_planner::CommittedSide;
 
-        let mut table_keys: Vec<&String> = changeset.keys().collect();
-        table_keys.sort_by(|a, b| judgment_rank(a).cmp(&judgment_rank(b)));
-        let mut tables = Vec::new();
-        let mut batches = Vec::new();
-        for table_key in table_keys {
-            let change = &changeset[table_key];
-            let rows: usize = change.value_batches().map(RecordBatch::num_rows).sum();
-            if rows == 0 && change.deleted_ids.is_empty() {
-                continue;
-            }
-            tables.push(WriteTable {
-                table: table_key.clone(),
-                delta: if rows == 0 {
-                    DeltaClass::Removal
-                } else if change.changed.is_empty() {
-                    DeltaClass::Insert
-                } else {
-                    DeltaClass::Upsert
-                },
-                rows: rows as u64,
-                deleted_ids: change.deleted_ids.clone(),
-            });
-            batches.push(change.value_batches().cloned().collect::<Vec<_>>());
-        }
-        if tables.is_empty() {
+        let mut budget = MergeValidationBudget::default();
+        let mut deltas = merge_validation_deltas(candidates, &mut budget)?;
+        if deltas.is_empty() {
             return Ok(Vec::new());
         }
+        let tables = deltas
+            .iter_mut()
+            .map(|delta| {
+                let added = delta.added_rows();
+                let changed = delta.changed_rows();
+                WriteTable {
+                    table: delta.table_key.clone(),
+                    delta: if added == 0 && changed == 0 {
+                        DeltaClass::Removal
+                    } else if changed == 0 {
+                        DeltaClass::Insert
+                    } else {
+                        DeltaClass::Upsert
+                    },
+                    rows: added + changed,
+                    deleted_ids: std::mem::take(&mut delta.deleted_ids),
+                }
+            })
+            .collect();
         let mut base = target_txn.base.clone();
         base.set_read_caches(crate::db::manifest::SnapshotReadCaches {
             session: self.read_caches().session.clone(),
@@ -6398,22 +6542,47 @@ impl Omnigraph {
             report: Report::Every,
             repeat: RepeatRule::for_write(WriteKind::BranchMerge),
         };
+        let mut sweep = Sweep::streamed(&judge);
+        for (index, delta) in deltas.iter().enumerate() {
+            if judge.tables[index].table != delta.table_key {
+                return Err(OmniError::manifest_internal(format!(
+                    "branch merge validation planned {} where it sweeps {}",
+                    judge.tables[index].table, delta.table_key
+                )));
+            }
+            // Validation reads only id/src/dst + scalar constraint columns:
+            // vectors and Blobs are projected out of every read.
+            let projection = validation_projection(catalog, &delta.table_key);
+            let projection: Vec<&str> = projection.iter().map(String::as_str).collect();
+            for rows in delta.added.iter().chain(&delta.changed) {
+                Box::pin(sweep_validation_rows(
+                    &delta.table_key,
+                    *rows,
+                    &projection,
+                    |batch| {
+                        // Charge before the sweep: a refusal never extracts
+                        // the facts of the batch that crosses the ceiling.
+                        budget.reserve(sweep.fact_bytes(index, batch)?)?;
+                        sweep.observe(index, batch)
+                    },
+                ))
+                .await?;
+            }
+        }
         let mut deleted = DeletedIdBudget::new(write_budget);
         let mut admit_removed = |id: &str| deleted.retain(id);
         let mut admit_retained = |_: &RecordBatch| Ok(());
-        let violations = judge
-            .judge_batches(
-                self,
-                batches,
-                &mut LoadAdmission {
-                    phase: None,
-                    bytes: None,
-                    reuse: None,
-                    removed: &mut admit_removed,
-                    retained: &mut admit_retained,
-                },
-            )
-            .await?;
+        let violations = Box::pin(sweep.judge(
+            self,
+            &mut LoadAdmission {
+                phase: None,
+                bytes: None,
+                reuse: None,
+                removed: &mut admit_removed,
+                retained: &mut admit_retained,
+            },
+        ))
+        .await?;
         if violations.is_empty() {
             Ok(plans)
         } else {

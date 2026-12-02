@@ -40,6 +40,10 @@ pub(crate) async fn run(
         )
         .await?
     };
+    if !check {
+        // The upgrade publishes on `main`. A standalone graph installs no policy.
+        crate::admission::claim_for_write(&db, "main", None).await?;
+    }
     let report = db
         .upgrade_system_columns(omnigraph::db::SystemColumnUpgradeOptions { check })
         .await?;

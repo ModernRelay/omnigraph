@@ -1,7 +1,7 @@
 //! The DataFusion session and shared memory pool for one v2 read. Every
 //! lowered operator and nested scan executes through its `TaskContext`.
 //! Graph breakers refuse reservations beyond the pool's budget; DataFusion
-//! sorts and aggregates may spill within the scratch quota.
+//! sorts and aggregates may spill, zstd-compressed, within the scratch quota.
 
 use std::fmt;
 use std::future::Future;
@@ -25,7 +25,8 @@ use tokio::sync::Notify;
 use super::operators::memory::{QueryResources, locked};
 use crate::error::{OmniError, Result};
 use crate::table_store::{
-    ORDERED_SCAN_EXECUTION_BATCH_ROWS, ORDERED_SCAN_SCRATCH_BYTES, sort_spill_reservation_bytes,
+    ORDERED_SCAN_EXECUTION_BATCH_ROWS, ORDERED_SCAN_SCRATCH_BYTES, SPILL_COMPRESSION,
+    sort_spill_reservation_bytes,
 };
 
 /// The pool size for tests that build a context without a plan: the ordered
@@ -215,7 +216,8 @@ impl QueryContext {
         let config = SessionConfig::new()
             .with_target_partitions(1)
             .with_batch_size(ORDERED_SCAN_EXECUTION_BATCH_ROWS)
-            .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes(memory_limit));
+            .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes(memory_limit))
+            .with_spill_compression(SPILL_COMPRESSION);
         let pool = Arc::new(SpillHeadroomPool::new(memory_limit as usize));
         let work = QueryWorkScope::default();
         let runtime = RuntimeEnvBuilder::new()
@@ -308,14 +310,14 @@ pub(super) fn classify_failure(
     memory_limit: u64,
     scratch_limit: u64,
 ) -> OmniError {
+    if crate::table_store::is_scratch_exhaustion(&error) {
+        return OmniError::resource_limit(
+            "query_scratch_bytes",
+            scratch_limit,
+            scratch_limit.saturating_add(1),
+        );
+    }
     if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
-        if crate::table_store::is_scratch_exhaustion(&error) {
-            return OmniError::resource_limit(
-                "query_scratch_bytes",
-                scratch_limit,
-                scratch_limit.saturating_add(1),
-            );
-        }
         let over = memory_limit.saturating_add(1);
         let actual = (pool as &dyn std::any::Any)
             .downcast_ref::<SpillHeadroomPool>()
@@ -445,8 +447,29 @@ impl Refusal {
     }
 }
 
-/// Cap each spilling reservation at half the query budget and total admission
-/// at the full budget. Admission locks before the inner pool's ledger locks.
+/// The name DataFusion's `ExternalSorter` gives the consumer of its merge of
+/// sorted runs (`sorts/sort.rs`). Above the two spill files a merge must read
+/// together, the merge grows its reservation one spill-file read buffer at a
+/// time for as long as the pool admits the growth
+/// (`MultiLevelMergeBuilder::get_sorted_spill_files_to_merge`), but
+/// DataFusion registers the consumer as unable to spill.
+///
+/// Remove this match once DataFusion leaves headroom for the sort's merge
+/// itself (apache/datafusion#19216, apache/datafusion#20715, finding 9 of
+/// apache/datafusion#25804).
+const SORT_MERGE_CONSUMER: &str = "ExternalSorterMerge[";
+
+/// Whether a reservation is capped like a spilling one: a consumer that can
+/// spill, or a sort's merge. A refused merge growth narrows the next pass only
+/// above the two-file minimum; refused below it, or while the merge builds an
+/// in-memory batch, it fails the query.
+fn capped_like_spilling(consumer: &MemoryConsumer) -> bool {
+    consumer.can_spill() || consumer.name().starts_with(SORT_MERGE_CONSUMER)
+}
+
+/// Cap each spilling reservation, and a sort's merge reservation, at half the
+/// query budget and total admission at the full budget. Admission locks before
+/// the inner pool's ledger locks.
 #[derive(Debug)]
 struct SpillHeadroomPool {
     inner: TrackConsumersPool<FairSpillPool>,
@@ -547,7 +570,9 @@ impl MemoryPool for SpillHeadroomPool {
         }
         let spill_limit = self.limit / 2;
         let size = reservation.size();
-        if reservation.consumer().can_spill() && additional > spill_limit.saturating_sub(size) {
+        if capped_like_spilling(reservation.consumer())
+            && additional > spill_limit.saturating_sub(size)
+        {
             return self.refused(
                 refusal,
                 DataFusionError::ResourcesExhausted(format!(
@@ -651,17 +676,19 @@ mod tests {
                 matches!(error, OmniError::ResourceLimitExceeded { resource, limit: 1_024, actual: 4_224 } if resource == "query_memory_bytes")
             );
         }
-        let mut file = query
+        let file = query
             .session
             .runtime_env()
             .disk_manager
             .create_tmp_file("boundary scratch")
             .unwrap();
-        file.inner().as_file().set_len(2).unwrap();
-        for error in [
-            work.error(file.update_disk_usage().unwrap_err()),
-            query.classify(file.update_disk_usage().unwrap_err()),
-        ] {
+        let mut writer = file.open_writer().unwrap();
+        let mut refuse_write = || {
+            std::io::Write::write_all(&mut writer, &[1, 2])
+                .unwrap_err()
+                .into()
+        };
+        for error in [work.error(refuse_write()), query.classify(refuse_write())] {
             assert!(
                 matches!(error, OmniError::ResourceLimitExceeded { resource, limit: 1, actual: 2 } if resource == "query_scratch_bytes")
             );
@@ -717,6 +744,28 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    /// A sort's merge reservation cannot spill, but it stops at half the
+    /// budget like a spilling one and leaves the rest to graph work.
+    #[test]
+    fn issue_1361_a_sort_merge_stops_at_half_the_budget() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(SpillHeadroomPool::new(1_024));
+        let merge = MemoryConsumer::new("ExternalSorterMerge[0]").register(&pool);
+        assert!(!merge.consumer().can_spill());
+        merge.try_grow(384).unwrap();
+        assert!(matches!(
+            merge.try_grow(129),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        merge.try_grow(128).unwrap();
+        assert_eq!(merge.size(), 512);
+        let producer = MemoryConsumer::new("graph take output").register(&pool);
+        producer.try_grow(512).unwrap();
+        assert_eq!(pool.reserved(), 1_024);
+        drop(producer);
+        drop(merge);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     /// A real DataFusion scratch refusal; GQT cannot configure its disk manager.
     #[test]
     fn scratch_exhaustion_uses_the_datafusion_resource_boundary() {
@@ -726,9 +775,11 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let mut file = disk.create_tmp_file("scratch classification").unwrap();
-        file.inner().as_file().set_len(2).unwrap();
-        let error = file.update_disk_usage().unwrap_err();
+        let file = disk.create_tmp_file("scratch classification").unwrap();
+        let mut writer = file.open_writer().unwrap();
+        let error = std::io::Write::write_all(&mut writer, &[1, 2])
+            .unwrap_err()
+            .into();
         assert!(crate::table_store::is_scratch_exhaustion(&error));
         assert!(!crate::table_store::is_scratch_exhaustion(
             &DataFusionError::ResourcesExhausted("memory pool".into()),

@@ -26,12 +26,12 @@ use omnigraph::{BlobCell, BlobContent, BlobEtag, BlobPrecondition, BlobWriteOutc
 use serial_test::serial;
 
 use helpers::collector::{
-    detached_versions, insert_person, keep_one, main_plan, merge_three_chunk_chain,
-    pins_in_history, staged_since,
+    KEY_SCORE_SCHEMA, detached_versions, insert_person, insert_scored, keep_one, main_plan,
+    merge_three_chunk_chain, pins_in_history, staged_since, table_uri,
 };
 use helpers::recovery::{branch_head_commit_id, sidecar_operation_ids};
 use helpers::{
-    MUTATION_QUERIES, Session, TEST_QUERIES, collect_column_strings, count_rows,
+    MUTATION_QUERIES, Session, TEST_QUERIES, collect_column_strings, count_rows, count_rows_branch,
     forge_linear_head_from_pin, init_and_load, is_detached_version, mixed_params, mutate_main,
     node_blob_cell, params, pinned_version, read_managed_blob_bytes, read_table, version_main,
 };
@@ -368,6 +368,36 @@ fn rfc023_external_writer_process() {
                         assert_eq!(db.claim_branch_writer(&payload).await.unwrap(), 1);
                     }
                 }
+                "branch_create" => {
+                    db.branch_create(&payload).await.unwrap();
+                }
+                "branch_delete_tombstone_only" => {
+                    let _scenario = FailScenario::setup();
+                    let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
+                    db.branch_delete(&payload)
+                        .await
+                        .expect_err("the fault after the tombstone is the delete's error");
+                }
+                "crash_during_cleanup" => {
+                    struct ExitProcess;
+                    impl omnigraph::seams::Behavior for ExitProcess {}
+                    impl omnigraph::seams::Decide for ExitProcess {
+                        fn decide(&self, _: &'static str) -> omnigraph::seams::Decision {
+                            std::process::exit(0)
+                        }
+                    }
+                    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
+                    let seam = catalog::decide(&payload).expect("cleanup crash boundary");
+                    let _crash = seam.install(Arc::new(ExitProcess));
+                    let outcome = db.cleanup_as(keep_one(), None).await;
+                    panic!("cleanup missed {payload}: {outcome:?}");
+                }
+                "branch_create_from" => {
+                    let (source, name) = payload.split_once('=').expect("<source>=<name>");
+                    db.branch_create_from(ReadTarget::branch(source), name)
+                        .await
+                        .unwrap();
+                }
                 other => panic!("unknown external writer action '{other}'"),
             }
         });
@@ -413,52 +443,74 @@ async fn unregistered_node_table_uri(db: &Omnigraph) -> String {
     format!("{root}/nodes/{}", orphans[0])
 }
 
-// Lance can durably complete a native ref mutation while the caller observes
-// an error (for example, a lost object-store acknowledgement). BranchContents
-// is the logical authority in both directions: matching create metadata means
-// success, and an absent ref means delete succeeded even if tree cleanup or the
-// acknowledgement failed. Neither control emits graph lineage or a main-table
-// version.
+/// RFC "Branch existence in the catalog": a create failing after its row leaves
+/// a listed, not-ready branch; a delete failing after its tombstone leaves it
+/// listed and refusing reads as deleted; after its retired row it has deleted.
 #[tokio::test]
 #[serial]
-async fn native_branch_controls_reclassify_lost_acknowledgements() {
+async fn branch_row_faults_leave_the_rows_as_the_truth() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::init_and_load(&dir).await;
-    let before_version = version_main(&db).await.unwrap();
     let before_commits = db.list_commits(Some("main")).await.unwrap().len();
 
+    for interrupt in [
+        || catalog::BRANCH_CREATE_POST_ROW.fire_always(),
+        || catalog::BRANCH_CREATE_POST_REF.fire_always(),
+    ] {
+        {
+            let _fp = interrupt();
+            db.branch_create("feature")
+                .await
+                .expect_err("a fault before the tree is the create's error");
+        }
+        assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+        let again = db.branch_create("feature").await.unwrap_err();
+        assert!(again.to_string().contains("already exists"), "{again}");
+        let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
+        assert!(read.to_string().contains("is not ready"), "{read}");
+        db.branch_delete("feature").await.unwrap();
+        assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    }
+
     {
-        let _fp = catalog::BRANCH_CREATE_POST_NATIVE.fire_always();
+        let _fp = catalog::BRANCH_CREATE_POST_TREE.fire_always();
         db.branch_create("feature")
             .await
-            .expect("matching BranchContents must classify a lost create acknowledgement");
+            .expect_err("a fault after the tree is the create's error");
     }
-    assert!(
-        db.branch_list()
-            .await
-            .unwrap()
-            .iter()
-            .any(|branch| branch == "feature")
+    assert_eq!(
+        count_rows_branch(&db, "feature", "node:Person").await,
+        4,
+        "the row and the tree both landed"
     );
 
     {
-        let _fp = catalog::BRANCH_DELETE_POST_NATIVE.fire_always();
+        let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
         db.branch_delete("feature")
             .await
-            .expect("absent BranchContents must classify a lost delete acknowledgement");
+            .expect_err("a fault after the tombstone is the delete's error");
     }
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
-    assert_eq!(version_main(&db).await.unwrap(), before_version);
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+    let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
+    assert!(read.to_string().contains("was deleted"), "{read}");
+    db.branch_delete("feature").await.unwrap();
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+
+    db.branch_create("feature").await.unwrap();
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_RETIRED_ROW.fire_always();
+        db.branch_delete("feature")
+            .await
+            .expect_err("a fault after the retired row is the delete's error");
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(
         db.list_commits(Some("main")).await.unwrap().len(),
         before_commits,
-        "native branch controls must not manufacture graph lineage"
+        "branch controls record no graph lineage"
     );
 
-    // A start at a past commit clones the version that published it through
-    // the same native create: a failure between the inventory and the create
-    // leaves nothing, and a lost acknowledgement classifies as success.
     let loaded = db.list_commits(Some("main")).await.unwrap()[0]
         .graph_commit_id
         .clone();
@@ -470,41 +522,27 @@ async fn native_branch_controls_reclassify_lost_acknowledgements() {
     )
     .await
     .unwrap();
-    let before_version = version_main(&db).await.unwrap();
-    let before_commits = db.list_commits(Some("main")).await.unwrap();
     let at_load = ReadTarget::snapshot(SnapshotId::new(loaded.clone()));
     {
-        let _fp = catalog::BRANCH_CREATE_POST_INVENTORY_PRE_NATIVE.fire_always();
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
         db.branch_create_from(at_load.clone(), "at-load")
             .await
-            .expect_err("a failure before the native create creates nothing");
+            .expect_err("a fault after the row is the start's error");
     }
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
-    {
-        let _fp = catalog::BRANCH_CREATE_POST_NATIVE.fire_always();
-        let created = db
-            .branch_create_from(at_load, "at-load")
-            .await
-            .expect("matching BranchContents must classify a lost create acknowledgement");
-        assert_eq!(created.from_commit_id, loaded);
-    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "at-load"]);
+    db.branch_delete("at-load").await.unwrap();
+    let created = db.branch_create_from(at_load, "at-load").await.unwrap();
+    assert_eq!(created.from_commit_id, loaded);
     assert_eq!(
-        helpers::count_rows_branch(&db, "at-load", "node:Person").await,
+        count_rows_branch(&db, "at-load", "node:Person").await,
         4,
         "the branch holds the commit's rows, not main's head"
     );
-    assert_eq!(version_main(&db).await.unwrap(), before_version);
-    assert_eq!(db.list_commits(Some("main")).await.unwrap(), before_commits);
 }
 
-/// Cleanup deletes a swept table version's files before its manifest, so a
-/// run stopped between the two leaves a manifest that still opens over
-/// objects that are gone. A branch cannot start at a commit pinning such a
-/// version: a start probes every object of each pin its source head does not
-/// hold, and refuses the commit as not retained before any effect. The
-/// cleanup retry removes that manifest, and the start stays refused, now
-/// because the version no longer opens; a start at the retained head works
-/// throughout.
+/// A sweep interrupted between data deletion and manifest deletion still
+/// leaves a completed release. A historical fork gets the same refusal
+/// before and after the successor finishes deletion.
 #[tokio::test]
 #[serial]
 async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
@@ -554,12 +592,9 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
         assert!(
             matches!(
                 refused.into_completion_evidence().0,
-                OmniError::BranchStartRefused {
-                    reason: omnigraph::error::BranchStartRefusal::NotRetained { table_key, .. },
-                    ..
-                } if table_key == "node:Person"
+                OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == eve
             ),
-            "the refusal names the emptied table"
+            "the refusal names the released commit"
         );
     };
     assert_not_retained(
@@ -1549,6 +1584,894 @@ async fn mutation_revalidates_unique_after_pre_effect_authority_change() {
     assert_eq!(collect_column_strings(&users, "name"), vec!["winner"]);
 }
 
+const ISSUE_1331_COMPANY_INSERT: &str = r#"
+query insert_company($name: String) {
+    insert Company { name: $name }
+}
+"#;
+
+/// Give `node:Company` three fragments, so the next `optimize` compacts it and
+/// no other graph table (each holds the one fragment its load wrote).
+async fn issue_1331_fragment_company(db: &Session, prefix: &str) {
+    for n in 0..2 {
+        mutate_main(
+            db,
+            ISSUE_1331_COMPANY_INSERT,
+            "insert_company",
+            &params(&[("$name", &format!("{prefix}-{n}"))]),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Run `optimize` while a write is parked after staging, and prove it
+/// published a compaction of `node:Company` only.
+async fn issue_1331_optimize_company_only(db: &Session) {
+    let before = helpers::snapshot_main(db).await.unwrap();
+    let stats = db
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets;
+    let after = helpers::snapshot_main(db).await.unwrap();
+    let company = stats
+        .iter()
+        .find(|s| s.type_key == "node:Company")
+        .expect("optimize reports node:Company");
+    assert!(
+        company.committed() && company.fragments_removed > 1,
+        "optimize must compact node:Company: {company:?}"
+    );
+    for key in ["node:Person", "edge:Knows", "edge:WorksAt"] {
+        assert_eq!(
+            before.dataset(key).map(|e| e.published_dataset_version),
+            after.dataset(key).map(|e| e.published_dataset_version),
+            "optimize must leave {key} untouched, so the parked write overlaps no compaction"
+        );
+    }
+}
+
+/// Issue #1331: an insert prepared before an `optimize` publication must not
+/// prepare again. Optimize compacts only `node:Company`, a table the insert
+/// neither stages nor validates against, and compaction changes no row; yet
+/// the whole-branch authority token (`revalidate_write_txn`) sees a new graph
+/// head and table pin and throws the staged attempt away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn insert_overlapping_an_optimize_publication_does_not_reprepare_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_company(&db, "acme").await;
+
+    let probes = QueryIoProbes::default();
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let writer = {
+        let db = Arc::clone(&db);
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            with_query_io_probes(
+                probes,
+                mutate_main(
+                    &db,
+                    MUTATION_QUERIES,
+                    "insert_person",
+                    &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+                ),
+            )
+            .await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    issue_1331_optimize_company_only(&db).await;
+    rendezvous.release();
+
+    writer
+        .await
+        .unwrap()
+        .expect("the insert commits after the optimize publication");
+    assert!(
+        !rendezvous.timed_out(),
+        "the insert stayed parked through optimize"
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, 5);
+    assert_eq!(
+        probes.mutation_reprepares.load(Ordering::Relaxed),
+        0,
+        "an optimize publication that compacted only another table made the insert prepare again"
+    );
+}
+
+/// Issue #1331: an update prepared before an `optimize` publication that
+/// compacted only another table must commit, not return `ReadSetChanged`
+/// (HTTP 409) to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn update_overlapping_an_optimize_publication_on_another_table_succeeds_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_company(&db, "acme").await;
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let writer = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move {
+            mutate_main(
+                &db,
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Alice")], &[("$age", 31)]),
+            )
+            .await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    issue_1331_optimize_company_only(&db).await;
+    rendezvous.release();
+
+    let outcome = writer.await.unwrap();
+    assert!(
+        !rendezvous.timed_out(),
+        "the update stayed parked through optimize"
+    );
+    if let Err(error) = &outcome {
+        panic!(
+            "an optimize publication that compacted only node:Company refused the update \
+             (read_set_changed = {}): {error}",
+            error.is_read_set_changed()
+        );
+    }
+}
+
+/// Give `node:Person` three fragments, so the next `optimize` compacts it
+/// and no other graph table.
+async fn issue_1331_fragment_person(db: &Session, prefix: &str) {
+    for n in 0..2 {
+        mutate_main(
+            db,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", &format!("{prefix}-{n}"))], &[("$age", 40)]),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Run `optimize` while a write is parked after staging, prove it compacted
+/// `node:Person` and no other table, and return the Lance version it pinned.
+async fn issue_1331_optimize_person_only(db: &Session) -> u64 {
+    let before = helpers::snapshot_main(db).await.unwrap();
+    let stats = db
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets;
+    let after = helpers::snapshot_main(db).await.unwrap();
+    let person = stats
+        .iter()
+        .find(|s| s.type_key == "node:Person")
+        .expect("optimize reports node:Person");
+    assert!(
+        person.committed() && person.fragments_removed > 1,
+        "optimize must compact node:Person: {person:?}"
+    );
+    for key in ["node:Company", "edge:Knows", "edge:WorksAt"] {
+        assert_eq!(
+            before.dataset(key).map(|e| e.published_dataset_version),
+            after.dataset(key).map(|e| e.published_dataset_version),
+            "optimize must leave {key} untouched"
+        );
+    }
+    helpers::pinned_version(db, "main", "node:Person").await
+}
+
+/// Park a write after staging, run `during` while it waits, release it, and
+/// return its outcome with the re-preparations and carries it took.
+async fn issue_1331_park_write<W, D>(
+    db: &Arc<Session>,
+    write: W,
+    during: D,
+) -> (omnigraph::error::Result<()>, u64, u64)
+where
+    W: std::future::Future<Output = omnigraph::error::Result<()>> + Send + 'static,
+    D: std::future::Future<Output = ()>,
+{
+    let _ = db;
+    let (outcome, probes) = park_write_while(write, during).await;
+    (
+        outcome,
+        probes.mutation_reprepares.load(Ordering::Relaxed),
+        probes
+            .writes_carried_over_row_preserving
+            .load(Ordering::Relaxed),
+    )
+}
+
+/// Park `write` after its staging, before its gates, run `during`, then let
+/// the write finish; returns its outcome and the probes it ran under.
+async fn park_write_while<W, D>(
+    write: W,
+    during: D,
+) -> (omnigraph::error::Result<()>, QueryIoProbes)
+where
+    W: std::future::Future<Output = omnigraph::error::Result<()>> + Send + 'static,
+    D: std::future::Future<Output = ()>,
+{
+    let probes = QueryIoProbes::default();
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let writer = {
+        let probes = probes.clone();
+        tokio::spawn(async move { with_query_io_probes(probes, write).await })
+    };
+    rendezvous.wait_until_reached().await;
+    during.await;
+    rendezvous.release();
+    let outcome = writer.await.unwrap();
+    assert!(!rendezvous.timed_out(), "the write stayed parked");
+    (outcome, probes)
+}
+
+/// Issue #1331: an insert into the very table an `optimize` publication
+/// compacted while the insert was staged commits without preparing again,
+/// and keeps the compaction: Lance's conflict resolver carries the staged
+/// insert over the rewrite, so the insert's detached commit reads the
+/// compacted version and the table's history stays one chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn insert_into_a_table_optimize_compacted_meanwhile_keeps_the_compaction_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_person(&db, "early").await;
+
+    let compacted = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let write = {
+        let db = Arc::clone(&db);
+        async move {
+            mutate_main(
+                &db,
+                MUTATION_QUERIES,
+                "insert_person",
+                &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        let compacted = std::sync::Arc::clone(&compacted);
+        async move {
+            *compacted.lock().unwrap() = Some(issue_1331_optimize_person_only(&db).await);
+        }
+    };
+    let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the insert commits over the compaction");
+    assert_eq!(reprepares, 0, "the insert prepared again");
+    assert_eq!(
+        carried, 1,
+        "the insert was carried over the compaction once"
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, 7);
+
+    let compacted = compacted.lock().unwrap().expect("optimize ran");
+    let compacted_fragments = pinned_fragments_at(&db, "node:Person", compacted).await;
+    let pinned = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    let transaction = pinned.read_transaction().await.unwrap().unwrap();
+    assert_eq!(
+        transaction.read_version, compacted,
+        "the insert's detached commit must read the compacted version"
+    );
+    assert_eq!(
+        pinned.get_fragments().len(),
+        compacted_fragments + 1,
+        "the compacted fragments plus the insert's own: the compaction stays"
+    );
+    let names = collect_column_strings(&read_table(&db, "node:Person").await, "name");
+    assert!(names.iter().any(|name| name == "Eve"));
+}
+
+/// An insert staged before an `optimize` publication cannot be carried once
+/// `cleanup` has collected a link of the run's chain: the links before the
+/// pinned tip are named by no `__manifest` version, so the collector deletes
+/// them (each link's files first, then its manifest), and the chain can no
+/// longer be read down to the insert's captured pin. The insert then treats
+/// the table as changed and prepares again from the current pin, as it did
+/// before a chain was read, instead of failing with the missing link's
+/// storage error. A sweep interrupted before it deleted the manifests leaves
+/// each link's manifest, which holds the link's transaction, so that chain
+/// still reads and the insert is carried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn insert_prepares_again_when_cleanup_collected_a_link_of_the_optimize_chain() {
+    for (sweep, expected_reprepares, expected_carried) in [
+        ("complete", 1, 0),
+        ("interrupted before its manifests", 0, 1),
+    ] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(init_and_load(&dir).await);
+        issue_1331_fragment_person(&db, "early").await;
+        // On a branch its process holds, the insert sees another handle's
+        // publication under the gates and tries to carry over it. That handle
+        // runs the maintenance, so the writer's own holds no cached copy of
+        // the chain and reads it from storage.
+        db.claim_branch_writer("main").await.unwrap();
+        let other = Arc::new(helpers::session(
+            Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap(),
+        ));
+        let captured = helpers::pinned_version(&db, "main", "node:Person").await;
+
+        let write = {
+            let db = Arc::clone(&db);
+            async move {
+                mutate_main(
+                    &db,
+                    MUTATION_QUERIES,
+                    "insert_person",
+                    &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let during = {
+            let other = Arc::clone(&other);
+            async move {
+                issue_1331_optimize_person_only(&other).await;
+                let tip =
+                    helpers::open_pinned_dataset_for_test(&other, "main", "node:Person").await;
+                let link = tip.read_transaction().await.unwrap().unwrap().read_version;
+                assert_ne!(
+                    link, captured,
+                    "optimize must chain a link between the captured pin and its tip"
+                );
+                let person_uri = node_table_uri(&other, "Person").await;
+                let swept = if sweep == "complete" {
+                    other.cleanup_as(keep_one(), None).await.unwrap()
+                } else {
+                    let _fp = catalog::CLEANUP_SWEEP_PRE_MANIFEST_DELETE.fire_always();
+                    other.cleanup_as(keep_one(), None).await.unwrap()
+                };
+                let person = swept
+                    .iter()
+                    .find(|stat| stat.type_key == "node:Person")
+                    .expect("cleanup reports node:Person");
+                let link_present = detached_versions(&person_uri).await.contains(&link);
+                if sweep == "complete" {
+                    assert!(
+                        person.error.is_none() && !link_present,
+                        "cleanup must collect the chain's unpinned link: {person:?}"
+                    );
+                } else {
+                    assert!(
+                        person.error.is_some() && link_present,
+                        "the interrupted sweep must leave the link's manifest: {person:?}"
+                    );
+                }
+            }
+        };
+        let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+        outcome.unwrap_or_else(|error| panic!("{sweep} sweep: the insert failed: {error}"));
+        assert_eq!(reprepares, expected_reprepares, "{sweep} sweep");
+        assert_eq!(carried, expected_carried, "{sweep} sweep");
+        assert_eq!(count_rows(&db, "node:Person").await, 7, "{sweep} sweep");
+        let names = collect_column_strings(&read_table(&db, "node:Person").await, "name");
+        assert!(names.iter().any(|name| name == "Eve"), "{sweep} sweep");
+    }
+}
+
+/// The fragment count of `table_key`'s Lance dataset at `version`.
+async fn pinned_fragments_at(db: &Session, table_key: &str, version: u64) -> usize {
+    helpers::open_pinned_dataset_for_test(db, "main", table_key)
+        .await
+        .checkout_version(version)
+        .await
+        .unwrap()
+        .get_fragments()
+        .len()
+}
+
+/// The ages of every `node:Person` row named `name`.
+async fn person_ages(db: &Session, name: &str) -> Vec<i32> {
+    person_ages_on(db, "main", name).await
+}
+
+async fn person_ages_on(db: &Session, branch: &str, name: &str) -> Vec<i32> {
+    helpers::read_table_branch(db, branch, "node:Person")
+        .await
+        .iter()
+        .flat_map(|batch| {
+            let names = batch
+                .column_by_name("name")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone();
+            let ages = batch
+                .column_by_name("age")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .clone();
+            (0..batch.num_rows())
+                .filter(|row| names.value(*row) == name)
+                .map(|row| ages.value(row))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Issue #1331: an update of a row in a fragment the `optimize` compaction
+/// left alone commits over the compaction: the seed load's fragment holds
+/// Alice and the run merges only the two one-row insert fragments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn update_beside_the_fragments_optimize_rewrote_commits_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_person(&db, "early").await;
+
+    let write = {
+        let db = Arc::clone(&db);
+        async move {
+            mutate_main(
+                &db,
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        async move {
+            issue_1331_optimize_person_only(&db).await;
+        }
+    };
+    let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the update touches no rewritten fragment");
+    assert_eq!(reprepares, 0);
+    assert_eq!(carried, 1, "the update was carried over the compaction");
+    assert_eq!(person_ages(&db, "Alice").await, vec![99]);
+    assert_eq!(count_rows(&db, "node:Person").await, 6);
+}
+
+/// Issue #1331: an update of a row whose fragment an `optimize` publication
+/// rewrote meanwhile cannot be carried (Lance's conflict rules refuse an
+/// `Update` over an overlapping `Rewrite`), but every publication in between
+/// changed no row, so the rows the update read still hold: it prepares again,
+/// once, under the writer gates, and commits instead of returning
+/// `ReadSetChanged` to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn update_of_a_fragment_optimize_rewrote_meanwhile_prepares_again_under_the_gates_issue_1331()
+{
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_person(&db, "early").await;
+
+    let write = {
+        let db = Arc::clone(&db);
+        async move {
+            mutate_main(
+                &db,
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "early-0")], &[("$age", 99)]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        async move {
+            issue_1331_optimize_person_only(&db).await;
+        }
+    };
+    let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the update commits after preparing again over the rewrite");
+    assert_eq!(
+        reprepares, 1,
+        "the refused carry sends the update back once"
+    );
+    assert_eq!(carried, 0, "a refused carry is not counted as a carry");
+    assert_eq!(person_ages(&db, "early-0").await, vec![99]);
+    assert_eq!(count_rows(&db, "node:Person").await, 6);
+}
+
+/// Issue #1331: an upsert of a row in a fragment the `optimize` publication
+/// rewrote, a keyed insert of an existing key or a load merge, cannot be
+/// carried either; it prepares again once, under the writer gates, and
+/// commits the new value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_1331() {
+    for kind in ["keyed insert", "load merge"] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(init_and_load(&dir).await);
+        issue_1331_fragment_person(&db, "early").await;
+
+        let write = {
+            let db = Arc::clone(&db);
+            async move {
+                if kind == "keyed insert" {
+                    mutate_main(
+                        &db,
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &mixed_params(&[("$name", "early-0")], &[("$age", 77)]),
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    db.load(
+                        "main",
+                        r#"{"type":"Person","data":{"name":"early-0","age":77}}"#,
+                        LoadMode::Merge,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            }
+        };
+        let during = {
+            let db = Arc::clone(&db);
+            async move {
+                issue_1331_optimize_person_only(&db).await;
+            }
+        };
+        let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+        outcome.unwrap_or_else(|error| panic!("{kind} refused: {error}"));
+        assert_eq!(
+            reprepares, 1,
+            "{kind}: one send-back, then the gated attempt"
+        );
+        assert_eq!(carried, 0, "{kind}");
+        assert_eq!(person_ages(&db, "early-0").await, vec![77], "{kind}");
+        assert_eq!(count_rows(&db, "node:Person").await, 6, "{kind}");
+    }
+}
+
+/// Issue #1369: a write sent back prepares again holding its branch's writer
+/// gates, which are not reentrant, so its preparation must take no writer
+/// gate. The engine checks that: every attempt prepares inside a preparation
+/// scope, where a writer-gate acquisition refuses instead of waiting on the
+/// attempt's own gates (`write_queue::tests`). Each writer, a mutation, a load
+/// and a Blob write, is sent back once here, and its gated second attempt
+/// prepares inside that scope and commits. That it committed is the proof:
+/// `WriteAttempt::admit` refuses an attempt prepared outside the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn each_writers_gated_attempt_prepares_with_the_gate_check_issue_1369() {
+    for kind in ["mutation", "load", "Blob write"] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (outcome, probes) = if kind == "Blob write" {
+            // A note update between the put's staging and its gates sends
+            // the put back.
+            let db = Arc::new(seed_blob_write_graph(dir.path().to_str().unwrap()).await);
+            let write = {
+                let db = Arc::clone(&db);
+                async move {
+                    db.put_blob_at_as(
+                        "main",
+                        readme("content"),
+                        Bytes::from_static(b"gated"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            let during = {
+                let db = Arc::clone(&db);
+                async move { set_readme_note(&db, "n1").await }
+            };
+            let parked = park_write_while(write, during).await;
+            assert_eq!(
+                read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("content")).await,
+                b"gated"
+            );
+            parked
+        } else {
+            // An optimize that rewrites the row's fragment sends the update
+            // or the merge back: Lance refuses to carry it over the rewrite.
+            let db = Arc::new(init_and_load(&dir).await);
+            issue_1331_fragment_person(&db, "early").await;
+            let write = {
+                let db = Arc::clone(&db);
+                async move {
+                    if kind == "mutation" {
+                        mutate_main(
+                            &db,
+                            MUTATION_QUERIES,
+                            "set_age",
+                            &mixed_params(&[("$name", "early-0")], &[("$age", 77)]),
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        db.load(
+                            "main",
+                            r#"{"type":"Person","data":{"name":"early-0","age":77}}"#,
+                            LoadMode::Merge,
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                }
+            };
+            let during = {
+                let db = Arc::clone(&db);
+                async move {
+                    issue_1331_optimize_person_only(&db).await;
+                }
+            };
+            let parked = park_write_while(write, during).await;
+            assert_eq!(person_ages(&db, "early-0").await, vec![77], "{kind}");
+            parked
+        };
+        outcome.unwrap_or_else(|error| panic!("{kind} refused: {error}"));
+        assert_eq!(
+            probes.mutation_reprepares.load(Ordering::Relaxed),
+            1,
+            "{kind}: one send-back, then the gated attempt"
+        );
+    }
+}
+
+/// Run `optimize` on `db` over `table_key` alone, as a server runs it (its
+/// authority captured again under the gates when a writer moved main while it
+/// waited), and prove it compacted the table.
+async fn issue_1331_optimize_only(db: &Session, table_key: &str) {
+    let stats = db
+        .optimize_as(
+            None,
+            omnigraph::db::OptimizeRequest::default()
+                .with_datasets([table_key])
+                .with_authority(omnigraph::db::AuthorityCapture::UnderGates),
+        )
+        .await
+        .unwrap()
+        .datasets;
+    let stat = stats
+        .iter()
+        .find(|s| s.type_key == table_key)
+        .unwrap_or_else(|| panic!("optimize reports {table_key}"));
+    assert!(
+        stat.committed() && stat.fragments_removed > 1,
+        "optimize must compact {table_key}: {stat:?}"
+    );
+}
+
+/// Issue #1331: a write that an optimize on another handle of an unheld
+/// branch sent back (the publisher's CAS refuses it: its revalidation trusted
+/// the head probe it took beside its staging) prepares again under the writer
+/// gates, so the next optimize run, on that other handle, waits for it
+/// instead of publishing over the second attempt too. The write prepares
+/// again once, however many runs follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[serial]
+async fn a_write_another_handles_optimize_sent_back_holds_off_the_next_run_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_company(&db, "acme").await;
+    issue_1331_fragment_person(&db, "early").await;
+    let other = Arc::new(helpers::session(
+        Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap(),
+    ));
+
+    let parked = helpers::failpoint::ParkedCrossings::new(
+        &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
+        &[1, 2],
+    );
+    let probes = QueryIoProbes::default();
+    let writer = {
+        let db = Arc::clone(&db);
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            with_query_io_probes(
+                probes,
+                mutate_main(
+                    &db,
+                    MUTATION_QUERIES,
+                    "insert_person",
+                    &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+                ),
+            )
+            .await
+        })
+    };
+    parked.wait_until_reached(1).await;
+    issue_1331_optimize_only(&other, "node:Company").await;
+    parked.release(1);
+
+    // The second attempt is parked after its staging, holding main's gates.
+    parked.wait_until_reached(2).await;
+    let next_run = {
+        let other = Arc::clone(&other);
+        tokio::spawn(async move { issue_1331_optimize_only(&other, "node:Person").await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !next_run.is_finished(),
+        "the next run published over the write's gated attempt"
+    );
+    parked.release(2);
+
+    writer
+        .await
+        .unwrap()
+        .expect("the write commits on its gated attempt");
+    next_run.await.unwrap();
+    assert_eq!(
+        probes.mutation_reprepares.load(Ordering::Relaxed),
+        1,
+        "one send-back by the first run, none by the second"
+    );
+    assert_eq!(
+        probes
+            .writes_carried_over_row_preserving
+            .load(Ordering::Relaxed),
+        0
+    );
+    let fresh = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    assert_eq!(count_rows(&fresh, "node:Person").await, 7);
+}
+
+/// Issue #1331: on a branch its process holds, a write takes no head probe
+/// beside its staging, and a publication by any handle of the process is
+/// seen under the gates: an insert overtaken by an optimize, on its own handle
+/// or another, is carried without preparing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_on_a_held_branch_is_carried_over_any_handles_optimize_issue_1331() {
+    for optimizer in ["the writer's handle", "another handle"] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(init_and_load(&dir).await);
+        issue_1331_fragment_person(&db, "early").await;
+        db.claim_branch_writer("main").await.unwrap();
+        let other = Arc::new(helpers::session(
+            Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap(),
+        ));
+
+        let write = {
+            let db = Arc::clone(&db);
+            async move {
+                mutate_main(
+                    &db,
+                    MUTATION_QUERIES,
+                    "insert_person",
+                    &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let during = {
+            let runner = if optimizer == "another handle" {
+                Arc::clone(&other)
+            } else {
+                Arc::clone(&db)
+            };
+            async move {
+                issue_1331_optimize_only(&runner, "node:Person").await;
+            }
+        };
+        let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+        outcome.unwrap_or_else(|error| panic!("optimize on {optimizer}: {error}"));
+        assert_eq!(reprepares, 0, "optimize on {optimizer}");
+        assert_eq!(carried, 1, "optimize on {optimizer}");
+        assert_eq!(count_rows(&db, "node:Person").await, 7, "{optimizer}");
+    }
+}
+
+/// Issue #1331: a row change between a write's capture and its gates still
+/// sends an insert back to prepare again, even after an optimize
+/// publication: the carry crosses only commits that change no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn insert_still_reprepares_over_a_row_change_after_optimize_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    issue_1331_fragment_company(&db, "acme").await;
+
+    let write = {
+        let db = Arc::clone(&db);
+        async move {
+            mutate_main(
+                &db,
+                MUTATION_QUERIES,
+                "insert_person",
+                &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        async move {
+            issue_1331_optimize_company_only(&db).await;
+            mutate_main(
+                &db,
+                ISSUE_1331_COMPANY_INSERT,
+                "insert_company",
+                &params(&[("$name", "late")]),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the insert commits after preparing again");
+    assert_eq!(
+        reprepares, 1,
+        "a row change in between sends the insert back"
+    );
+    assert_eq!(carried, 0);
+    assert_eq!(count_rows(&db, "node:Person").await, 5);
+    assert_eq!(count_rows(&db, "node:Company").await, 5);
+}
+
+/// Issue #1331: a load staged before an `optimize` publication that
+/// compacted its own table commits without preparing again, in both the
+/// append and the overwrite modes; the overwrite used to return
+/// `ReadSetChanged` to the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn load_overlapping_an_optimize_publication_does_not_start_over_issue_1331() {
+    let appended = r#"{"type":"Person","data":{"name":"Loaded","age":50}}"#;
+    for (mode, data, expected_rows) in [
+        (LoadMode::Append, appended, 7),
+        (LoadMode::Overwrite, helpers::TEST_DATA, 4),
+    ] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(init_and_load(&dir).await);
+        issue_1331_fragment_person(&db, "early").await;
+
+        let write = {
+            let db = Arc::clone(&db);
+            async move { db.load("main", data, mode).await.map(|_| ()) }
+        };
+        let during = {
+            let db = Arc::clone(&db);
+            async move {
+                issue_1331_optimize_person_only(&db).await;
+            }
+        };
+        let (outcome, reprepares, carried) = issue_1331_park_write(&db, write, during).await;
+        outcome.unwrap_or_else(|error| panic!("{mode:?} load refused: {error}"));
+        assert_eq!(reprepares, 0, "{mode:?} load prepared again");
+        assert_eq!(carried, 1, "{mode:?} load was carried once");
+        assert_eq!(
+            count_rows(&db, "node:Person").await,
+            expected_rows,
+            "{mode:?} load rows"
+        );
+    }
+}
+
 /// A Blob write re-prepared after a competing write evaluates its
 /// precondition against the fresh base, and an unconditional write carries
 /// the row's other cells from that fresh base, never from the stale one.
@@ -1651,17 +2574,23 @@ async fn blob_put_reevaluates_its_precondition_and_recarries_the_row_after_a_com
 }
 
 /// A Blob write that re-prepares across an accepted-schema change or a
-/// delete-and-recreate of its branch fails closed, without effect.
+/// delete-and-recreate of its branch fails closed with `ReadSetChanged` for
+/// the member that changed, without effect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn blob_put_fails_closed_when_schema_or_branch_incarnation_changes_between_attempts() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(seed_blob_write_graph(dir.path().to_str().unwrap()).await);
-    let refused = |error: &OmniError| {
+    let refused = |error: &OmniError, member: &str| {
         matches!(error, OmniError::Manifest(manifest)
-            if manifest.kind == ManifestErrorKind::Conflict
-                && manifest.message.contains("changed incarnation or accepted schema"))
+        if matches!(
+            &manifest.details,
+            Some(omnigraph::error::ManifestConflictDetails::ReadSetChanged {
+                member: changed,
+                ..
+            }) if changed == member
+        ))
     };
     let parked_put = |branch: &'static str| {
         let db = Arc::clone(&db);
@@ -1690,7 +2619,7 @@ async fn blob_put_fails_closed_when_schema_or_branch_incarnation_changes_between
         .await
         .unwrap()
         .expect_err("a schema change refuses the retry");
-    assert!(refused(&error), "{error:?}");
+    assert!(refused(&error, "schema_ir_hash"), "{error:?}");
     assert_eq!(main_commit_count(&db).await, schema_commits);
     assert_eq!(
         read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("content")).await,
@@ -1710,7 +2639,7 @@ async fn blob_put_fails_closed_when_schema_or_branch_incarnation_changes_between
         .await
         .unwrap()
         .expect_err("a recreated branch refuses the retry");
-    assert!(refused(&error), "{error:?}");
+    assert!(refused(&error, "branch_identifier:feature"), "{error:?}");
     for branch in ["feature", "main"] {
         assert_eq!(
             read_managed_blob_bytes(&db, ReadTarget::branch(branch), readme("content")).await,
@@ -1796,22 +2725,24 @@ async fn a_write_after_publication_cannot_change_a_blob_put_receipt() {
 
 /// The coarse token is branch-wide: a commit to a table that the prepared
 /// mutation does not write can still invalidate schema/cardinality/RI inputs.
-/// A strict update therefore reports `ReadSetChanged` before moving its Person
-/// table HEAD when a disjoint Company commit wins during preparation.
+/// A strict update overtaken by a disjoint Company commit during preparation
+/// is therefore sent back before moving its Person table, and reruns on the
+/// new head under the writer gates instead of returning `ReadSetChanged`, so
+/// strict writes are not starved by writers that prepare again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn strict_mutation_rejects_disjoint_head_change_before_effects() {
+async fn strict_update_overtaken_by_a_disjoint_write_reruns_on_the_new_head_issue_1331() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(helpers::init_and_load(&dir).await);
-    assert_strict_update_refuses_head_change(db, "main").await;
+    assert_strict_update_reruns_over_head_change(db, "main").await;
 }
 
-/// The same refusal on a branch other than the handle's bound one, where
+/// The same rerun on a branch other than the handle's bound one, where
 /// revalidation trusts the captured manifest probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn named_branch_strict_mutation_rejects_head_change_before_effects() {
+async fn named_branch_strict_update_overtaken_reruns_on_the_new_head_issue_1331() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(helpers::init_and_load(&dir).await);
@@ -1824,46 +2755,53 @@ async fn named_branch_strict_mutation_rejects_head_change_before_effects() {
     )
     .await
     .unwrap();
-    assert_strict_update_refuses_head_change(db, "feature").await;
+    assert_strict_update_reruns_over_head_change(db, "feature").await;
 }
 
 /// Parks a strict Person update on `branch`, commits a disjoint Company insert
-/// on the same branch, and requires the refusal before any table effect.
-async fn assert_strict_update_refuses_head_change(
+/// on the same branch, and requires the update to commit after preparing
+/// again once, over the insert.
+async fn assert_strict_update_reruns_over_head_change(
     db: Arc<omnigraph::Session>,
     branch: &'static str,
 ) {
-    let rendezvous =
-        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
-    let writer_db = Arc::clone(&db);
-    let writer = tokio::spawn(async move {
-        writer_db
-            .mutate(
+    let companies_before = helpers::count_rows_branch(&db, branch, "node:Company").await;
+    let write = {
+        let db = Arc::clone(&db);
+        async move {
+            db.mutate(
                 branch,
                 OCC_DISJOINT_MUTATIONS,
                 "set_age",
                 &helpers::mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
             )
             .await
-    });
-
-    rendezvous.wait_until_reached().await;
-    db.mutate(
-        branch,
-        OCC_DISJOINT_MUTATIONS,
-        "insert_company",
-        &params(&[("$name", "ConcurrentCo")]),
-    )
-    .await
-    .expect("the disjoint Company insert commits while Person update is parked");
-    let _no_table_effect = catalog::MUTATION_POST_TABLE_COMMIT.fire_always();
-    rendezvous.release();
-
-    let err = writer
-        .await
-        .unwrap()
-        .expect_err("strict stale read set must fail rather than auto-reprepare");
-    assert_refused_before_effects(err, &format!("graph_head:{branch}"));
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        async move {
+            db.mutate(
+                branch,
+                OCC_DISJOINT_MUTATIONS,
+                "insert_company",
+                &params(&[("$name", "ConcurrentCo")]),
+            )
+            .await
+            .expect("the disjoint Company insert commits while Person update is parked");
+        }
+    };
+    let (outcome, reprepares, _) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the overtaken strict update commits on the new head");
+    assert_eq!(reprepares, 1, "the update prepared again once");
+    assert_eq!(
+        helpers::count_rows_branch(&db, branch, "node:Company").await,
+        companies_before + 1,
+        "the overtaking insert stays"
+    );
+    let ages = person_ages_on(&db, branch, "Alice").await;
+    assert_eq!(ages, vec![99], "the update applied on the new head");
 }
 
 /// With `MUTATION_POST_TABLE_COMMIT` armed, a write that reached a table effect
@@ -1948,10 +2886,135 @@ async fn named_branch_write_refuses_delete_recreate_before_effects() {
     assert_eq!(helpers::graph_native_ref(&uri, "feature").await, new_ref);
 }
 
+/// An overtaken write that selects existing rows prepares again only on the
+/// schema its first attempt was compiled against: an update and an overwrite
+/// load whose later attempt sees an accepted schema change are refused with
+/// `ReadSetChanged` for `schema_ir_hash`, without effect, while an insert
+/// overtaken the same way crosses the change and commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn rerun_across_a_schema_change_refuses_updates_and_overwrites_issue_1331() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    let company = "node Company {\n    name: String @key\n}";
+    assert!(helpers::TEST_SCHEMA.contains(company));
+    let with = |properties: &str| {
+        helpers::TEST_SCHEMA.replace(
+            company,
+            &format!("node Company {{\n    name: String @key\n{properties}}}"),
+        )
+    };
+    let ages_before = person_ages_on(&db, "main", "Alice").await;
+
+    let update = {
+        let db = Arc::clone(&db);
+        async move {
+            db.mutate(
+                "main",
+                OCC_DISJOINT_MUTATIONS,
+                "set_age",
+                &mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let schema_commits = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let during = {
+        let db = Arc::clone(&db);
+        let schema_commits = std::sync::Arc::clone(&schema_commits);
+        let schema = with("    tag: String?\n");
+        async move {
+            db.apply_schema(&schema).await.unwrap();
+            *schema_commits.lock().unwrap() = main_commit_count(&db).await;
+        }
+    };
+    let (outcome, reprepares, _) = issue_1331_park_write(&db, update, during).await;
+    let error = outcome.expect_err("a schema change refuses the update's rerun");
+    assert_refused_before_effects(error, "schema_ir_hash");
+    assert_eq!(
+        reprepares, 1,
+        "the update prepared again once, then refused"
+    );
+    assert_eq!(
+        main_commit_count(&db).await,
+        *schema_commits.lock().unwrap(),
+        "the refused update published nothing"
+    );
+    assert_eq!(person_ages_on(&db, "main", "Alice").await, ages_before);
+
+    let people_before = count_rows(&db, "node:Person").await;
+    let overwrite = {
+        let db = Arc::clone(&db);
+        async move {
+            db.load(
+                "main",
+                r#"{"type":"Person","data":{"name":"Alice","age":31}}
+{"type":"Person","data":{"name":"Bob","age":25}}
+{"type":"Person","data":{"name":"Charlie","age":35}}
+{"type":"Person","data":{"name":"Diana","age":28}}"#,
+                LoadMode::Overwrite,
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        let schema_commits = std::sync::Arc::clone(&schema_commits);
+        let schema = with("    tag: String?\n    region: String?\n");
+        async move {
+            db.apply_schema(&schema).await.unwrap();
+            *schema_commits.lock().unwrap() = main_commit_count(&db).await;
+        }
+    };
+    let (outcome, reprepares, _) = issue_1331_park_write(&db, overwrite, during).await;
+    let error = outcome.expect_err("a schema change refuses the overwrite's rerun");
+    assert_refused_before_effects(error, "schema_ir_hash");
+    assert_eq!(
+        reprepares, 1,
+        "the overwrite prepared again once, then refused"
+    );
+    assert_eq!(
+        main_commit_count(&db).await,
+        *schema_commits.lock().unwrap(),
+        "the refused overwrite published nothing"
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+    assert_eq!(person_ages_on(&db, "main", "Alice").await, ages_before);
+
+    let companies_before = count_rows(&db, "node:Company").await;
+    let insert = {
+        let db = Arc::clone(&db);
+        async move {
+            db.mutate(
+                "main",
+                OCC_DISJOINT_MUTATIONS,
+                "insert_company",
+                &params(&[("$name", "AfterSchemaCo")]),
+            )
+            .await
+            .map(|_| ())
+        }
+    };
+    let during = {
+        let db = Arc::clone(&db);
+        let schema = with("    tag: String?\n    region: String?\n    size: I32?\n");
+        async move {
+            db.apply_schema(&schema).await.unwrap();
+        }
+    };
+    let (outcome, reprepares, _) = issue_1331_park_write(&db, insert, during).await;
+    outcome.expect("an insert crosses a schema change on its rerun");
+    assert_eq!(reprepares, 1, "the insert prepared again once");
+    assert_eq!(count_rows(&db, "node:Company").await, companies_before + 1);
+}
+
 /// A caller graph-head precondition is terminal even when the race occurs
-/// after the initial capture. Update and delete are intentionally not eligible
-/// for internal reprepare, so the authoritative under-gate check must map both
-/// shapes to `PreconditionFailed` rather than leaking the engine's internal
+/// after the initial capture. The under-gate check maps a moved head to
+/// `PreconditionFailed` for a conditional update and a conditional delete,
+/// which never prepare again, rather than leaking the engine's internal
 /// `ReadSetChanged` classification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -2128,6 +3191,124 @@ async fn conditional_update_and_delete_races_return_precondition_failed_before_e
     );
 }
 
+const CARD_RACE_SCHEMA: &str = r#"
+node Task { name: String @key }
+node Agent { name: String @key }
+edge HeldBy: Task -> Agent @card(0..1)
+"#;
+
+const CARD_RACE_SEED: &str = r#"{"type":"Task","data":{"name":"task-0"}}
+{"type":"Agent","data":{"name":"a"}}
+{"type":"Agent","data":{"name":"b"}}"#;
+
+const CARD_RACE_MUTATIONS: &str = r#"
+query hold($task: String, $agent: String) {
+    insert HeldBy { from: $task, to: $agent }
+}
+"#;
+
+/// Issue #1424: two conditional writers read the same head and each insert
+/// the one edge a `@card(0..1)` allows. The loser passed its precondition
+/// before the winner published, so its live `@card` count sees the winner's
+/// edge; that read is past the caller's head, and the loser must report its
+/// failed precondition (412 on the server), not a `@card` violation.
+///
+/// One row on `main` and one on a named branch forked from it and never
+/// written: there the gate and the live read both take the head the fork
+/// inherits, and the winner (itself a conditional `@card` insert) is the
+/// fork's first write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn conditional_edge_insert_that_loses_the_race_fails_its_precondition_issue_1424() {
+    for branch in ["main", "review"] {
+        conditional_edge_insert_loses_the_race(branch).await;
+    }
+}
+
+async fn conditional_edge_insert_loses_the_race(branch: &str) {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), CARD_RACE_SCHEMA)
+            .await
+            .unwrap(),
+    ));
+    db.load_jsonl(CARD_RACE_SEED, LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    if branch != "main" {
+        db.branch_create(branch).await.unwrap();
+    }
+    let read_head = branch_head_commit_id(dir.path(), branch).await.unwrap();
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_EXECUTE_PRE_VALIDATE);
+    let loser = {
+        let db = Arc::clone(&db);
+        let read_head = read_head.clone();
+        let branch = branch.to_string();
+        tokio::spawn(async move {
+            db.mutate_as_with_expected_head(
+                &branch,
+                CARD_RACE_MUTATIONS,
+                "hold",
+                &params(&[("$task", "task-0"), ("$agent", "a")]),
+                None,
+                Some(&read_head),
+            )
+            .await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    db.mutate_as_with_expected_head(
+        branch,
+        CARD_RACE_MUTATIONS,
+        "hold",
+        &params(&[("$task", "task-0"), ("$agent", "b")]),
+        None,
+        Some(&read_head),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{branch}: the winner's precondition holds: {err}"));
+    let winner_head = branch_head_commit_id(dir.path(), branch).await.unwrap();
+    rendezvous.release();
+
+    let err = loser
+        .await
+        .unwrap()
+        .expect_err("the loser's precondition must fail");
+    assert!(!rendezvous.timed_out(), "{branch}: the loser stayed parked");
+    match err {
+        OmniError::PreconditionFailed {
+            branch: refused,
+            expected,
+            actual,
+        } => {
+            assert_eq!(refused, branch);
+            assert_eq!(expected, read_head);
+            assert_eq!(actual.as_deref(), Some(winner_head.as_str()));
+        }
+        other => panic!(
+            "{branch}: the losing conditional write must be PreconditionFailed, got: {other}"
+        ),
+    }
+    assert_eq!(
+        branch_head_commit_id(dir.path(), branch).await.unwrap(),
+        winner_head,
+        "{branch}: the loser must not commit"
+    );
+    assert_eq!(count_rows_branch(&db, branch, "edge:HeldBy").await, 1);
+    if branch != "main" {
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "main").await.unwrap(),
+            main_head,
+            "neither write reaches main"
+        );
+        assert_eq!(count_rows(&db, "edge:HeldBy").await, 0);
+    }
+}
+
 /// A fresh named branch needs its inherited lineage fallback because it has no
 /// exact branch-head row. If that second read fails after opening the
 /// replacement manifest, the warm handle must keep its previous manifest and
@@ -2284,22 +3465,22 @@ async fn append_load_revalidates_unique_after_pre_effect_authority_change() {
     assert_eq!(collect_column_strings(&users, "name"), vec!["winner"]);
 }
 
-/// Overwrite is strict because its replacement image was computed from the
-/// captured branch state. Even a disjoint graph commit invalidates that coarse
-/// read token, and rejection must happen before the overwritten table moves.
+/// An overwrite load overtaken by a disjoint graph commit during preparation
+/// is sent back before the overwritten table moves, and reruns on the new
+/// head: the replacement image is the load's input, so the rerun replaces
+/// the table with the same rows, and the overtaking commit stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn overwrite_load_rejects_disjoint_head_change_before_effects() {
+async fn overwrite_load_overtaken_by_a_disjoint_write_reruns_on_the_new_head_issue_1331() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = std::sync::Arc::new(helpers::init_and_load(&dir).await);
+    let companies_before = count_rows(&db, "node:Company").await;
 
-    let rendezvous =
-        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
-    let writer_a_db = std::sync::Arc::clone(&db);
-    let writer_a = tokio::spawn(async move {
-        writer_a_db
-            .load(
+    let write = {
+        let db = std::sync::Arc::clone(&db);
+        async move {
+            db.load(
                 "main",
                 r#"{"type":"Person","data":{"name":"Alice","age":31}}
 {"type":"Person","data":{"name":"Bob","age":25}}
@@ -2308,64 +3489,52 @@ async fn overwrite_load_rejects_disjoint_head_change_before_effects() {
                 LoadMode::Overwrite,
             )
             .await
-    });
-
-    rendezvous.wait_until_reached().await;
-    db.mutate(
-        "main",
-        OCC_DISJOINT_MUTATIONS,
-        "insert_company",
-        &params(&[("$name", "ConcurrentCo")]),
-    )
-    .await
-    .expect("the disjoint Company insert commits while overwrite is parked");
-
-    let winner_person_pin = helpers::snapshot_main(&db)
-        .await
-        .unwrap()
-        .dataset("node:Person")
-        .unwrap()
-        .published_dataset_version;
-    let person_uri = node_table_uri(&db, "Person").await;
-    let winner_person_head = lance::Dataset::open(&person_uri)
-        .await
-        .unwrap()
-        .latest_version_id()
-        .await
-        .unwrap();
-    rendezvous.release();
-
-    let err = writer_a
-        .await
-        .unwrap()
-        .expect_err("strict overwrite must reject the changed read set");
-    let OmniError::Manifest(manifest_err) = err else {
-        panic!("expected a typed manifest conflict");
+            .map(|_| ())
+        }
     };
-    assert!(matches!(
-        manifest_err.details,
-        Some(omnigraph::error::ManifestConflictDetails::ReadSetChanged {
-            ref member,
-            ..
-        }) if member == "graph_head:main"
-    ));
-
-    let final_person_pin = helpers::snapshot_main(&db)
+    let winner_pin = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let during = {
+        let db = std::sync::Arc::clone(&db);
+        let winner_pin = std::sync::Arc::clone(&winner_pin);
+        async move {
+            db.mutate(
+                "main",
+                OCC_DISJOINT_MUTATIONS,
+                "insert_company",
+                &params(&[("$name", "ConcurrentCo")]),
+            )
+            .await
+            .expect("the disjoint Company insert commits while overwrite is parked");
+            *winner_pin.lock().unwrap() = Some(
+                helpers::snapshot_main(&db)
+                    .await
+                    .unwrap()
+                    .dataset("node:Person")
+                    .unwrap()
+                    .published_dataset_version,
+            );
+        }
+    };
+    let (outcome, reprepares, _) = issue_1331_park_write(&db, write, during).await;
+    outcome.expect("the overtaken overwrite commits on the new head");
+    assert_eq!(reprepares, 1, "the overwrite prepared again once");
+    assert_eq!(person_ages(&db, "Alice").await, vec![31]);
+    assert_eq!(count_rows(&db, "node:Person").await, 4);
+    assert_eq!(
+        count_rows(&db, "node:Company").await,
+        companies_before + 1,
+        "the overtaking insert stays"
+    );
+    let final_pin = helpers::snapshot_main(&db)
         .await
         .unwrap()
         .dataset("node:Person")
         .unwrap()
         .published_dataset_version;
-    let final_person_head = lance::Dataset::open(&person_uri)
-        .await
-        .unwrap()
-        .latest_version_id()
-        .await
-        .unwrap();
-    assert_eq!(
-        (final_person_pin, final_person_head),
-        (winner_person_pin, winner_person_head),
-        "overwrite rejection must happen before any Person table effect"
+    assert_ne!(
+        Some(final_pin),
+        *winner_pin.lock().unwrap(),
+        "the rerun published the Person table once more"
     );
 }
 
@@ -3208,12 +4377,10 @@ async fn sibling_branch_creates_exclude_at_the_schema_gate() {
     db.branch_create("b").await.unwrap();
     let db = std::sync::Arc::new(db);
 
-    let after_inventory = helpers::failpoint::Rendezvous::park_first(
-        &catalog::BRANCH_CREATE_POST_INVENTORY_PRE_NATIVE,
-    );
+    let after_row = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CREATE_POST_ROW);
     let first_db = std::sync::Arc::clone(&db);
     let first = tokio::spawn(async move { first_db.branch_create("feature").await });
-    after_inventory.wait_until_reached().await;
+    after_row.wait_until_reached().await;
 
     let queued = helpers::failpoint::Rendezvous::park_first(&catalog::SCHEMA_GATE_EXCLUSIVE_QUEUED);
     let second_db = std::sync::Arc::clone(&db);
@@ -3226,11 +4393,11 @@ async fn sibling_branch_creates_exclude_at_the_schema_gate() {
     assert!(
         !second.is_finished(),
         "a sibling create must wait at the schema gate while the first create sits \
-         between its inventory and its native create"
+         between its row and its tree"
     );
     queued.release();
 
-    after_inventory.release();
+    after_row.release();
     first
         .await
         .unwrap()
@@ -4100,7 +5267,13 @@ async fn schema_apply_retry_preserves_the_original_empty_create() {
         assert_eq!(entry.published_dataset_version, if changed { 2 } else { 1 });
         assert_eq!(entry.version_metadata.staged_version().is_some(), changed);
         assert_eq!(entry.version_metadata.last_linear_version(), Some(1));
-        recovered.repair_report_as(None).await.unwrap();
+        let plan = recovered.cleanup_plan(keep_one()).await.unwrap();
+        let company_plan = main_plan(&plan, "node:Company");
+        assert!(company_plan.errors.is_empty(), "{company_plan:?}");
+        assert!(
+            company_plan.foreign_versions.is_empty(),
+            "the qualified original version is no foreign commit: {company_plan:?}"
+        );
         recovered.ensure_indices_as(None).await.unwrap();
         let cleaned = recovered.cleanup_as(keep_one(), None).await.unwrap();
         assert!(cleaned.iter().all(|row| row.error.is_none()), "{cleaned:?}");
@@ -4559,7 +5732,7 @@ async fn optimize_pre_publish_failure_leaves_no_residue() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .expect("the retry re-plans from the pins")
-        .tables;
+        .datasets;
     assert!(
         stats.iter().any(|stat| stat.committed()),
         "the retry compacts what the failed attempt staged again"
@@ -4652,7 +5825,7 @@ async fn optimize_lost_publish_acknowledgement_leaves_published_detached_pins() 
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     assert!(
         stats
             .iter()
@@ -4775,7 +5948,7 @@ node Embedding {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     let work = stats
         .iter()
         .find(|stat| stat.type_key == "node:Work")
@@ -4843,7 +6016,7 @@ async fn optimize_table_failure_fails_only_that_table_and_publishes_the_rest() {
             .unwrap()
     };
     let failed = report
-        .tables
+        .datasets
         .iter()
         .filter(|stat| stat.outcome == omnigraph::db::TableOptimizeOutcome::Failed)
         .collect::<Vec<_>>();
@@ -4855,7 +6028,7 @@ async fn optimize_table_failure_fails_only_that_table_and_publishes_the_rest() {
         "{failed:?}"
     );
     let published = report
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.committed())
         .expect("the other table publishes");
@@ -4902,7 +6075,7 @@ async fn optimize_table_failure_fails_only_that_table_and_publishes_the_rest() {
         .await
         .unwrap();
     let compacted = retry
-        .tables
+        .datasets
         .iter()
         .filter(|stat| stat.committed())
         .map(|stat| stat.type_key.as_str())
@@ -4911,6 +6084,305 @@ async fn optimize_table_failure_fails_only_that_table_and_publishes_the_rest() {
         compacted,
         [failed.type_key.as_str()],
         "the next run compacts the failed table: {retry:?}"
+    );
+}
+
+/// The fold and the index build are separate links. When the build fails
+/// after the fold committed, the fold still publishes, whether or not a
+/// rewrite came before it: the table is `optimized` with the reason
+/// `index_failed`, keeps the reason for an unrelated pending index, and
+/// publishes the rebuilt index. The next run builds the index that failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(optimize)]
+async fn optimize_keeps_a_tables_fold_when_its_index_build_fails() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let schema = "node Doc {\n    slug: String @key\n    n: I64 @index\n    embedding: Vector(8)? @index\n    secondary: Vector(8)? @index\n}\n";
+    let db = helpers::session(Omnigraph::init(&uri, schema).await.unwrap());
+    // The scalar indexes build. Both vector columns start out empty.
+    db.load_jsonl(
+        "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"n\":1}}\n\
+         {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"n\":2}}",
+        LoadMode::Merge,
+    )
+    .await
+    .unwrap();
+    let pending = db.ensure_indices_as(None).await.unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "both vector indexes are pending: {pending:?}"
+    );
+    let secondary = pending
+        .iter()
+        .find(|entry| entry.property == "secondary")
+        .expect("the secondary vector has no training data");
+    // Rows with vectors, in a second fragment the built indexes do not cover:
+    // the fold has work, and the vector index can now be built.
+    db.load_jsonl(
+        "{\"type\":\"Doc\",\"data\":{\"slug\":\"d3\",\"n\":3,\"embedding\":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}}\n\
+         {\"type\":\"Doc\",\"data\":{\"slug\":\"d4\",\"n\":4,\"embedding\":[0.8,0.7,0.6,0.5,0.4,0.3,0.2,0.1]}}",
+        LoadMode::Merge,
+    )
+    .await
+    .unwrap();
+    let doc = |snapshot: &omnigraph::db::Snapshot| snapshot.dataset("node:Doc").unwrap().clone();
+    let before = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    let table = before.open_dataset("node:Doc").await.unwrap();
+    assert!(
+        matches!(
+            table.index_coverage("n").await.unwrap(),
+            omnigraph::IndexCoverage::Degraded { .. }
+        ),
+        "the appended fragment lags the index"
+    );
+    assert!(!table.has_vector_index("embedding").await.unwrap());
+
+    let request = || omnigraph::db::OptimizeRequest::default().with_datasets(["node:Doc"]);
+    let report = {
+        // The table crosses the seam once per index link: its fold first,
+        // then its index build.
+        let _failpoint = catalog::OPTIMIZE_BEFORE_INDEX_LINK.fire_once_at(2);
+        let probes = omnigraph::instrumentation::IndexBuildProbes::rendezvous(2);
+        let request = request().with_concurrency(omnigraph::db::OptimizeConcurrency::new(1, 2));
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            omnigraph::instrumentation::with_index_build_probes(
+                probes.clone(),
+                Box::pin(db.optimize_as(None, request)),
+            ),
+        )
+        .await
+        .expect("the identity and n BTREE folds must overlap")
+        .unwrap();
+        assert_eq!(probes.entered(), 2, "both lagging BTREEs were rebuilt");
+        report
+    };
+    assert!(report.graph_commit_id.is_some(), "{report:?}");
+    let stat = &report.datasets[0];
+    assert_eq!(
+        stat.outcome,
+        omnigraph::db::TableOptimizeOutcome::Optimized,
+        "{stat:?}"
+    );
+    assert_eq!(stat.reason(), Some("index_failed"), "{stat:?}");
+    assert!(stat.pending_indexes.contains(secondary), "{stat:?}");
+    let index_failure = stat
+        .index_failure
+        .as_ref()
+        .unwrap_or_else(|| panic!("the build's failure is reported: {stat:?}"));
+    assert!(
+        index_failure
+            .to_string()
+            .contains("optimize.before_index_link"),
+        "{index_failure}"
+    );
+    let after = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    // Lance 13 plans no compaction across fragments an index covers
+    // differently, so this run may hold no rewrite; the fold is published
+    // either way.
+    assert_eq!(
+        doc(&after).published_dataset_version,
+        doc(&before).published_dataset_version + 1 + u64::from(stat.fragments_removed > 0),
+        "the fold, and the rewrite if the run had one, are the links published"
+    );
+    let table = after.open_dataset("node:Doc").await.unwrap();
+    assert!(
+        matches!(
+            table.index_coverage("n").await.unwrap(),
+            omnigraph::IndexCoverage::Indexed
+        ),
+        "the fold that committed before the failure is published"
+    );
+    assert!(
+        !table.has_vector_index("embedding").await.unwrap(),
+        "the build that failed is not"
+    );
+    assert_eq!(helpers::count_rows(&db, "node:Doc").await, 4);
+
+    // The next run finds the table folded and builds the vector index.
+    let retry = db.optimize_as(None, request()).await.unwrap();
+    let stat = &retry.datasets[0];
+    assert!(stat.committed(), "{stat:?}");
+    assert_eq!(stat.reason(), None, "{stat:?}");
+    assert!(stat.index_failure.is_none(), "{stat:?}");
+    assert!(stat.pending_indexes.contains(secondary), "{stat:?}");
+    let retried = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    let table = retried.open_dataset("node:Doc").await.unwrap();
+    assert!(table.has_vector_index("embedding").await.unwrap());
+    assert!(matches!(
+        table.index_coverage("n").await.unwrap(),
+        omnigraph::IndexCoverage::Indexed
+    ));
+    assert_eq!(helpers::count_rows(&db, "node:Doc").await, 4);
+}
+
+/// A table's rewrite and its index link are independent derived state: when
+/// the index link fails after the rewrite committed, the rewrite still
+/// publishes, and the table is `optimized` and reports the failure, instead
+/// of the finished rewrite being discarded and paid for again by every run
+/// until the index builds. The next run stages only the index link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(optimize)]
+async fn optimize_publishes_a_tables_rewrite_when_its_index_link_fails() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    use lance::index::DatasetIndexExt;
+
+    seed_two_productive_optimize_tables(&uri).await;
+    let db = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    let pin = |snapshot: &omnigraph::db::Snapshot, key: &str| {
+        snapshot.dataset(key).unwrap().published_dataset_version
+    };
+    let snapshot_before = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    let commits_before = db.list_commits(Some("main")).await.unwrap().len();
+
+    let report = {
+        let _failpoint = catalog::OPTIMIZE_BEFORE_INDEX_LINK.fire_always();
+        db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+            .await
+            .unwrap()
+    };
+    assert!(report.graph_commit_id.is_some(), "{report:?}");
+    assert_eq!(
+        db.list_commits(Some("main")).await.unwrap().len(),
+        commits_before + 1,
+        "the rewrites publish in one commit"
+    );
+    let snapshot_after = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    for key in ["node:Company", "node:Person"] {
+        let stat = report
+            .datasets
+            .iter()
+            .find(|stat| stat.type_key == key)
+            .unwrap();
+        assert_eq!(
+            stat.outcome,
+            omnigraph::db::TableOptimizeOutcome::Optimized,
+            "{stat:?}"
+        );
+        assert!(stat.fragments_removed > 1, "{key} was compacted: {stat:?}");
+        assert!(stat.failure.is_none(), "{stat:?}");
+        let index_failure = stat
+            .index_failure
+            .as_ref()
+            .unwrap_or_else(|| panic!("{key} reports its index link's failure: {stat:?}"));
+        assert_eq!(
+            index_failure.completion_evidence(),
+            Some(omnigraph::error::CompletionEvidence::Unpublished),
+            "{index_failure}"
+        );
+        assert!(
+            index_failure
+                .to_string()
+                .contains("optimize.before_index_link"),
+            "{index_failure}"
+        );
+        assert_eq!(
+            stat.reason(),
+            Some("index_failed"),
+            "{key}: the outcome carries the typed reason: {stat:?}"
+        );
+        assert_eq!(
+            pin(&snapshot_after, key),
+            pin(&snapshot_before, key) + 1,
+            "{key}: the rewrite is the one link published"
+        );
+        let table = helpers::open_pinned_dataset_for_test(&db, "main", key).await;
+        assert_eq!(table.get_fragments().len(), 1, "{key} is compacted");
+        assert!(
+            table.load_indices().await.unwrap().iter().all(|index| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|bitmap| bitmap.is_empty())
+            }),
+            "{key}: no index was built"
+        );
+    }
+    // A table with no rewrite has nothing to publish without its index link:
+    // that failure is the table's.
+    for stat in report
+        .datasets
+        .iter()
+        .filter(|stat| !stat.type_key.starts_with("node:"))
+    {
+        assert!(stat.index_failure.is_none(), "{stat:?}");
+        assert_eq!(stat.reason(), None, "{stat:?}");
+        assert!(!stat.committed(), "{stat:?}");
+    }
+    assert_eq!(helpers::count_rows(&db, "node:Person").await, 4);
+    assert_eq!(helpers::count_rows(&db, "node:Company").await, 4);
+
+    // Only the index build remains. Even when its subsequent coverage read
+    // fails, the published pin must include that build.
+    let request =
+        || omnigraph::db::OptimizeRequest::default().with_datasets(["node:Company", "node:Person"]);
+    let retry = {
+        let _failpoint = catalog::FULL_TEXT_COVERAGE_READ.fire_always();
+        db.optimize_as(None, request()).await.unwrap()
+    };
+    assert!(retry.graph_commit_id.is_some(), "{retry:?}");
+    let built = db
+        .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    for key in ["node:Company", "node:Person"] {
+        let stat = retry
+            .datasets
+            .iter()
+            .find(|stat| stat.type_key == key)
+            .unwrap();
+        assert!(stat.committed(), "{stat:?}");
+        assert_eq!(stat.fragments_removed, 0, "{key}: nothing left to compact");
+        assert_eq!(pin(&built, key), pin(&snapshot_after, key) + 1);
+        assert_eq!(stat.reason(), Some("index_failed"), "{stat:?}");
+        assert!(
+            stat.index_failure
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("index.full_text_coverage_read"),
+            "{stat:?}"
+        );
+        let table = helpers::open_pinned_dataset_for_test(&db, "main", key).await;
+        assert!(
+            table.load_indices().await.unwrap().iter().any(|index| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty())
+            }),
+            "{key}: its declared indexes are built"
+        );
+    }
+    let healthy = db.optimize_as(None, request()).await.unwrap();
+    assert!(
+        healthy.graph_commit_id.is_none(),
+        "index build repeated: {healthy:?}"
+    );
+    assert!(
+        healthy
+            .datasets
+            .iter()
+            .all(|stat| stat.outcome == omnigraph::db::TableOptimizeOutcome::Unchanged)
     );
 }
 
@@ -4956,7 +6428,7 @@ async fn optimize_cancelled_mid_run_publishes_nothing_and_the_next_run_does() {
     assert_eq!(report.graph_commit_id, None, "{report:?}");
     for key in ["node:Company", "node:Person"] {
         let stat = report
-            .tables
+            .datasets
             .iter()
             .find(|stat| stat.type_key == key)
             .unwrap();
@@ -4966,7 +6438,7 @@ async fn optimize_cancelled_mid_run_publishes_nothing_and_the_next_run_does() {
             "{stat:?}"
         );
     }
-    assert!(report.tables.iter().all(|stat| !stat.committed()));
+    assert!(report.datasets.iter().all(|stat| !stat.committed()));
     assert_eq!(
         db.list_commits(Some("main")).await.unwrap().len(),
         commits_before,
@@ -4978,301 +6450,10 @@ async fn optimize_cancelled_mid_run_publishes_nothing_and_the_next_run_does() {
         .await
         .unwrap();
     assert_eq!(
-        next.tables.iter().filter(|stat| stat.committed()).count(),
+        next.datasets.iter().filter(|stat| stat.committed()).count(),
         2,
         "{next:?}"
     );
-}
-
-/// A run waits, before it takes the gates, for a writer that an earlier
-/// publication sent back to prepare again. Without the wait, runs submitted
-/// back to back take the gates while that writer prepares, publish, and send
-/// it back again, so on object storage one write waited through many runs
-/// (a writer's wait was bounded per run, not per write).
-///
-/// The writer's first attempt is parked before its gates while a run
-/// publishes over it; its second attempt is parked while the next run
-/// starts. That run must not take the gates until the write commits, and it
-/// then builds on the write's commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-#[serial(optimize)]
-async fn optimize_waits_for_a_writer_preparing_again_after_a_publication() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    seed_optimize_race_graph(&dir).await;
-    let optimize_db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
-    let writer_db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
-
-    let yields = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _yield_observer = {
-        let yields = Arc::clone(&yields);
-        catalog::GATE_WRITER_YIELD_ACQUIRE.observe(move || {
-            yields.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-    // The writer crosses this seam once per attempt.
-    let attempts = helpers::failpoint::ParkedCrossings::new(
-        &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
-        &[1, 2],
-    );
-    let writer = {
-        let writer_db = Arc::clone(&writer_db);
-        tokio::spawn(async move {
-            mutate_main(
-                &writer_db,
-                MUTATION_QUERIES,
-                "insert_person",
-                &mixed_params(&[("$name", "preparing-again")], &[("$age", 52)]),
-            )
-            .await
-        })
-    };
-    attempts.wait_until_reached(1).await;
-
-    // The first run publishes over the parked attempt. That writer is not
-    // preparing again yet, so the run does not wait for it.
-    let first_run = optimize_db
-        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
-        .await
-        .unwrap();
-    assert!(
-        first_run.graph_commit_id.is_some(),
-        "the seed leaves compaction work, so the run must publish over the writer"
-    );
-    assert!(first_run.writer_yield < std::time::Duration::from_secs(1));
-
-    // The run moved main under the attempt: it prepares again.
-    attempts.release(1);
-    attempts.wait_until_reached(2).await;
-
-    let second_run = {
-        let optimize_db = Arc::clone(&optimize_db);
-        tokio::spawn(async move {
-            optimize_db
-                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
-                .await
-        })
-    };
-    for _ in 0..400 {
-        if yields.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        yields.load(Ordering::SeqCst),
-        2,
-        "the second run reached its wait"
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(
-        !second_run.is_finished(),
-        "the second run must wait while the writer prepares again"
-    );
-
-    attempts.release(2);
-    writer
-        .await
-        .unwrap()
-        .expect("the writer commits on its second attempt");
-    let head_after_write = branch_head_commit_id(dir.path(), "main").await.unwrap();
-    let second_run = tokio::time::timeout(std::time::Duration::from_secs(20), second_run)
-        .await
-        .expect("the second run stops waiting once the write returns")
-        .unwrap()
-        .unwrap();
-    drop(attempts);
-    assert!(
-        second_run.writer_yield >= std::time::Duration::from_millis(200),
-        "the report records the wait: {:?}",
-        second_run.writer_yield
-    );
-    assert_eq!(
-        second_run.input_commit.as_deref(),
-        Some(head_after_write.as_str()),
-        "the second run builds on the write, not the other way round"
-    );
-    assert_eq!(
-        collect_column_strings(&read_table(&optimize_db, "node:Person").await, "name")
-            .iter()
-            .filter(|name| *name == "preparing-again")
-            .count(),
-        1
-    );
-}
-
-/// The writer the last run sent back may still be queued at main's gates
-/// behind another writer when the next run starts: it has not yet seen that
-/// main moved. The next run waits for it all the same, and builds on its
-/// commit, so the write prepares twice, not once per run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[serial]
-#[serial(optimize)]
-async fn optimize_waits_for_a_writer_still_queued_behind_another_after_a_publication() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    seed_optimize_race_graph(&dir).await;
-    // One handle for every actor, as the server holds one per graph.
-    let db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
-    let yields = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _yield_observer = {
-        let yields = Arc::clone(&yields);
-        catalog::GATE_WRITER_YIELD_ACQUIRE.observe(move || {
-            yields.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-    let branch_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _branch_observer = {
-        let branch_waits = Arc::clone(&branch_waits);
-        catalog::GATE_BRANCH_ACQUIRE.observe(move || {
-            branch_waits.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-    let pre_gate = helpers::failpoint::ParkedCrossings::new(
-        &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
-        &[1],
-    );
-    let under_gates =
-        helpers::failpoint::ParkedCrossings::new(&catalog::MUTATION_POST_TABLE_COMMIT, &[1]);
-    let spawn_insert = |name: &'static str| {
-        let db = Arc::clone(&db);
-        tokio::spawn(async move {
-            mutate_main(
-                &db,
-                MUTATION_QUERIES,
-                "insert_person",
-                &mixed_params(&[("$name", name)], &[("$age", 3)]),
-            )
-            .await
-        })
-    };
-    let sent_back = spawn_insert("sent-back");
-    pre_gate.wait_until_reached(1).await;
-    let first = db
-        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
-        .await
-        .unwrap();
-    assert!(first.graph_commit_id.is_some());
-    // Another writer, which prepared after the run, holds main's gates; the
-    // sent-back writer queues behind it, not yet knowing main moved.
-    let holder = spawn_insert("holder");
-    under_gates.wait_until_reached(1).await;
-    let waits = branch_waits.load(Ordering::SeqCst);
-    pre_gate.release(1);
-    for _ in 0..400 {
-        if branch_waits.load(Ordering::SeqCst) > waits {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    assert!(
-        branch_waits.load(Ordering::SeqCst) > waits,
-        "the writer queued at the gates"
-    );
-    let second = {
-        let db = Arc::clone(&db);
-        let request = omnigraph::db::OptimizeRequest::default()
-            .with_limits(
-                omnigraph::db::OptimizeLimits::default()
-                    .with_max_writer_yield(std::time::Duration::from_secs(30)),
-            )
-            .with_authority(omnigraph::db::AuthorityCapture::UnderGates);
-        tokio::spawn(async move { db.optimize_as(None, request).await })
-    };
-    for _ in 0..400 {
-        if yields.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    under_gates.release(1);
-    holder.await.unwrap().expect("the holder commits");
-    sent_back
-        .await
-        .unwrap()
-        .expect("the sent-back writer commits");
-    let head_after_write = branch_head_commit_id(dir.path(), "main").await.unwrap();
-    let second = tokio::time::timeout(std::time::Duration::from_secs(20), second)
-        .await
-        .expect("the run stops waiting once the write returns")
-        .unwrap()
-        .unwrap();
-    assert!(
-        second.writer_yield >= std::time::Duration::from_millis(200),
-        "the run waited for the queued writer: {:?}",
-        second.writer_yield
-    );
-    assert_eq!(
-        second.input_commit.as_deref(),
-        Some(head_after_write.as_str()),
-        "the run builds on the sent-back write, not the other way round"
-    );
-}
-
-/// Writers that send each other back to prepare again do not hold an
-/// optimize run: only the writes an optimize publication sent back do.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[serial]
-#[serial(optimize)]
-async fn optimize_does_not_wait_for_writers_another_writer_sent_back() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    seed_optimize_race_graph(&dir).await;
-    let db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
-    // An earlier run published before either write started.
-    db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
-        .await
-        .unwrap();
-    let attempts = helpers::failpoint::ParkedCrossings::new(
-        &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
-        &[1, 3],
-    );
-    let slow = {
-        let db = Arc::clone(&db);
-        tokio::spawn(async move {
-            mutate_main(
-                &db,
-                MUTATION_QUERIES,
-                "insert_person",
-                &mixed_params(&[("$name", "slow")], &[("$age", 4)]),
-            )
-            .await
-        })
-    };
-    attempts.wait_until_reached(1).await;
-    // The second write commits over the first, which prepares again.
-    mutate_main(
-        &db,
-        MUTATION_QUERIES,
-        "insert_person",
-        &mixed_params(&[("$name", "fast")], &[("$age", 5)]),
-    )
-    .await
-    .unwrap();
-    attempts.release(1);
-    attempts.wait_until_reached(3).await;
-    let run = db
-        .optimize_as(
-            None,
-            omnigraph::db::OptimizeRequest::default().with_limits(
-                omnigraph::db::OptimizeLimits::default()
-                    .with_max_writer_yield(std::time::Duration::from_secs(30)),
-            ),
-        )
-        .await
-        .unwrap();
-    assert!(
-        run.writer_yield < std::time::Duration::from_secs(1),
-        "a writer another writer sent back held the run: {:?}",
-        run.writer_yield
-    );
-    attempts.release(3);
-    slow.await.unwrap().expect("the slow writer commits");
 }
 
 /// A run cancelled while it is queued for main's writer gates behind a
@@ -5344,8 +6525,8 @@ async fn optimize_cancelled_while_queued_for_the_gates_returns_without_them() {
     );
     assert!(report.graph_commit_id.is_none());
     assert_eq!(report.gate_hold, std::time::Duration::ZERO);
-    assert!(!report.tables.is_empty());
-    for stat in &report.tables {
+    assert!(!report.datasets.is_empty());
+    for stat in &report.datasets {
         assert_eq!(
             stat.outcome,
             omnigraph::db::TableOptimizeOutcome::Deferred(omnigraph::db::DeferReason::Cancelled),
@@ -5359,125 +6540,6 @@ async fn optimize_cancelled_while_queued_for_the_gates_returns_without_them() {
         db.list_commits(Some("main")).await.unwrap().len(),
         commits_before + 1,
         "the write, and no optimize publication"
-    );
-}
-
-/// A run cancelled while it waits for a writer that is preparing again
-/// returns without queuing for main's writer gates. A writer holds those
-/// gates throughout; the run must not wait for them, publish nothing and
-/// report every table cancelled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-#[serial]
-#[serial(optimize)]
-async fn optimize_cancelled_during_its_writer_yield_returns_without_the_gates() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    seed_optimize_race_graph(&dir).await;
-    // One handle for every actor, as the server holds one per graph.
-    let db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
-
-    let yields = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _yield_observer = {
-        let yields = Arc::clone(&yields);
-        catalog::GATE_WRITER_YIELD_ACQUIRE.observe(move || {
-            yields.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-    // The sent-back writer parks at its second attempt, before its gates; the
-    // other writer parks under main's gates after its table commit.
-    let attempts = helpers::failpoint::ParkedCrossings::new(
-        &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
-        &[1, 2],
-    );
-    let under_gates =
-        helpers::failpoint::ParkedCrossings::new(&catalog::MUTATION_POST_TABLE_COMMIT, &[1]);
-    let sent_back = {
-        let db = Arc::clone(&db);
-        tokio::spawn(async move {
-            mutate_main(
-                &db,
-                MUTATION_QUERIES,
-                "insert_person",
-                &mixed_params(&[("$name", "sent_back")], &[("$age", 1)]),
-            )
-            .await
-        })
-    };
-    attempts.wait_until_reached(1).await;
-    let first = db
-        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
-        .await
-        .unwrap();
-    assert!(first.graph_commit_id.is_some());
-    attempts.release(1);
-    attempts.wait_until_reached(2).await;
-    let holder = {
-        let db = Arc::clone(&db);
-        tokio::spawn(async move {
-            mutate_main(
-                &db,
-                MUTATION_QUERIES,
-                "insert_person",
-                &mixed_params(&[("$name", "holder")], &[("$age", 2)]),
-            )
-            .await
-        })
-    };
-    under_gates.wait_until_reached(1).await;
-    let commits_before = db.list_commits(Some("main")).await.unwrap().len();
-
-    let cancellation = omnigraph::db::OptimizeCancellation::new();
-    let run = {
-        let db = Arc::clone(&db);
-        let request = omnigraph::db::OptimizeRequest::default()
-            .with_limits(
-                omnigraph::db::OptimizeLimits::default()
-                    .with_max_writer_yield(std::time::Duration::from_secs(30)),
-            )
-            .with_authority(omnigraph::db::AuthorityCapture::UnderGates)
-            .with_cancellation(cancellation.clone());
-        tokio::spawn(async move { db.optimize_as(None, request).await })
-    };
-    for _ in 0..400 {
-        if yields.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    assert_eq!(yields.load(Ordering::SeqCst), 2, "the run reached its wait");
-    cancellation.cancel();
-    let report = tokio::time::timeout(std::time::Duration::from_secs(5), run)
-        .await
-        .expect("a run cancelled during its yield returns while a writer holds the gates")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        report.cancellation,
-        omnigraph::db::RunCancellation::Cancelled
-    );
-    assert!(report.graph_commit_id.is_none());
-    assert_eq!(report.gate_hold, std::time::Duration::ZERO);
-    assert!(!report.tables.is_empty());
-    for stat in &report.tables {
-        assert_eq!(
-            stat.outcome,
-            omnigraph::db::TableOptimizeOutcome::Deferred(omnigraph::db::DeferReason::Cancelled),
-            "{stat:?}"
-        );
-    }
-
-    under_gates.release(1);
-    holder.await.unwrap().expect("the gate holder commits");
-    attempts.release(2);
-    sent_back
-        .await
-        .unwrap()
-        .expect("the sent-back writer commits");
-    assert_eq!(
-        db.list_commits(Some("main")).await.unwrap().len(),
-        commits_before + 2,
-        "the two writes, and no optimize publication"
     );
 }
 
@@ -5529,6 +6591,147 @@ async fn optimize_cancelled_during_the_artifact_scan_writes_no_artifact() {
         "{report:?}"
     );
     assert!(!artifact.exists(), "a cancelled refresh writes no artifact");
+}
+
+/// A graph with one `Knows` edge from `Walker` to `Alice`, and a CSR-pinned
+/// reader over it whose graph index cache is empty: the artifact is absent,
+/// so the first traversal scans the edge table.
+async fn cold_csr_reader(dir: &tempfile::TempDir) -> Session {
+    let writer = init_and_load(dir).await;
+    mutate_main(
+        &writer,
+        MUTATION_QUERIES,
+        "insert_person_and_friend",
+        &mixed_params(
+            &[("$name", "Walker"), ("$friend", "Alice")],
+            &[("$age", 41)],
+        ),
+    )
+    .await
+    .unwrap();
+    drop(writer);
+    let reader = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    helpers::with_traversal(&reader, helpers::Traversal::Csr)
+}
+
+/// Traversals that miss the graph index cache together run one scan build and
+/// share its index. The first build is held at its seam until every reader
+/// has missed the cache, so all of them are behind the build gate when it
+/// resumes. Before the gate covered the scan build, each reader scanned the
+/// edge tables and built its own copy, and all but one were dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial]
+async fn concurrent_cold_traversals_build_the_adjacency_once_issue_1539() {
+    const READERS: usize = 8;
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let reader = Arc::new(cold_csr_reader(&dir).await);
+
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _queued_observer = {
+        let queued = Arc::clone(&queued);
+        catalog::GRAPH_INDEX_BUILD_QUEUED.observe(move || {
+            queued.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let build = helpers::failpoint::Rendezvous::park_first(&catalog::GRAPH_INDEX_SCAN_BUILD);
+    let builds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let runs: Vec<_> = (0..READERS)
+        .map(|_| {
+            let reader = Arc::clone(&reader);
+            let probes = QueryIoProbes {
+                graph_build_count: Arc::clone(&builds),
+                ..Default::default()
+            };
+            tokio::spawn(with_query_io_probes(probes, async move {
+                reader
+                    .query(
+                        ReadTarget::branch("main"),
+                        TEST_QUERIES,
+                        "friends_of",
+                        &params(&[("$name", "Walker")]),
+                    )
+                    .await
+            }))
+        })
+        .collect();
+
+    build.wait_until_reached().await;
+    for _ in 0..2400 {
+        if queued.load(Ordering::SeqCst) == READERS {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        queued.load(Ordering::SeqCst),
+        READERS,
+        "every reader missed the cache while the first build was held"
+    );
+    build.release();
+
+    for run in runs {
+        let friends = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("a reader hung behind the build gate")
+            .unwrap()
+            .unwrap();
+        assert_eq!(helpers::first_column_sorted(&friends), vec!["Alice"]);
+    }
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "{READERS} readers that missed the cache together scan the edge tables once"
+    );
+}
+
+/// A scan build that fails fails its own query only: the gate passes on,
+/// nothing is cached for the key, and the next traversal builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_failed_adjacency_build_releases_the_gate_and_caches_nothing() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let reader = cold_csr_reader(&dir).await;
+    let walker = params(&[("$name", "Walker")]);
+    let friends_of_walker = || {
+        reader.query(
+            ReadTarget::branch("main"),
+            TEST_QUERIES,
+            "friends_of",
+            &walker,
+        )
+    };
+
+    let failed = {
+        let _failure = catalog::GRAPH_INDEX_SCAN_BUILD.fail_once_at(1);
+        friends_of_walker().await.unwrap_err()
+    };
+    assert!(
+        failed
+            .to_string()
+            .contains("injected failpoint triggered: runtime_cache.graph_index_scan_build"),
+        "{failed}"
+    );
+
+    let builds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let probes = QueryIoProbes {
+        graph_build_count: Arc::clone(&builds),
+        ..Default::default()
+    };
+    let friends = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        with_query_io_probes(probes, friends_of_walker()),
+    )
+    .await
+    .expect("the failed build kept the gate")
+    .unwrap();
+    assert_eq!(helpers::first_column_sorted(&friends), vec!["Alice"]);
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "the failed build cached nothing, so the next traversal builds"
+    );
 }
 
 /// While one table's rewrite is in flight, the planner runs `planning` tables
@@ -5588,9 +6791,9 @@ async fn optimize_plans_the_whole_catalog_when_no_op_turns_drain_beside_a_rewrit
             .expect("optimize task hung")
             .unwrap()
             .unwrap();
-        assert_eq!(report.tables.len(), 12, "{report:?}");
+        assert_eq!(report.datasets.len(), 12, "{report:?}");
         let deferred = report
-            .tables
+            .datasets
             .iter()
             .filter(|stat| {
                 matches!(
@@ -5606,7 +6809,7 @@ async fn optimize_plans_the_whole_catalog_when_no_op_turns_drain_beside_a_rewrit
         );
         assert_eq!(report.resume_at, None, "planning {planning}");
         assert_eq!(
-            report.tables[0].outcome,
+            report.datasets[0].outcome,
             omnigraph::db::TableOptimizeOutcome::Optimized,
             "planning {planning}: {report:?}"
         );
@@ -5621,7 +6824,7 @@ async fn optimize_plans_the_whole_catalog_when_no_op_turns_drain_beside_a_rewrit
 ///
 /// The token carried in `admission_txn` is the authority proof and the source
 /// of the recovery sidecar's `RecoveryAuthorityToken`. Removing it would
-/// silently downgrade optimize/cleanup/repair from
+/// silently downgrade optimize and cleanup from
 /// reject-on-authority-drift to read-whatever-is-fresh.
 async fn seed_optimize_race_graph(dir: &tempfile::TempDir) {
     let seed = helpers::init_and_load(dir).await;
@@ -5791,7 +6994,7 @@ async fn optimize_captures_its_authority_under_the_gates_when_asked() {
         "the capture under the gates is the attempt's authority: {report:?}"
     );
     assert!(
-        report.tables.iter().any(|stat| stat.committed()),
+        report.datasets.iter().any(|stat| stat.committed()),
         "the seeded compaction work must publish: {report:?}"
     );
     assert_eq!(
@@ -5817,7 +7020,7 @@ async fn optimize_captures_its_authority_under_the_gates_when_asked() {
     );
     assert!(
         report
-            .tables
+            .datasets
             .iter()
             .any(|stat| stat.type_key == "node:Person" && stat.committed()),
         "Person was rewritten on top of the concurrent write: {report:?}",
@@ -5922,10 +7125,9 @@ async fn optimize_holds_main_gate_through_disjoint_table_effects() {
 
 /// Same as the insert cell, for a strict delete. The second handle waits for
 /// optimize; Optimize's publication then moved the graph head the delete was
-/// prepared against, so the strict read-modify-write reports the typed
-/// read-set conflict instead of a silent rebase (RFC 0067: Optimize is an
-/// ordinary publication, not a recovery barrier), and the caller's retry
-/// lands on the compacted pins and preserves the deletion.
+/// prepared against (RFC 0067: Optimize is an ordinary publication, not a
+/// recovery barrier), so the delete prepares again and lands on the compacted
+/// pins, preserving the deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial(optimize)]
 async fn optimize_serializes_concurrent_delete_across_handles() {
@@ -5983,31 +7185,10 @@ async fn optimize_serializes_concurrent_delete_across_handles() {
         .expect("optimize task hung")
         .unwrap();
     result.expect("optimize must finish before the queued delete");
-    let conflict = writer
+    writer
         .await
         .expect("writer task panicked")
-        .expect_err("a strict delete prepared before Optimize published reports the conflict");
-    assert!(
-        matches!(
-            &conflict,
-            OmniError::Manifest(omnigraph::error::ManifestError {
-                details: Some(omnigraph::error::ManifestConflictDetails::ReadSetChanged {
-                    member,
-                    ..
-                }),
-                ..
-            }) if member == "graph_head:main"
-        ),
-        "the queued delete must see Optimize's publication as a read-set change: {conflict}"
-    );
-    db_b.mutate(
-        "main",
-        MUTATION_QUERIES,
-        "remove_person",
-        &mixed_params(&[("$name", "alice")], &[]),
-    )
-    .await
-    .expect("the retried delete lands on the compacted pins");
+        .expect("a delete prepared before Optimize published lands on the compacted pins");
 
     // No lost write: alice's delete persisted (3 rows); graph remains re-optimizable.
     let db = helpers::session(Omnigraph::open(&uri).await.unwrap());
@@ -7279,6 +8460,39 @@ node Document {
     );
 }
 
+/// The schema of the two delete/recreate ABA polls: `Marker` takes the two
+/// commits before the polled `Document` load that bring the old `feature` to
+/// the version the recreated one starts at, with `Document`'s version kept.
+const ABA_SCHEMA: &str = r#"
+node Document {
+    title: String @key
+    content: String
+}
+
+node Marker {
+    name: String @key
+}
+"#;
+
+/// The two `Marker` loads on `feature`, as many as the retired row and the
+/// new row advance main by; returns the second one's commit id, the feed's
+/// start, so the polled commit is the one `Document` load that follows.
+async fn load_aba_markers(db: &Session) -> String {
+    let mut last = None;
+    for marker in ["m1", "m2"] {
+        let receipt = db
+            .load_with_receipt(
+                "feature",
+                &format!(r#"{{"type":"Marker","data":{{"name":"{marker}"}}}}"#),
+                LoadMode::Merge,
+            )
+            .await
+            .unwrap();
+        last = Some(receipt.commit.graph_commit_id);
+    }
+    last.expect("two markers were loaded")
+}
+
 /// The feed re-proves each commit's manifest head (`commit_snapshot`), but then
 /// opens the per-table datasets SEPARATELY by (branch path, numeric version). A
 /// branch delete/recreate AFTER the head proof but before the table open would
@@ -7299,27 +8513,21 @@ async fn change_feed_poll_refuses_delete_recreate_aba_before_table_open() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let schema = r#"
-node Document {
-    title: String @key
-    content: String
-}
-"#;
-    let setup = helpers::session(Omnigraph::init(&uri, schema).await.unwrap());
+    let setup = helpers::session(Omnigraph::init(&uri, ABA_SCHEMA).await.unwrap());
     // Isolate a SINGLE commit (the feature-authored one) so its manifest head is
     // proven BEFORE the failpoint and only the per-table open can catch the ABA;
     // start after the base commit so a later commit's `commit_snapshot` (the
     // first-window guard) is not the one that catches it.
-    let base = setup
-        .load_with_receipt(
+    setup
+        .load(
             "main",
             r#"{"type":"Document","data":{"title":"aba","content":"base"}}"#,
             LoadMode::Overwrite,
         )
         .await
         .unwrap();
-    let base_commit_id = base.commit.graph_commit_id.clone();
     setup.branch_create("feature").await.unwrap();
+    let base_commit_id = load_aba_markers(&setup).await;
     setup
         .load(
             "feature",
@@ -7405,23 +8613,17 @@ async fn change_feed_poll_refuses_table_open_aba_without_etag_witness() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let schema = r#"
-node Document {
-    title: String @key
-    content: String
-}
-"#;
-    let setup = helpers::session(Omnigraph::init(&uri, schema).await.unwrap());
-    let base = setup
-        .load_with_receipt(
+    let setup = helpers::session(Omnigraph::init(&uri, ABA_SCHEMA).await.unwrap());
+    setup
+        .load(
             "main",
             r#"{"type":"Document","data":{"title":"aba","content":"base"}}"#,
             LoadMode::Overwrite,
         )
         .await
         .unwrap();
-    let base_commit_id = base.commit.graph_commit_id.clone();
     setup.branch_create("feature").await.unwrap();
+    let base_commit_id = load_aba_markers(&setup).await;
     setup
         .load(
             "feature",
@@ -7938,6 +9140,103 @@ async fn branch_merge_rejects_fresh_target_manifest_change_before_effects() {
     );
 }
 
+/// A branch delete publishes its retired row in `main`'s catalog and leaves
+/// `main`'s head, schema and table pins as they were. It takes the deleted
+/// branch's gate, not `main`'s, so on one handle, as in one server, it lands
+/// while a merge into `main` sits between its capture and its publication.
+/// The merge must then land too, as a mutation on `main` does: what it read
+/// of the target is the target's authority and tables, not `main`'s manifest
+/// version. Both checks are covered: a delete parked before the input-capture
+/// probe makes that probe stale, and one parked after it reaches only the
+/// final re-read before effects.
+// contract: merge+branch is not a refused pair (Concurrent operations)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_merge_into_main_lands_over_a_concurrent_branch_delete() {
+    let _scenario = FailScenario::setup();
+    for seam in [
+        &catalog::BRANCH_MERGE_POST_INPUT_TAGS_PRE_PROBE,
+        &catalog::BRANCH_MERGE_POST_AUTHORITY_CAPTURE,
+    ] {
+        assert_merge_into_main_lands_over_a_branch_delete_at(seam).await;
+    }
+}
+
+async fn assert_merge_into_main_lands_over_a_branch_delete_at(
+    seam: &'static omnigraph::seams::DecideSeam,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let main_rows = {
+        let db = init_and_load(&dir).await;
+        db.branch_create("source").await.unwrap();
+        db.branch_create("doomed").await.unwrap();
+        for (branch, name) in [("source", "source-only"), ("main", "main-only")] {
+            db.mutate(
+                branch,
+                MUTATION_QUERIES,
+                "insert_person",
+                &mixed_params(&[("$name", name)], &[("$age", 40)]),
+            )
+            .await
+            .unwrap();
+        }
+        count_rows(&db, "node:Person").await
+    };
+    let db = Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let merge_rv = helpers::failpoint::Rendezvous::park_first(seam);
+
+    let merge_handle = Arc::clone(&db);
+    let merge_task = tokio::spawn(async move { merge_handle.branch_merge("source", "main").await });
+    merge_rv.wait_until_reached().await;
+
+    let before = version_main(&db).await.unwrap();
+    let delete = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        db.branch_delete("doomed"),
+    )
+    .await;
+    let after = version_main(&db).await;
+    // Release before asserting the fixture so a setup failure does not strand
+    // the parked merge.
+    merge_rv.release();
+    delete
+        .expect("the branch delete waited for the parked merge")
+        .unwrap();
+    assert!(
+        after.unwrap() > before,
+        "the branch delete must publish on main's catalog"
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        main_head,
+        "the branch delete must leave main's head where the merge captured it"
+    );
+
+    let merged = merge_task.await.unwrap().unwrap_or_else(|error| {
+        panic!(
+            "a branch delete at {} refused a merge into main: {error}",
+            seam.name()
+        )
+    });
+    assert_eq!(merged.outcome, omnigraph::db::MergeOutcome::Merged);
+    let reopened = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    assert_eq!(
+        count_rows(&reopened, "node:Person").await,
+        main_rows + 1,
+        "the source's row must be on main"
+    );
+    assert!(
+        !reopened
+            .branch_list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|branch| branch == "doomed")
+    );
+}
+
 /// Source is a captured immutable input, not part of the target publisher's
 /// atomic read set. A later commit on the same source incarnation must not make
 /// the merge substitute the newer source head (or reject an otherwise-valid
@@ -8099,12 +9398,13 @@ async fn branch_merge_captured_source_survives_concurrent_cleanup() {
     );
 }
 
-/// A delete parked at its primary-delete point loses the manifest CAS to a
-/// concurrent update on the same table: its detached effect is never
-/// published, the linear history never moves, and no sidecar exists.
+/// A delete parked at its primary-delete point is overtaken by a concurrent
+/// update on the same table from another handle: its first attempt's staging
+/// is never published, it reruns on the new head and deletes the row, the
+/// linear history never moves, and no sidecar exists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn inline_delete_conflict_rejects_without_effect() {
+async fn inline_delete_overtaken_reruns_without_publishing_its_first_staging_issue_1331() {
     use std::sync::Arc;
 
     let _scenario = FailScenario::setup();
@@ -8135,24 +9435,29 @@ async fn inline_delete_conflict_rejects_without_effect() {
         .await
         .expect("concurrent update must land while the delete is parked");
         rv.release();
-        let err = delete.await.unwrap().unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                OmniError::Manifest(manifest) if manifest.kind == ManifestErrorKind::Conflict
-            ),
-            "unexpected error: {err}"
-        );
+        delete
+            .await
+            .unwrap()
+            .expect("the overtaken delete reruns on the new head");
     }
     assert!(sidecar_operation_ids(dir.path()).is_empty());
     let fresh = helpers::session(Omnigraph::open(&uri).await.unwrap());
     assert_eq!(
         count_rows(&fresh, "node:Person").await,
-        4,
-        "a conflicted delete removes nothing"
+        3,
+        "the rerun removed Alice"
+    );
+    assert_eq!(
+        person_ages(&fresh, "Bob").await,
+        vec![26],
+        "the update stays"
     );
     let (_, pin) = person_head_and_published(&fresh, "main").await;
-    assert_eq!(pin, pin_before + 1, "only the update published a pin");
+    assert_eq!(
+        pin,
+        pin_before + 2,
+        "the update and the rerun each published one pin"
+    );
     assert_person_pin_detached(&fresh, "main", head_before).await;
     assert_eq!(
         helpers::open_dataset_head(&person_uri, None)
@@ -9434,7 +10739,7 @@ async fn branch_merge_pointer_adoption_carries_the_source_pin() {
 
 /// RFC 0067: a handle whose snapshot predates another handle's write holds
 /// a stale read set: its write reprepares from the current manifest instead
-/// of being refused with a repair conflict.
+/// of being refused as a conflict.
 #[tokio::test]
 #[serial]
 async fn rfc_0067_stale_handle_write_after_another_write_reprepares() {
@@ -10097,10 +11402,20 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
     // definition; blob/change-feed read seams cannot arm write state.
     let cells: &[(&str, Driver)] = &[
         ("branch_control.pre_gates", Driver::BranchCreate),
+        (
+            "branch_create.post_inventory_pre_native",
+            Driver::BranchCreate,
+        ),
         ("branch_create.post_native", Driver::BranchCreate),
+        ("branch_create.post_ref", Driver::BranchCreate),
+        ("branch_create.post_row", Driver::BranchCreate),
+        ("branch_create.post_tree", Driver::BranchCreate),
         ("branch_delete.post_table_gates", Driver::BranchDelete),
         ("branch_delete.post_native", Driver::BranchDelete),
         ("branch_delete.post_archive", Driver::BranchDelete),
+        ("branch_delete.pre_tombstone", Driver::BranchDelete),
+        ("branch_delete.post_tombstone", Driver::BranchDelete),
+        ("branch_delete.post_retired_row", Driver::BranchDelete),
         ("load.post_branch_create_pre_stage", Driver::LoadFork),
         ("load.between_table_stages", Driver::LoadTwoTables),
         ("fork.before_classify", Driver::BranchMutate),
@@ -10219,14 +11534,14 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
                 db.branch_create(&name).await.expect("delete-row setup");
                 let commits_before = db.list_commits(Some("main")).await.unwrap();
                 let result = db.branch_delete(&name).await;
-                if *seam == "branch_delete.post_archive" {
-                    let error = result.as_ref().expect_err("post-archive fault is reached");
-                    assert_eq!(
-                        error.completion_evidence(),
-                        Some(CompletionEvidence::Uncertain),
-                        "retirement published before completion failed: {error}"
+                if *seam == "branch_delete.post_retired_row" {
+                    result
+                        .as_ref()
+                        .expect_err("the fault after the retired row is reached");
+                    assert!(
+                        !db.branch_list().await.unwrap().contains(&name),
+                        "the retired row landed before the fault"
                     );
-                    assert!(!db.branch_list().await.unwrap().contains(&name));
                     assert_eq!(db.list_commits(Some("main")).await.unwrap(), commits_before);
                 }
                 result.map_err(|error| error.to_string())
@@ -10565,6 +11880,184 @@ async fn collector_keeps_live_staging_and_reclaims_it_once_the_head_moves() {
             "the dead staging {version} is gone: {remaining:?}"
         );
     }
+}
+
+/// A write parked between staging its data file and its detached commit,
+/// whose staged file the store dates past the unverified-object age: a
+/// `cleanup` meanwhile collects the file as an orphan, and the write, once
+/// released, must refuse with a typed error before publication. It must not
+/// publish a head whose pin names the missing file. The head, its commit and
+/// the table's pin stay where they were, and the table still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let person_uri = table_uri(&db, "Person").await;
+    let data_dir = std::path::Path::new(&person_uri).join("data");
+    let data_files = || {
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before_files = data_files();
+    let head_before = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let pin_before = pinned_version(&db, "main", "node:Person").await;
+    let rows_before = count_rows(&db, "node:Person").await;
+
+    let (guard, hold) = catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE.hold();
+    let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    let write = tokio::spawn(async move {
+        writer
+            .mutate(
+                "main",
+                "query insert_scored($name: String) {\n    insert Person { name: $name, score: 2 }\n}\n",
+                "insert_scored",
+                &params(&[("$name", "b")]),
+            )
+            .await
+    });
+    let reached = hold.clone();
+    tokio::task::spawn_blocking(move || reached.wait_until_reached())
+        .await
+        .unwrap();
+    let staged: Vec<_> = (&data_files() - &before_files).into_iter().collect();
+    assert_eq!(staged.len(), 1, "the parked write staged one data file");
+    // The store dates the staged file eight days back: what it reports after
+    // a writer stalls that long, or to a cleanup host whose clock runs ahead.
+    let eight_days_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&staged[0])
+        .unwrap()
+        .set_modified(eight_days_ago)
+        .unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(
+        !staged[0].exists(),
+        "cleanup collects the unnamed, store-dated-old staged file as an orphan"
+    );
+
+    hold.release();
+    let outcome = write.await.unwrap();
+    drop(guard);
+    assert!(!hold.timed_out(), "the hold was released, not timed out");
+    let error =
+        outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
+    assert!(
+        format!("{error:?}").contains("StagedObjectExpired"),
+        "the refusal is the typed staged-object conflict: {error:?}"
+    );
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::Unpublished),
+        "the refusal says nothing was published: {error:?}"
+    );
+
+    let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        head_before,
+        "the refused write published no commit"
+    );
+    assert_eq!(
+        pinned_version(&reader, "main", "node:Person").await,
+        pin_before,
+        "the table's pin did not move"
+    );
+    assert_eq!(
+        count_rows(&reader, "node:Person").await,
+        rows_before,
+        "the head's pin still opens and reads every file it names"
+    );
+}
+
+/// The report-only plan writes nothing to the graph's storage, so read access
+/// is enough, while a sweep reads the store's clock by writing one object
+/// beside `main`'s `__manifest`. `cleanup_plan` dates unreferenced objects by
+/// the host clock it is given, never by the store's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_plan_writes_nothing_and_a_sweep_reads_the_store_clock_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let clock_objects = || {
+        helpers::files_under(dir.path())
+            .into_iter()
+            .filter(|path| path.to_string_lossy().contains("collector_clock"))
+            .count()
+    };
+    let before = helpers::files_under(dir.path());
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    assert_eq!(report.cost.clock_reads, 0, "a plan reads no store clock");
+    assert_eq!(
+        helpers::files_under(dir.path()),
+        before,
+        "a plan writes no object"
+    );
+    assert_eq!(clock_objects(), 0);
+
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert_eq!(clock_objects(), 1, "a sweep wrote the store's clock object");
+}
+
+/// A write whose detached manifest's store time cannot be read is refused
+/// before publication, `Unpublished`, with the graph unchanged; sent again
+/// without the fault, it publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_write_whose_manifest_head_fails_publishes_nothing_issue_1619() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), KEY_SCORE_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    insert_scored(&db, "a").await;
+    let head_before = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let pin_before = pinned_version(&db, "main", "node:Person").await;
+    let rows_before = count_rows(&db, "node:Person").await;
+
+    let fault = catalog::STAGED_VERIFY_MANIFEST_HEAD.fail_always();
+    let error = db
+        .mutate(
+            "main",
+            "query insert_scored($name: String) {\n    insert Person { name: $name, score: 2 }\n}\n",
+            "insert_scored",
+            &params(&[("$name", "b")]),
+        )
+        .await
+        .expect_err("a failed manifest HEAD must refuse the write, not publish it");
+    drop(fault);
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::Unpublished),
+        "the refusal says nothing was published: {error:?}"
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        head_before
+    );
+    assert_eq!(pinned_version(&db, "main", "node:Person").await, pin_before);
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before);
+
+    insert_scored(&db, "b").await;
+    assert_eq!(count_rows(&db, "node:Person").await, rows_before + 1);
 }
 
 /// A publication between the graph cut and final validation refuses cleanup;
@@ -12033,7 +13526,7 @@ async fn cleanup_releases_expired_unattached_tags_descendants_first() {
 /// witness changes. A later cleanup then releases the abandoned protection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn abandoned_merge_input_tags_expire_after_target_advances() {
+async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -12082,18 +13575,47 @@ async fn abandoned_merge_input_tags_expire_after_target_advances() {
     merge.abort();
     parked.release();
     assert!(merge.await.unwrap_err().is_cancelled());
-    db.load(
-        "source",
-        r#"{"type":"Person","data":{"name":"p","age":3}}"#,
-        LoadMode::Merge,
+    // A second invocation has the same inputs and witness, but its PUTs do
+    // not reach storage until after cleanup records the first one's nonces.
+    let delayed = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    let captured_commit = branch_head_commit_id(dir.path(), "source").await.unwrap();
+    let before_puts =
+        helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_MERGE_PRE_INPUT_TAGS);
+    let late = tokio::spawn(async move { delayed.branch_merge("source", "target").await });
+    before_puts.wait_until_reached().await;
+    let collected = second_process(
+        &uri,
+        "collector_advance_merge_source",
+        r#"{"type":"Person","data":{"name":"other","age":3}}"#,
     )
-    .await
-    .unwrap();
-    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
-    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    .await;
+    before_puts.release();
+    collected.unwrap();
+    let refused = late
+        .await
+        .unwrap()
+        .unwrap_err()
+        .into_completion_evidence()
+        .0;
+    assert!(
+        matches!(&refused, OmniError::SnapshotReleased { graph_commit_id }
+            if graph_commit_id == &captured_commit),
+        "{refused:?}",
+    );
+    assert_eq!(
+        native
+            .tags()
+            .list()
+            .await
+            .unwrap()
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>(),
+        tags.keys().collect::<std::collections::BTreeSet<_>>(),
+        "the delayed invocation releases only its own tags",
+    );
     assert!(
         captured_path.is_file(),
-        "unchanged target witness retains cancelled merge inputs"
+        "the recorded nonce keeps its exact input on disk"
     );
     db.load(
         "target",
@@ -12102,6 +13624,37 @@ async fn abandoned_merge_input_tags_expire_after_target_advances() {
     )
     .await
     .unwrap();
+    // An epoch-only claim leaves the pins in the inventory unchanged. Transfer
+    // main while the collector is planning to unlink the tags and captured version.
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+    let collecting = db.clone();
+    let capture =
+        helpers::failpoint::Rendezvous::park_first(&catalog::CLEANUP_COLLECTOR_POST_SNAPSHOT);
+    let run = tokio::spawn(async move { collecting.cleanup_as(keep_one(), None).await });
+    capture.wait_until_reached().await;
+    second_process(&uri, "branch_claim", "main=2")
+        .await
+        .unwrap();
+    let before = helpers::files_under(dir.path());
+    let tags_before = serde_json::to_value(native.tags().list().await.unwrap()).unwrap();
+    capture.release();
+    let refused = run
+        .await
+        .unwrap()
+        .expect_err("a displaced main owner cannot collect expired tags or graph history");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect)
+    );
+    assert_eq!(writer_fenced(refused), (Some(1), None, 2));
+    assert_eq!(helpers::files_under(dir.path()), before);
+    assert!(captured_path.is_file());
+    assert_eq!(
+        serde_json::to_value(native.tags().list().await.unwrap()).unwrap(),
+        tags_before
+    );
+
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 3);
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     assert!(
@@ -12123,6 +13676,95 @@ async fn abandoned_merge_input_tags_expire_after_target_advances() {
         helpers::count_rows_branch(&reopened, "target", "node:Person").await,
         2
     );
+}
+
+/// A successor inventories a prepared release again. A completed release lets
+/// it resume the same sweep without publishing another retention decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_resumes_a_durable_release_after_process_loss_issue_1589() {
+    for (crash_at, publications) in [
+        ("cleanup.post_release_preparation", 1_u64),
+        ("cleanup.post_release_completion", 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::init_and_load(&dir).await;
+        insert_person(&db, "main", "before").await;
+        let obsolete = pinned_version(&db, "main", "node:Person").await;
+        insert_person(&db, "main", "after").await;
+        let expected_rows = helpers::count_rows_branch(&db, "main", "node:Person").await;
+        let table = node_table_uri(&db, "Person").await;
+        let pins = detached_versions(&table).await;
+        assert!(pins.contains(&obsolete));
+        let head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+        let manifest = format!("{uri}/__manifest");
+        let version = || async {
+            helpers::open_dataset_head_exact(&manifest, None)
+                .await
+                .version()
+                .version
+        };
+        let before = version().await;
+        second_process(uri, "crash_during_cleanup", crash_at)
+            .await
+            .unwrap();
+        assert_eq!(version().await, before + 1 + publications, "{crash_at}");
+        let state = omnigraph_catalog::cleanup_release::CleanupRelease::read(
+            &helpers::open_dataset_head_exact(&manifest, None).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.preparing.is_some(), publications == 1, "{crash_at}");
+        assert_eq!(state.completed.is_some(), publications == 2, "{crash_at}");
+        assert_eq!(detached_versions(&table).await, pins, "{crash_at}");
+
+        let files = helpers::files_under(dir.path());
+        let error = db.cleanup_as(keep_one(), None).await.unwrap_err();
+        assert_eq!(writer_fenced(error).2, 2);
+        assert_eq!(helpers::files_under(dir.path()), files);
+        drop(db);
+        let successor = helpers::session(Omnigraph::open(uri).await.unwrap());
+        assert_eq!(successor.claim_branch_writer("main").await.unwrap(), 3);
+        let resumed_at = version().await;
+        if state.preparing.is_some() {
+            let _scenario = FailScenario::setup();
+            let _fail = catalog::CLEANUP_COLLECTOR_POST_SNAPSHOT.fire_once_at(1);
+            successor
+                .cleanup_as(keep_one(), None)
+                .await
+                .expect_err("an interrupted inventory cannot finish a prepared release");
+            assert_eq!(version().await, resumed_at);
+            assert_eq!(detached_versions(&table).await, pins);
+        }
+        let rows = successor.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        assert!(
+            !detached_versions(&table).await.contains(&obsolete),
+            "{crash_at}"
+        );
+        assert_eq!(
+            version().await,
+            resumed_at + (2 - publications),
+            "{crash_at}"
+        );
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "main").await.unwrap(),
+            head
+        );
+        assert_eq!(
+            helpers::count_rows_branch(&successor, "main", "node:Person").await,
+            expected_rows
+        );
+        let swept_version = version().await;
+        successor.cleanup_as(keep_one(), None).await.unwrap();
+        assert_eq!(
+            version().await,
+            swept_version,
+            "unchanged release at {crash_at}"
+        );
+    }
 }
 
 /// Manifest trees first observed after a collector's root cut belong to the
@@ -12578,10 +14220,25 @@ async fn branch_claim_is_required_of_every_writer_once_a_branch_is_claimed() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let db = init_and_load(&dir).await;
+    let keep_all = omnigraph::db::CleanupPolicyOptions {
+        keep_versions: Some(u32::MAX),
+        older_than: None,
+    };
+    // Clear obsolete staging from initialization. This run preserves every
+    // published commit, and repeating it has no files left to reclaim.
+    let rows = db.cleanup_as(keep_all.clone(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     second_process(&uri, "branch_claim", "main=1")
         .await
         .unwrap();
 
+    let before = helpers::files_under(dir.path());
+    let refused = db
+        .cleanup_as(keep_all.clone(), None)
+        .await
+        .expect_err("cleanup must check main even when there is nothing to reclaim");
+    assert_eq!(writer_fenced(refused), (None, None, 1));
+    assert_eq!(helpers::files_under(dir.path()), before);
     let refused = try_insert(&db, "main", "no-owner")
         .await
         .expect_err("the claimer exited and this process holds nothing");
@@ -12590,6 +14247,13 @@ async fn branch_claim_is_required_of_every_writer_once_a_branch_is_claimed() {
     let version = version_main(&db).await.unwrap();
     assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
     assert_eq!(version_main(&db).await.unwrap(), version);
+    let rows = db.cleanup_as(keep_all, None).await.unwrap();
+    assert!(
+        rows.iter().all(|row| row.error.is_none()
+            && row.old_versions_removed == 0
+            && row.bytes_removed == 0),
+        "{rows:?}"
+    );
     insert_person(&db, "main", "owner").await;
 }
 
@@ -12662,6 +14326,40 @@ async fn branch_claim_refuses_a_branch_recreated_under_its_name() {
         "the refusal names the branch identity"
     );
     assert_eq!(db.claim_branch_writer("feature").await.unwrap(), 1);
+}
+
+/// A failed schema reload reports only what this call published. The first
+/// claim raises the epoch. The same holder's next claim reads it.
+/// contract: E4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_claim_reports_a_landed_claim_when_its_schema_reload_fails() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+
+    let base = version_main(&db).await.unwrap();
+    for evidence in [
+        CompletionEvidence::PartlyPublished {
+            step_unpublished: true,
+        },
+        CompletionEvidence::BeforeEffect,
+    ] {
+        let failure = catalog::SCHEMA_RELOAD_BEFORE_CONTRACT_READ.fail_once_at(1);
+        let refused = db
+            .claim_branch_writer("main")
+            .await
+            .expect_err("the reload after the claim fails");
+        drop(failure);
+        assert_eq!(refused.completion_evidence(), Some(evidence), "{refused}");
+        assert_eq!(version_main(&db).await.unwrap(), base + 1);
+        let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+        assert_eq!(
+            (listing.details[0].writer_epoch, listing.details[0].held),
+            (1, true)
+        );
+    }
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
 }
 
 /// What a process held on a deleted branch does not count on the branch
@@ -12812,10 +14510,10 @@ async fn branch_claim_refuses_a_non_holders_merge_into_the_branch() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
     let db = init_and_load(&dir).await;
+    db.branch_create("feature").await.unwrap();
     second_process(&uri, "branch_claim", "main=1")
         .await
         .unwrap();
-    db.branch_create("feature").await.unwrap();
     insert_person(&db, "feature", "never-merged").await;
     let held = collect_column_strings(&read_table(&db, "node:Person").await, "name");
 
@@ -13086,4 +14784,587 @@ async fn branch_claim_owner_serves_a_bound_branch_deleted_under_it_until_its_nex
             );
         }
     }
+}
+
+/// The native name main's rows hold for `logical` now, read fresh.
+async fn native_name_now(uri: &str, logical: &str) -> Option<String> {
+    let manifest = Dataset::open(&format!("{uri}/__manifest")).await.unwrap();
+    helpers::native_ref_for(&manifest, logical).await
+}
+
+/// The live rows main holds now, main itself not counted.
+async fn live_rows_now(uri: &str) -> usize {
+    let manifest = Dataset::open(&format!("{uri}/__manifest")).await.unwrap();
+    helpers::branch_rows(&manifest).await.live_count()
+}
+
+/// Whether the tree of `native` still has its versions directory.
+fn tree_exists(dir: &tempfile::TempDir, native: &str) -> bool {
+    dir.path()
+        .join("__manifest/tree")
+        .join(native)
+        .join("_versions")
+        .is_dir()
+}
+
+/// The history blocks written so far under `__history/blocks`.
+fn history_blocks(dir: &tempfile::TempDir) -> usize {
+    std::fs::read_dir(dir.path().join("__history/blocks"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+/// One `cleanup` run: the `__manifest` row's trees and entries removed, a
+/// row the run reports only when it removed one of either.
+async fn manifest_cleanup(db: &Session) -> (u64, u64) {
+    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    rows.iter()
+        .find(|row| row.type_key == "__manifest")
+        .map_or((0, 0), |row| {
+            (row.manifest_trees_removed, row.branch_entries_removed)
+        })
+}
+
+/// Two creates of one name in two processes race on main's version: the one
+/// whose row lands second reloads and refuses `branch_exists`, one live row
+/// remains, and no tree is left for the collector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_two_creates_of_one_name_leave_one_live_branch() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CONTROL_PRE_GATES);
+    let creator = Arc::clone(&db);
+    let create = tokio::spawn(async move { creator.branch_create("feature").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_create", "feature")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = create
+        .await
+        .unwrap()
+        .expect_err("the other process's row landed first");
+    assert!(refused.to_string().contains("already exists"), "{refused}");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+    assert_eq!(live_rows_now(&uri).await, 1, "one live row under the name");
+    assert_eq!(count_rows_branch(&db, "feature", "node:Person").await, 4);
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (0, 0),
+        "the refused create wrote no tree"
+    );
+}
+
+/// A write parked before its `__manifest` put while another process
+/// tombstones the branch is refused `branch_deleted` when its put loses; its
+/// staging is unreferenced and the collector reclaims it with the tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_write_parked_before_its_put_is_refused_by_a_second_process_delete() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("feature").await.unwrap();
+    db.sync_branch("feature").await.unwrap();
+    let person_uri = node_table_uri(&db, "Person").await;
+    let before = detached_versions(&person_uri).await;
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::PUBLISH_PRE_MERGE);
+    let writer = Arc::clone(&db);
+    let write = tokio::spawn(async move { try_insert(&writer, "feature", "late").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_delete_tombstone_only", "feature")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = write
+        .await
+        .unwrap()
+        .expect_err("the tombstone landed below the parked put");
+    assert!(refused.to_string().contains("was deleted"), "{refused}");
+    assert_eq!(
+        db.branch_list().await.unwrap(),
+        vec!["main", "feature"],
+        "the tombstoned branch lists until its retired row"
+    );
+    let stranded = &detached_versions(&person_uri).await - &before;
+    assert_eq!(stranded.len(), 1, "the refused write left its staging");
+    second_process(&uri, "branch_delete", "feature")
+        .await
+        .expect("the next delete finishes the tombstoned branch");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    let sibling = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    assert_eq!(
+        manifest_cleanup(&sibling).await,
+        (1, 1),
+        "the deleted branch's tree and its retired entry"
+    );
+    assert!(
+        detached_versions(&person_uri).await.is_disjoint(&stranded),
+        "the staging of a tombstoned chain is dead"
+    );
+}
+
+/// A delete parked after its tombstone and before its retired row is finished
+/// by another process's delete of the name: the parked one succeeds at the
+/// retired row it finds, and the branch's history holds one block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_delete_parked_after_its_tombstone_is_finished_by_a_second_process_delete() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("feature").await.unwrap();
+    insert_person(&db, "feature", "first-life").await;
+    let blocks_before = history_blocks(&dir);
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_POST_TOMBSTONE);
+    let deleter = Arc::clone(&db);
+    let delete = tokio::spawn(async move { deleter.branch_delete("feature").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_delete", "feature")
+        .await
+        .unwrap();
+    parked.release();
+
+    delete
+        .await
+        .unwrap()
+        .expect("the retired row the other process published is this delete's");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    assert_eq!(
+        history_blocks(&dir),
+        blocks_before + 1,
+        "two settlements of one tombstoned head write one block"
+    );
+    assert_eq!(manifest_cleanup(&db).await, (1, 1));
+}
+
+/// A delete parked between resolving its row and its tombstone, while another
+/// process deletes the branch and creates it again, is refused before effect:
+/// the new lifetime keeps its row, carries no tombstone and still takes a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_delete_parked_before_its_tombstone_leaves_a_recreated_branch_untouched() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("feature").await.unwrap();
+    let first = native_name_now(&uri, "feature")
+        .await
+        .expect("the first lifetime's row");
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_PRE_TOMBSTONE);
+    let deleter = Arc::clone(&db);
+    let delete = tokio::spawn(async move { deleter.branch_delete("feature").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_recreate", "feature")
+        .await
+        .unwrap();
+    let second = native_name_now(&uri, "feature")
+        .await
+        .expect("the second lifetime's row");
+    assert_ne!(first, second);
+    parked.release();
+
+    let refused = delete
+        .await
+        .unwrap()
+        .expect_err("a delete of the first lifetime ended the second");
+    assert!(
+        refused.to_string().contains("changed before retirement"),
+        "{refused}"
+    );
+    assert_eq!(
+        native_name_now(&uri, "feature").await.as_deref(),
+        Some(second.as_str()),
+        "the second lifetime's row is live"
+    );
+    let sibling = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    insert_person(&sibling, "feature", "second-life").await;
+    assert_eq!(
+        count_rows_branch(&sibling, "feature", "node:Person").await,
+        5
+    );
+    assert_eq!(
+        manifest_cleanup(&sibling).await,
+        (1, 1),
+        "the first lifetime's tree and its retired entry"
+    );
+    assert!(tree_exists(&dir, &second) && !tree_exists(&dir, &first));
+}
+
+/// A create parked between its row and its tree while another process
+/// deletes the not-ready branch is refused as deleted at its probe of main;
+/// the tree it wrote after the retirement is the collector's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_create_parked_before_its_tree_is_refused_by_a_delete_of_the_not_ready_branch() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CREATE_POST_ROW);
+    let creator = Arc::clone(&db);
+    let create = tokio::spawn(async move { creator.branch_create("feature").await });
+    parked.wait_until_reached().await;
+    let native = native_name_now(&uri, "feature")
+        .await
+        .expect("the row landed before the park");
+    second_process(&uri, "branch_delete", "feature")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = create
+        .await
+        .unwrap()
+        .expect_err("the row was retired under the create");
+    assert!(refused.to_string().contains("deleted"), "{refused}");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    assert!(tree_exists(&dir, &native), "the create wrote its tree");
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (1, 1),
+        "the tree no live row names and the retired entry"
+    );
+    assert!(!tree_exists(&dir, &native));
+}
+
+/// A create from a branch whose row publish is parked before its put, while
+/// another process deletes that source, is refused as deleted when its reload
+/// finds no live row for the source; `cleanup` reclaims the source's tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_create_from_a_source_deleted_under_it_is_refused_at_its_reload() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("source").await.unwrap();
+    insert_person(&db, "source", "on-source").await;
+    let source_native = native_name_now(&uri, "source").await.unwrap();
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::PUBLISH_PRE_MERGE);
+    let creator = Arc::clone(&db);
+    let create = tokio::spawn(async move {
+        creator
+            .branch_create_from(ReadTarget::branch("source"), "child")
+            .await
+    });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_delete", "source")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = create
+        .await
+        .unwrap()
+        .expect_err("the source was retired below the parked put");
+    assert!(refused.to_string().contains("deleted"), "{refused}");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    assert_eq!(live_rows_now(&uri).await, 0);
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (1, 1),
+        "the source's tree and its retired entry"
+    );
+    assert!(!tree_exists(&dir, &source_native));
+}
+
+/// A not-ready child whose row names a deleted source keeps the source's tree
+/// and its retired entry in `cleanup` until the child is deleted too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_not_ready_child_keeps_its_deleted_sources_tree() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = init_and_load(&dir).await;
+    db.branch_create("source").await.unwrap();
+    insert_person(&db, "source", "on-source").await;
+    let source_native = native_name_now(&uri, "source").await.unwrap();
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create_from(ReadTarget::branch("source"), "child")
+            .await
+            .expect_err("the fault after the row leaves the child not ready");
+    }
+    second_process(&uri, "branch_delete", "source")
+        .await
+        .unwrap();
+
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "child"]);
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (0, 0),
+        "a not-ready row's fork point stays, with the source's retired entry"
+    );
+    assert!(tree_exists(&dir, &source_native));
+    db.branch_delete("child").await.unwrap();
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (1, 2),
+        "the source's tree, and the entries of the source and of the child that never had a tree"
+    );
+    assert!(!tree_exists(&dir, &source_native));
+    assert_eq!(live_rows_now(&uri).await, 0);
+}
+
+/// A not-ready row's fork point is a root: the pin main held when the row
+/// landed survives `--keep 1` after main moves on, since a create still
+/// writing its tree reads it; with the row retired the pin is swept.
+#[tokio::test]
+#[serial]
+async fn branch_row_not_ready_branch_keeps_its_fork_point_a_root() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let person_uri = node_table_uri(&db, "Person").await;
+    let before = detached_versions(&person_uri).await;
+    insert_person(&db, "main", "Eve").await;
+    let pinned_at_fork = staged_since(&person_uri, &before).await;
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("feature")
+            .await
+            .expect_err("the fault after the row leaves the branch not ready");
+    }
+    insert_person(&db, "main", "Frank").await;
+
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    let plan = main_plan(&report, "node:Person");
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    assert!(
+        plan.roots.contains(&pinned_at_fork),
+        "the not-ready row's fork point keeps the pin a root: {:?}",
+        plan.roots
+    );
+    assert!(!plan.sweep.contains(&pinned_at_fork));
+    let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    assert!(
+        detached_versions(&person_uri)
+            .await
+            .contains(&pinned_at_fork),
+        "cleanup keeps the fork point's table version"
+    );
+
+    db.branch_delete("feature").await.unwrap();
+    let report = db.cleanup_plan(keep_one()).await.unwrap();
+    let plan = main_plan(&report, "node:Person");
+    assert!(
+        plan.sweep.contains(&pinned_at_fork),
+        "with the row retired the pin is swept: {:?}",
+        plan.sweep
+    );
+}
+
+/// The row of a historical fork is already visible while its tree is being
+/// cloned. A release in that window protects the base the new branch will
+/// select with another live branch, just as it would once the tree exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("source").await.unwrap();
+    db.branch_create("target").await.unwrap();
+    insert_person(&db, "target", "target-only").await;
+    insert_person(&db, "source", "first").await;
+    let base = branch_head_commit_id(dir.path(), "source").await.unwrap();
+    let fork_point = db
+        .branch_merge("source", "target")
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    insert_person(&db, "source", "second").await;
+    db.branch_merge("source", "target").await.unwrap();
+
+    let create = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let row = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CREATE_POST_ROW);
+    let fork = tokio::spawn(async move {
+        create
+            .branch_create_from(
+                ReadTarget::snapshot(SnapshotId::new(fork_point.graph_commit_id)),
+                "fork",
+            )
+            .await
+    });
+    row.wait_until_reached().await;
+    let collected = second_process(
+        uri,
+        "collector_advance_merge_source",
+        r#"{"type":"Person","data":{"name":"third","age":3}}"#,
+    )
+    .await;
+    row.release();
+    collected.unwrap();
+    fork.await.unwrap().unwrap();
+
+    let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
+    assert_eq!(
+        reopened
+            .merge_base("source", "fork")
+            .await
+            .unwrap()
+            .merge_base
+            .graph_commit_id,
+        base
+    );
+    for result in [
+        reopened.branch_merge_dry_run("source", "fork").await,
+        reopened.branch_merge("source", "fork").await,
+    ] {
+        assert_eq!(result.unwrap().outcome, omnigraph::db::MergeOutcome::Merged);
+    }
+}
+
+/// A not-ready row has no tree to stamp: `upgrade` and `upgrade --check`
+/// answer `already_current` on a current graph that holds one.
+#[tokio::test]
+#[serial]
+async fn branch_row_not_ready_branch_leaves_upgrade_already_current() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = init_and_load(&dir).await;
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("feature")
+            .await
+            .expect_err("the fault after the row leaves the branch not ready");
+    }
+    drop(db);
+    for check in [true, false] {
+        let report = omnigraph::db::upgrade_storage(
+            &uri,
+            omnigraph::db::UpgradeOptions {
+                check,
+                to_format: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report.outcome,
+            omnigraph::db::UpgradeOutcome::AlreadyCurrent,
+            "check={check}: {report:?}"
+        );
+    }
+}
+
+/// A claim of `main` landing between a delete's epoch read and its retired
+/// row fences the retired row: the branch stays tombstoned with a live row
+/// until the holder's delete finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("feature").await.unwrap();
+    let native = native_name_now(&uri, "feature").await.unwrap();
+
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_POST_TOMBSTONE);
+    let deleter = Arc::clone(&db);
+    let delete = tokio::spawn(async move { deleter.branch_delete("feature").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_claim", "main=1")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = delete
+        .await
+        .unwrap()
+        .expect_err("the retired row asserts main's epoch");
+    let (_, _, current) = writer_fenced(refused);
+    assert_eq!(current, 1, "the claim that landed under the delete");
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+    let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
+    assert!(read.to_string().contains("was deleted"), "{read}");
+    let files = helpers::files_under(dir.path());
+    let refused = db
+        .cleanup_as(keep_one(), None)
+        .await
+        .expect_err("the deleter holds no claim on main");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect)
+    );
+    assert_eq!(writer_fenced(refused), (None, None, 1));
+    assert_eq!(helpers::files_under(dir.path()), files);
+
+    assert_eq!(db.claim_branch_writer("main").await.unwrap(), 2);
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (0, 0),
+        "a tombstoned branch with a live row stops nothing and loses nothing"
+    );
+    assert!(tree_exists(&dir, &native));
+
+    db.branch_delete("feature").await.unwrap();
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+    assert_eq!(manifest_cleanup(&db).await, (1, 1));
+    assert!(!tree_exists(&dir, &native));
+}
+
+/// A grandchild's live row keeps its deleted parent's and grandparent's trees
+/// through `cleanup`, since its data files live in them; once the grandchild
+/// is deleted the three trees and the three retired entries go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_row_cleanup_keeps_a_live_grandchilds_deleted_ancestors() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = init_and_load(&dir).await;
+    db.branch_create("g").await.unwrap();
+    insert_person(&db, "g", "on-g").await;
+    db.branch_create_from(ReadTarget::branch("g"), "p")
+        .await
+        .unwrap();
+    insert_person(&db, "p", "on-p").await;
+    db.branch_create_from(ReadTarget::branch("p"), "c")
+        .await
+        .unwrap();
+    let natives = [
+        native_name_now(&uri, "g").await.unwrap(),
+        native_name_now(&uri, "p").await.unwrap(),
+        native_name_now(&uri, "c").await.unwrap(),
+    ];
+
+    db.branch_delete("p").await.unwrap();
+    db.branch_delete("g").await.unwrap();
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "c"]);
+    assert_eq!(count_rows_branch(&db, "c", "node:Person").await, 6);
+    assert_eq!(
+        manifest_cleanup(&db).await,
+        (0, 0),
+        "the trees a live row's data files live in stay"
+    );
+    assert!(natives.iter().all(|native| tree_exists(&dir, native)));
+    insert_person(&db, "c", "on-c").await;
+    assert_eq!(count_rows_branch(&db, "c", "node:Person").await, 7);
+
+    db.branch_delete("c").await.unwrap();
+    assert_eq!(manifest_cleanup(&db).await, (3, 3));
+    assert!(natives.iter().all(|native| !tree_exists(&dir, native)));
 }

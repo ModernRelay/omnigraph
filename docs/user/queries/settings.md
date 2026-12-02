@@ -44,6 +44,13 @@ server from its environment, and a direct CLI run (`--target`) from its
 environment, its `--set` values and the file; a served caller's `settings`
 field, `set` query parameter or `set` line naming one is refused.
 
+A setting also has a `read` time, defined once in the settings table. Most are
+read for each operation. `cpu_threads`, `compute_inflight_max` and
+`bulk_compute_max` are read once, when the process starts, from the environment: a `--set` flag, a `set` line or a
+request naming one is refused at every door, a direct run included, because the
+value would show in `show` without being in force. `show` reports the
+environment's value, which is the one in force.
+
 On a server, the resource budgets `traversal_work_limit`, `query_memory_bytes`,
 `write_max_bytes` and `load_source_max_bytes` also have a ceiling: the larger of
 the server's process default and the built-in default. A request may set any
@@ -82,12 +89,15 @@ refuses startup; no default is substituted.
 | `merge_lineage` | enum `off`, `on`, `verify` | `on` (a debug build defaults to `verify`) | request | `OMNIGRAPH_MERGE_LINEAGE` | how a merge finds the entities it classifies: the full-scan walk, the lineage path, or both compared |
 | `change_lineage` | enum `off`, `on`, `verify` | `on` (a debug build defaults to `verify`) | request | `OMNIGRAPH_CHANGE_LINEAGE` | how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared |
 | `ann_nprobes` | integer, at least `0` | `20` | request | `OMNIGRAPH_ANN_NPROBES` | the partition cap per index delta of a `nearest` scan; `0` is no cap |
+| `cpu_threads` | integer `0..=1024` | `0` (no budget) | process | `OMNIGRAPH_CPU_THREADS` | the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from; `0` sets no budget and every pool keeps its own default; read once when the process starts; see [CPU budget](../operations/cpu-budget.md); admission is `compute_inflight_max` |
+| `compute_inflight_max` | integer `0..=4096` | `0` (unlimited) | process | `OMNIGRAPH_COMPUTE_INFLIGHT_MAX` | the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; a claim and not a measurement of cores, and not per actor; read once when the server starts |
+| `bulk_compute_max` | integer `0..=4096` | `0` (the derived share) | process | `OMNIGRAPH_BULK_COMPUTE_MAX` | the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts |
 | `stage_write_concurrency` | integer `1..=64` | `8` | process | `OMNIGRAPH_LOAD_CONCURRENCY` | the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many) |
 | `traversal_work_limit` | integer `1..=9223372036854775807` | `1000000` | request | `OMNIGRAPH_TRAVERSAL_WORK_LIMIT` | shared traversal row-work cap for statements containing alternatives or wildcard |
 | `write_max_bytes` | integer, at least `1` | `33554432` (32 MiB) | request | `OMNIGRAPH_WRITE_MAX_BYTES` | independent row-data and Blob-payload allowances for bounded writes; changes the existing mutate, load and materializing branch-merge limits; a value raised above the default is held in memory as one typed batch at an overwrite load's commit; a `load csv` statement applies it to each staged-write input: an overwrite stages the reader's 8,192-row batches and refuses a batch over it as `staged_write_input_bytes`, while append and merge keep the keyed adapter's ceilings |
-| `load_source_max_bytes` | integer, at least `1` | `33554432` (32 MiB) | request | `OMNIGRAPH_LOAD_SOURCE_MAX_BYTES` | the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission |
+| `load_source_max_bytes` | integer, at least `1` | `33554432` (32 MiB) | request | `OMNIGRAPH_LOAD_SOURCE_MAX_BYTES` | the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission |
 | `query_memory_bytes` | integer, at least `1` | `157286400` (150 MiB) | request | `OMNIGRAPH_QUERY_MEMORY_BYTES` | the memory pool one read query runs under; operators that cannot spill refuse work beyond it, while spillable operators may use bounded scratch storage; raising it permits more tracked memory per query; a load statement additionally admits its read-reuse buffers (a statement-scoped session, held table handles and a byte-range memo) against a bounded share of this allowance, and runs its reads uncached when the share cannot be admitted; it is also the allowance of one `load csv` statement's tracked memory; an overwrite admits it once, before any partition reads: what the statement already holds (the probed source, the swept key sets) comes off the top and the rest is shared out, 52 of 64 parts equally across the parse partitions (60 when the type has no unique check), 8 to the unique holders, 4 uncharged for lease bookkeeping and the fragment sink's open chunks, a copy of rows each partition's reader already charged; a partition's share holds its source pieces (8 MiB each, admitted before the parse), its decoding and every batch it decoded twice over (the batch and the sink's copy of it) with that batch's validation facts, all charged by the partition's own reader in source order, so whether the load refuses and the `actual` it reports (the smallest limit that would have admitted the charge) are the same on every run; a share under the partition's source admission plus one slice refuses before anything is read, and a refused run of several partitions is rerun as one partition holding the whole partition share before its refusal is reported; a partition needs roughly its source range plus twice its typed rows within its share; an append or merge captures the source once per statement and reuses it on every reprepare attempt; JSONL loads keep their existing bounds |
-| `history_release_bytes` | integer `1024..=262144` | `262144` | request | `OMNIGRAPH_HISTORY_RELEASE_BYTES` | the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of the session whose buffer and head reach it closes a history block, and the publish after it writes the block under `__history` (schema apply, branch create and delete, repair and upgrade publish under the production budget); a load reaches it only through the CLI or an embedded `Session`, since the HTTP load routes take no settings; query results never change, only the number of requests and files; production keeps the default, a caller may only lower it |
+| `history_release_bytes` | integer `1024..=262144` | `262144` | request | `OMNIGRAPH_HISTORY_RELEASE_BYTES` | the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of the session whose buffer and head reach it closes a history block, and the publish after it writes the block under `__history` (schema apply, branch create and delete and upgrade publish under the production budget); a load reaches it only through the CLI or an embedded `Session`, since the HTTP load routes take no settings; query results never change, only the number of requests and files; production keeps the default, a caller may only lower it |
 | `explain_dump_dir` | text | empty (disabled) | process | `OMNIGRAPH_EXPLAIN_DUMP_DIR` | the directory each finished explain document is written into, one `<operation>_<logical_hash>.explain.json` per operation and logical hash; each complete document atomically replaces the previous one at that path; empty disables the write; a failed write reports on stderr and never fails the operation |
 
 For these statements the cap covers all traversals, including named and nested
@@ -108,9 +118,9 @@ default cap even when its start node has only one neighbor. Index selectivity
 does not reduce this conservative admission charge. The cap does not bound
 index decoding, bytes read, or storage latency.
 
-Internal traversal pins used by the GQT harness can force indexed execution. A
-forced CSR pin is refused for statements with selections; there is no public
-`set traversal` setting.
+Omnigraph's own tests can force indexed execution with an internal traversal
+pin. A forced CSR pin is refused for statements with selections; there is no
+public `set traversal` setting.
 
 `write_max_bytes` applies to each existing write account: row data and Blob
 descriptors, logical Blob payloads, parser estimates and retained removed IDs.
@@ -171,7 +181,7 @@ settings line's refusal as `ERROR line <n>, column <c>: <message>`.
 set merge_lineage = fast;
 error: unknown value `fast` for setting `merge_lineage`; expected one of off, on, verify
 set traversal = csr;                      (likewise reset traversal; and show traversal;)
-error: unknown setting `traversal`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir
+error: unknown setting `traversal`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir
 set ann_nprobes = "many";
 error: setting `ann_nprobes` takes an integer of at least 0, got a string
 set stage_write_concurrency = 0;

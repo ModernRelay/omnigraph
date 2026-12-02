@@ -1,0 +1,1 @@
+- Filters evaluated in memory use less CPU when few rows pass: the right side of `and`/`or`, and each later condition, run only on rows not yet decided. Results are unchanged.

@@ -177,7 +177,7 @@ impl StateLockGuard {
         self.lock.lock_id()
     }
 
-    /// V2 admission must survive cancellation and process abandonment. Only
+    /// Writer admission must survive cancellation and process abandonment. Only
     /// an explicit, settled release may remove its persisted exclusion.
     pub(crate) fn hold_on_drop(&mut self) {
         self.release_on_drop = false;
@@ -241,8 +241,11 @@ impl Drop for StateLockGuard {
             return;
         }
         match self.kind {
-            StorageKind::Local => {
-                let path = self.uri.trim_start_matches("file://");
+            kind if !kind.is_object_store() => {
+                let Ok(local) = omnigraph_storage::LocalRoot::parse_as_written(&self.uri) else {
+                    return;
+                };
+                let path = local.as_path();
                 let still_owned = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|text| StateLockFile::parse(&text).ok())
@@ -251,7 +254,7 @@ impl Drop for StateLockGuard {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            StorageKind::S3 | StorageKind::Azure => {
+            _ => {
                 let adapter = Arc::clone(&self.adapter);
                 let uri = self.uri.clone();
                 let lock_id = self.lock_id().to_string();
@@ -472,6 +475,12 @@ pub(crate) async fn release_settled_lock(
         // independent admission wrapper; server shutdown does not call this
         // as an automatic Azure release path.
         StorageKind::Local | StorageKind::Azure => adapter.delete(uri).await?,
+        // `ClusterStore::for_storage_root` refuses gs:// cluster roots.
+        StorageKind::Gcs => {
+            return Err(StateLockError::InvalidBinding(
+                "cluster state locks do not support gs:// roots".into(),
+            ));
+        }
         StorageKind::S3 => {
             let payload = serde_json::to_string_pretty(&lock.mark_released())
                 .map_err(StateLockError::LockEncode)?;
@@ -968,7 +977,9 @@ mod tests {
     #[tokio::test]
     async fn a_local_lock_is_never_taken_over_issue_1067() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let lock_path = dir.path().join("__cluster/lock.json");
@@ -999,7 +1010,9 @@ mod tests {
     #[tokio::test]
     async fn state_lock_is_exclusive_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let guard = match acquire_state_lock(

@@ -42,7 +42,7 @@ async fn manifest_version(uri: &str) -> u64 {
 
 const RERUN: (&str, &str) = (
     "this omnigraph executable",
-    "then rerun `omnigraph upgrade <graph> --to-format 17` without `--check`",
+    "then rerun `omnigraph upgrade <graph> --to-format 19` without `--check`",
 );
 const PRESERVE_AND_CHECK: (&str, &str) = (
     "the omnigraph executable that started the conversion",
@@ -58,11 +58,11 @@ const FENCING_EXECUTABLE: (&str, &str) = (
 
 /// The route names a report carries, spelled out: a change of `handler` is a
 /// change of what operators and their tooling read.
-const UNROUTED: &str = "history-lance-files-to-v17";
-const FROM_8: &str = "history-lance-files-v8-to-v17";
-const FROM_9: &str = "history-lance-files-v9-to-v17";
-const FROM_13: &str = "history-lance-files-v13-to-v17";
-const STAMP: &str = "stamp-v14-to-v17";
+const UNROUTED: &str = "history-lance-files-to-v19";
+const FROM_8: &str = "history-lance-files-v8-to-v19";
+const FROM_9: &str = "history-lance-files-v9-to-v19";
+const FROM_13: &str = "history-lance-files-v13-to-v19";
+const STAMP: &str = "stamp-v14-to-v19";
 
 fn route_name(stamp: u32) -> &'static str {
     match stamp {
@@ -473,7 +473,7 @@ async fn served(root: &str, native: Option<&str>) -> (Vec<String>, Vec<(String, 
     let dataset = open(root, native).await.unwrap();
     assert_eq!(
         read_stamp(&dataset),
-        Some(INTERNAL_MANIFEST_SCHEMA_VERSION),
+        Some(IN_PLACE_UPGRADE_TARGET),
         "{native:?}"
     );
     assert!(
@@ -494,7 +494,7 @@ async fn served(root: &str, native: Option<&str>) -> (Vec<String>, Vec<(String, 
     (keys, heads)
 }
 
-/// Every live ref of `source` is converted: served under stamp 17 with its
+/// Every live ref of `source` is converted: served under the in-place upgrade stamp with its
 /// own head alone, and main is activated three versions above its source.
 async fn assert_converted(source: &Source) {
     let root = source.root.as_str();
@@ -540,7 +540,12 @@ async fn assert_converted(source: &Source) {
                 detail.name.as_str(),
                 detail.from.as_deref(),
                 detail.from_commit_id.clone(),
-                detail.head.graph_commit_id.clone(),
+                detail
+                    .head
+                    .as_ref()
+                    .expect("a converted branch has a tree to read")
+                    .graph_commit_id
+                    .clone(),
             )
         })
         .collect();
@@ -575,7 +580,7 @@ async fn assert_lock_retired(root: &str, lock: &str) {
         "the lock `{lock}` is no live branch of the converted graph"
     );
     assert!(
-        retired_manifest_branches(&main)
+        crate::db::manifest::retention::retired_manifest_branches(&main)
             .await
             .unwrap()
             .contains_key(lock),
@@ -637,7 +642,11 @@ async fn restamped_current_layout_is_refused_as_source() {
 #[tokio::test]
 async fn a_target_other_than_the_served_format_is_unsupported() {
     let (_dir, uri) = fresh_graph().await;
-    for target in [13, INTERNAL_MANIFEST_SCHEMA_VERSION + 1] {
+    let before = manifest_version(&uri).await;
+    for target in [
+        IN_PLACE_UPGRADE_TARGET,
+        INTERNAL_MANIFEST_SCHEMA_VERSION + 1,
+    ] {
         let report = upgrade_storage(
             &uri,
             UpgradeOptions {
@@ -649,14 +658,32 @@ async fn a_target_other_than_the_served_format_is_unsupported() {
         .unwrap();
         assert_eq!(report.outcome, UpgradeOutcome::CheckFailed);
         assert_eq!(codes(&report), ["unsupported_target"]);
-        assert_eq!(
-            report.findings[0].message,
-            "this binary converts storage formats v8, v9 and v13 to v17, stamps v14 to v17 and \
-             serves both; `--to-format` accepts 17 only"
-        );
         assert_eq!(report.target_format, target);
         assert!(!report.target_defaulted);
     }
+    assert_eq!(manifest_version(&uri).await, before);
+
+    let mut manifest = open_manifest_dataset(&uri, None).await.unwrap();
+    set_stamp_for_test(&mut manifest, IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
+    let before = manifest_version(&uri).await;
+    assert_eq!(execute(&uri).await.outcome, UpgradeOutcome::AlreadyCurrent);
+    for check in [true, false] {
+        let report = upgrade_storage(
+            &uri,
+            UpgradeOptions {
+                check,
+                to_format: Some(INTERNAL_MANIFEST_SCHEMA_VERSION),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed);
+        assert_eq!(codes(&report), ["unsupported_target"]);
+        assert!(report.findings[0].message.contains("create a fresh graph"));
+    }
+    assert_eq!(manifest_version(&uri).await, before);
 }
 
 /// Set `intent` as main's pending key on a fresh graph and report the upgrade
@@ -699,7 +726,7 @@ async fn a_pending_conversion_with_a_valid_intent_is_reported_by_check_as_pendin
             protocol: UPGRADE_PROTOCOL,
             attempt: attempt.clone(),
             source_format,
-            target_format: INTERNAL_MANIFEST_SCHEMA_VERSION,
+            target_format: IN_PLACE_UPGRADE_TARGET,
             graph_identity: "domain".to_string(),
             branches: vec![SourceBranch {
                 native: None,
@@ -725,7 +752,7 @@ async fn a_pending_conversion_with_a_valid_intent_is_reported_by_check_as_pendin
         let guidance = pending_report(&json, true, "pending_upgrade", handler).await;
         assert!(
             guidance.contains(&format!(
-                "the pending storage conversion of attempt {attempt} to format v17"
+                "the pending storage conversion of attempt {attempt} to format v19"
             )) && guidance.contains(
                 "rerun `omnigraph upgrade <graph>` without `--check` with this executable"
             ),
@@ -811,10 +838,11 @@ async fn converted_once(stamp: u32) {
     assert_eq!(report.observed_format, Some(stamp));
     assert_eq!(report.route, [route_name(stamp)]);
     assert_eq!(report.completed_handlers, [route_name(stamp)]);
-    assert_eq!(
-        report.last_durable_completed_boundary.as_deref(),
-        Some("activated")
-    );
+    let boundary = report
+        .last_durable_completed_boundary
+        .as_deref()
+        .unwrap_or_default();
+    assert_eq!(boundary, "activated");
     assert_eq!(report.work, checked);
     assert_converted(&source).await;
 
@@ -837,7 +865,7 @@ async fn converted_once(stamp: u32) {
     );
     for again in [check(&source.root).await, execute(&source.root).await] {
         assert_eq!(again.outcome, UpgradeOutcome::AlreadyCurrent, "{again:?}");
-        assert_eq!(again.observed_format, Some(17));
+        assert_eq!(again.observed_format, Some(IN_PLACE_UPGRADE_TARGET));
     }
     assert_eq!(stored_files(source.dir.path()), files, "v{stamp}");
 }
@@ -880,20 +908,41 @@ async fn a_v15_graph_is_stamped_current_per_live_ref() {
     stamped_current_per_live_ref(15).await;
 }
 
-/// A v16 graph takes the same stamp route, the only way one reaches 17: the
+/// A v16 graph takes the stamp route to v19: the
 /// stamp fences a v16 binary off control-fact rows, nothing in its rows changes.
 #[tokio::test]
 async fn a_v16_graph_is_stamped_current_per_live_ref() {
     stamped_current_per_live_ref(16).await;
 }
 
+/// A graph stamped `stamp` holds its branch as a ref, created under that
+/// stamp: main's stamp commit carries the branch's row. Lance still opens
+/// its original physical ref, and logical listing reads the row.
 async fn stamped_current_per_live_ref(stamp: u32) {
     let (dir, uri) = fresh_graph().await;
+    let mut manifest = open(&uri, None).await.unwrap();
+    set_stamp_for_test(&mut manifest, stamp).await.unwrap();
     let feature = forked_branch(&uri, "feature").await;
-    for native in [None, Some(feature.as_str())] {
-        let mut manifest = open(&uri, native).await.unwrap();
-        set_stamp_for_test(&mut manifest, stamp).await.unwrap();
+    let gone = forked_branch(&uri, "gone").await;
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .branch_delete("gone")
+        .await
+        .unwrap();
+    let refs = dir.path().join("__manifest/_refs/branches");
+    assert!(refs.join(format!("{feature}.json")).exists());
+    let gone_ref = refs.join(format!("{gone}.json"));
+    let marked = std::fs::read(&gone_ref).unwrap();
+    std::fs::remove_file(&gone_ref).unwrap();
+    let archived_only = stored_files(dir.path());
+    for report in [check(&uri).await, execute(&uri).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(&gone));
+        assert_eq!(stored_files(dir.path()), archived_only);
     }
+    std::fs::write(&gone_ref, marked).unwrap();
     let versions = (
         version_of(&uri, None).await,
         version_of(&uri, Some(&feature)).await,
@@ -905,6 +954,7 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(checked.route, [STAMP]);
     assert!(checked.completed_handlers.is_empty());
     assert_eq!(checked.work.live_refs, 2);
+    assert_eq!(checked.work.rows_written, 2);
     assert!(checked.findings.is_empty() && checked.recovery.is_none());
     assert_eq!(stored_files(dir.path()), before);
 
@@ -917,10 +967,33 @@ async fn stamped_current_per_live_ref(stamp: u32) {
         Some(format!("stamped:ref '{feature}'").as_str())
     );
     assert_eq!(report.work.live_refs, 2);
-    assert_eq!(stamp_of(&uri, None).await, Some(17));
-    assert_eq!(stamp_of(&uri, Some(&feature)).await, Some(17));
+    assert_eq!(report.work.rows_written, 2);
+    assert_eq!(
+        crate::branch_control::get_branch_identifier(&open(&uri, None).await.unwrap(), &feature)
+            .await
+            .unwrap(),
+        BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+            .unwrap()
+            .by_logical("feature")
+            .unwrap()
+            .identifier,
+        "the readable native ref and the admitted branch name the same lifetime"
+    );
+    assert_eq!(stamp_of(&uri, None).await, Some(IN_PLACE_UPGRADE_TARGET));
+    assert_eq!(
+        stamp_of(&uri, Some(&feature)).await,
+        Some(IN_PLACE_UPGRADE_TARGET)
+    );
     assert_eq!(version_of(&uri, None).await, versions.0 + 1);
     assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
+    let main = open(&uri, None).await.unwrap();
+    let rows = BranchRows::decode(main.manifest()).unwrap();
+    assert!(rows.retired().any(|native| native == gone));
+    let row = rows
+        .by_logical("feature")
+        .expect("the stamp commit carries the branch's row");
+    assert_eq!(row.native, feature);
+    assert_eq!(row.parent, "main");
 
     for again in [check(&uri).await, execute(&uri).await] {
         assert_eq!(again.outcome, UpgradeOutcome::AlreadyCurrent, "{again:?}");
@@ -928,7 +1001,69 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     }
     assert_eq!(version_of(&uri, None).await, versions.0 + 1);
     assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
-    drop(Omnigraph::open(&uri).await.unwrap());
+    let graph = Omnigraph::open(&uri).await.unwrap();
+    assert_eq!(graph.branch_list().await.unwrap(), vec!["main", "feature"]);
+}
+
+/// A v18 graph with native refs already has its branch catalog. The stamp
+/// route keeps both and stamps each live branch for managed admission.
+#[tokio::test]
+async fn a_v18_graph_is_stamped_current_per_live_branch() {
+    let (dir, uri) = fresh_graph().await;
+    let feature = forked_branch(&uri, "feature").await;
+    for native in [None, Some(feature.as_str())] {
+        let mut manifest = open(&uri, native).await.unwrap();
+        set_stamp_for_test(&mut manifest, 18).await.unwrap();
+    }
+    let row_before = BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+        .unwrap()
+        .by_logical("feature")
+        .cloned()
+        .expect("a v18 branch is a row");
+    assert!(
+        dir.path()
+            .join("__manifest/_refs/branches")
+            .join(format!("{feature}.json"))
+            .is_file(),
+        "the v18 branch has its native Lance address"
+    );
+    let versions = (
+        version_of(&uri, None).await,
+        version_of(&uri, Some(&feature)).await,
+    );
+    let before = stored_files(dir.path());
+
+    let checked = check(&uri).await;
+    assert_eq!(checked.outcome, UpgradeOutcome::CheckPassed, "{checked:?}");
+    assert_eq!(checked.observed_format, Some(18));
+    assert_eq!(checked.route, [STAMP]);
+    assert_eq!(checked.work.live_refs, 2);
+    assert_eq!(checked.work.rows_written, 0);
+    assert!(checked.findings.is_empty() && checked.recovery.is_none());
+    assert_eq!(stored_files(dir.path()), before);
+
+    let report = execute(&uri).await;
+    assert_eq!(report.outcome, UpgradeOutcome::Completed, "{report:?}");
+    assert_eq!(report.completed_handlers, [STAMP]);
+    assert_eq!(report.work.rows_written, 0);
+    for native in [None, Some(feature.as_str())] {
+        assert_eq!(stamp_of(&uri, native).await, Some(IN_PLACE_UPGRADE_TARGET));
+    }
+    assert_eq!(version_of(&uri, None).await, versions.0 + 1);
+    assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
+    let row_after = BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+        .unwrap()
+        .by_logical("feature")
+        .cloned()
+        .expect("the stamp commit keeps the branch's row");
+    assert_eq!(row_after, row_before);
+
+    for again in [check(&uri).await, execute(&uri).await] {
+        assert_eq!(again.outcome, UpgradeOutcome::AlreadyCurrent, "{again:?}");
+        assert!(again.route.is_empty());
+    }
+    let graph = Omnigraph::open(&uri).await.unwrap();
+    assert_eq!(graph.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
 
 /// A run that stopped after main leaves a branch at v14: the rerun stamps that
@@ -936,6 +1071,10 @@ async fn stamped_current_per_live_ref(stamp: u32) {
 #[tokio::test]
 async fn a_live_ref_left_at_v14_is_stamped_alone() {
     let (_dir, uri) = fresh_graph().await;
+    let mut main = open(&uri, None).await.unwrap();
+    set_stamp_for_test(&mut main, IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
     let feature = forked_branch(&uri, "feature").await;
     let mut manifest = open(&uri, Some(&feature)).await.unwrap();
     set_stamp_for_test(&mut manifest, 14).await.unwrap();
@@ -944,12 +1083,44 @@ async fn a_live_ref_left_at_v14_is_stamped_alone() {
 
     let report = execute(&uri).await;
     assert_eq!(report.outcome, UpgradeOutcome::Completed, "{report:?}");
-    assert_eq!(report.observed_format, Some(17));
+    assert_eq!(report.observed_format, Some(IN_PLACE_UPGRADE_TARGET));
     assert_eq!(report.completed_handlers, [STAMP]);
-    assert_eq!(stamp_of(&uri, Some(&feature)).await, Some(17));
+    assert_eq!(
+        stamp_of(&uri, Some(&feature)).await,
+        Some(IN_PLACE_UPGRADE_TARGET)
+    );
     assert_eq!(version_of(&uri, None).await, main_version);
     assert_eq!(version_of(&uri, Some(&feature)).await, feature_version + 1);
     assert_eq!(execute(&uri).await.outcome, UpgradeOutcome::AlreadyCurrent);
+}
+
+/// Two live refs under one logical name are refused before any commit: their
+/// rows would be two live rows under one name, a branch set no open decodes.
+#[tokio::test]
+async fn two_live_refs_under_one_logical_name_refuse_before_the_stamp() {
+    let (_dir, uri) = fresh_graph().await;
+    let mut manifest = open(&uri, None).await.unwrap();
+    set_stamp_for_test(&mut manifest, 16).await.unwrap();
+    forked_branch(&uri, "feature").await;
+    let mut main = open(&uri, None).await.unwrap();
+    let base = main.version().version;
+    main.create_branch(&native("feature"), base, None)
+        .await
+        .unwrap();
+    let main_version = version_of(&uri, None).await;
+
+    for report in [check(&uri).await, execute(&uri).await] {
+        assert!(!report.success(), "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(
+            report.findings[0]
+                .message
+                .contains("logical branch name 'feature'"),
+            "{report:?}"
+        );
+    }
+    assert_eq!(stamp_of(&uri, None).await, Some(16));
+    assert_eq!(version_of(&uri, None).await, main_version);
 }
 
 /// A v15 graph is served as it is: a ref's first publish stamps it 16 and
@@ -958,11 +1129,11 @@ async fn a_live_ref_left_at_v14_is_stamped_alone() {
 #[tokio::test]
 async fn a_v15_graph_is_served_and_stamped_by_its_first_publish() {
     let (_dir, uri) = fresh_graph().await;
+    let mut manifest = open(&uri, None).await.unwrap();
+    set_stamp_for_test(&mut manifest, 15).await.unwrap();
     let feature = forked_branch(&uri, "feature").await;
-    for native in [None, Some(feature.as_str())] {
-        let mut manifest = open(&uri, native).await.unwrap();
-        set_stamp_for_test(&mut manifest, 15).await.unwrap();
-    }
+    let mut manifest = open(&uri, Some(&feature)).await.unwrap();
+    set_stamp_for_test(&mut manifest, 15).await.unwrap();
     let graph = Arc::new(Omnigraph::open(&uri).await.unwrap());
     for branch in ["main", "feature"] {
         graph
@@ -984,16 +1155,22 @@ async fn a_v15_graph_is_served_and_stamped_by_its_first_publish() {
         report.last_durable_completed_boundary.as_deref(),
         Some(format!("stamped:ref '{feature}'").as_str())
     );
-    assert_eq!(stamp_of(&uri, None).await, Some(17));
-    assert_eq!(stamp_of(&uri, Some(&feature)).await, Some(17));
+    assert_eq!(stamp_of(&uri, None).await, Some(IN_PLACE_UPGRADE_TARGET));
+    assert_eq!(
+        stamp_of(&uri, Some(&feature)).await,
+        Some(IN_PLACE_UPGRADE_TARGET)
+    );
     assert_eq!(execute(&uri).await.outcome, UpgradeOutcome::AlreadyCurrent);
 
     let graph = Arc::new(Omnigraph::open(&uri).await.unwrap());
     for branch in ["main", "feature"] {
         insert(&graph, branch, "raised").await;
     }
-    assert_eq!(stamp_of(&uri, None).await, Some(17));
-    assert_eq!(stamp_of(&uri, Some(&feature)).await, Some(17));
+    assert_eq!(stamp_of(&uri, None).await, Some(IN_PLACE_UPGRADE_TARGET));
+    assert_eq!(
+        stamp_of(&uri, Some(&feature)).await,
+        Some(IN_PLACE_UPGRADE_TARGET)
+    );
 }
 
 /// The data files of every fragment of `manifest`, in fragment id order: the
@@ -1015,7 +1192,7 @@ fn fragment_files(manifest: &Dataset) -> Vec<Vec<String>> {
 
 /// A v16 main whose `__manifest` holds cold block registry fragments is
 /// raised by the stamp-only route with every fragment named again, and the
-/// next publish at 17 still names the cold ones.
+/// next publish at the upgrade target still names the cold ones.
 #[tokio::test]
 async fn a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them() {
     let (_dir, uri) = fresh_graph().await;
@@ -1044,13 +1221,13 @@ async fn a_v16_branch_holding_cold_registry_fragments_is_stamped_and_keeps_them(
     assert_eq!(report.outcome, UpgradeOutcome::Completed, "{report:?}");
     assert_eq!(report.completed_handlers, [STAMP]);
     let raised = open(&uri, None).await.unwrap();
-    assert_eq!(read_stamp(&raised), Some(17));
+    assert_eq!(read_stamp(&raised), Some(IN_PLACE_UPGRADE_TARGET));
     assert_eq!(raised.version().version, published.version().version + 1);
     assert_eq!(fragment_files(&raised), held);
 
     publish(&uri, None, number + 1, HISTORY_RELEASE_BYTES).await;
     let published = open(&uri, None).await.unwrap();
-    assert_eq!(read_stamp(&published), Some(17));
+    assert_eq!(read_stamp(&published), Some(IN_PLACE_UPGRADE_TARGET));
     assert_eq!(fragment_files(&published).split_last().unwrap().1, cold);
 }
 
@@ -1094,6 +1271,51 @@ async fn a_stamp_9_source_root_is_converted_once_and_is_then_current() {
 #[tokio::test]
 async fn a_stamp_8_source_root_is_converted_once_and_is_then_current() {
     converted_once(8).await;
+}
+
+#[tokio::test]
+async fn an_archived_retirement_without_its_native_address_refuses_before_writing() {
+    let source = source(13).await;
+    let native = &source.gone;
+    let native_ref = source
+        .dir
+        .path()
+        .join("__manifest/_refs/branches")
+        .join(format!("{native}.json"));
+    let archive_path = source
+        .dir
+        .path()
+        .join("__manifest/tree")
+        .join(native)
+        .join(crate::branch_control::RETIRED_BRANCH_ARCHIVE);
+    let original = std::fs::read(&archive_path).unwrap();
+    let mut archive: lance::dataset::refs::BranchContents =
+        serde_json::from_slice(&original).unwrap();
+    archive.parent_version += 1;
+    std::fs::write(&archive_path, serde_json::to_vec(&archive).unwrap()).unwrap();
+    let before = stored_files(source.dir.path());
+    let report = execute(&source.root).await;
+    assert_eq!(report.outcome, UpgradeOutcome::CheckFailed);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("retired ref and archive disagree")
+    );
+    assert_eq!(stored_files(source.dir.path()), before);
+    std::fs::write(archive_path, original).unwrap();
+    std::fs::remove_file(native_ref).unwrap();
+    let before = stored_files(source.dir.path());
+    for report in [check(&source.root).await, execute(&source.root).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(native));
+        assert!(
+            report.findings[0]
+                .message
+                .contains("cleanup with the binary that wrote it")
+        );
+        assert_eq!(stored_files(source.dir.path()), before);
+    }
 }
 
 #[tokio::test]
@@ -3343,7 +3565,8 @@ async fn numeric_snapshot_below(source: Source, archived_source: &str) {
         (None, 5, Some(id(4)), 7),
         (None, 6, Some(id(4)), 7),
         (None, 7, Some(id(4)), 7),
-        (None, 8, head(&on_main), 7),
+        (None, 8, Some(id(4)), 7),
+        (None, 9, head(&on_main), 7),
         (Some("feature"), 3, None, 2),
         (Some("feature"), 4, Some(id(5)), 6),
         (Some("feature"), 5, Some(id(6)), 8),
@@ -3846,6 +4069,7 @@ mod interrupted {
             let checked = check(root).await;
             if activated {
                 assert_eq!(checked.outcome, UpgradeOutcome::AlreadyCurrent, "{context}");
+                assert!(checked.route.is_empty(), "{context}");
             } else {
                 let refusal = guard_stamp(&main).unwrap_err().to_string();
                 assert!(
@@ -3872,9 +4096,18 @@ mod interrupted {
             };
             assert_eq!(codes(&resumed), expected_codes, "{context}: {resumed:?}");
             assert!(resumed.recovery.is_none(), "{context}: {resumed:?}");
+            if activated {
+                assert_eq!(resumed.outcome, UpgradeOutcome::AlreadyCurrent, "{context}");
+                assert!(resumed.route.is_empty(), "{context}");
+                assert_eq!(resumed.work.rows_written, 0, "{context}");
+            }
             if !activated {
                 assert_eq!(resumed.outcome, UpgradeOutcome::Completed, "{context}");
-                assert_eq!(resumed.observed_format, Some(17), "{context}");
+                assert_eq!(
+                    resumed.observed_format,
+                    Some(IN_PLACE_UPGRADE_TARGET),
+                    "{context}"
+                );
                 assert_eq!(resumed.route, [route_name(stamp)], "{context}");
                 assert_eq!(
                     resumed.work.census_reads > 0,
@@ -4114,6 +4347,7 @@ mod interrupted {
                 data_files: 3,
                 id_shards: 1,
                 writer_shards: 1,
+                rows_written: 5,
                 ..UpgradeWork::default()
             }
         );

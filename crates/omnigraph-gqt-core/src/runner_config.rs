@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostic::{CaseError, CaseErrorCode};
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -42,6 +44,21 @@ pub enum Storage {
     S3Compatible,
     #[serde(rename = "azure-blob-storage")]
     AzureBlob,
+    #[serde(rename = "google-cloud-storage")]
+    GoogleCloudStorage,
+}
+
+impl Storage {
+    /// The name a case declares the storage by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LocalFilesystem => "local-filesystem",
+            Self::InMemoryObjectStore => "in-memory-object-store",
+            Self::S3Compatible => "s3-compatible",
+            Self::AzureBlob => "azure-blob-storage",
+            Self::GoogleCloudStorage => "google-cloud-storage",
+        }
+    }
 }
 
 impl Environment {
@@ -51,10 +68,24 @@ impl Environment {
         };
         let storage = match self.execution {
             Execution::Engine { storage } => storage,
+            Execution::Dst {
+                storage: storage @ (Storage::S3Compatible | Storage::GoogleCloudStorage),
+                ..
+            } => {
+                return Err(format!(
+                    "unsupported_environment: under omnigraph-engine-dst --store is read through below in-memory-object-store; {} is a simulated bucket that starts empty",
+                    storage.name()
+                ));
+            }
             Execution::Dst { .. } => {
-                let root = uri.strip_prefix("file://").ok_or(
-                    "invalid_case: under omnigraph-engine-dst --store takes a file:// root, read through below the in-memory environment",
-                )?;
+                if !uri.starts_with("file://") {
+                    return Err(
+                        "invalid_case: under omnigraph-engine-dst --store takes a file:// root, read through below the in-memory environment".into(),
+                    );
+                }
+                let root = omnigraph::storage::LocalRoot::parse_as_written(uri)
+                    .map_err(|e| format!("invalid_case: --store: {e}"))?;
+                let root = root.as_storage_str();
                 if !std::path::Path::new(root).is_dir() {
                     return Err(format!(
                         "invalid_case: --store root is not a directory: {root}"
@@ -68,14 +99,16 @@ impl Environment {
         };
         if needs_dst {
             return Err(
-                "unsupported_environment: --store cannot execute seams or concurrent blocks on the direct engine; select or declare omnigraph-engine-dst (--target omnigraph-engine-dst)".into(),
+                "unsupported_environment: --store cannot execute seams or scripted concurrent blocks on the direct engine; select or declare omnigraph-engine-dst (--target omnigraph-engine-dst)".into(),
             );
         }
-        if !["file://", "s3://", "az://"]
+        if !["file://", "s3://", "az://", "gs://"]
             .iter()
             .any(|prefix| uri.starts_with(prefix))
         {
-            return Err("invalid_case: --store requires a file://, s3:// or az:// URI".into());
+            return Err(
+                "invalid_case: --store requires a file://, s3://, az:// or gs:// URI".into(),
+            );
         }
         let normalized = omnigraph::storage::normalize_root_uri(uri)
             .map_err(|e| format!("invalid_case: --store: {e}"))?;
@@ -85,6 +118,7 @@ impl Environment {
             omnigraph::storage::StorageKind::Local => Storage::LocalFilesystem,
             omnigraph::storage::StorageKind::S3 => Storage::S3Compatible,
             omnigraph::storage::StorageKind::Azure => Storage::AzureBlob,
+            omnigraph::storage::StorageKind::Gcs => Storage::GoogleCloudStorage,
         };
         if storage != actual {
             return Err(format!(
@@ -101,14 +135,8 @@ impl Environment {
             Execution::Server { storage } => ("omnigraph-server", storage),
             Execution::ServerDst { storage, .. } => ("omnigraph-server-dst", storage),
         };
-        let actual_storage = match actual_storage {
-            Storage::LocalFilesystem => "local-filesystem",
-            Storage::InMemoryObjectStore => "in-memory-object-store",
-            Storage::S3Compatible => "s3-compatible",
-            Storage::AzureBlob => "azure-blob-storage",
-        };
         target.is_none_or(|value| value == actual_target)
-            && storage.is_none_or(|value| value == actual_storage)
+            && storage.is_none_or(|value| value == actual_storage.name())
     }
 
     pub fn seeds(&self) -> Vec<Option<u64>> {
@@ -152,7 +180,8 @@ impl Environment {
                 storage: Storage::LocalFilesystem,
             } if !needs_dst => Ok(()),
             Execution::Dst {
-                storage: Storage::InMemoryObjectStore,
+                storage:
+                    Storage::InMemoryObjectStore | Storage::S3Compatible | Storage::GoogleCloudStorage,
                 ..
             } => {
                 if cfg!(tokio_unstable) {
@@ -162,7 +191,7 @@ impl Environment {
                 }
             }
             _ => Err(format!(
-                "unsupported_environment: {} requests an unavailable combination; implemented combinations are omnigraph-engine/local-filesystem without seams or concurrent blocks and omnigraph-engine-dst/in-memory-object-store",
+                "unsupported_environment: {} requests an unavailable combination; implemented combinations are omnigraph-engine/local-filesystem without seams or scripted concurrent blocks, omnigraph-engine-dst/in-memory-object-store, and omnigraph-engine-dst/s3-compatible and omnigraph-engine-dst/google-cloud-storage (simulated buckets)",
                 self
             )),
         }
@@ -276,6 +305,27 @@ pub fn parse_runner(body: &str) -> Result<RunnerConfig, String> {
     Ok(config)
 }
 
+/// The `timeout_ms` the required corpus admits.
+pub const CORPUS_TIMEOUT_MS: u64 = 10_000;
+
+/// The admission the required corpus adds to the parser's rules for a case
+/// its fast tier runs, decided in one place for the run and for `--check`.
+pub fn corpus_admission(runner: &RunnerConfig) -> Result<(), CaseError> {
+    if runner.timeout_ms <= CORPUS_TIMEOUT_MS {
+        return Ok(());
+    }
+    Err(CaseError::new(
+        CaseErrorCode::CorpusTimeout,
+        format!(
+            "the required corpus admits timeout_ms at most {CORPUS_TIMEOUT_MS}; this case declares {}",
+            runner.timeout_ms
+        ),
+    )
+    .fix(format!(
+        "set `timeout_ms: {CORPUS_TIMEOUT_MS}` or lower, or move the case under `cases_slow/`"
+    )))
+}
+
 pub fn parse_seam(body: &str) -> Result<SeamDirective, String> {
     let seam: SeamDirective = yaml(body, "seam directive")?;
     if !(1..=1_000_000).contains(&seam.occurrence) {
@@ -383,6 +433,7 @@ mod tests {
             (Storage::LocalFilesystem, "file:///tmp/graph"),
             (Storage::S3Compatible, "s3://bucket/graph"),
             (Storage::AzureBlob, "az://container/graph"),
+            (Storage::GoogleCloudStorage, "gs://bucket/graph"),
         ] {
             let env = Environment {
                 execution: Execution::Engine { storage },
@@ -394,6 +445,7 @@ mod tests {
                 Storage::LocalFilesystem,
                 Storage::S3Compatible,
                 Storage::AzureBlob,
+                Storage::GoogleCloudStorage,
                 Storage::InMemoryObjectStore,
             ] {
                 if storage != other {

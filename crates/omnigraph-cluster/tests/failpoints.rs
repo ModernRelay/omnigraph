@@ -7,6 +7,8 @@
 //! same reason the engine keeps its failpoint suite in `tests/failpoints.rs`.
 
 #![cfg(feature = "failpoints")]
+// Match the cluster test harness budget for composed deployment/recovery futures.
+#![recursion_limit = "256"]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,10 @@ use omnigraph_cluster::seams::FailScenario;
 use omnigraph_cluster::{DeploymentLookup, apply_deployment};
 use serial_test::serial;
 use tempfile::tempdir;
+
+#[path = "../src/test_support.rs"]
+mod test_support;
+use test_support::{applied_graph_path, file_bytes};
 
 fn intent_nonce(commit_id: &str) -> Option<&str> {
     commit_id.rsplit('.').next()
@@ -88,8 +94,8 @@ async fn offline_fixture() -> tempfile::TempDir {
         matches!(applied, DeploymentLookup::Complete { ref result } if result.converged),
         "{applied:?}"
     );
-    unlock_offline(dir.path()).await;
-    let graph_uri = dir.path().join("graphs/knowledge.omni");
+    assert_released(dir.path()).await;
+    let graph_uri = applied_graph_path(dir.path(), "knowledge");
     let session = omnigraph::Session::from_defaults(
         std::sync::Arc::new(Omnigraph::open(graph_uri.to_str().unwrap()).await.unwrap()),
         omnigraph::settings::SessionSettings::default(),
@@ -106,6 +112,15 @@ async fn offline_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// A converged direct apply releases its own lock (#1359); nothing to unlock.
+async fn assert_released(root: &Path) {
+    let status =
+        omnigraph_cluster::deployment_status(root.to_str().unwrap(), None, &deployment_owner())
+            .await
+            .unwrap();
+    assert_eq!(status.lock_id, None);
+}
+
 async fn unlock_offline(root: &Path) {
     let root = root.to_str().unwrap();
     let status = omnigraph_cluster::deployment_status(root, None, &deployment_owner())
@@ -114,6 +129,16 @@ async fn unlock_offline(root: &Path) {
     omnigraph_cluster::force_unlock_storage_root(root, status.lock_id.as_deref().unwrap())
         .await
         .unwrap();
+}
+
+fn copy_cluster(root: &Path) -> tempfile::TempDir {
+    let copy = tempdir().unwrap();
+    for (name, bytes) in file_bytes(root) {
+        let file = copy.path().join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    }
+    copy
 }
 
 /// Existing apply failure owner, now proving the durable ledger's publication
@@ -205,9 +230,52 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
         fs::remove_file(dir.path().join("cluster.yaml")).unwrap();
         fs::remove_file(dir.path().join("people.pg")).unwrap();
         fs::remove_file(dir.path().join("people.gq")).unwrap();
+        // Keep the pending backup while the original finishes. Restoring it
+        // over the original would discard the terminal receipt.
+        let backup = status
+            .outstanding_id
+            .as_ref()
+            .map(|_| copy_cluster(dir.path()));
         let recovered = Box::pin(reconcile_deployment(root, &id, true, &deployment_owner()))
             .await
             .unwrap();
+        if let Some(backup) = backup {
+            let copy = backup.path().to_str().unwrap();
+            let copied = file_bytes(backup.path());
+            let observed =
+                omnigraph_cluster::deployment_status(copy, Some(&id), &deployment_owner())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(observed.lookup, Some(DeploymentLookup::Outstanding { id: pending, .. }) if pending == id)
+            );
+            let refused = Box::pin(reconcile_deployment(copy, &id, true, &deployment_owner()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code,
+                "deployment_root_mismatch",
+                "{}: {refused:?}",
+                seam.name()
+            );
+            let accepted = format!("file://{}", dir.path().canonicalize().unwrap().display());
+            assert!(
+                refused.message.contains(&id)
+                    && refused.message.contains(&accepted)
+                    && refused.message.contains("check cluster status")
+                    && refused.message.contains("if the original root is missing"),
+                "{}: {refused:?}",
+                seam.name()
+            );
+            let origin =
+                omnigraph_cluster::deployment_status(&accepted, Some(&id), &deployment_owner())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(origin.lookup, Some(DeploymentLookup::Complete { result }) if result.id == id)
+            );
+            assert_eq!(file_bytes(backup.path()), copied, "{}", seam.name());
+        }
         let DeploymentLookup::Complete { result } = recovered else {
             panic!("{recovered:?}");
         };
@@ -223,13 +291,13 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
             GraphDeploymentResult::Schema {
                 result:
                     SchemaApplySettlement::NotPublished {
-                        proof: SchemaNonPublicationProof::Fence { .. },
+                        proof: SchemaNonPublicationProof::Occupied { .. },
                     },
             } => assert!(attempted && !published),
             GraphDeploymentResult::NotAttempted => assert!(!attempted),
             other => panic!("{}: {other:?}", seam.name()),
         }
-        let graph_uri = dir.path().join("graphs/knowledge.omni");
+        let graph_uri = applied_graph_path(dir.path(), "knowledge");
         let db = Omnigraph::open_read_only(graph_uri.to_str().unwrap())
             .await
             .unwrap();
@@ -283,6 +351,10 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
         ),
         (
             &omnigraph_cluster::seams::catalog::DEPLOYMENT_AFTER_STARTED,
+            "redirected_root",
+        ),
+        (
+            &omnigraph_cluster::seams::catalog::DEPLOYMENT_AFTER_STARTED,
             "foreign",
         ),
         (
@@ -308,7 +380,7 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
     ] {
         let dir = offline_fixture().await;
         let root = dir.path().to_str().unwrap();
-        let graph = dir.path().join("graphs/knowledge.omni");
+        let graph = applied_graph_path(dir.path(), "knowledge");
         if damage.starts_with("older_schema") {
             // Commit a new schema before deleting. A partial
             // prefix purge may remove its newest manifest while older versions
@@ -319,7 +391,7 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
             assert!(
                 matches!(evolved, DeploymentLookup::Complete { ref result } if result.converged)
             );
-            unlock_offline(dir.path()).await;
+            assert_released(dir.path()).await;
         }
         let contract = Omnigraph::open_read_only(graph.to_str().unwrap())
             .await
@@ -352,13 +424,45 @@ async fn offline_deployment_failure_windows_preserve_original_identity() {
                     .get("graph.knowledge")
                     .is_some()
             );
-            assert!(
-                state["outstanding"]["graphs"]["knowledge"]["delete"]["root"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("/graphs/knowledge.omni")
+            assert_eq!(
+                state["outstanding"]["graphs"]["knowledge"]["delete"]["root"].as_str(),
+                graph.to_str()
             );
             unlock_offline(dir.path()).await;
+        }
+        if damage == "redirected_root" {
+            // Both names are valid physical incarnations of "knowledge". Only
+            // the recorded applied root authorized this outstanding deletion.
+            let other = graph.with_file_name(format!("knowledge.{}.omni", ulid::Ulid::new()));
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("keep"), b"other incarnation").unwrap();
+            let path = state_path(dir.path());
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            state["outstanding"]["graphs"]["knowledge"]["delete"]["root"] =
+                serde_json::json!(other);
+            let original_files = file_bytes(&graph);
+            let unrelated_files = file_bytes(&other);
+            let corrupt = serde_json::to_vec(&state).unwrap();
+            fs::write(&path, &corrupt).unwrap();
+            assert_eq!(
+                reconcile_deployment(root, &id, true, &deployment_owner())
+                    .await
+                    .unwrap_err()
+                    .code,
+                "invalid_state"
+            );
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+            assert!(
+                file_bytes(&graph) == original_files,
+                "corrupt deletion affected the applied graph"
+            );
+            assert!(
+                file_bytes(&other) == unrelated_files,
+                "corrupt deletion affected another incarnation"
+            );
+            assert!(!dir.path().join("__cluster/lock.json").exists());
+            continue;
         }
         match damage {
             "older_schema" | "older_schema_before_started" => {
@@ -547,8 +651,6 @@ async fn offline_partial_result_allows_corrective_successor_without_replay() {
         config.split("policies:").next().unwrap()
     );
     fs::write(dir.path().join("cluster.yaml"), &config).unwrap();
-    // Reuse the existing v1 bootstrap/apply fixture; conversion starts only
-    // after both graphs and their serving resources actually exist.
     let applied = apply_deployment(dir.path(), None, &deployment_owner(), |_, _, _| {})
         .await
         .unwrap();
@@ -556,11 +658,8 @@ async fn offline_partial_result_allows_corrective_successor_without_replay() {
         matches!(applied, DeploymentLookup::Complete { ref result } if result.converged),
         "{applied:?}"
     );
-    unlock_offline(dir.path()).await;
+    assert_released(dir.path()).await;
     let root = dir.path().to_str().unwrap();
-    omnigraph_cluster::upgrade_deployment_ledger(root, true, &deployment_owner())
-        .await
-        .unwrap();
     fs::write(dir.path().join("people.pg"), SCHEMA_V2).unwrap();
     let new_query = QUERY.replace("$p.name, $p.age", "$p.name, $p.age, $p.bio");
     fs::write(dir.path().join("people.gq"), new_query).unwrap();
@@ -738,7 +837,9 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
             fs::write(dir.path().join("cluster.yaml"), "version: 1\ngraphs: {}\n").unwrap();
             Some(
                 Omnigraph::open_read_only(
-                    dir.path().join("graphs/knowledge.omni").to_str().unwrap(),
+                    applied_graph_path(dir.path(), "knowledge")
+                        .to_str()
+                        .unwrap(),
                 )
                 .await
                 .unwrap()
@@ -849,31 +950,26 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
                 assert_eq!(status.outstanding_id.as_deref(), Some(id.as_str()));
                 unlock_offline(dir.path()).await;
             }
-            // The engine seam is armed only in the recovery child: its durable
-            // publication is the already-persisted neutral fence, not an apply.
-            let graph_uri = dir.path().join("graphs/knowledge.omni");
+            let graph_uri = applied_graph_path(dir.path(), "knowledge");
+            // The recovery child's claim consumed the accepted schema's candidate
+            // before the child died. The next reconciler can inspect that version.
             let published_fence_version = if window == "publish.post_merge_pre_ack" {
                 let db = Omnigraph::open_read_only(graph_uri.to_str().unwrap())
                     .await
                     .unwrap();
                 assert_eq!(db.schema_source().as_str(), SCHEMA);
-                let commits = db.list_commits(Some("main")).await.unwrap();
+                let version = db
+                    .graph_manifest_version_of(omnigraph::db::ReadTarget::branch("main"))
+                    .await
+                    .unwrap();
                 assert_eq!(
-                    commits
-                        .iter()
-                        .filter(|commit| {
-                            intent_nonce(&commit.graph_commit_id).unwrap()
-                                == fence["lineage"]["graph_commit_id"].as_str().unwrap()
-                        })
-                        .count(),
-                    1,
-                    "the child must reach a durable fence before it is killed"
+                    version,
+                    state["outstanding"]["graphs"]["knowledge"]["observed_manifest_version"]
+                        .as_u64()
+                        .unwrap()
+                        + 1
                 );
-                Some(
-                    db.graph_manifest_version_of(omnigraph::db::ReadTarget::branch("main"))
-                        .await
-                        .unwrap(),
-                )
+                Some(version)
             } else {
                 None
             };
@@ -924,15 +1020,16 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
             );
             if !fence.is_null() {
                 let result = serde_json::to_value(&result).unwrap();
+                let occupied =
+                    &result["graphs"]["knowledge"]["result"]["NotPublished"]["proof"]["Occupied"];
+                let entry = &state["outstanding"]["graphs"]["knowledge"];
                 assert_eq!(
-                    intent_nonce(
-                        result["graphs"]["knowledge"]["result"]["NotPublished"]["proof"]["Fence"]
-                            ["commit"]["graph_commit_id"]
-                            .as_str()
-                            .unwrap()
-                    )
-                    .unwrap(),
-                    fence["lineage"]["graph_commit_id"].as_str().unwrap()
+                    occupied["graph_manifest_version"].as_u64().unwrap(),
+                    entry["observed_manifest_version"].as_u64().unwrap() + 1
+                );
+                assert_eq!(
+                    occupied["head_commit_id"],
+                    entry["intent"]["authority"]["head_commit_id"]
                 );
             }
             if let Some(version) = published_fence_version {
@@ -958,7 +1055,7 @@ async fn offline_deployment_process_death_preserves_intent_and_fence() {
                 .outstanding_id
                 .is_none()
         );
-        let graph_uri = dir.path().join("graphs/knowledge.omni");
+        let graph_uri = applied_graph_path(dir.path(), "knowledge");
         let db = Omnigraph::open_read_only(graph_uri.to_str().unwrap())
             .await
             .unwrap();
@@ -1003,7 +1100,7 @@ async fn graph_creation_crash_reconciles_exact_genesis_without_replay() {
             .await
             .unwrap();
         assert!(matches!(first, DeploymentLookup::Complete { ref result } if result.converged));
-        unlock_offline(dir.path()).await;
+        assert_released(dir.path()).await;
         let target = "second";
         let path = dir.path().join("cluster.yaml");
         let source = fs::read_to_string(&path).unwrap();
@@ -1029,9 +1126,15 @@ async fn graph_creation_crash_reconciles_exact_genesis_without_replay() {
                 }
             );
         }
+        let accepted: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+        let graph = PathBuf::from(
+            accepted["outstanding"]["graphs"][target]["create"]["root"]
+                .as_str()
+                .unwrap(),
+        );
         unlock_offline(dir.path()).await;
         if replace {
-            let graph = dir.path().join(format!("graphs/{target}.omni"));
             fs::remove_dir_all(&graph).unwrap();
             Omnigraph::init(graph.to_str().unwrap(), SCHEMA)
                 .await
@@ -1062,10 +1165,13 @@ async fn graph_creation_crash_reconciles_exact_genesis_without_replay() {
                     | GraphDeploymentResult::Refused { .. }
                     | GraphDeploymentResult::NotAttempted
             ));
+            if created {
+                assert_eq!(applied_graph_path(dir.path(), target), graph);
+            }
             if seam.name() == "init.table_create_post_native" {
                 // Exact unpublished cleanup has completed. A new
                 // invocation should be able to create the declared graph.
-                let graph = dir.path().join(format!("graphs/{target}.omni"));
+
                 assert!(graph.is_dir());
                 let mut dirs = vec![graph.clone()];
                 let mut files = Vec::new();
@@ -1096,6 +1202,7 @@ async fn graph_creation_crash_reconciles_exact_genesis_without_replay() {
                     matches!(retry, Ok(DeploymentLookup::Complete { ref result }) if result.converged),
                     "cleaned abandoned creation must permit fresh apply: {retry:?}"
                 );
+                assert_ne!(applied_graph_path(dir.path(), target), graph);
             }
         }
     }
@@ -1153,6 +1260,45 @@ async fn authenticated_bootstrap_reconciles_only_its_original_identity() {
     omnigraph_cluster::force_unlock_storage_root(root, status.lock_id.as_deref().unwrap())
         .await
         .unwrap();
+    // One actor can hold grants for two different initial configurations.
+    // Only the grant for the pending invocation may see its original root.
+    let copy = copy_cluster(dir.path());
+    fs::write(copy.path().join("people.pg"), SCHEMA_V2).unwrap();
+    let different_grant = DeploymentCaller::AuthenticatedIdentity(
+        IdentityAuthorization::bootstrap_config_dir("creator", copy.path()).unwrap(),
+    );
+    let copied = file_bytes(copy.path());
+    let original = file_bytes(dir.path());
+    let copy_root = copy.path().to_str().unwrap();
+    let accepted = format!("file://{}", dir.path().canonicalize().unwrap().display());
+    for (grant, expected) in [
+        (&different_grant, "bootstrap_authority_mismatch"),
+        (&caller, "deployment_root_mismatch"),
+    ] {
+        let observed = omnigraph_cluster::deployment_status(copy_root, Some(&id), grant)
+            .await
+            .unwrap_err();
+        let refused = omnigraph_cluster::reconcile_deployment(copy_root, &id, true, grant)
+            .await
+            .unwrap_err();
+        for error in [observed, refused] {
+            assert_eq!(error.code, expected, "{error:?}");
+            assert_eq!(
+                error.message.contains(&accepted),
+                expected == "deployment_root_mismatch",
+                "{error:?}"
+            );
+        }
+        assert!(file_bytes(copy.path()) == copied);
+        assert!(file_bytes(dir.path()) == original);
+    }
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+    let graph = Path::new(
+        state["outstanding"]["graphs"]["knowledge"]["create"]["root"]
+            .as_str()
+            .unwrap(),
+    );
     let recovered = omnigraph_cluster::reconcile_deployment(root, &id, true, &caller)
         .await
         .unwrap();
@@ -1164,7 +1310,7 @@ async fn authenticated_bootstrap_reconciles_only_its_original_identity() {
         result.graphs["knowledge"],
         GraphDeploymentResult::Refused { .. }
     ));
-    assert!(!dir.path().join("graphs/knowledge.omni/__manifest").exists());
+    assert!(!graph.join("__manifest").exists());
     // Terminal refusal installs the explicitly authorized management policy.
     // A fresh ordinary authenticated deployment can complete initialization.
     unlock_offline(dir.path()).await;
@@ -1185,7 +1331,7 @@ async fn graph_creation_partial_result_keeps_only_achieved_policy_bindings() {
     apply_deployment(dir.path(), None, &deployment_owner(), |_, _, _| {})
         .await
         .unwrap();
-    unlock_offline(dir.path()).await;
+    assert_released(dir.path()).await;
     let config = fs::read_to_string(dir.path().join("cluster.yaml")).unwrap()
         .replace("graphs:\n", "providers:\n  embedding:\n    added:\n      kind: mock\n      model: test\ngraphs:\n  second:\n    schema: ./people.pg\n    embedding_provider: added\n  third:\n    schema: ./people.pg\n    embedding_provider: added\n")
         .replace("applies_to: [knowledge]", "applies_to: [knowledge, second, third]");
@@ -1199,6 +1345,13 @@ async fn graph_creation_partial_result_keeps_only_achieved_policy_bindings() {
         .await
         .unwrap_err();
     }
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+    let third = Path::new(
+        state["outstanding"]["graphs"]["third"]["create"]["root"]
+            .as_str()
+            .unwrap(),
+    );
     unlock_offline(dir.path()).await;
     let root = dir.path().to_str().unwrap();
     let recovered = omnigraph_cluster::reconcile_deployment(root, &id, true, &deployment_owner())
@@ -1231,7 +1384,7 @@ async fn graph_creation_partial_result_keeps_only_achieved_policy_bindings() {
         "{:?}",
         snapshot.diagnostics
     );
-    assert!(!dir.path().join("graphs/third.omni").exists());
+    assert!(!third.exists());
     unlock_offline(dir.path()).await;
     let successor = apply_deployment(dir.path(), None, &deployment_owner(), |_, _, _| {})
         .await

@@ -2510,7 +2510,7 @@ async fn assert_graph_root_refuses_overlapping_bases(
             .with_external_blob_policy(policy)
         {
             Err(OmniError::ExternalBlobPolicy { reason, .. }) => assert!(
-                reason.contains("overlaps an OmniGraph storage root"),
+                reason.contains("overlaps an Omnigraph storage root"),
                 "{base}: {reason}"
             ),
             Err(other) => panic!("{base}: expected a policy refusal, got {other}"),
@@ -3097,7 +3097,7 @@ async fn full_flow_optimize_then_query_update_and_reopen() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     assert!(
         stats.iter().any(|s| s.committed()),
         "a multi-fragment table should have compacted in this flow"

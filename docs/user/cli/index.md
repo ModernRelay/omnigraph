@@ -1,8 +1,7 @@
 # CLI guide
 
-Upgrading an existing installation? Start with the
-[0.13 → 0.14 checklist](../operations/upgrade-0.14.md) for before/after YAML
-and command examples.
+This guide covers everyday use of the `omnigraph` CLI: choosing where a
+command runs, then creating, querying, branching and maintaining a graph.
 
 Select resources with `--target NAME|LOCAL_PATH`, or `defaults.target` when
 omitted. Account operations use `--profile NAME` or `defaults.profile`.
@@ -36,6 +35,10 @@ Run `omnigraph <command> --help` for available flags. The
 [CLI reference](reference.md) covers the complete command surface, and
 [operator configuration](targets.md) is the primary reference for profiles,
 targets, authentication providers and the breaking format change.
+
+Upgrading an existing installation? Start with the
+[0.13 → 0.14 checklist](../operations/upgrade-0.14.md) for before/after YAML
+and command examples.
 
 ## Create, load, and query a graph
 
@@ -95,8 +98,8 @@ omnigraph branch merge review/new-data --into main --set merge_lineage=verify --
 ```
 
 `query`, `mutate` and `branch merge` apply settings to their operation.
-`commit changes` and `changes poll` validate settings but they currently have
-no effect. Direct `load` applies settings to its staged write; served `load`
+`commit changes` and `changes poll` apply them to their change reads, for
+example `change_lineage`. Direct `load` applies settings to its staged write; served `load`
 refuses `--set` because its HTTP contract has no settings field.
 
 A direct invocation accepts process settings from `--set`, source and the
@@ -125,7 +128,6 @@ omnigraph snapshot --target ./graph.omni --json
 omnigraph commit list --target ./graph.omni --json
 omnigraph schema show --target ./graph.omni
 omnigraph optimize --target ./graph.omni
-omnigraph repair --target ./graph.omni
 omnigraph cleanup --target ./graph.omni --keep 10 --older-than 7d
 omnigraph cleanup --target ./graph.omni --keep 10 --older-than 7d --confirm
 ```
@@ -133,7 +135,7 @@ omnigraph cleanup --target ./graph.omni --keep 10 --older-than 7d --confirm
 Maintenance uses direct storage. For a graph in a direct root, use
 `--target ./cluster-root --graph knowledge`. Recovery effects that require an
 explicit destination refuse a default-only selection. Read the
-[maintenance guide](../operations/maintenance.md) before repair or cleanup.
+[maintenance guide](../operations/maintenance.md) before cleanup.
 
 ## Use a server
 
@@ -207,7 +209,7 @@ omnigraph cluster status --target cloud --json
 
 Managed planning uses pushed configuration. It takes no local `--config`;
 `cluster push --config DIR` uploads the declared sources. See
-[managed data access](managed-data.md), [team administration](managed-team.md)
+[managed data access](managed-data.md), [team administration](managed-team.md), [M2M applications](managed-m2m-applications.md)
 and the [managed command reference](reference.md#managed-cluster-commands).
 
 ## Output and errors
@@ -238,6 +240,9 @@ omnigraph skill show references/queries.md
 ```
 
 Running `omnigraph` or `omnigraph help` says to call that skill before a first schema or query. The binary carries the agent skill matching its commands and HTTP contract.
+For a first setup, point the agent at the skill's onboarding guide
+(`omnigraph skill show references/onboarding.md`): it goes from nothing
+installed to a queried, branched and merged local graph.
 Export refuses existing files unless `--force`; a later forced export removes
 obsolete recorded files only while their bytes remain unchanged. Neither
 command reads operator configuration or contacts a server.

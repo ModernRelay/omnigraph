@@ -67,9 +67,15 @@ table holds no rows removes nothing, so its plan carries neither the
 `retained_edges` checks nor the scan; a node target no edge type references,
 an edge overwrite, an append and a merge carry `none` as well. Under `none`
 no removed id is found, so the removed-id allowance of `write_max_bytes`
-charges nothing. Retained-edge access describes the filtered
-lookup in the incident edge table. Append and merge keep the consulted table,
-so their `edge_ri` and non-key `@unique` checks use `probe` only when every
+charges nothing. Retained-edge access describes the lookup in the incident
+edge table. Its plan always says `probe`, because the removed ids are known
+only when the overwrite runs. At run time the engine pushes them, 8,192 per
+endpoint per filter, to the edge fragments that a BTREE on each probed
+endpoint covers, and reads each other fragment once, whole, matching its rows
+in memory. When such a BTREE covers every fragment, or when one filter with
+every removed id, copied to each uncovered fragment, holds at most 8,192 ids
+per endpoint, every fragment gets the filter. Append and merge keep the
+consulted table, so their `edge_ri` and non-key `@unique` checks use `probe` only when every
 looked-up column carries a BTREE covering every fragment of that table (the
 `@key` column's own index, or an `@index` on an orderable scalar; an `@index`
 on a String is a full-text index and does not count) and `scan` otherwise, a
@@ -134,9 +140,6 @@ An `edge_ri` check's `probe` follows the same rule as a load's: under
 before it sweeps the staged rows, and under `judged` it looks the endpoints
 up after the sweep. A load and a mutation refuse on the first missing
 endpoint; a branch merge lists every one among its conflicts.
-A GQT case pins these documents with `--- expect plan` after a mutate
-step's expect or a `branch merge` step's expect, in the `load validate …`
-lines of a load plan.
 
 An executed load's receipt carries the same document and an `executed`
 object with `partitions` (the widest operator's), `rows`, `source_bytes` and
@@ -152,4 +155,4 @@ its `rows`, `read_ns`, the wait for the slice's bytes, `elapsed_compute_ns`, and
 `start_ns` and `end_ns` from the source's first poll. The statement's answer, the `ChangeOutput` of
 `omnigraph mutate --json` and of `POST /mutate`, carries the object as
 `executed` beside the counts and the commit. The compute, wait and wall numbers
-are measurements of one run; a GQT case pins only the rows and the partitions.
+are measurements of one run and vary between runs; the rows and partitions do not.

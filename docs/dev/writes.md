@@ -30,8 +30,10 @@ publish every pin + accepted schema contract + lineage in one __manifest CAS
 
 An error before the manifest CAS leaves the graph unchanged: the detached
 versions are unpublished staging, which `cleanup`'s collector reclaims once
-their recorded publication authority is provably gone. The caller retries
-from a fresh snapshot. A successful publication is the whole write: no table
+their recorded publication authority is provably gone. A mutation, load or
+Blob write prepares again from its request
+([Mutation and Load](#mutation-and-load)); other writers return the conflict
+and the caller retries from a fresh snapshot. A successful publication is the whole write: no table
 effect has post-publication work. A lost acknowledgement is resolved
 by re-issuing the identical manifest request and reading the attempted
 version back; unavailable readback stays indeterminate.
@@ -59,16 +61,29 @@ and enforces the exact graph-head precondition on every attempt. Successful
 publication returns a taken coordinator to the one-entry merge cache; failure
 drops it. The intent nonce and timestamps are minted for the captured branch
 without reloading manifest history; the publish wraps the nonce into the
-addressable commit id `hb1.<block>.<slot>.<nonce>`. The existing schema and branch gates still serialize
+addressable commit id `hb1.<block>.<slot>.<nonce>`. The schema and branch gates serialize
 conflicting control operations. A merge holds its target's branch gate and
 per-table queues through publication, and its source's branch gate only until
-the source snapshot is captured, tagged and proved still current; it takes no
+the source snapshot is captured, tagged and proved unchanged; it takes no
 per-table queue on the source. Both gates are taken in sorted branch order, so
 a merge whose source sorts first (`main` always does) holds the source gate
 while it waits for a target another merge holds. Once the source is captured,
 writes, index builds and deletes on the source do not wait for the merge, and
 the merge's final re-read still refuses a source whose incarnation or schema
-changed.
+changed. The target's re-read refuses a moved head, incarnation, schema or
+table pin, and nothing else: a publication that changed none of them, such as
+the branch row a create or delete adds to `main`'s catalog, moves `main`'s
+manifest version and does not refuse a merge into `main`
+(`ensure_merge_input_unchanged` in `exec/merge.rs`).
+
+The input proof is a probe taken after the merge-input tags exist: a current
+probe shows that each tagged `__manifest` version is still the head. A stale
+probe re-reads both inputs and requires the same head, schema and table pins
+(`ensure_merge_input_unchanged`), so a tag can name a version that is no longer
+the head. On v20 the merge also checks the release on `main` after creating every input tag. A released input is usable only by a nonce the release protects while its target witness is live. On earlier formats a `cleanup` that runs in another process at that moment (`G2`) can
+remove that version. A later cleanup then fails on the tag until the merge
+releases it, and a merge `as commit` whose held source version was removed
+cannot be published. Both results fail closed.
 
 Native branch creation uses an operation-local capture of the bound coordinator
 or that same one-entry cache after the control gates. Reuse
@@ -107,12 +122,19 @@ it the commit's pins, while the branch lives.
 An unpublished commit and an unattached snapshot are detached `__manifest`
 versions that no branch history holds, and are refused.
 
-Create admission lists native ref names and reads bodies only for the source,
-the target's incarnations and logical ancestors or descendants. Physical path
-checks include retired ref names. The
-exact target ref must be absent; an empty listing of its exact native tree
-allows creation without forced reclamation. A nonempty tree and clone-only
-recovery keep Lance's full dependency and tag checks.
+At or above format 18 create admission reads `main`'s branch rows, held with
+no request: a live row whose logical name is the target, or an ancestor or
+descendant of it, refuses `branch_exists`; the row's publication on `main`'s
+version decides between two creates of one name, and the loser reloads and
+refuses before it has written a tree. The tree is then written as a shallow
+clone of the fork point (`create_branch_tree`), and a tree no row names is the
+collector's (RFC 2026-11-19, "Branch existence in the catalog"). Below the
+stamp admission lists native ref names and reads bodies only for the source,
+the target's incarnations and logical ancestors or descendants; physical path
+checks include retired ref names; the exact target ref must be absent, and an
+empty listing of its exact native tree allows creation without forced
+reclamation; a nonempty tree and clone-only recovery keep Lance's full
+dependency and tag checks.
 
 For a captured main source at a canonical attached V2 manifest, the clone
 handler reuses the known location, size and ETag while the clone call is
@@ -143,8 +165,8 @@ latest `__manifest` again. Reuse requires matching native manifest location,
 version, naming scheme, complete Lance manifest and schema metadata; known
 ETag or size mismatches reject reuse. Dictionary-bearing schemas bypass this
 cache. Cached rows pass through the same decoder and collision, expected-version,
-lineage and exact-head checks as scanned rows. The zero-retry version CAS and
-lost-acknowledgement readback remain unchanged. Foreign movement, missing rows
+lineage and exact-head checks as scanned rows. The cache changes neither the zero-retry
+version CAS nor the lost-acknowledgement readback. Foreign movement, missing rows
 or an image above the 8 MiB accounted Arrow-buffer/key budget use a full scan.
 This budget bounds retained cache accounting, not total process memory. The
 copy-on-write publication still rewrites the complete live row set.
@@ -155,9 +177,11 @@ row before reusing a catalog with the same identity. An unchanged captured
 manifest image reuses its validation; newly observed images carry the contract
 from their state scan, and acknowledged publications reuse their retained rows.
 The cache is disposable; a missing or invalid row
-cannot be repaired from root files. Captures and finalization retain the
-process-local schema gate and complete-authority checks without a sentinel
-branch or `ensure_schema_apply_idle` pass.
+cannot be repaired from root files. Captures and finalization hold the
+process-local schema gate and run the complete-authority checks; each capture
+validates the contract row of the manifest version it selected
+(`open_write_txn`, or `ensure_schema_state_valid` for control and maintenance
+entry points).
 
 Finalization acquires the root-shared gate order:
 
@@ -167,7 +191,9 @@ Finalization acquires the root-shared gate order:
    take it exclusively, so cross-branch writers do not serialize on it; see
    [RFC 2026-09-18-shared-schema-gate](../rfcs/2026-09-18-shared-schema-gate.md));
 2. target branch;
-3. touched `(table identity, physical branch)` entries in deterministic order;
+3. `(table_key, branch)` queue entries in sorted order: the touched tables for
+   a mutation, load or index build, the whole catalog for merge, optimize and
+   schema apply;
 4. coordinator publication.
 
 These gates order work inside one process. Correctness still depends on the persisted manifest
@@ -182,9 +208,13 @@ A branch's writer epoch is the `writer_epoch` control-fact row of its own
 row, or with a row its fork source wrote, is at epoch 0. A process holds an
 epoch for a branch only after a claim it published landed there. The holder
 registry (`omnigraph-catalog/src/writer_epoch.rs`) is process-wide, keyed by
-root identity and branch name, and records the native ref of the claim; no
-reload raises an entry, a refusal clears it, the process's own delete of the
-branch drops it, and otherwise it ends with the process.
+root identity and branch name, and records the native branch name of the
+claim (the row's at or above format 18, the ref's below). A cluster handle
+also captures the generation of the admission that opened it. A claim records
+that generation on the branch. Reopening under a new admission requires a
+new claim even in the same process. A stale handle cannot borrow or clear
+its successor's holder. A refusal withdraws the matching entry, and process
+exit ends ownership.
 
 Every publication that moves a branch's head asserts the epoch.
 `publish_attempts` runs the check on each attempt over the rows that attempt
@@ -197,12 +227,15 @@ proceeds on rows at `E`. Any other pair
 is refused as `WriterFenced { held, read, current }`, which is not retried
 and clears the refused entry. The check issues no request: it compares the
 loaded rows with the registry, and a process that holds no branch resolves
-no key. An entry whose native ref is not the loaded chain's is dropped, so
-what a process held on a deleted branch never counts on a branch created
-again under its name. `main` has no native ref: after a root is created
+no key. An entry whose native name is not the loaded chain's does not count,
+so what a process held on a deleted branch never counts on a branch created
+again under its name. `main` has no native name: after a root is created
 again or restored while a process still holds its `main`, that entry is
-cleared by the first refusal it meets, and until then it counts whenever
-the root's epoch equals it.
+cleared by the first refusal it meets or replaced by the process's next
+claim there, and until then it counts whenever the root's epoch equals it.
+A claim replaces the entry its attempt saw before it loaded the branch,
+whatever the two epochs are, because its put landed on the rows that load
+read; an entry recorded while the claim ran stands when it is the newer one.
 
 A process that holds its handle's bound branch does not probe that branch's
 head at the sites below: no other process's publication can land on it, and
@@ -214,8 +247,9 @@ that version reads and writes from the installed head with no request; a
 handle below it, one that did not run that publication, reloads first, also
 with no probe. The sites are a read that targets the branch
 (`ReadTarget::Branch`), `resolve_snapshot`, a write's open and its
-revalidation, which ask `GraphCoordinator::head_is_current`, and its probe
-beside staging, which asks `held_head`. A merge's authority capture and
+revalidation, which ask `GraphCoordinator::head_is_current`, its probe
+beside staging, which asks `held_head`, and a plain branch listing on a
+`main`-bound handle at or above format 18, which lists the held rows. A merge's authority capture and
 revalidation, a branch create's capture of its source and the change-feed
 poll still probe the bound branch. A publish attempt that returns an error,
 or whose future is dropped, withdraws the recorded version, and a claim
@@ -233,22 +267,28 @@ its handle serves reads from its installed snapshot until a publish of its
 own loads the branch. After another process claims the branch, that publish
 is refused, which clears the holder; a write of the replaced owner that
 stages nothing probes and is prepared again on a fresh view. After another
-process deletes the branch, a ref delete that asserts no epoch, that publish
-finds the branch gone, or finds the branch created again under its name:
-there the entry's native ref is not the loaded chain's, so the entry is
-dropped and the publish proceeds at epoch 0. The process's own delete of a
-branch withdraws the recorded version before it retires the ref and drops the
-entry once the retire has landed, so its handles probe.
+process deletes the branch (a tombstone that asserts no epoch at or above
+format 18, a ref delete below it), that publish is refused `branch_deleted` by
+the tombstone its load meets, finds the branch gone, or finds the branch
+created again under its name: there the entry's native name is not the loaded
+chain's, so the entry does not count and the publish proceeds at epoch 0. The
+process's own delete of a branch withdraws the recorded version before it
+tombstones the chain (retires the ref below the stamp) and drops the entry
+once the retirement has landed, so its handles probe.
 
 `Omnigraph::claim_branch_writer_as` claims under `branch_claim` on the branch
-it names, the shared schema permit and the branch gate, through a
-coordinator it opens under those gates. The catalog's `claim_writer_epoch`
+it names, the exclusive schema permit and the branch gate, through a
+coordinator it opens under those gates. A claim on the handle's bound branch
+installs that coordinator and reloads the schema view. If the reload fails,
+the error reports an earlier publication when this call advanced the epoch.
+If the process already held the epoch, the reload error reports no effect.
+The catalog's `claim_writer_epoch`
 writes the loaded rows with the row at `E + 1` and a fresh attempt id as the
 next `__manifest` version, under `PublishPrecondition::ExactBranchIdentity`:
 the branch's name and Lance-native identifier, with no head compare. A moved
 head does not refuse a claim and a branch recreated under its name does. The
-version records no graph commit and moves no head; it is the first
-publication of the control-fact kind, and a publication that changes `table`
+version records no graph commit and moves no head; it is a
+control-fact publication, and a publication that changes `table`
 rows or the schema contract still requires lineage. The process that already
 holds the rows' epoch gets it back and writes nothing. A claim that loses its
 version to another publication loads again and asserts the epoch its first
@@ -260,10 +300,37 @@ When that version cannot be read, or holds another publication after an
 acknowledgement, the claim is in doubt, keyed by the attempt id, and holds
 nothing; the next claim settles it by landing above it.
 
+On current-format graphs, cleanup checks the writer epoch on `main` before
+inventory and again before the sweep, even when the sweep is empty. On a
+managed graph, both checks also verify the admission generation. A collector
+that loses its claim during inventory returns `writer_fenced`. Individual
+file and tag deletes and the removal of a retired branch's entry from
+`main`'s config map carry no epoch assertion. A takeover after the final
+check can therefore overlap those effects. On v20, cleanup first records its proposed retention roots on `main`, validates the inventory again, and publishes the completed release. Fork and merge admission honor that decision even while the old files are still physically present. A successor resumes a prepared release by validating it again. After completion it can resume the sweep directly.
+
+Main’s config carries a short descriptor. Each release publication stores its
+own bounded decision in the native transaction. Lance writes the transaction
+file and also embeds small transactions in that version’s manifest. Later
+versions inherit only the descriptor. The external file preserves the decision
+when the complete transaction is too large to inline. A preparation also
+points directly to the preceding completion. Recovery reads at most two
+exact main versions and checks the publication identity, phase and body
+digest before relying on either decision.
+
 Detached candidate versions (an unpublished commit or an unattached snapshot
-before publication) carry the row and assert nothing. Writes outside the
-publisher are not fenced: Lance ref metadata and ref deletes, the collector's
-deletes, `optimize`'s configuration commit and the stamp-only upgrade route.
+before publication) carry the row and assert nothing. Other writes outside
+the publisher also carry no epoch assertion. These include `optimize`'s
+configuration commit, the stamp-only upgrade route (whose stamp commit on
+`main` carries the branch rows), and Lance ref metadata and ref deletes
+below format 18.
+Branch control at or above format 18 is three publications (RFC 2026-11-19,
+"Branch existence in the catalog"): the branch row a create publishes on
+`main` and the retired row a delete publishes there assert `main`'s epoch, so
+`branch create` and `branch delete` are refused `writer_fenced` beside a
+process that claimed `main`; the tombstone a delete publishes on the branch's
+own chain asserts no epoch, since it ends the chain, so a delete of a branch
+another process holds proceeds, the holder's next publish is refused
+`branch_deleted`, and the chain keeps its last `writer_epoch` row.
 
 ## Writer adapters
 
@@ -274,20 +341,25 @@ physical-effect proofs:
 |---|---|---|
 | Mutation / Load | One exact staged keyed, overwrite, or delete transaction per touched table | One graph commit |
 | SchemaApply | Existing-table metadata-only schema evolution (a detached `Project` for renamed and dropped columns, then a detached `Merge` adding nullable columns over the unchanged fragments; no data file written, no row read); original added-type Create or qualified reuse/detached replacement; complete table delta and replacement schema-contract row | One main-branch graph commit |
-| BranchMerge | Onto main: a pointer switch, main's registration taking the source's pin. Into a named branch: a chain of detached chunk commits (proven insertion chain or bounded ordered diff) published as one pin per table (`exec/merge.rs`) | One target-branch graph commit |
+| BranchMerge | Per table. A table the target left at the merge base: a pointer switch, the target's registration taking the source's pin. A table both sides changed: a chain of detached chunk commits on the target's pin (the bounded ordered diff), published as one pin per table (`exec/merge.rs`) | One target-branch graph commit |
 | EnsureIndices / full-text rebuild | One detached `CreateIndex` batch per productive table, published as a pin like a mutation's effect (RFC 0067); ordinary ensure leaves untrainable vector work pending, explicit FTS rebuild replaces postings from rows | One graph publication when work lands |
 | Optimize | One detached compaction `Rewrite` per productive table (Lance's plan plus every fragment still holding a dropped column), chained with a detached whole rebuild of each index whose coverage lags and a detached build of each declared-but-unbuilt index, published as pins (RFC 0067) | One main-branch graph commit with an exact CAS on the pins the batch was planned from |
 | Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([RFC](../rfcs/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
 | Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
 
-Native graph-branch create/delete is a control exception. `BranchContents` is
-the logical authority; clone/delete residue is derived physical state and is
-reclaimed only when its target is provable from that authority. It does not
-invent an alternate graph-content publisher. Each branch life owns a native ref
-named `{logical}.{ULID}` (see [RFC 0042](../rfcs/0042-incarnation-suffixed-branch-refs.md));
-a recreated branch therefore never shares a path with its dead predecessor, and
-what the predecessor left (its unpublished stagings, and the table forks a
-pre-v11 branch owned) is reclaimed by `cleanup` rather than healed in place.
+Native graph-branch create/delete is a control exception. At or above format
+18 the `branch` row of `main`'s catalog is the logical authority (RFC
+2026-11-19, "Branch existence in the catalog"): a tree no live row names is
+derived physical state the collector reclaims, and the row, the tombstone and
+the retired row are control facts that go through the publisher. Below the
+stamp `BranchContents` is that authority, and clone/delete residue is
+reclaimed only when its target is provable from it. Neither invents an
+alternate graph-content publisher. Each branch life owns a native name
+`{logical}.{ULID}` (see [RFC 0042](../rfcs/0042-incarnation-suffixed-branch-refs.md)),
+the key of its row and the path of its tree; a recreated branch therefore
+never shares a path with its dead predecessor, and what the predecessor left
+(its tree, its unpublished stagings, and the table forks a pre-v11 branch
+owned) is reclaimed by `cleanup`.
 
 ## Mutation and Load
 
@@ -343,9 +415,9 @@ ever reached (`1` for a table created under v11), and every writer that
 rebuilds the row copies it forward (`TableVersionMetadata`,
 `crates/omnigraph-core/src/metadata.rs`). A writer whose captured snapshot predates another
 publication loses the CAS and reprepares (`ReadSetChanged`). Existing-table
-writes do not read linear HEAD; `repair` reports a foreign linear commit above
-`omnigraph.last_linear_version` as `foreign_drift`
-(`repair.rs`, `judge_against_last_linear_version`). Added-type admission can
+writes do not read linear HEAD; the collector lists a foreign linear commit
+above `omnigraph.last_linear_version` under `foreign_versions`
+(`collector.rs`, `foreign_versions`). Added-type admission can
 inspect an unregistered deterministic path's HEAD only to prove it remains
 its qualified original empty version 1; it never adopts an advanced HEAD.
 
@@ -358,22 +430,94 @@ still does, or when no `__manifest` version ever named it and the authority
 its transaction properties record is provably gone. Nothing defers a table's
 collection; see [Maintenance](../user/operations/maintenance.md#cleanup).
 
-Optimize plans each table's compaction from its pin
+Optimize plans each table's compaction once, from its pin
 (`TableStore::plan_table_compaction`): Lance's plan, plus a task of its own
 for every other fragment whose data or overlay files still list a field id the
-schema lacks, the values of a dropped column. The rewrite scans the current
-schema only, so its files hold no dropped value; this is how a drop is erased,
-deterministically, whatever Lance's size and deletion heuristics select. It
-stages the rewrite detached with fragment ids above the base's high-water
-mark, so it needs no `ReserveFragments`; a lagging scalar or vector index is
-rebuilt whole as a detached commit chained on the rewrite under its name
-(Lance 13 folds only through a linear commit), keeping a vector index's
-partition count; the batch publishes once with an exact CAS on every planned
-pin, and a pin a concurrent writer moved fails the run with a read-set
+schema lacks, the values of a dropped column. That plan is measured against
+the run's ceilings and handed to `stage_compaction`, which refuses a plan of
+another version. The rewrite scans the current schema only, so its files hold
+no dropped value; this is how a drop is erased, deterministically, whatever
+Lance's size and deletion heuristics select. It stages the rewrite detached
+with fragment ids above the base's high-water mark, so it needs no
+`ReserveFragments`; a lagging scalar or vector index is rebuilt whole as a
+detached commit chained on the rewrite under its name (Lance 13 folds only
+through a linear commit). A vector index keeps its partition count unless its
+segments cover no fragments, in which case it uses one partition, as a new
+declared index does. A declared index the table lacks is built as a third
+link. A definite index failure leaves completed links eligible for the batch
+publication, including an index build whose final coverage read failed. The
+table reports `optimized` with reason `index_failed` when it has a committed
+link. A definite failure before the first link commits fails the table.
+Uncertain effects fail the run. The batch publishes once with an exact CAS on
+every planned pin, and a pin a concurrent writer moved fails the run with a read-set
 conflict so the next run re-plans. A failure before publication leaves
-unpublished staging the collector reclaims once it is dead. A strict mutation
-prepared before Optimize's publication reports the same read-set conflict as
-it would after any other writer.
+unpublished staging the collector reclaims once it is dead.
+
+A mutation, load or Blob write prepared before such a publication is carried
+over it ([RFC](../rfcs/2026-11-10-writes-carried-over-row-preserving-publications.md)).
+Under its gates, when the head moved, `revalidate_write_txn_carrying` checks
+that the schema contract, the table set and every registration's identity,
+location, native ref and row count are unchanged, and that every moved pin
+reaches the captured one through `Rewrite` and `CreateIndex` commits alone
+(`table_store::row_preserving_chain`, at most
+`ROW_PRESERVING_CHAIN_MAX_LINKS` per table). The write is then re-anchored on
+the current head before any effect. A table it only read keeps its moved pin;
+a staged table goes through Lance's `TransactionRebase` over those commits
+(`table_store::rebase_staged_write`), records the current pin as its read
+version, and commits detached there, so the compaction stays and the table's
+history stays one chain. An insert, an append and an overwrite carry; an
+update, delete or upsert of a row in a fragment a rewrite replaced is a
+conflict Lance reports, and the attempt is sent back, as one overtaken by a
+row change is. So is one whose chain cannot be read: the links before a
+table's pinned tip are named by no `__manifest` version, and a `cleanup`
+between the write's capture and its gates deletes them, which is an
+unreadable chain and not a storage fault. A caller's `--if-commit` head and
+an unattached base are not
+carried. On a branch its process does not hold, neither is a publication by
+another handle that lands after the beside-staging probe: the publisher's CAS
+refuses that one, as above. On a branch the process holds, a write takes no
+probe, and a publication by any handle of the process is seen under the gates
+([writer epoch](#writer-epoch)), so it is carried.
+`QueryIoProbes::writes_carried_over_row_preserving` counts the attempts
+carried, each staged table rebased.
+
+A write sent back before its effects prepares again from its request,
+whatever its kind: it reruns its query, or rereads its input, on the current
+head, so an update or delete reads its rows as they are when it publishes,
+the write a caller resubmitting the request would make. A caller whose write
+must apply to the head it read names it (`--if-commit`), and a moved head is
+then a terminal `PreconditionFailed`. A later attempt of a write that selects
+existing rows (an update, a delete, an overwrite load, a Blob write) that sees
+a branch incarnation or accepted schema other than its first attempt saw
+returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
+no longer means what it meant. An insert-only mutation and an append or merge
+load go on. The next attempt holds the branch's writer
+gates, the shared schema permit and the branch gate, from its
+capture through its publication (`db::reprepare::PreEffectReprepares`, the
+one owner of the mutation, load and Blob write loops). Every publisher on the
+branch in the process, optimize included, takes that branch gate, so nothing
+moves the branch under that attempt: a write finishes in at most two
+attempts, whatever sent it back and however often other writers or
+maintenance run, and no
+maintenance run waits for writers to get there. Preparation takes no gate
+of its own, which is what lets it run under them, since the gates are not
+reentrant; `commit_all` adds the table gates. The engine checks the rule:
+every attempt runs inside a preparation scope (`db::write_queue::preparing`,
+a task-local) that its commit point ends, and every writer-gate acquisition
+inside it refuses with an internal error instead of waiting on the attempt's
+own gate. `WriteAttempt::admit` refuses an attempt prepared outside the scope.
+The bound is the process's: another process's publication is refused
+by the publisher's CAS and prepares the write again, within
+`MAX_PRE_EFFECT_REPREPARES` (32).
+
+The gated attempt costs other writers more than its own branch. Writers on the
+branch wait for its one preparation. The shared schema permit it holds also
+makes every request for the exclusive side wait (a branch create, a schema
+apply and a system-column upgrade among them), and the schema gate is fair: while such a
+request waits, new shared requests wait behind it, so writers on every branch
+wait too. Each wait lasts one preparation, as a branch merge's planning under
+the same permit already does. For a large merge load on object storage that
+can be seconds.
 
 Optimize captures its write authority before it takes the shared schema,
 main-branch and table gates, and rechecks it under them. On the direct path
@@ -394,7 +538,9 @@ definite evidence is reported `failed` and the others still publish; a
 failure whose evidence stays uncertain fails the run. A cancellation
 (`OptimizeRequest::with_cancellation`) is checked before every table's plan
 and rewrite and before the publication: it drops the tables in progress,
-defers every table as `cancelled` and publishes nothing; one that arrives
+reports them, every table not yet started and every table holding a staged
+effect as `cancelled`, and publishes nothing (a table already reported
+without an effect keeps its outcome); one that arrives
 after the last check lets the run finish, and the artifact refresh stops
 before its write, or, if the write had already started, completes.
 Per-table ceilings (`TableCeilings`) are measured from the table's compaction
@@ -403,8 +549,10 @@ fragment metadata, bytes from recorded data-file sizes or a HEAD resolved by
 the collector's base rule (`collector::data_file_location`,
 `deletion_file_location`; Lance 13 records no deletion-file size), managed Blob
 bytes from the descriptor scan compaction sizing uses, and the table's rows
-when an index would be rebuilt or built. A table over one, or one whose size
-cannot be read, is `deferred(resource_limit)` with nothing written. The run
+when an index would be rebuilt or built. A table over one, or one whose plan
+records no size to measure (a fragment without a row count, a Blob field that
+cannot be sized), is `deferred(resource_limit)` with nothing written; a size
+read that fails reports the table `failed`. The run
 byte budget (`run_source_bytes`, also the default table byte ceiling) defers
 the first table that would pass it, and every later one, as `byte_budget`.
 With `artifact_bytes`, the adjacency artifact is bounded twice: before the
@@ -423,8 +571,9 @@ publisher's first attempt, with the lineage intent's nonce and the captured
 head. Its failure publishes nothing and is `Unpublished`. The helper's other
 callers pass no hook. The hook runs under every writer gate and has no bound
 of its own, so it is part of the publication in the writer wait a bounded run
-promises: `max_gate_hold`, plus one table's rewrite, plus the publication with
-its hook, plus the configuration clear.
+promises: `max_gate_hold`, plus the tables already started (their full-text
+and vector builds run one at a time), plus the publication with its hook, plus
+the configuration clear.
 
 The index writer (`ensure_indices`, which `omnigraph index build` runs on any
 branch, and the explicit full-text rebuild) follows the same protocol: it
@@ -434,8 +583,31 @@ and publishes the pins once. For `ensure_indices` one table's batch holds the
 declared indexes the table lacks and a whole rebuild of each BTREE or vector
 index whose coverage lags (`TableStore::stage_index_reconciliation`), the two
 index links optimize chains after its compaction; full-text coverage stays
-with the explicit rebuild. A failure before
-publication leaves no graph-visible residue; after publication reads,
+with the explicit rebuild. The tables stage concurrently and share one
+budget (`MaintenanceBudget`): a BTREE build holds `ceil(width / 4)` permits,
+so at most `INDEX_BUILD_CONCURRENCY` (4) run at once, and exactly 4 only when
+the width is a multiple of 4 (2 at width 5, 3 at 6, 7 or 9); a full-text or
+vector build holds all of them and runs alone; and the batches join in table
+and specification order, so the publication is the one a serial pass makes.
+The pass owns the budget: one `ensure_indices` or full-text rebuild pass
+(width 4), or one optimize run across the tables it stages at once (width
+its rewrite concurrency). A compaction task holds one permit. If a rewritten
+fragment intersects an address-domain index, decoding the address map and
+remapping that table's indexes together hold one permit from the same budget. In optimize, a full-text or vector build
+therefore runs one at a time across the whole run, and no compaction task or
+other build runs beside it; a table waiting for its permit keeps its rewrite
+slot, so later tables wait too. No step waits for a permit while it holds
+one, so the budget cannot deadlock. The first build error observed in index
+order ends that batch and drops outstanding builds. A vector fold with too
+few finite, non-null values stays pending on Lance's typed training refusal.
+An index-build pass publishes nothing on a build error. Optimize applies its
+per-table failure rules: if a rewrite or fold already committed detached, its
+pin remains eligible for the single graph publication with `index_failed`.
+A fresh run plans the remaining work from the published pin.
+Each spilling BTREE training gets its own Lance memory pool of 150 MiB per
+core (`available_parallelism()`; `LANCE_MEM_POOL_SIZE` sets the pool size
+instead), so a pass can hold up to four such pools before Lance spills. A
+failure before publication leaves no graph-visible residue; after publication reads,
 including full-text search through the batch's certificate, serve from the
 staged version.
 
@@ -468,8 +640,8 @@ commit as one detached `Operation::Project` of the table's pin, the surviving
 columns keeping their field ids, metadata and indexes; added nullable columns
 commit as a detached `Operation::Merge` over the unchanged fragments, with
 field ids above every id the data files reference, which fragments that lack
-them read as null. Lance refuses a Merge that renames a field, so a table with
-both kinds chains the Merge on the Project, and the pin names the tip; either
+them read as null. Tables with both kinds chain the Merge on the Project,
+which can also rename a field onto a name another field vacates. The pin names the tip; either
 way the table publishes one logical version past its published version. No
 data file is written and no row or Blob payload is read, so the apply's memory
 and I/O do not grow with the rows or payload bytes the table stores; they
@@ -503,8 +675,7 @@ and replacement contract row. A competing stale attempt cannot delete an
 existing table path; the final CAS decides publication. A pre-publication
 failure leaves the previous contract and graph visible. After publication,
 both are complete and only the disposable in-memory view may need refresh.
-There are no staged root contract files, schema-apply sentinel or durable
-post-publication install. The system-column upgrade uses the same publication
+The system-column upgrade uses the same publication
 boundary. See [Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
 
 `prepare_schema_apply_as` binds the canonical root and schema identity domain,
@@ -516,8 +687,7 @@ read-only handle: it captures authority and plans, without issuing native writes
 `apply_prepared_schema_as` rechecks that authority and the current policy under
 the existing gates. Intent version 2 uses `ExactGraphVersion`: a base at `M` can
 publish only at `M + 1`, and metadata-only contention that preserves graph HEAD
-still refuses rather than rebasing. Version-1 intents are rejected; this is an
-internal protocol change, not a graph-storage format change. An effectful success
+still refuses rather than rebasing. Version-1 intents are rejected. An effectful success
 returns the operation's own `GraphCommit` and contract identity, not a later head
 observation. The prepared
 value is execution input, not an authorization grant or a distributed writer
@@ -550,16 +720,19 @@ engine boundaries do not enable online server activation; the deployment
 protocol remains in the
 [server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md).
 
-Branch merge follows it too. A merge onto main is a pointer switch: main's
-registration takes the source's pin, and the merge stages no fenced insert,
-no keyed update and no payload copy; external blob descriptors stay
-external, and an empty source delta leaves main's registration untouched. A
-merge into a named branch opens each target table at its pin, and every
-chunk of the proven insertion chain or the bounded ordered diff commits as a
-detached version of the previous chunk (one link per chunk, within the
-merge's transaction ceiling); the target publishes once, with each chained
-table's pin naming `base + 1` as its `published_dataset_version` and the
-chain's tip as its `staged_version`, whatever the chain's length. The
+Branch merge follows it too, table by table. A table the target has not
+changed since the merge base is a pointer switch on every target: the
+target's registration takes the source's pin, and the merge stages no fenced
+insert, no keyed update and no payload copy; external blob descriptors stay
+external. Main keeps its own registration after an empty source delta, and
+for a source table on a pre-v11 fork it applies the delta as a detached chain
+on its own lineage. A table both sides changed opens at the target's pin, on
+main as on a named branch, and every chunk of the bounded ordered diff
+commits as a detached version of the previous chunk (one link per chunk,
+within the merge's transaction ceiling); the target publishes once, with each
+chained table's pin naming the target's version plus the chain's link count
+as its `published_dataset_version` and the chain's tip as its
+`staged_version`. The
 pure-insert proof walks the branch's commit chain by `read_version` links
 from the source pin back to the base pin (`try_proven_pure_insert_history`,
 `proven_chain_fragments` in `exec/merge.rs`). The source pin is the
@@ -599,13 +772,29 @@ result.
 
 ## Keyed writes
 
-Every v6-or-later graph table has exactly the non-null physical `id` field as Lance's
-unenforced primary key. Production strict insert and upsert route through the
-sealed, exact-`id`, filter-bearing MergeInsert adapter:
+Every graph table has exactly its non-null system id column (`__id`; `id` on
+a legacy-vintage graph) as Lance's unenforced primary key; `id` below names
+that column. Production strict insert and upsert route through the sealed,
+exact-`id`, filter-bearing MergeInsert adapter:
 
 - strict insert probes the pinned parent and returns `KeyConflict` for an
   existing ID;
-- upsert updates or inserts without changing modes on retry;
+- upsert updates or inserts without changing modes on retry. With an id
+  BTREE it first runs the strict insert's exact-id probe, while the fragments
+  the BTREE leaves uncovered times the source ids stay within one keyed batch
+  (8,192), since Lance plans the probe's `IN` list once per uncovered
+  fragment. Rows all new stage through the absence-proven insert writer; rows
+  all present stage as a known-present update only while the BTREE covers
+  more fragments than it leaves and those uncovered fragments' recorded
+  data-file sizes are known and total at most 1 MiB
+  (`KNOWN_PRESENT_TAIL_MAX_BYTES`): that indexed merge scans each uncovered
+  fragment for every source column (Lance 13), so the fragment rule bounds
+  its requests and the byte budget bounds its bytes whatever the row width.
+  Otherwise the upsert takes Lance's full-table merge join
+  (`use_index(false)`), which builds the inserted-row key filter;
+- an `update` whose predicate has `<key> = v` on a single String `@key` adds
+  the derived `id = v` conjunct to its match scan when the table has an id
+  BTREE, as a node delete does, so the scan reads the index;
 - a bare Lance Append is not a production graph-table write;
 - one table's keyed input is bounded to 8,192 rows and the effective
   `write_max_bytes` (default 32 MiB) before its data is staged.
@@ -647,7 +836,17 @@ id scan also returns each matched row's address at the table's pin, and
 `stage_all` writes the deletion vectors for exactly those rows
 (`TableStore::stage_delete_rows`, Lance's `DeleteBuilder` after its scan), so
 a deleted table is scanned once; addresses from another version than the
-reopened pin take Lance's scanning delete. A node delete whose predicate has
+reopened pin take Lance's scanning delete. A node removal reads each edge
+table that references the type for the edges touching its removed ids (the
+delete cascade, and the retained-edge check of an Overwrite, `load csv` or a
+merge) through `validate::RemovalEdgeReads`. Lance gives every fragment that
+no index answers a pushed filter on its own copy of the filter, built before
+the scan reads. So the plan pushes the ids to every fragment, 8,192 per
+filter, only when a BTREE on each probed endpoint covers the table, or when
+one filter holds every id and the uncovered fragments times those ids stay at
+most 8,192; otherwise it probes the covered fragments and reads the uncovered
+ones once, whole, matching their rows against the removed ids in memory
+(#1442). A node delete whose predicate has
 a `<key> = v` conjunct on the type's single String `@key` also filters on the
 derived id when the pinned table has an id BTREE, as the read planner's key
 narrowing does. Mutation validation reads the write's pinned base through the
@@ -664,8 +863,8 @@ fewer than four fields receive a higher threshold than Lance's native 8 MiB
 per field, and more than four receive a lower threshold. A field flushes after
 an incoming array crosses its threshold. Nested encoders can each hold a
 share, and concurrent table writers each receive the target. Buffered slices
-keep copying enabled. These writes retain the existing dataset's V2_2 format,
-and no encoded-page-size bound is added. Native merge-insert does not expose
+keep copying enabled. These writes retain the existing dataset's V2_2 format
+and set no encoded-page-size bound. Native merge-insert does not expose
 writer options, so upserts and known-present updates retain native buffering
 defaults.
 Refusal precedes the current
@@ -682,16 +881,17 @@ back to the general merge.
 ### Column-patch updates
 
 An `update` that assigns no Blob, leaves at least one Blob or fixed-width
-vector column unassigned, and is the only statement of its mutation writing
-the type (no other write can join it in the table's one keyed write) may stage
-a column patch: `KeyedWriteSemantics::KnownPresentColumnPatch`, Lance's
+vector column unassigned, omits no column that a key or uniqueness group
+names, and is the only statement of its mutation writing the type (no other
+write can join it in the table's one keyed write) may stage a column patch: `KeyedWriteSemantics::KnownPresentColumnPatch`, Lance's
 `MergeInsertWriteMode::RewriteColumns` with `WhenNotMatched::DoNothing`. Its
 source is `id` plus the assigned columns. Lance attaches one data file per
 touched fragment holding those columns for every row of the fragment,
 tombstones their older copies, and never reads or writes the other columns.
 Rows keep their fragment and stable row id; Lance restamps the patched rows'
 `_row_last_updated_at_version` with the read version plus one, as a row
-rewrite does.
+rewrite does. An omitted legacy (non-v2) Blob, or a vector of non-primitive
+items, sends the update back to whole rows.
 
 `TableStore::scan_update_matches` decides per update, from one scan of the
 carried columns (every column but the unassigned Blob and vector columns) with
@@ -726,26 +926,18 @@ about a hundred bytes per carried column. The number of batches follows the
 remaining budget and Lance's batching, not the rows stored beside the match.
 An index on the assigned column or the fragment a row shares therefore changes
 cost, never whether the write is admitted
-(`write_max_bytes_update_carried_blob.gqt`). Other pending-aware scans
-(`scan_with_pending`, which an update that rewrites whole rows uses) still
-charge the slices they keep, so a whole-row update's admission still depends
-on the rows stored beside the match; that is tracked as debt in
-[#1303](https://github.com/ModernRelay/omnigraph/issues/1303).
+(`write_max_bytes_update_carried_blob.gqt`).
 
 A patch may withdraw touched fragments from an index on an assigned column
 while they stay in the manifest, and the index keeps its old entries for them.
 That is safe while a lagging index is rebuilt whole (`stage_index_fold`, the
-"Index segments" fence in [lance.md](lance.md)). An incremental reconciliation
+"Index segments" fence in [lance-fences.md](lance-fences.md#index-segments)). An incremental reconciliation
 that adds a delta segment over a patched fragment must treat the fragment as
 moved, excluding the older segments' entries for it, or the stale entries pass
 the coverage mask.
 
-The join key is rewritten byte for byte, and Lance lists it in
-`fields_modified`, which would withdraw each touched fragment from the `id`
-index. The adapter removes it (`keep_key_index_coverage`): the values and
-stable row ids the index holds are unchanged. Every other index on an
-unpatched column keeps its coverage of the touched fragments, unlike a row
-rewrite, whose new fragment no index covers. A patch carries no inserted-row
+Lance writes the assigned columns and lists them in `fields_modified`. The
+join key stays in its existing file, and the key index keeps its coverage. A patch carries no inserted-row
 filter and no insertion-absence certificate; the branch merge's pure-insert
 proof treats it as an ordinary update. The change feed derives an adjacent
 patch commit by row identity (`candidate_scan::interval_candidate_plan`)
@@ -760,7 +952,7 @@ Full-text builds stage an artifact-scoped analyzer certificate before their
 CreateIndex metadata is published. The explicit rebuild uses this same writer;
 it does not rewrite retained snapshots or add a separate migration publisher.
 See
-[full-text compatibility](lance.md#full-text-compatibility).
+[full-text compatibility](lance-fences.md#full-text-compatibility).
 
 ## Branch writes on inherited tables
 
@@ -782,25 +974,36 @@ branch stages detached on the fork, and
 reclaims a fork no registration references once the graph branch incarnation
 in its name is gone, and keeps a generated name it cannot parse.
 
-Branch deletion starts no background table reclamation. It records retirement
-metadata on the exact native `__manifest` ref, archives its `BranchContents`
-inside the native tree, then unlinks the active ref. Required physical parent
-history and imported merge-base records remain readable through the archive.
-Cleanup reclaims unneeded trees and archives after checking their dependencies.
-Delayed staging is judged by a complete live-identity inventory after the table
-listing, with final validation of the graph and tag capture before deletion.
-Cached write admission checks the ref's identifier and retirement metadata
-through the existing lookup, with no additional storage request. Cold branch
-enumeration reads active refs; creation does not scan retired histories.
+Branch deletion starts no background table reclamation. At or above format
+18 it publishes a tombstone on the branch's own chain, settles the branch's
+history, and retires the row on `main`; the tree stays for `cleanup`, which
+reclaims every tree no live row names and keeps what a kept tree's
+`base_paths` reach, so required physical parent history and imported
+merge-base records stay readable while a live branch needs them. Below the
+stamp it records retirement metadata on the exact native `__manifest` ref
+and archives its `BranchContents` inside the native tree. The marked ref keeps
+that history addressable. Cleanup checks dependencies before reclaiming the
+ref, tree and archive together. Delayed staging is
+judged by a complete live-identity inventory after the table listing, with
+final validation of the graph and tag capture before deletion. Cached write
+admission checks the branch's identifier (the row's, or the ref's with its
+retirement metadata) through the existing lookup, with no additional storage
+request. Branch enumeration reads `main`'s rows, no request on a held `main`
+and otherwise a probe of `main`'s head and a read of its latest version when
+the head moved; below the stamp it reads active refs. Creation does not scan retired
+histories.
 
 A detailed listing (`list_graph_branches_detailed` in `omnigraph-catalog`)
 derives every field from the same authority and writes nothing: each live
-ref's `BranchContents` (`parent_branch`, `parent_version`, `create_at`), the
-head row of the branch's latest `__manifest` version and, once the branch has
-written a commit, the head row of its clone at `parent_version`, the commit it
-started at (a start at a past commit clones that commit's version, so the
-same read answers it). It reads no lineage, so its cost per branch is flat in
-history (`branch_control_cost.rs`). The collector keeps each live branch's
+row (`parent`, `parent_version`, `created_at`; below the stamp the ref's
+`BranchContents`), the head row of the branch's latest `__manifest` version
+and, once the branch has written a commit, the head row of its clone at
+`parent_version`, the commit it started at (a start at a past commit clones
+that commit's version, so the same read answers it). A row whose tree is
+absent lists its branch as not ready, with no head; a tree whose head carries
+a tombstone lists its branch as retirement pending. It reads no lineage, so
+its cost per branch is flat in history (`branch_control_cost.rs`). The
+collector keeps each live branch's
 oldest own `__manifest` version (`retained_versions` with `keep_base`), which
 is that clone; a reclamation that dropped it would lose the start.
 
@@ -829,15 +1032,17 @@ carried stored external reference the policy refuses fails as
 | Observation | Outcome |
 |---|---|
 | Parse, validation, policy, limit, or authority failure before effects | Typed error; no graph movement |
-| Retryable authority movement before effects on a replay-safe adapter | Discard the complete attempt and reprepare boundedly |
-| Strict read-set movement | `ReadSetChanged` |
+| Authority movement before effects through publications that changed no row (optimize, index builds) | Carry the attempt over them: re-anchor on the current head, rebase each moved staged table with Lance's resolver; when Lance refuses a table, send the attempt back |
+| Any other authority movement before effects | Discard the complete attempt and prepare again from the request under the writer gates, whatever the write's kind, boundedly |
+| A later attempt of a write that selects existing rows sees another branch incarnation or accepted schema than the first, or any write reaches the bound | `ReadSetChanged` |
 | A publish or a claim on a branch whose writer epoch is not the one its process asserts | `WriterFenced { held, read, current }` before the manifest put; never retried; the process's holder for the branch is cleared, and a publish's detached staging stays unpublished for the collector |
 | Exact duplicate on strict insert | `KeyConflict` |
+| After a detached commit lands, the store no longer holds an object it added, or dates one more than the collector's unverified-object age before the commit's manifest | `StagedObjectExpired` (served as `staged_object_expired`, `action: retry`) before publication, `Unpublished`, not prepared again; the detached version is unpublished staging. `cleanup` reclaims an unnamed staged file only once the store dates it past that age before the run listed the manifests, so a file it may collect is never published. The check is one HEAD of the manifest and of each added file, and one listing of each added index segment and, on a table with Blob columns, each added data file's sidecars, issued together (`TableStore::commit_staged_detached`, `collector::verify_staged_objects`). A served cluster refuses `cleanup` while it serves, so today a served write pays this round trip for a hazard it cannot meet; it stays because writes served through maintenance (`D8`) will meet it, and the store's clock, unlike a monotonic one, counts a suspended process's time |
 | Mutation, load, Blob write, merge or optimize fails before publication, after detached effects | Typed error; no graph movement; the detached staging is unpublished and the collector reclaims it once its recorded authority is gone. The table store marks an opaque error (storage, I/O, internal) of a staged write or a detached commit `CompletionEvidence::Unpublished` at the source, and the mutation, load, Blob, merge and optimize writers mark the steps between (an optimize table's own failure, `BeforeEffect` in planning and `Unpublished` in staging, fails only that table), so a server does not treat that logical error as uncertain; native storage settlement is checked independently, and a typed refusal keeps its shape |
 | A manifest request no re-issue settles | The write is reported in doubt and nothing records it. The version is created only if absent, so the request lands before the branch's next publication or never: that publication either loads it as the head and builds on it, or takes the version first, after which the late request fails its precondition (a race between the two is the ordinary version-CAS retry). The attempt's detached effects stay unreachable unless it lands, and the collector keeps them while their recorded publication authority is current |
 | The publisher fails | Every publisher failure carries its evidence. Its reads, preparation and history archiving, and a manifest request that was never sent (a failed transaction-file put precedes it) or that the store refused outright, are `Unpublished`. A manifest request with an ambiguous answer is re-issued unchanged by the dataset's commit handler until the store answers it; Lance reads a held version back by its transaction. Lance deletes the attempt's transaction file only on a missing version the commit's own request record calls definitive, so a request that may still land keeps the file its manifest would name. A version that may hold the commit after that is read back, and only an outcome the read-back cannot settle is reported in doubt |
 | Schema apply or the system-column upgrade reports an error after proven publication | `RecoveryRequired` can name the committed outcome; its tables and contract are durable, and refresh/reopen rebuilds only the in-memory view |
-| A foreign linear commit lands above a table's `omnigraph.last_linear_version` | No read or write resolves it; `repair` reports the table as `foreign_drift` and never adopts the commit; the collector deletes neither its manifest nor its files and lists it under `foreign_versions` |
+| A foreign linear commit lands above a table's `omnigraph.last_linear_version` | No read or write resolves it and nothing adopts the commit; the collector deletes neither its manifest nor its files and lists it under `foreign_versions`, which `cleanup` reports per table |
 | A sidecar from a build that predates detached commits is present | A read-write open refuses until that build has resolved it |
 | `commit publish` of an unpublished commit whose target head moved past its captured parent, or whose target incarnation is retired | `PreconditionFailed` naming the captured parent and the current head, or not found; the proposal stays retained until `cleanup` releases its expired tag |
 | `commit publish` or `commit drop` of a published commit id | Publish answers the established published commit; drop is a conflict |
@@ -865,8 +1070,7 @@ manifest CAS.
 Maintenance has no actor-less public form. `optimize_as`, `ensure_indices_as`,
 `ensure_indices_on_as` and `rebuild_full_text_indices_on_as` check `maintain`
 on the branch they maintain, `main` for optimize. `cleanup_as` checks `reclaim`
-with no branch, and the read-only `repair_report_as` checks `maintain` on
-`main`.
+with no branch.
 `forbidden_apis.rs::maintenance_entry_points_take_an_actor` keeps every
 registered maintenance surface an `_as` form with an `actor` parameter.
 

@@ -62,7 +62,10 @@ pub(crate) async fn run_access(
             let binding = crate::scope::capture_storage_binding(target)?;
             let snapshot = graph_snapshot(&binding, graph).await?;
             let actor = crate::helpers::resolve_actor(input, actor, stderr)?;
-            ("direct", snapshot_access(&snapshot, graph, actor, &args)?)
+            (
+                "direct",
+                snapshot_access(&snapshot, graph, None, actor, &args)?,
+            )
         }
         TargetBinding::DirectGraph { .. } => {
             let actor = crate::helpers::resolve_actor(input, actor, stderr)?;
@@ -153,7 +156,10 @@ fn quarantined(graph: &str, reasons: &[&str]) -> color_eyre::Report {
 /// quarantined graph's bundle is withheld from the snapshot and an unknown
 /// graph has none, so an absent bundle means "no policy" only for a served
 /// graph; the others refuse as a server refuses them.
-fn served_graph(snapshot: &omnigraph_cluster::ServingSnapshot, graph: &str) -> Result<()> {
+fn served_graph<'a>(
+    snapshot: &'a omnigraph_cluster::ServingSnapshot,
+    graph: &str,
+) -> Result<&'a omnigraph_cluster::ServingGraph> {
     if snapshot
         .quarantined_graphs
         .iter()
@@ -164,56 +170,43 @@ fn served_graph(snapshot: &omnigraph_cluster::ServingSnapshot, graph: &str) -> R
             &graph_reasons(&snapshot.diagnostics, graph),
         ));
     }
-    if !snapshot
+    snapshot
         .graphs
         .iter()
-        .any(|served| served.graph_id == graph)
-    {
-        return Err(CodedRefusal::report(
-            ErrorCode::NotFound,
-            format!(
-                "graph `{graph}` is not applied (applied graphs: [{}])",
-                snapshot.applied_graphs.join(", ")
-            ),
-        ));
-    }
-    Ok(())
+        .find(|served| served.graph_id == graph)
+        .ok_or_else(|| {
+            CodedRefusal::report(
+                ErrorCode::NotFound,
+                format!(
+                    "graph `{graph}` is not applied (applied graphs: [{}])",
+                    snapshot.applied_graphs.join(", ")
+                ),
+            )
+        })
 }
 
-/// Once the cluster serves `graph`, its applied `graph.{id}` bundle decides
-/// for `actor`, and a graph without one allows every action, with or without
-/// an actor, since no policy is installed to refuse one.
+/// Once the cluster serves `graph`, the bundle the cluster's binding rule
+/// selects for it, the one a direct write installs, decides for `actor`, and a
+/// graph without one allows every action, with or without an actor, since no
+/// policy is installed to refuse one.
 fn snapshot_access(
     snapshot: &omnigraph_cluster::ServingSnapshot,
     graph: &str,
+    physical_root: Option<&str>,
     actor: Option<String>,
     args: &AccessArgs,
 ) -> Result<AccessOutput> {
-    served_graph(snapshot, graph)?;
-    let binding = format!("graph.{graph}");
-    let bundles: Vec<_> = snapshot
-        .policies
-        .iter()
-        .filter(|policy| policy.applies_to.iter().any(|scope| scope == &binding))
-        .collect();
-    let engine = match bundles.as_slice() {
-        [] => None,
-        [bundle] => Some(omnigraph_policy::PolicyEngine::load_graph_from_source(
-            &bundle.source,
-            graph,
-        )?),
-        // A server refuses to start from such a ledger, so nothing serves
-        // the graph until one bundle binds it.
-        many => {
-            return Err(CodedRefusal::report(
-                ErrorCode::GraphUnavailable,
-                format!(
-                    "graph `{graph}` is not served: {} policy bundles bind it, and the cluster binds one per graph",
-                    many.len()
-                ),
-            ));
-        }
-    };
+    let served = served_graph(snapshot, graph)?;
+    if physical_root.is_some_and(|root| Some(root) != served.root.to_str()) {
+        return Err(CodedRefusal::report(
+            ErrorCode::NotFound,
+            format!("the selected root is not the applied incarnation of graph `{graph}`"),
+        ));
+    }
+    let engine = snapshot
+        .graph_policy(graph)
+        .map(|bundle| omnigraph_policy::PolicyEngine::load_graph_from_source(&bundle.source, graph))
+        .transpose()?;
     AccessOutput::evaluate(
         actor.clone(),
         graph.to_string(),
@@ -264,7 +257,13 @@ async fn store_access(
     if let Some(member) = member {
         let root = binding.for_uri(&member.root)?;
         let snapshot = graph_snapshot(&root, &member.graph_id).await?;
-        return snapshot_access(&snapshot, &member.graph_id, actor, args);
+        return snapshot_access(
+            &snapshot,
+            &member.graph_id,
+            Some(binding.uri()),
+            actor,
+            args,
+        );
     }
     require_standalone_graph(&binding).await?;
     AccessOutput::evaluate(
@@ -346,7 +345,7 @@ mod tests {
 
     #[test]
     fn access_reads_policy_only_for_a_graph_the_cluster_serves() {
-        let mut snapshot = omnigraph_cluster::ServingSnapshot {
+        let snapshot = omnigraph_cluster::ServingSnapshot {
             graphs: vec![omnigraph_cluster::ServingGraph {
                 graph_id: "knowledge".into(),
                 root: std::path::PathBuf::new(),
@@ -361,6 +360,7 @@ mod tests {
                 path: "graph.archive".into(),
                 message: "a recovery is pending".into(),
                 detail: None,
+                storage_failure: None,
             }],
             config_digest: None,
             state_revision: 1,
@@ -388,24 +388,5 @@ mod tests {
             assert_eq!(refused, code, "{graph}");
             assert!(message.contains(says), "{graph}: {message}");
         }
-        // Two bundles bound to one graph are a ledger no server starts from,
-        // so the graph is unavailable rather than its policy guessed.
-        snapshot.policies = ["first", "second"]
-            .into_iter()
-            .map(|name| omnigraph_cluster::ServingPolicy {
-                name: name.into(),
-                source: String::new(),
-                applies_to: vec!["graph.knowledge".into()],
-            })
-            .collect();
-        let args = AccessArgs {
-            branch: None,
-            target_branch: None,
-            json: true,
-        };
-        let (refused, message) =
-            refusal(snapshot_access(&snapshot, "knowledge", None, &args).unwrap_err());
-        assert_eq!(refused, ErrorCode::GraphUnavailable);
-        assert!(message.contains("2 policy bundles"), "{message}");
     }
 }

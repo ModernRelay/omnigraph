@@ -15,7 +15,7 @@ than the transport status alone.
 ## Address the graph
 
 Add a server target with `auth: {provider: token, source: {store: {}}}` using
-[operator configuration](../../../docs/user/cli/targets.md), then install it:
+[operator configuration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md), then install it:
 
 ```bash
 printf '%s\n' "$TOKEN" | omnigraph credentials set --target production --stdin
@@ -81,10 +81,11 @@ omnigraph mutate update_person --target production --graph knowledge \
   --params '{"name":"Ada"}' --if-commit <graph_commit_id> --json
 ```
 
-Any intervening branch commit makes the condition fail without effects. The CLI
-exits `4`; HTTP returns `412` with `precondition_failure: {expected, actual?}`.
-Re-read and decide again. Fetching a head id after the read does not close the
-race.
+An intervening branch commit makes the condition fail. HTTP returns `412` with
+`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+had no earlier effects. A direct command whose `--claim` advanced the writer
+epoch before the mismatch exits `2`. Re-read the data before choosing a new
+condition. Fetching a head id after the read does not close the race.
 
 Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
@@ -95,23 +96,59 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
-  retry. The CLI marks this case with exit `75` and a `disposition` whose
+- `429 Too Many Requests`: the operation did not start, a read or a write. A compute refusal
+  carries `compute_refusal` (`class` `serving` or `bulk`, `cap`, `waited_ms`, `retry_after_ms`)
+  and a `Retry-After` from that class's recent hold times: a serving refusal is immediate and
+  worth retrying in about a second; a bulk refusal (`export`, change baseline) came after a wait
+  of up to 10 seconds, so back off for the `Retry-After`. A recorded `optimize` that cannot get
+  its weight ends its record `failed` with a reason starting `[bulk_compute_unavailable]` and is
+  submitted again under a new operation id. With `class: bulk` and `cap: 0` no bulk operation is
+  admitted until the operator sets `bulk_compute_max`: that refusal has no `retry_after_ms` and
+  no `Retry-After` (an `optimize` record says `[bulk_compute_disabled]`); do not retry.
+  Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
-- Structured `read_set_conflict` means an input changed before publication.
-  Refresh and reconsider the operation, including schema/table identity changes;
-  an unchanged retry need not succeed. Commit conflicts use generic `conflict`,
+- Structured `read_set_conflict` means the branch was recreated or its schema
+  changed while the write prepared, or another process kept overtaking it. A
+  write merely overtaken by another write, an update or delete included,
+  reruns on the new head instead. Refresh and reconsider the operation; an
+  unchanged retry need not succeed. Use `--if-commit` to refuse a write when
+  the head moved. Commit conflicts use generic `conflict`,
   so HTTP `409` alone does not identify a retryable case.
+- A load refused before its first effect (a malformed, unknown or invalid row,
+  a missing edge endpoint, a `load csv` source the external Blob policy refuses)
+  answers `400` `bad_request` with `effects: none` and `action: fix`, on
+  `/load`, `/load/ndjson` and `/mutate` alike: correct the input. After a
+  `from` fork of a missing branch the same refusal is `effects: partial`: the
+  fork stands.
 - `key_conflict`: an append or strict insert found an existing id. Decide
   whether that entity is the intended one; do not silently turn the operation
   into an upsert.
-- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current}`):
-  the branch's writer epoch refused the writing process, because another
-  process claimed the branch or the serving one holds no claim. Nothing was
-  written and the same request to the same process is refused again. No CLI
-  command or HTTP route claims a branch in this release; report it to the
-  operator and do not retry. A process another one replaced can answer reads
-  from before the claim until a write of its own is refused.
+- `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
+  write that stalled between staging and publishing for about seven days, or
+  whose staged file the store no longer holds, was refused before it published.
+  Send the same request again; it stages fresh files.
+- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
+  admission?, current_admission?}`): the branch's writer epoch refused the
+  writing process, because another process claimed the branch or the serving
+  one holds no claim there. Nothing was written and the same request to the
+  same process is refused again. A cluster server claims each graph's `main`
+  before it serves writes. `current_admission` means a later cluster
+  admission took over: the answering server has closed write admission on
+  every graph, so send new work to the current server and look up earlier
+  work by its original id. No HTTP route claims a branch; an operator claims
+  `main` with `--claim` on a direct command after stopping the server
+  ([cluster](cluster.md)). Report the refusal to the operator and do not
+  retry. A process another one replaced can answer reads from before the
+  claim until a write of its own is refused.
+- `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
+  not-ready one included. Pick another name, or `branch delete` the holder.
+- `branch_deleted` (HTTP `409`): the branch was deleted under the operation,
+  or its retirement is pending after an interrupted delete. Nothing was
+  written; `branch list --detailed` shows `deleted (retirement pending)`, and
+  the next `branch delete` of the name finishes it.
+- `branch_not_ready` (HTTP `409`): the branch's create wrote no tree. Reads and
+  writes refuse until `branch delete` removes it; a new `branch create` then
+  starts the name again.
 - `recovery_required` (HTTP `503` with `recovery_required.operation_id`):
   when it identifies an already published schema apply or system-column upgrade,
   the table pins and accepted schema contract are durable together; only the

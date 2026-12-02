@@ -1,6 +1,8 @@
+#![recursion_limit = "512"]
 mod bench_cli;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,9 +27,9 @@ use omnigraph_bench::registered_fixture::{
     stage_registered_fixture_binding, verify_registered_fixture,
 };
 use omnigraph_bench::{
-    Diagnostic, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun, ResolvedSuite,
-    RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome, execute_run,
-    load_case, load_suite,
+    Diagnostic, NotFinishedRun, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun,
+    ResolvedSuite, RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome,
+    execute_run, load_case, load_suite,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -40,6 +42,13 @@ const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 #[command(
     name = "omnigraph-bench",
     version,
+    long_version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        "\nsource commit: ",
+        env!("OMNIGRAPH_BENCH_SOURCE_GIT_COMMIT"),
+        "\nsource tree dirty: ",
+        env!("OMNIGRAPH_BENCH_SOURCE_WORKTREE_DIRTY"),
+    ),
     about = "Run GQT benchmarks from a named scenario or custom YAML",
     disable_help_subcommand = true,
     after_help = "Start here:\n  omnigraph-bench list scenarios\n  omnigraph-bench show tiny-read\n  omnigraph-bench run tiny-read\n  omnigraph-bench run --config benchmarks/custom.example.yaml\n  omnigraph-bench cache status tiny-read\n\nfixtures/ holds starting states; workloads/ holds operations and checks.\nUse help config, help cache, init --help, or help --json for agents."
@@ -55,6 +64,8 @@ enum Command {
     List(bench_cli::ListArgs),
     /// Inspect a scenario's effective settings or a workload's operation ordinals.
     Show(bench_cli::ShowArgs),
+    /// Run every step of a suite's or a scenario's workload on a graph built from its fixture without its seed and loads (declared branches keep their recipes), rows ignored: the entry parses, compiles, plans and executes.
+    Check(bench_cli::CheckArgs),
     /// Inspect cache contents without creating, restoring or changing them.
     Cache {
         #[command(subcommand)]
@@ -84,7 +95,7 @@ enum Command {
         #[command(subcommand)]
         command: ArchiveCommand,
     },
-    /// Rebuild and query the disposable OmniGraph telemetry projection.
+    /// Rebuild and query the disposable Omnigraph telemetry projection.
     Projection {
         #[command(subcommand)]
         command: ProjectionCommand,
@@ -94,29 +105,20 @@ enum Command {
         #[command(subcommand)]
         command: DatasetCommand,
     },
-    /// Run a named scenario/group, custom config selection, or a legacy case file.
-    Run {
-        /// Scenario/group name; a legacy case YAML path is also accepted.
-        case: Option<PathBuf>,
-        /// Explicit config; paths in it resolve beside the YAML file.
-        #[arg(long, conflicts_with_all = ["dataset", "queries"])]
+    /// Run a named scenario/suite, custom config selection, or a legacy case file.
+    Run(Box<RunArgs>),
+    /// Print a store's run records of a scenario or suite as a series.
+    Report {
+        /// Scenario/suite name; the catalog's run list when absent.
+        scenario: Option<String>,
+        #[arg(long, conflicts_with = "catalog")]
         config: Option<PathBuf>,
+        /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; the name resolves in the first that declares it.
+        #[arg(long, value_name = "DIR|FILE")]
+        catalog: Vec<PathBuf>,
+        /// The fixture store whose `records/` are read.
         #[arg(long)]
-        dataset: Option<PathBuf>,
-        #[arg(long)]
-        queries: Option<PathBuf>,
-        #[arg(long)]
-        repetitions: Option<u32>,
-        #[arg(long, default_value = "target/gqt-datasets")]
-        dataset_cache: PathBuf,
-        #[arg(long)]
-        no_build: bool,
-        #[arg(long = "fixture")]
-        fixtures: Vec<String>,
-        #[command(flatten)]
-        server_args: ServerArgs,
-        #[arg(long)]
-        archive: Option<PathBuf>,
+        store: String,
         #[arg(long)]
         json: bool,
     },
@@ -126,6 +128,79 @@ enum Command {
     /// Private bounded fixture-builder endpoint used by the supervising runner.
     #[command(name = "__dataset-worker-v1", hide = true)]
     FixtureWorkerV1 { request: PathBuf, result: PathBuf },
+}
+
+/// The arguments of `run`, boxed in [`Command`] so the subcommand enum stays
+/// the size of its smallest variants.
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    /// Scenario/suite name; a legacy case YAML path is also accepted.
+    case: Option<PathBuf>,
+    /// Explicit config; paths in it resolve beside the YAML file.
+    #[arg(long, conflicts_with_all = ["dataset", "queries", "catalog"])]
+    config: Option<PathBuf>,
+    /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; the name resolves in the first that declares it.
+    #[arg(long, value_name = "DIR|FILE", conflicts_with_all = ["dataset", "queries"])]
+    catalog: Vec<PathBuf>,
+    #[arg(long)]
+    dataset: Option<PathBuf>,
+    #[arg(long)]
+    queries: Option<PathBuf>,
+    #[arg(long)]
+    repetitions: Option<u32>,
+    /// Warmup of a scenario's `--- concurrent measured` block, in place of its workload's `--- bench` value; the record carries the value used.
+    #[arg(long, value_name = "SECONDS")]
+    warmup_seconds: Option<u32>,
+    /// Measured window of a scenario's `--- concurrent measured` block, in place of its workload's `--- bench` value; the record carries the value used.
+    #[arg(long, value_name = "SECONDS")]
+    duration_seconds: Option<u32>,
+    #[arg(long, default_value = "target/gqt-datasets")]
+    dataset_cache: PathBuf,
+    #[arg(long)]
+    no_build: bool,
+    #[arg(long = "fixture")]
+    fixtures: Vec<String>,
+    #[command(flatten)]
+    server_args: ServerArgs,
+    #[arg(long)]
+    archive: Option<PathBuf>,
+    /// Engine-target route to the fixture: `direct` (a restored copy),
+    /// `object-store` (that copy, all I/O through the object store) or
+    /// `read-through` (the frozen template, nothing restored; no record).
+    #[arg(long, default_value = "direct", conflicts_with = "archive")]
+    local_route: omnigraph_bench::gqt_evidence::LocalRouteKind,
+    /// Fixture store of a clone-reset run: a directory or an `s3://`
+    /// prefix holding frozen bases; every repetition runs the product's
+    /// `omnigraph` over an empty clone of the scenario's base.
+    #[arg(long, conflicts_with = "server")]
+    store: Option<String>,
+    /// The declared S3 backend of an `s3://` store: a JSON object or the
+    /// path of a file holding one (`implementation`, `implementation_version`,
+    /// `region`, `storage_class`, `versioning`, `image_digest`).
+    #[arg(long, requires = "store")]
+    backend: Option<String>,
+    /// The product binary a `--store` run measures; `omnigraph` beside
+    /// this executable when unset.
+    #[arg(long, requires = "store", conflicts_with = "at")]
+    product: Option<PathBuf>,
+    /// A commit to measure against the same base, repeatable: `<ref>`
+    /// takes the commit's `omnigraph` from the store's `builds/` (built
+    /// from an archive on a miss and put there); `<ref>=<path>` names it.
+    #[arg(long = "at", requires = "store", conflicts_with = "archive")]
+    at: Vec<String>,
+    /// Start the build's `omnigraph-server` per repetition (reset level
+    /// `rebuild`) and run server scenarios against it: `=<path>` names the
+    /// binary, the bare flag takes the one beside the product binary.
+    #[arg(
+        long,
+        requires = "store",
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    server_product: Option<Option<PathBuf>>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -399,12 +474,36 @@ struct ServerArgs {
     /// Name of the environment variable containing the bearer token.
     #[arg(long, requires = "server")]
     server_token_env: Option<String>,
+    /// Where the client stands to the server; a level of the point.
+    #[arg(
+        long,
+        requires = "server",
+        default_value = "same-host",
+        value_parser = ["same-host", "same-region", "remote"]
+    )]
+    network_position: String,
 }
 
 impl ServerArgs {
-    fn resolve(self) -> Result<Option<omnigraph_bench::gqt_served::ServedInput>, Diagnostic> {
+    /// The served input and the declared network position, or `None` for an
+    /// embedded run.
+    fn resolve(
+        self,
+    ) -> Result<
+        Option<(
+            omnigraph_bench::gqt_served::ServedInput,
+            omnigraph_bench::case::NetworkPosition,
+        )>,
+        Diagnostic,
+    > {
+        use omnigraph_bench::case::NetworkPosition;
         let Some(server) = self.server else {
             return Ok(None);
+        };
+        let position = match self.network_position.as_str() {
+            "same-host" => NetworkPosition::SameHost,
+            "same-region" => NetworkPosition::SameRegion,
+            _ => NetworkPosition::Remote,
         };
         let graph = self.graph.ok_or_else(|| {
             Diagnostic::error("invalid_server_input", "graph", "--graph is required")
@@ -422,7 +521,7 @@ impl ServerArgs {
             &receipt,
             self.server_token_env.as_deref(),
         )
-        .map(Some)
+        .map(|input| Some((input, position)))
         .map_err(|e| Diagnostic::error("invalid_server_input", e.path, e.message))
     }
 }
@@ -440,8 +539,6 @@ struct SuiteRunArgs {
     measured_text: Option<String>,
     #[arg(long, requires = "dataset", conflicts_with = "file")]
     repetitions: Option<u32>,
-    #[arg(long, requires = "dataset", conflicts_with = "file")]
-    deadline_seconds: Option<u64>,
     #[arg(long, requires = "dataset", conflicts_with = "file", value_parser=["apfs","xfs"])]
     filesystem: Option<String>,
     /// Select exactly one case id from the suite.
@@ -530,6 +627,26 @@ enum ProjectionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Emit the results graph's rows, graph JSONL for `omnigraph load --mode merge`,
+    /// from a store's records and the catalogs that declared them.
+    Export {
+        /// The fixture store whose `records/` are read.
+        #[arg(long)]
+        store: String,
+        /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; none means records alone.
+        #[arg(long, value_name = "DIR|FILE")]
+        catalog: Vec<PathBuf>,
+        /// Write the rows to this file, whole and only when the export succeeds; the summary then goes to stdout instead of stderr.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit the summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the results graph's schema, the file `omnigraph init --schema` takes.
+    Schema,
+    /// Print the stored queries as one GQ file; `omnigraph query <name> --query <file>` selects one.
+    Queries,
 }
 
 fn parse_projection_cursor(value: &str) -> Result<ProjectionCursorV1, String> {
@@ -588,6 +705,7 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::List(args) => bench_cli::list(args),
         Command::Show(args) => bench_cli::show(args),
+        Command::Check(args) => Box::pin(bench_cli::check(args)).await,
         Command::Cache { command } => bench_cli::cache(command),
         Command::Init(args) => bench_cli::init(args),
         Command::Help(args) => bench_cli::help(args),
@@ -595,30 +713,86 @@ async fn main() -> ExitCode {
         Command::Fixture { command } => run_fixture(command).await,
         Command::Suite { command } => run_suite(command).await,
         Command::Archive { command } => run_archive(command),
+        Command::Report {
+            scenario,
+            config,
+            catalog,
+            store,
+            json,
+        } => run_report(scenario, config, catalog, store, json).await,
         Command::Projection { command } => run_projection(command).await,
         Command::WorkerV2 => omnigraph_bench::gqt_worker::run_worker_stdio_v2().await,
         Command::FixtureWorkerV1 { request, result } => {
             omnigraph_bench::dataset_worker::run_dataset_worker_files_v1(&request, &result).await
         }
         Command::Dataset { command } => run_dataset(command).await,
-        Command::Run {
-            case,
-            config,
-            dataset,
-            queries,
-            repetitions,
-            dataset_cache,
-            no_build,
-            fixtures,
-            server_args,
-            archive,
-            json,
-        } => {
+        Command::Run(args) => {
+            let RunArgs {
+                case,
+                config,
+                catalog,
+                dataset,
+                queries,
+                repetitions,
+                warmup_seconds,
+                duration_seconds,
+                dataset_cache,
+                no_build,
+                fixtures,
+                server_args,
+                archive,
+                local_route,
+                store,
+                backend,
+                product,
+                at,
+                server_product,
+                json,
+            } = *args;
             let served = match server_args.resolve() {
                 Ok(input) => input,
                 Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
             };
-            let legacy = if config.is_none() {
+            let backend = match backend.as_deref().map(declared_backend).transpose() {
+                Ok(backend) => backend,
+                Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
+            };
+            let server_product = server_product.map(|path| match path {
+                Some(path) => omnigraph_bench::gqt_runner::ServerProduct::Path(path),
+                None => omnigraph_bench::gqt_runner::ServerProduct::Beside,
+            });
+            let store_environment = match (&store, &backend) {
+                (Some(store), Some(backend)) if store.starts_with("s3://") => Some(
+                    omnigraph_bench::gqt_case::GqtEnvironment::embedded(backend.clone()),
+                ),
+                (Some(store), None) if store.starts_with("s3://") => {
+                    return bench_cli::failure(
+                        vec![Diagnostic::error(
+                            "invalid_run_input",
+                            "backend",
+                            "an s3:// store needs --backend, the declared S3 backend the record carries",
+                        )],
+                        json,
+                    );
+                }
+                (Some(_), Some(_)) => {
+                    return bench_cli::failure(
+                        vec![Diagnostic::error(
+                            "invalid_run_input",
+                            "backend",
+                            "--backend describes an s3:// store; a local store's backend is probed",
+                        )],
+                        json,
+                    );
+                }
+                _ => None,
+            };
+            let run_reset = store.is_some().then_some(if server_product.is_some() {
+                omnigraph_bench::case::ResetMode::Rebuild
+            } else {
+                omnigraph_bench::case::ResetMode::Clone
+            });
+            let legacy = if config.is_none() && catalog.is_empty() {
                 match case.as_deref().map(bench_cli::legacy_input).transpose() {
                     Ok(legacy) => legacy.unwrap_or(false),
                     Err(e) => return bench_cli::failure(e, json),
@@ -626,6 +800,16 @@ async fn main() -> ExitCode {
             } else {
                 false
             };
+            if legacy && (warmup_seconds.is_some() || duration_seconds.is_some()) {
+                return bench_cli::failure(
+                    vec![Diagnostic::error(
+                        "invalid_run_input",
+                        "$",
+                        "--warmup-seconds and --duration-seconds set the run of a catalog scenario's `--- concurrent measured` block; a legacy case has none",
+                    )],
+                    json,
+                );
+            }
             if !legacy {
                 if dataset.is_some() || queries.is_some() {
                     return bench_cli::failure(
@@ -637,10 +821,6 @@ async fn main() -> ExitCode {
                         json,
                     );
                 }
-                let catalog = match bench_cli::load(&bench_cli::CatalogArgs { config, json }) {
-                    Ok(c) => c,
-                    Err(e) => return bench_cli::failure(e, json),
-                };
                 let selector = match case.as_deref() {
                     Some(path) => match path.to_str() {
                         Some(name) => Some(name),
@@ -657,25 +837,85 @@ async fn main() -> ExitCode {
                     },
                     None => None,
                 };
-                let suite = match catalog.resolve(selector, repetitions) {
+                let catalog = match bench_cli::load_for(
+                    &bench_cli::CatalogArgs {
+                        config,
+                        catalog,
+                        json,
+                    },
+                    selector,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return bench_cli::failure(e, json),
+                };
+                let environment = match (&served, store_environment) {
+                    (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
+                        input.receipt.backend.clone(),
+                        *position,
+                    ),
+                    (None, _) if server_product.is_some() => {
+                        omnigraph_bench::catalog::served_environment(
+                            backend.clone().unwrap_or_else(|| {
+                                omnigraph_bench::catalog::local_environment().backend
+                            }),
+                            omnigraph_bench::case::NetworkPosition::SameHost,
+                        )
+                    }
+                    (None, Some(environment)) => environment,
+                    (None, None) => omnigraph_bench::catalog::local_environment(),
+                };
+                let suite = match catalog
+                    .resolve_with(selector, repetitions, &environment, run_reset)
+                    .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
+                {
                     Ok(s) => s,
                     Err(e) => return bench_cli::failure(e, json),
                 };
+                if !at.is_empty() {
+                    let store = store.expect("--at requires --store");
+                    return run_at(
+                        suite,
+                        at,
+                        store,
+                        backend,
+                        server_product,
+                        dataset_cache,
+                        no_build,
+                        fixtures,
+                        json,
+                    )
+                    .await;
+                }
                 return run_resolved_suite(
                     suite,
                     None,
                     RunOptions {
                         dataset_cache: Some(dataset_cache),
-                        served,
+                        served: served.map(|(input, _)| input),
                         no_build,
                         fixture_bindings: fixtures,
                         worker_executable: std::env::current_exe().ok(),
+                        local_route,
+                        store,
+                        backend,
+                        product,
+                        server_product,
                         ..Default::default()
                     },
                     archive,
                     json,
                 )
                 .await;
+            }
+            if !at.is_empty() {
+                return bench_cli::failure(
+                    vec![Diagnostic::error(
+                        "invalid_run_input",
+                        "at",
+                        "--at runs a catalog scenario or suite, never a legacy case file",
+                    )],
+                    json,
+                );
             }
             let case = match path::absolute(case.expect("legacy route requires a path")) {
                 Ok(path) => path,
@@ -737,10 +977,15 @@ async fn main() -> ExitCode {
                 None,
                 RunOptions {
                     dataset_cache: Some(dataset_cache),
-                    served,
+                    served: served.map(|(input, _)| input),
                     no_build,
                     fixture_bindings: fixtures,
                     worker_executable: std::env::current_exe().ok(),
+                    local_route,
+                    store,
+                    backend,
+                    product,
+                    server_product,
                     ..Default::default()
                 },
                 archive,
@@ -751,10 +996,178 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `--backend`: the declared S3 backend as a JSON object, inline or in a file.
+fn declared_backend(text: &str) -> Result<omnigraph_bench::case::Backend, Diagnostic> {
+    let source = if text.trim_start().starts_with('{') {
+        text.to_string()
+    } else {
+        fs::read_to_string(text).map_err(|e| {
+            Diagnostic::error("invalid_run_input", "backend", format!("{text}: {e}"))
+        })?
+    };
+    let backend: omnigraph_bench::case::Backend = serde_json::from_str(&source)
+        .map_err(|e| Diagnostic::error("invalid_run_input", "backend", e.to_string()))?;
+    if !matches!(backend, omnigraph_bench::case::Backend::S3 { .. }) {
+        return Err(Diagnostic::error(
+            "invalid_run_input",
+            "backend",
+            "--backend declares an S3 backend; a local store's backend is probed",
+        ));
+    }
+    Ok(backend)
+}
+
 #[derive(Debug, Serialize)]
 struct ProjectionFailure {
     ok: bool,
     error: ProjectionError,
+}
+
+/// Where `projection export` reports. With no `--out` the rows own stdout,
+/// so the summary and every failure take stderr, and a pipe into
+/// `omnigraph load` carries rows alone.
+#[derive(Clone, Copy)]
+enum ExportReport {
+    Stdout,
+    Stderr,
+}
+
+impl ExportReport {
+    fn line(self, text: &str) {
+        match self {
+            Self::Stdout => println!("{text}"),
+            Self::Stderr => eprintln!("{text}"),
+        }
+    }
+
+    fn failure(self, report: &impl Serialize) -> ExitCode {
+        match serde_json::to_string_pretty(report) {
+            Ok(text) => self.line(&text),
+            Err(error) => eprintln!("could not serialize JSON output: {error}"),
+        }
+        ExitCode::FAILURE
+    }
+
+    fn diagnostic(self, diagnostic: Diagnostic, json: bool) -> ExitCode {
+        let diagnostics = vec![diagnostic];
+        if json {
+            self.failure(&ValidationOutcome::<()>::failure(diagnostics))
+        } else {
+            print_diagnostics(&diagnostics)
+        }
+    }
+}
+
+/// `projection export`: the rows to `--out` or stdout, the report to the
+/// other stream.
+async fn run_export(
+    store: String,
+    catalog: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    json: bool,
+) -> ExitCode {
+    let report = if out.is_some() {
+        ExportReport::Stdout
+    } else {
+        ExportReport::Stderr
+    };
+    let catalogs = if catalog.is_empty() {
+        Vec::new()
+    } else {
+        match bench_cli::load_all(&bench_cli::CatalogArgs {
+            config: None,
+            catalog,
+            json,
+        }) {
+            Ok(catalogs) => catalogs,
+            Err(diagnostics) if json => {
+                return report.failure(&bench_cli::failure_report(&diagnostics));
+            }
+            Err(diagnostics) => return print_diagnostics(&diagnostics),
+        }
+    };
+    let fixture_store = match omnigraph_bench::store::FixtureStore::open(&store) {
+        Ok(store) => store,
+        Err(error) => {
+            return report.diagnostic(Diagnostic::error(&error.code, "store", error.message), json);
+        }
+    };
+    let summary = match &out {
+        Some(path) => {
+            let mut rows = Vec::new();
+            let summary =
+                omnigraph_bench::export::export(&fixture_store, &catalogs, &mut rows).await;
+            if summary.is_ok() {
+                if let Err(error) = fs::write(path, &rows) {
+                    return report.diagnostic(
+                        Diagnostic::error(
+                            "export_write_failed",
+                            "out",
+                            format!("{}: {error}", path.display()),
+                        ),
+                        json,
+                    );
+                }
+            }
+            summary
+        }
+        None => {
+            let stdout = std::io::stdout();
+            let mut writer = std::io::BufWriter::new(stdout.lock());
+            let summary =
+                omnigraph_bench::export::export(&fixture_store, &catalogs, &mut writer).await;
+            if let Err(error) = writer.flush() {
+                return report.diagnostic(
+                    Diagnostic::error("export_write_failed", "stdout", error.to_string()),
+                    json,
+                );
+            }
+            summary
+        }
+    };
+    match summary {
+        Ok(summary) => {
+            let text = if json {
+                match serde_json::to_string(&summary) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return report.diagnostic(
+                            Diagnostic::error(
+                                "output_serialization_failed",
+                                "$",
+                                error.to_string(),
+                            ),
+                            json,
+                        );
+                    }
+                }
+            } else {
+                format!(
+                    "exported {} rows: {} catalogs, {} suites, {} scenarios, {} fixtures, {} workloads, {} records ({} legacy skipped, {} unparsed skipped), {} points, {} levels, {} runs ({} without a product commit), {} revisions, {} machines, {} edges",
+                    summary.rows,
+                    summary.catalogs,
+                    summary.suites,
+                    summary.scenarios,
+                    summary.fixtures,
+                    summary.workloads,
+                    summary.records,
+                    summary.legacy_records_skipped,
+                    summary.unparsed_records_skipped,
+                    summary.points,
+                    summary.levels,
+                    summary.runs,
+                    summary.runs_without_commit,
+                    summary.revisions,
+                    summary.machines,
+                    summary.edges
+                )
+            };
+            report.line(&text);
+            ExitCode::SUCCESS
+        }
+        Err(error) if json => report.failure(&ProjectionFailure { ok: false, error }),
+        Err(error) => print_projection_failure(error, false),
+    }
 }
 
 async fn run_projection(command: ProjectionCommand) -> ExitCode {
@@ -780,6 +1193,20 @@ async fn run_projection(command: ProjectionCommand) -> ExitCode {
             }
             Err(error) => print_projection_failure(error, json),
         },
+        ProjectionCommand::Schema => {
+            print!("{}", omnigraph_bench::export::RESULTS_SCHEMA);
+            ExitCode::SUCCESS
+        }
+        ProjectionCommand::Queries => {
+            print!("{}", omnigraph_bench::export::results_queries_document());
+            ExitCode::SUCCESS
+        }
+        ProjectionCommand::Export {
+            store,
+            catalog,
+            out,
+            json,
+        } => run_export(store, catalog, out, json).await,
         ProjectionCommand::ListPoints {
             root,
             limit,
@@ -1274,11 +1701,10 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 measured_step,
                 measured_text,
                 repetitions,
-                deadline_seconds,
                 filesystem,
             } = *args;
             let served = match server_args.resolve() {
-                Ok(input) => input,
+                Ok(input) => input.map(|(input, _)| input),
                 Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
             };
             let options = RunOptions {
@@ -1288,6 +1714,13 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 no_build,
                 fixture_bindings: fixtures,
                 worker_executable: std::env::current_exe().ok(),
+                local_route: Default::default(),
+                store: None,
+                backend: None,
+                product: None,
+                product_commit: None,
+                server_product: None,
+                content_verified: Default::default(),
             };
             if let Some(file) = file {
                 return run_suite_execution(&file, case.as_deref(), options, archive, json).await;
@@ -1319,7 +1752,7 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                     vec![Diagnostic::error(
                         "invalid_server_input",
                         "server",
-                        "served runs select a catalog scenario whose YAML declares the server environment; explicit pairs are embedded only",
+                        "served runs select a catalog scenario; explicit pairs are embedded only",
                     )],
                     json,
                 );
@@ -1331,7 +1764,6 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 omnigraph_bench::gqt_case::MeasuredStep { ordinal, text },
                 backend,
                 reset,
-                Some(deadline_seconds.unwrap_or(60)),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1544,6 +1976,18 @@ fn select_runs<'a>(
     Ok(selected)
 }
 
+/// The suite's scenario ids in run order, each once: a swept scenario is one
+/// run per value under one id, and [`select_runs`] takes them all by that id.
+fn scenario_ids(suite: &ResolvedSuite) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for run in &suite.runs {
+        if !ids.iter().any(|id| id == run.case.id()) {
+            ids.push(run.case.id().to_owned());
+        }
+    }
+    ids
+}
+
 fn classify_censored_prefix<T>(
     partial: Option<T>,
     observed_repetitions: impl FnOnce(&T) -> usize,
@@ -1624,55 +2068,120 @@ async fn run_resolved_suite(
     archive: Option<PathBuf>,
     json: bool,
 ) -> ExitCode {
-    let selected = match select_runs(&suite, selector) {
-        Ok(selected) => selected,
-        Err(diagnostic) => return print_cli_failure(diagnostic, json),
-    };
-    for run in &selected {
+    match execute_resolved_suite(suite, selector, options, archive, None, None, json).await {
+        Ok(output) if json => print_json_success(&output),
+        Ok(output) => print_execution(&output),
+        Err(code) => code,
+    }
+}
+
+/// Runs the selection and returns its output, or the exit code of a failure
+/// already printed; a `--store` run without `--archive` puts every completed
+/// record into the store under `session` (minted here when absent).
+/// Every selected run's options checked before any run, so a selection with
+/// one point that cannot run this way is refused whole and nothing is measured.
+fn validate_selected(
+    selected: &[&ResolvedRun],
+    options: &RunOptions,
+    json: bool,
+) -> Result<(), ExitCode> {
+    for run in selected {
         let validation = run.case.gqt().map_err(|e| e.to_string()).and_then(|plan| {
-            omnigraph_bench::gqt_runner::validate_run_options(plan, &options)
+            omnigraph_bench::gqt_runner::validate_run_options(plan, options)
                 .map_err(|e| e.to_string())
         });
         if let Err(message) = validation {
-            return bench_cli::failure(
+            return Err(bench_cli::failure(
                 vec![Diagnostic::error("invalid_run_input", "run", message)],
                 json,
-            );
+            ));
         }
     }
+    Ok(())
+}
+
+/// `prior`, the session's output so far (a `--at` ref's earlier scenarios), is
+/// carried, so the result and a failure document cover every completed run.
+async fn execute_resolved_suite(
+    suite: ResolvedSuite,
+    selector: Option<&str>,
+    options: RunOptions,
+    archive: Option<PathBuf>,
+    session: Option<Ulid>,
+    prior: Option<&SuiteRunOutput>,
+    json: bool,
+) -> Result<SuiteRunOutput, ExitCode> {
+    let selected = match select_runs(&suite, selector) {
+        Ok(selected) => selected,
+        Err(diagnostic) => return Err(print_cli_failure(diagnostic, json)),
+    };
+    validate_selected(&selected, &options, json)?;
     let recording = match archive {
         Some(root) => match RecordingContext::new(root.clone()) {
             Ok(context) => Some(context),
             Err(error) => {
-                return print_recording_failure(
+                return Err(print_recording_failure(
                     &suite,
                     0,
                     None,
+                    &[],
                     &[],
                     None,
                     Some(&root),
                     &error,
                     json,
-                );
+                ));
             }
         },
         None => None,
     };
+    let store = match (&options.store, &recording) {
+        (Some(uri), None) => match omnigraph_bench::store::FixtureStore::open(uri) {
+            Ok(store) => {
+                let session = match session {
+                    Some(session) => session,
+                    None => Ulid::new(),
+                };
+                Some((store, session))
+            }
+            Err(error) => {
+                return Err(print_cli_failure(
+                    Diagnostic::error(&error.code, "store", error.message),
+                    json,
+                ));
+            }
+        },
+        _ => None,
+    };
+    let mut store_receipts = prior
+        .and_then(|prior| prior.store_records.as_ref())
+        .map(|records| records.records.clone())
+        .unwrap_or_default();
     // Raw samples already become durable authority one record at a time. In
     // archive mode, retaining them all again in the CLI result would make
     // memory grow with the complete suite and defeat streaming publication.
-    let mut diagnostic_runs = recording
-        .is_none()
-        .then(|| Vec::with_capacity(selected.len()));
+    let mut diagnostic_runs = recording.is_none().then(|| {
+        prior
+            .and_then(|prior| prior.runs.clone())
+            .unwrap_or_else(|| Vec::with_capacity(selected.len()))
+    });
     let mut receipts = Vec::with_capacity(selected.len());
-    let mut completed_run_count = 0usize;
-    let mut bound_points = std::collections::BTreeSet::new();
+    let mut completed_run_count = prior.map_or(0usize, |prior| prior.completed_run_count);
+    let mut not_finished = prior
+        .map(|prior| prior.not_finished.clone())
+        .unwrap_or_default();
+    let mut bound_points: std::collections::BTreeSet<_> = diagnostic_runs
+        .iter()
+        .flatten()
+        .map(|execution| execution.point_id.clone())
+        .collect();
     for run in selected {
         let invocation = recording.as_ref().map(RecordingContext::begin_invocation);
         let execution = match execute_run(run, &options).await {
             Ok(execution) => execution,
             Err(mut error) => {
                 let partial_run = error.context.gqt_partial_run.as_deref().cloned();
+                let past_budget = NotFinishedRun::classify(run, &error);
                 let censored = if let Some(recording) = recording.as_ref() {
                     match classify_censored_prefix(
                         partial_run.clone().filter(|partial| {
@@ -1688,16 +2197,17 @@ async fn run_resolved_suite(
                     ) {
                         Ok(censored) => censored,
                         Err(recording_error) => {
-                            return print_recording_failure(
+                            return Err(print_recording_failure(
                                 &suite,
                                 completed_run_count,
                                 partial_run.as_ref(),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
                                 json,
-                            );
+                            ));
                         }
                     }
                 } else {
@@ -1713,58 +2223,95 @@ async fn run_resolved_suite(
                             error.context.settled_sample = None;
                         }
                         Err(recording_error) => {
-                            return print_recording_failure(
+                            return Err(print_recording_failure(
                                 &suite,
                                 completed_run_count,
                                 Some(&partial),
                                 &receipts,
+                                &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
                                 &recording_error.with_acquisition_failure(&error),
                                 json,
-                            );
+                            ));
                         }
                     }
                 }
-                return print_runner_failure(
+                if let Some(row) = past_budget {
+                    match options.product_commit.as_deref() {
+                        Some(commit) => {
+                            eprintln!("{} {}", &commit[..commit.len().min(12)], row.summary_line())
+                        }
+                        None => eprintln!("{}", row.summary_line()),
+                    }
+                    not_finished.push(row);
+                    continue;
+                }
+                return Err(print_runner_failure(
                     &suite,
                     completed_run_count,
                     diagnostic_runs.as_deref(),
                     &receipts,
+                    &not_finished,
                     recording.as_ref(),
                     &error,
                     json,
-                );
+                ));
             }
         };
         if !bound_points.insert(execution.point_id.clone()) {
-            return print_cli_failure(
+            return Err(print_cli_failure(
                 Diagnostic::error(
                     "duplicate_point_id",
                     "suite",
                     "two planned recipes bound to the same dataset point",
                 ),
                 json,
-            );
+            ));
         }
         if let Some(recording) = &recording {
             let invocation = invocation.expect("recording context minted an invocation");
             match recording.publish(run, &execution, invocation) {
                 Ok(receipt) => receipts.push(receipt),
                 Err(error) => {
-                    return print_recording_failure(
+                    return Err(print_recording_failure(
                         &suite,
                         completed_run_count.saturating_add(1),
                         Some(&execution),
                         &receipts,
+                        &not_finished,
                         Some(recording),
                         Some(&recording.archive_root),
                         &error,
                         json,
-                    );
+                    ));
                 }
             }
         } else {
+            if let Some((store, session)) = &store {
+                let record = match omnigraph_bench::gqt_record::build_any(
+                    &execution,
+                    invocation_in_session(*session),
+                    None,
+                ) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        return Err(print_cli_failure(
+                            Diagnostic::error("record_build_failed", "store", format!("{error:?}")),
+                            json,
+                        ));
+                    }
+                };
+                match store.put_record(&record).await {
+                    Ok(receipt) => store_receipts.push(receipt),
+                    Err(error) => {
+                        return Err(print_cli_failure(
+                            Diagnostic::error(&error.code, "store", error.message),
+                            json,
+                        ));
+                    }
+                }
+            }
             diagnostic_runs
                 .as_mut()
                 .expect("diagnostic mode retains executions")
@@ -1772,11 +2319,14 @@ async fn run_resolved_suite(
         }
         completed_run_count = completed_run_count.saturating_add(1);
     }
-    let output = SuiteRunOutput {
+    Ok(SuiteRunOutput {
         runner_output_version: RUNNER_OUTPUT_VERSION,
         suite: suite.definition.name,
         suite_path: suite.suite_path,
+        local_route: (options.local_route != Default::default())
+            .then(|| options.local_route.name()),
         completed_run_count,
+        not_finished,
         runs: diagnostic_runs,
         durable_archive: recording.map(|recording| DurableArchiveOutput {
             archive_format_version: omnigraph_bench::archive::ARCHIVE_FORMAT_VERSION,
@@ -1784,11 +2334,879 @@ async fn run_resolved_suite(
             session_id: recording.session_id.to_string(),
             records: receipts,
         }),
+        store_records: store.map(|(store, session)| StoreRecordsOutput {
+            store: store.uri(),
+            session_id: session.to_string(),
+            records: store_receipts,
+        }),
+    })
+}
+
+/// The suite with the run of every measured block replaced by the command
+/// line's warmup and duration; a scenario that measures no block refuses them.
+fn with_block_runs(
+    mut suite: omnigraph_bench::suite::ResolvedSuite,
+    warmup_seconds: Option<u32>,
+    duration_seconds: Option<u32>,
+) -> Result<omnigraph_bench::suite::ResolvedSuite, Vec<Diagnostic>> {
+    if warmup_seconds.is_none() && duration_seconds.is_none() {
+        return Ok(suite);
+    }
+    for run in &mut suite.runs {
+        let id = run.case.id().to_owned();
+        let refused = |message: String| vec![Diagnostic::error("invalid_run_input", &id, message)];
+        let plan = run.case.gqt().map_err(|e| refused(e.to_string()))?.clone();
+        run.case = ValidatedCase::Gqt(
+            plan.with_block_run(warmup_seconds, duration_seconds)
+                .map_err(refused)?,
+        );
+    }
+    Ok(suite)
+}
+
+/// One invocation identity inside a session: never below the session's
+/// timestamp and never the session id itself.
+fn invocation_in_session(session_id: Ulid) -> InvocationIdentityV1 {
+    let candidate = Ulid::new();
+    let mut invocation = if candidate.timestamp_ms() < session_id.timestamp_ms() {
+        Ulid::from_parts(session_id.timestamp_ms(), candidate.random())
+    } else {
+        candidate
+    };
+    if invocation == session_id {
+        invocation = Ulid::from_parts(invocation.timestamp_ms(), invocation.random() ^ 1);
+    }
+    InvocationIdentityV1 {
+        invocation_id: invocation.to_string(),
+        session_id: session_id.to_string(),
+        invoked_at_unix_ms: invocation.timestamp_ms(),
+    }
+}
+
+/// The records a `--store` run put: the store, the session they share and
+/// one receipt per completed run.
+#[derive(Debug, Serialize)]
+struct StoreRecordsOutput {
+    store: String,
+    session_id: String,
+    records: Vec<omnigraph_bench::store::StoreRecordReceiptV1>,
+}
+
+/// One `--at` target: the ref as given, the commit it resolved to and the
+/// product binary measured for it.
+#[derive(Debug, Serialize)]
+struct AtOutput {
+    reference: String,
+    commit: String,
+    product: omnigraph_bench::gqt_runner::ProductBinary,
+    output: SuiteRunOutput,
+}
+
+#[derive(Debug, Serialize)]
+struct AtRunOutput {
+    runner_output_version: u32,
+    store: String,
+    at: Vec<AtOutput>,
+}
+
+/// One `run --at` invocation's own, absolute staging directory under the
+/// dataset cache, removed when the invocation ends (the store holds every
+/// product that was put).
+struct ProductStaging(PathBuf);
+
+impl Drop for ProductStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `run --at a --at b`: every product inspected and every scenario's options
+/// checked before any run, then every scenario run once per ref, in `--at`
+/// order, before the next scenario, so the refs see the same machine state.
+#[allow(clippy::too_many_arguments)]
+async fn run_at(
+    suite: ResolvedSuite,
+    at: Vec<String>,
+    store: String,
+    backend: Option<omnigraph_bench::case::Backend>,
+    server_product: Option<omnigraph_bench::gqt_runner::ServerProduct>,
+    dataset_cache: PathBuf,
+    no_build: bool,
+    fixtures: Vec<String>,
+    json: bool,
+) -> ExitCode {
+    use omnigraph_bench::gqt_runner::ServerProduct;
+    if matches!(server_product, Some(ServerProduct::Path(_))) {
+        return print_cli_failure(
+            Diagnostic::error(
+                "invalid_run_input",
+                "server-product",
+                "under --at each commit has its own server binary: give --server-product without a value, and the server is `omnigraph-server` beside each --at binary",
+            ),
+            json,
+        );
+    }
+    let environment = omnigraph_bench::gqt_runner::product_environment();
+    let fixture_store = match omnigraph_bench::store::FixtureStore::open(&store) {
+        Ok(store) => store,
+        Err(error) => {
+            return print_cli_failure(Diagnostic::error(&error.code, "store", error.message), json);
+        }
+    };
+    let scratch =
+        match std::path::absolute(dataset_cache.join("products").join(Ulid::new().to_string())) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                return print_cli_failure(
+                    Diagnostic::error("invalid_run_input", "dataset-cache", error.to_string()),
+                    json,
+                );
+            }
+        };
+    if let Err(error) = fs::create_dir_all(&scratch) {
+        return print_cli_failure(
+            Diagnostic::error("invalid_run_input", "dataset-cache", error.to_string()),
+            json,
+        );
+    }
+    let _staging = ProductStaging(scratch.clone());
+    let mut references = Vec::new();
+    for spec in &at {
+        let (reference, path) = match spec.split_once('=') {
+            Some((reference, path)) => (reference, Some(PathBuf::from(path))),
+            None => (spec.as_str(), None),
+        };
+        let commit = if path.is_some() && full_commit_sha(reference) {
+            reference.to_string()
+        } else {
+            match git_commit(reference) {
+                Ok(commit) => commit,
+                Err(diagnostic) => return print_cli_failure(diagnostic, json),
+            }
+        };
+        references.push((reference, commit, path));
+    }
+    let mut targets = Vec::new();
+    for (reference, commit, path) in references {
+        let path = match path {
+            Some(path) => path,
+            None if server_product.is_some() => {
+                return print_cli_failure(
+                    Diagnostic::error(
+                        "invalid_run_input",
+                        "at",
+                        format!(
+                            "`--at {reference}` takes the commit's `omnigraph` from the store's builds, which hold no `omnigraph-server`; under --server-product name the binary: --at {reference}=<path to omnigraph>"
+                        ),
+                    ),
+                    json,
+                );
+            }
+            None => match product_at(&fixture_store, &commit, &scratch).await {
+                Ok(path) => path,
+                Err(diagnostic) => return print_cli_failure(diagnostic, json),
+            },
+        };
+        let inspected =
+            omnigraph_bench::gqt_runner::inspect_product(&path, Some(commit.clone()), &environment)
+                .and_then(|product| match &server_product {
+                    Some(server) => product.with_server(server),
+                    None => Ok(product),
+                });
+        let product = match inspected {
+            Ok(product) => product,
+            Err(error) if error.code == "product_schema_mismatch" => {
+                return print_cli_failure(
+                    Diagnostic::error(
+                        "not_comparable",
+                        "at",
+                        format!("not comparable: {reference}: {}", error.message),
+                    ),
+                    json,
+                );
+            }
+            Err(error) => {
+                return print_cli_failure(
+                    Diagnostic::error(&error.code, "at", error.message),
+                    json,
+                );
+            }
+        };
+        targets.push((reference.to_string(), commit, product));
+    }
+    let scenarios = scenario_ids(&suite);
+    let mut outputs: Vec<(Ulid, AtOutput)> = targets
+        .into_iter()
+        .map(|(reference, commit, product)| {
+            let session = Ulid::new();
+            let output = SuiteRunOutput {
+                runner_output_version: RUNNER_OUTPUT_VERSION,
+                suite: suite.definition.name.clone(),
+                suite_path: suite.suite_path.clone(),
+                local_route: None,
+                completed_run_count: 0,
+                not_finished: Vec::new(),
+                runs: Some(Vec::new()),
+                durable_archive: None,
+                store_records: Some(StoreRecordsOutput {
+                    store: fixture_store.uri(),
+                    session_id: session.to_string(),
+                    records: Vec::new(),
+                }),
+            };
+            (
+                session,
+                AtOutput {
+                    reference,
+                    commit,
+                    product,
+                    output,
+                },
+            )
+        })
+        .collect();
+    let content_verified = omnigraph_bench::store::ContentVerified::default();
+    let options_for = |target: &AtOutput| RunOptions {
+        dataset_cache: Some(dataset_cache.clone()),
+        no_build,
+        fixture_bindings: fixtures.clone(),
+        worker_executable: std::env::current_exe().ok(),
+        store: Some(store.clone()),
+        backend: backend.clone(),
+        product: Some(target.product.path.clone()),
+        product_commit: Some(target.commit.clone()),
+        server_product: server_product.clone(),
+        content_verified: content_verified.clone(),
+        ..Default::default()
+    };
+    let selected = match select_runs(&suite, None) {
+        Ok(selected) => selected,
+        Err(diagnostic) => return print_cli_failure(diagnostic, json),
+    };
+    for (_, target) in &outputs {
+        if let Err(code) = validate_selected(&selected, &options_for(target), json) {
+            return code;
+        }
+    }
+    drop(selected);
+    for scenario in &scenarios {
+        for index in 0..outputs.len() {
+            let (session, target) = &mut outputs[index];
+            let run = execute_resolved_suite(
+                suite.clone(),
+                Some(scenario),
+                options_for(target),
+                None,
+                Some(*session),
+                Some(&target.output),
+                json,
+            )
+            .await;
+            match run {
+                Ok(cumulative) => target.output = cumulative,
+                Err(code) => {
+                    let reference = target.reference.clone();
+                    let completed = AtRunOutput {
+                        runner_output_version: RUNNER_OUTPUT_VERSION,
+                        store,
+                        at: outputs
+                            .into_iter()
+                            .map(|(_, target)| target)
+                            .filter(|target| {
+                                target.output.completed_run_count > 0
+                                    || !target.output.not_finished.is_empty()
+                            })
+                            .collect(),
+                    };
+                    if completed.at.is_empty() {
+                        return code;
+                    }
+                    if json {
+                        for target in &completed.at {
+                            eprintln!(
+                                "completed before `{reference}` failed at `{scenario}`: {} {} ({} record(s) put{})",
+                                target.reference,
+                                &target.commit[..12],
+                                target
+                                    .output
+                                    .store_records
+                                    .as_ref()
+                                    .map(|records| records.records.len())
+                                    .unwrap_or(0),
+                                not_finished_note(&target.output.not_finished)
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            "`{reference}` failed at `{scenario}`; the records put before it:"
+                        );
+                        print_at_table(&completed);
+                    }
+                    return code;
+                }
+            }
+        }
+    }
+    let output = AtRunOutput {
+        runner_output_version: RUNNER_OUTPUT_VERSION,
+        store,
+        at: outputs.into_iter().map(|(_, target)| target).collect(),
     };
     if json {
-        print_json_success(&output)
-    } else {
-        print_execution(&output)
+        return print_json_success(&output);
+    }
+    print_at_table(&output);
+    ExitCode::SUCCESS
+}
+
+fn print_at_table(output: &AtRunOutput) {
+    println!("scenario\tref\tcommit\tversion\tn\tmin_us\tp50_us\tmax_us\tlance_calls_p50\trecords");
+    for target in &output.at {
+        for run in target.output.runs.as_deref().unwrap_or_default() {
+            let mut calls: Vec<u64> = run
+                .samples
+                .iter()
+                .filter_map(|sample| sample.logical_store_calls.as_ref())
+                .filter_map(|logical| {
+                    let manifest =
+                        omnigraph_bench::projection::sum_call_counts(logical.manifest).ok()?;
+                    let table = omnigraph_bench::projection::sum_call_counts(logical.table).ok()?;
+                    manifest.checked_add(table)
+                })
+                .collect();
+            calls.sort_unstable();
+            let lance = calls
+                .get((calls.len().max(1) - 1) / 2)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                run.case_id,
+                target.reference,
+                &target.commit[..12],
+                target.product.package_version,
+                run.samples.len(),
+                run.wall_clock.min_us,
+                run.wall_clock.p50_us,
+                run.wall_clock.max_us,
+                lance,
+                target
+                    .output
+                    .store_records
+                    .as_ref()
+                    .map(|records| records.records.len())
+                    .unwrap_or(0)
+            );
+        }
+    }
+    for target in &output.at {
+        for run in &target.output.not_finished {
+            println!(
+                "{} {}: {}",
+                target.reference,
+                &target.commit[..12],
+                run.summary_line()
+            );
+        }
+    }
+}
+
+/// The full lowercase commit a ref names in the working directory's repository.
+fn git_commit(reference: &str) -> Result<String, Diagnostic> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
+        .output()
+        .map_err(|e| {
+            Diagnostic::error(
+                "invalid_run_input",
+                "at",
+                format!(
+                    "`git` could not be run to resolve `{reference}`: {e}; only a full lowercase commit sha given as `<sha>=<path>` needs no repository"
+                ),
+            )
+        })?;
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || !full_commit_sha(&commit) {
+        return Err(Diagnostic::error(
+            "invalid_run_input",
+            "at",
+            format!(
+                "`{reference}` names no commit here: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(commit)
+}
+
+/// Forty lowercase hexadecimal digits, the form `git rev-parse` prints.
+fn full_commit_sha(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The commit's `omnigraph`: the store's cached build, else built from an
+/// archive of the commit (a clean tree by construction) with the spelling
+/// the release packaging uses, and put under the commit for the next run.
+async fn product_at(
+    store: &omnigraph_bench::store::FixtureStore,
+    commit: &str,
+    scratch: &Path,
+) -> Result<PathBuf, Diagnostic> {
+    let key = omnigraph_bench::store::BuildKey {
+        commit,
+        target_triple: env!("OMNIGRAPH_BENCH_TARGET_TRIPLE"),
+        product: "omnigraph",
+    };
+    let at = |error: omnigraph_bench::runner::RunnerError| {
+        Diagnostic::error(&error.code, "at", error.message)
+    };
+    let io = |context: &str, error: std::io::Error| {
+        Diagnostic::error("invalid_run_input", "at", format!("{context}: {error}"))
+    };
+    let directory = scratch.join(&commit[..12]);
+    fs::create_dir_all(&directory).map_err(|e| io("product scratch", e))?;
+    let destination = directory.join("omnigraph");
+    if destination.is_file() {
+        return Ok(destination);
+    }
+    if let Some(path) = store.resolve_build(key, &destination).await.map_err(at)? {
+        return Ok(path);
+    }
+    let source = directory.join("src");
+    let archive = directory.join("src.tar");
+    fs::create_dir_all(&source).map_err(|e| io("source directory", e))?;
+    for (program, args) in [
+        (
+            "git",
+            vec![
+                "archive",
+                "--format=tar",
+                "-o",
+                &*archive.to_string_lossy(),
+                commit,
+            ],
+        ),
+        (
+            "tar",
+            vec![
+                "-xf",
+                &*archive.to_string_lossy(),
+                "-C",
+                &*source.to_string_lossy(),
+            ],
+        ),
+        (
+            "cargo",
+            vec![
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "omnigraph-cli",
+                "--bin",
+                "omnigraph",
+            ],
+        ),
+    ] {
+        let mut command = std::process::Command::new(program);
+        command.args(&args);
+        if program == "cargo" {
+            command
+                .current_dir(&source)
+                .env("CARGO_TARGET_DIR", directory.join("target"))
+                .env("RUSTFLAGS", "")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        }
+        let output = command.output().map_err(|e| io(program, e))?;
+        if !output.status.success() {
+            return Err(Diagnostic::error(
+                "product_build_failed",
+                "at",
+                format!(
+                    "`{program} {}` exited {} for {commit}: {}",
+                    args.join(" "),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .rev()
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            ));
+        }
+    }
+    fs::copy(directory.join("target/release/omnigraph"), &destination)
+        .map_err(|e| io("built binary", e))?;
+    store.put_build(key, &destination, true).await.map_err(at)?;
+    Ok(destination)
+}
+
+/// One record of a store in the series `report` prints.
+#[derive(Debug, Serialize)]
+struct ReportRow {
+    case_id: String,
+    point_id: String,
+    point_name: String,
+    machine: String,
+    invocation_id: String,
+    invoked_at_unix_ms: u64,
+    sut: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    /// The harness build that drove and timed the row: its instrument, apart
+    /// from `commit`, the product it measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_commit: Option<String>,
+    version: String,
+    status: String,
+    requested_repetitions: u32,
+    observed_repetitions: u32,
+    min_us: u64,
+    p50_us: u64,
+    max_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p95_us: Option<u64>,
+    record: String,
+    /// The labels of a concurrent record, whose `*_us` columns above time
+    /// the whole block and say nothing of a statement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block: Option<ReportBlock>,
+}
+
+/// A concurrent record's run and, per label, the value each repetition
+/// recorded, in repetition order; nothing is summarized across repetitions.
+#[derive(Debug, Serialize)]
+struct ReportBlock {
+    driver: omnigraph_bench::driver::Driver,
+    claim_grade: bool,
+    warmup_seconds: u32,
+    measured_seconds: u32,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    sweep: std::collections::BTreeMap<String, u64>,
+    labels: Vec<ReportLabel>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportLabel {
+    label: String,
+    workers: u32,
+    acked_per_second_millis: Vec<u64>,
+    service_time_p50_us: Vec<u64>,
+    service_time_p99_us: Vec<u64>,
+    authority_conflicts: Vec<u64>,
+}
+
+/// One row per label, each column holding what every repetition recorded.
+fn report_labels<'a>(
+    observed: impl Iterator<Item = &'a omnigraph_bench::driver::ConcurrentObservation>,
+) -> Vec<ReportLabel> {
+    let mut labels: Vec<ReportLabel> = Vec::new();
+    for observation in observed {
+        for (index, label) in observation.labels.iter().enumerate() {
+            if labels.len() == index {
+                labels.push(ReportLabel {
+                    label: label.label.clone(),
+                    workers: label.workers,
+                    acked_per_second_millis: Vec::new(),
+                    service_time_p50_us: Vec::new(),
+                    service_time_p99_us: Vec::new(),
+                    authority_conflicts: Vec::new(),
+                });
+            }
+            let row = &mut labels[index];
+            row.acked_per_second_millis
+                .push(label.acked_per_second_millis);
+            row.service_time_p50_us.push(label.service_time_us.p50);
+            row.service_time_p99_us.push(label.service_time_us.p99);
+            row.authority_conflicts.push(label.authority_conflicts);
+        }
+    }
+    labels
+}
+
+fn report_block(record: &omnigraph_bench::gqt_record::ConcurrentRunRecordV1) -> ReportBlock {
+    let samples = &record.record.measurements.raw_samples;
+    ReportBlock {
+        driver: record.driver,
+        claim_grade: record.claim_grade,
+        warmup_seconds: record.warmup_seconds,
+        measured_seconds: record.measured_seconds,
+        sweep: record.sweep.clone(),
+        labels: report_labels(
+            samples
+                .iter()
+                .filter_map(|sample| sample.concurrent.as_ref()),
+        ),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReportGroup {
+    case_id: String,
+    point_id: String,
+    point_name: String,
+    machine: String,
+    /// The distinct harness commits of the rows, in order of first appearance;
+    /// more than one means the group was measured by two instruments.
+    harness_commits: Vec<String>,
+    rows: Vec<ReportRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportOutput {
+    runner_output_version: u32,
+    store: String,
+    scenarios: Vec<String>,
+    groups: Vec<ReportGroup>,
+}
+
+/// `report <scenario|suite> --store <uri>`: the store's records of the
+/// selection, one row per record, grouped by point and machine; never a
+/// factor across groups.
+async fn run_report(
+    selector: Option<String>,
+    config: Option<PathBuf>,
+    catalog: Vec<PathBuf>,
+    store: String,
+    json: bool,
+) -> ExitCode {
+    let catalog = match bench_cli::load_for(
+        &bench_cli::CatalogArgs {
+            config,
+            catalog,
+            json,
+        },
+        selector.as_deref(),
+    ) {
+        Ok(catalog) => catalog,
+        Err(diagnostics) => return bench_cli::failure(diagnostics, json),
+    };
+    let scenarios = match catalog.selection(selector.as_deref()) {
+        Ok(ids) => ids,
+        Err(diagnostics) => return bench_cli::failure(diagnostics, json),
+    };
+    let fixture_store = match omnigraph_bench::store::FixtureStore::open(&store) {
+        Ok(store) => store,
+        Err(error) => {
+            return print_cli_failure(Diagnostic::error(&error.code, "store", error.message), json);
+        }
+    };
+    let uris = match fixture_store.list_records().await {
+        Ok(uris) => uris,
+        Err(error) => {
+            return print_cli_failure(Diagnostic::error(&error.code, "store", error.message), json);
+        }
+    };
+    let mut rows = Vec::new();
+    for uri in uris {
+        let bytes = match fixture_store.read_record(&uri).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return print_cli_failure(
+                    Diagnostic::error(&error.code, "store", error.message),
+                    json,
+                );
+            }
+        };
+        let record: omnigraph_bench::gqt_record::AnyRunRecordV1 =
+            match serde_json::from_slice(&bytes) {
+                Ok(record) => record,
+                Err(error) => {
+                    return print_cli_failure(
+                        Diagnostic::error("record_invalid", "store", format!("{uri}: {error}")),
+                        json,
+                    );
+                }
+            };
+        use omnigraph_bench::gqt_record::AnyRunRecordV1;
+        let (record, block) = match &record {
+            AnyRunRecordV1::Gqt(record) => (&**record, None),
+            AnyRunRecordV1::Concurrent(block) => (&block.record, Some(report_block(block))),
+            AnyRunRecordV1::Legacy(_) => continue,
+        };
+        if !scenarios.contains(&record.run.case_id) {
+            continue;
+        }
+        rows.push(ReportRow {
+            block,
+            ..report_row(record, uri)
+        });
+    }
+    rows.sort_by(|a, b| {
+        (&a.case_id, &a.point_id, &a.machine, a.invoked_at_unix_ms).cmp(&(
+            &b.case_id,
+            &b.point_id,
+            &b.machine,
+            b.invoked_at_unix_ms,
+        ))
+    });
+    let mut groups: Vec<ReportGroup> = Vec::new();
+    for row in rows {
+        match groups.last_mut() {
+            Some(group)
+                if group.case_id == row.case_id
+                    && group.point_id == row.point_id
+                    && group.machine == row.machine =>
+            {
+                if let Some(harness) = &row.harness_commit
+                    && !group.harness_commits.contains(harness)
+                {
+                    group.harness_commits.push(harness.clone());
+                }
+                group.rows.push(row)
+            }
+            _ => groups.push(ReportGroup {
+                case_id: row.case_id.clone(),
+                point_id: row.point_id.clone(),
+                point_name: row.point_name.clone(),
+                machine: row.machine.clone(),
+                harness_commits: row.harness_commit.iter().cloned().collect(),
+                rows: vec![row],
+            }),
+        }
+    }
+    let output = ReportOutput {
+        runner_output_version: RUNNER_OUTPUT_VERSION,
+        store,
+        scenarios,
+        groups,
+    };
+    if json {
+        return print_json_success(&output);
+    }
+    for group in &output.groups {
+        let harness = match group.harness_commits.as_slice() {
+            [] => "-".to_string(),
+            [one] => one[..one.len().min(12)].to_string(),
+            several => format!("mixed({})", several.len()),
+        };
+        println!(
+            "## {} point={} machine={} harness={}",
+            group.case_id, group.point_name, group.machine, harness
+        );
+        println!(
+            "invoked_at_unix_ms\tcommit\tharness\tsut\tversion\tn\tmin_us\tp50_us\tmax_us\tstatus"
+        );
+        for row in &group.rows {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}",
+                row.invoked_at_unix_ms,
+                row.commit
+                    .as_deref()
+                    .map(|c| &c[..c.len().min(12)])
+                    .unwrap_or("-"),
+                row.harness_commit
+                    .as_deref()
+                    .map(|c| &c[..c.len().min(12)])
+                    .unwrap_or("-"),
+                row.sut,
+                row.version,
+                row.observed_repetitions,
+                row.requested_repetitions,
+                row.min_us,
+                row.p50_us,
+                row.max_us,
+                row.status
+            );
+            let Some(block) = &row.block else {
+                continue;
+            };
+            println!(
+                "  block\tclosed-loop\tclaim_grade={}\twarmup_seconds={}\tmeasured_seconds={}\tsweep={:?}",
+                block.claim_grade, block.warmup_seconds, block.measured_seconds, block.sweep
+            );
+            for label in &block.labels {
+                println!(
+                    "  {} x{}\tacked_per_second_millis={:?}\tservice_time_p50_us={:?}\tservice_time_p99_us={:?}\tauthority_conflicts={:?}",
+                    label.label,
+                    label.workers,
+                    label.acked_per_second_millis,
+                    label.service_time_p50_us,
+                    label.service_time_p99_us,
+                    label.authority_conflicts
+                );
+            }
+        }
+    }
+    if output.groups.is_empty() {
+        println!(
+            "no records of {:?} under {}",
+            output.scenarios, output.store
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn report_row(record: &omnigraph_bench::gqt_record::GqtRunRecordV1, uri: String) -> ReportRow {
+    use omnigraph_bench::gqt_record::GqtSutIdentityV1;
+    let (sut, commit, harness_commit, version, declared_machine) = match &record.sut {
+        GqtSutIdentityV1::Embedded(sut) => (
+            "embedded",
+            Some(sut.source_commit.clone()),
+            Some(sut.source_commit.clone()),
+            sut.package_version.clone(),
+            None,
+        ),
+        GqtSutIdentityV1::Served(sut) => (
+            "declared-deployment",
+            Some(sut.receipt.server.source_commit.clone()),
+            Some(sut.client_build.source_commit.clone()),
+            sut.receipt.server.package_version.clone(),
+            sut.receipt
+                .machine
+                .as_ref()
+                .map(|machine| machine.machine_label.clone()),
+        ),
+        GqtSutIdentityV1::Product(sut) => (
+            if sut.server_executable_sha256.is_some() {
+                "product-server"
+            } else {
+                "product-binary"
+            },
+            sut.source_commit
+                .clone()
+                .or_else(|| sut.requested_commit.clone()),
+            Some(sut.harness.source_commit.clone()),
+            sut.package_version.clone(),
+            None,
+        ),
+    };
+    let wall = &record.measurements.wall_clock;
+    ReportRow {
+        case_id: record.run.case_id.clone(),
+        point_id: record.run.point_id.clone(),
+        point_name: record.run.point_name.clone(),
+        machine: record
+            .machine
+            .as_ref()
+            .map(|machine| machine.machine_label.clone())
+            .or(declared_machine)
+            .unwrap_or_else(|| "declared".into()),
+        invocation_id: record.invocation.invocation_id.clone(),
+        invoked_at_unix_ms: record.invocation.invoked_at_unix_ms,
+        sut,
+        commit,
+        harness_commit,
+        version,
+        status: serde_json::to_value(record.acquisition.status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        requested_repetitions: record.acquisition.requested_repetitions,
+        observed_repetitions: record.acquisition.observed_repetitions,
+        min_us: wall.min_us,
+        p50_us: wall.p50_us,
+        max_us: wall.max_us,
+        p95_us: wall.p95_us,
+        record: uri,
+        block: None,
     }
 }
 
@@ -1798,13 +3216,23 @@ struct SuiteRunOutput {
     suite: String,
     #[serde(serialize_with = "serialize_path_buf_lossy")]
     suite_path: PathBuf,
+    /// Present when the run did not take the direct route to its fixture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_route: Option<&'static str>,
     completed_run_count: usize,
+    /// The scenarios that ran past their budget, each left where it stopped
+    /// while the suite went on; absent when every selected scenario finished.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_finished: Vec<NotFinishedRun>,
     /// Present only for diagnostic, non-archive execution. Durable archive
     /// records already own the complete raw repetitions.
     #[serde(skip_serializing_if = "Option::is_none")]
     runs: Option<Vec<RunExecution>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     durable_archive: Option<DurableArchiveOutput>,
+    /// Present for a `--store` run: the records put into the store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store_records: Option<StoreRecordsOutput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1818,19 +3246,23 @@ struct DurableArchiveOutput {
 
 fn print_execution(output: &SuiteRunOutput) -> ExitCode {
     println!(
-        "completed suite {} ({} run{})",
+        "completed suite {} ({} run{}{})",
         output.suite,
         output.completed_run_count,
         if output.completed_run_count == 1 {
             ""
         } else {
             "s"
-        }
+        },
+        not_finished_note(&output.not_finished)
     );
     if let Some(runs) = &output.runs {
         for run in runs {
             print_run_execution(run);
         }
+    }
+    for run in &output.not_finished {
+        println!("{}", run.summary_line());
     }
     if let Some(archive) = &output.durable_archive {
         println!(
@@ -1846,7 +3278,20 @@ fn print_execution(output: &SuiteRunOutput) -> ExitCode {
                 record.invocation_id, record.record_sha256, record.object_relative_path
             );
         }
-    } else {
+    }
+    if let Some(store) = &output.store_records {
+        println!(
+            "put {} run record{} into {} (session {})",
+            store.records.len(),
+            if store.records.len() == 1 { "" } else { "s" },
+            store.store,
+            store.session_id
+        );
+        for record in &store.records {
+            println!("  sha256={} object={}", record.record_sha256, record.uri);
+        }
+    }
+    if output.durable_archive.is_none() {
         println!("diagnostic output only; no durable benchmark record was written");
     }
     ExitCode::SUCCESS
@@ -1866,6 +3311,10 @@ fn print_run_execution(run: &RunExecution) {
                 .server_receipt
                 .as_ref()
                 .map(|r| r.dataset.logical_content_sha256.as_str()))
+            .or_else(|| run
+                .base
+                .as_ref()
+                .map(|b| b.summary.logical_content_sha256.as_str()))
             .unwrap_or("absent"),
         run.dataset_cache_hit
             .map(|hit| hit.to_string())
@@ -1889,14 +3338,19 @@ struct RunnerFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RunnerError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_runner_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     completed_runs: Option<&[RunExecution]>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     error: &RunnerError,
     json: bool,
@@ -1911,16 +3365,18 @@ fn print_runner_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: recording.map(|context| context.archive_root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -1932,6 +3388,16 @@ fn print_runner_failure(
         }
     }
     ExitCode::FAILURE
+}
+
+/// `, K not finished` for a line that counts a run's outcomes; empty when
+/// every scenario finished.
+fn not_finished_note(not_finished: &[NotFinishedRun]) -> String {
+    if not_finished.is_empty() {
+        String::new()
+    } else {
+        format!(", {} not finished", not_finished.len())
+    }
 }
 
 #[derive(Debug)]
@@ -2009,7 +3475,7 @@ impl RecordingContext {
         invocation: InvocationIdentityV1,
     ) -> Result<ArchiveReceiptV1, RecordingError> {
         self.validate_worker_source(execution)?;
-        let record = omnigraph_bench::gqt_record::build(execution, invocation, None)
+        let record = omnigraph_bench::gqt_record::build_any(execution, invocation, None)
             .map_err(RecordingError::from_record)?;
         publish_record(&self.archive_root, &record).map_err(RecordingError::from_archive)
     }
@@ -2021,7 +3487,7 @@ impl RecordingContext {
         terminal: AcquisitionTerminalV1,
     ) -> Result<ArchiveReceiptV1, RecordingError> {
         self.validate_worker_source(execution)?;
-        let record = omnigraph_bench::gqt_record::build(execution, invocation, Some(terminal))
+        let record = omnigraph_bench::gqt_record::build_any(execution, invocation, Some(terminal))
             .map_err(RecordingError::from_record)?;
         publish_record(&self.archive_root, &record).map_err(RecordingError::from_archive)
     }
@@ -2127,14 +3593,19 @@ struct RecordingFailure<'a> {
     archive_root: Option<String>,
     #[serde(skip_serializing_if = "<[ArchiveReceiptV1]>::is_empty")]
     published_records: &'a [ArchiveReceiptV1],
+    /// The scenarios that ran past their budget before this failure.
+    #[serde(skip_serializing_if = "<[NotFinishedRun]>::is_empty")]
+    not_finished: &'a [NotFinishedRun],
     error: &'a RecordingError,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_recording_failure(
     suite: &ResolvedSuite,
     completed_run_count: usize,
     unpublished_run: Option<&RunExecution>,
     published_records: &[ArchiveReceiptV1],
+    not_finished: &[NotFinishedRun],
     recording: Option<&RecordingContext>,
     archive_root: Option<&Path>,
     error: &RecordingError,
@@ -2150,16 +3621,18 @@ fn print_recording_failure(
         archive_session_id: recording.map(|context| context.session_id_string.as_str()),
         archive_root: archive_root.map(|root| root.to_string_lossy().into_owned()),
         published_records,
+        not_finished,
         error,
     };
     if json {
         let _ = print_json_success(&failure);
     } else {
         eprintln!(
-            "error[{}] after {} completed suite run(s), {} published record(s): {}",
+            "error[{}] after {} completed suite run(s), {} published record(s){}: {}",
             error.code,
             completed_run_count,
             published_records.len(),
+            not_finished_note(not_finished),
             error.message
         );
         eprintln!("complete recovery JSON envelope follows:");
@@ -2310,6 +3783,64 @@ mod tests {
     }
 
     #[test]
+    fn a_block_report_keeps_every_repetition_of_a_label_in_order() {
+        use omnigraph_bench::driver::{
+            ConcurrentObservation, Driver, LabelKind, LabelObservation, PerWorker,
+            ReadbackObservation, ServiceTime,
+        };
+        let repetition = |writer: u64, reader: u64| ConcurrentObservation {
+            driver: Driver::ClosedLoop,
+            claim_grade: false,
+            warmup_seconds: 0,
+            measured_seconds: 1,
+            sweep: Default::default(),
+            window_us: 1_000_000,
+            drain_us: 0,
+            tokio_unstable: false,
+            readback: ReadbackObservation {
+                rows: writer,
+                compared: 1,
+            },
+            labels: [
+                ("writer", LabelKind::Load, writer),
+                ("reader", LabelKind::Query, reader),
+            ]
+            .into_iter()
+            .map(|(label, kind, acked)| LabelObservation {
+                label: label.into(),
+                kind,
+                workers: 2,
+                acked,
+                warmup_acked: 0,
+                acked_in_drain: 0,
+                acked_per_second_millis: acked * 1000,
+                per_worker: PerWorker {
+                    min: acked / 2,
+                    max: acked - acked / 2,
+                },
+                service_time_us: ServiceTime {
+                    p50: acked,
+                    p99: acked + 1,
+                    max: acked + 2,
+                },
+                authority_conflicts: acked % 3,
+                acked_by_second: vec![acked],
+            })
+            .collect(),
+        };
+        let observed = [repetition(10, 400), repetition(14, 380)];
+        let rows = report_labels(observed.iter());
+        assert_eq!(rows.len(), 2, "one row per label, not per repetition");
+        assert_eq!((rows[0].label.as_str(), rows[0].workers), ("writer", 2));
+        assert_eq!(rows[0].acked_per_second_millis, [10_000, 14_000]);
+        assert_eq!(rows[0].service_time_p50_us, [10, 14]);
+        assert_eq!(rows[0].service_time_p99_us, [11, 15]);
+        assert_eq!(rows[0].authority_conflicts, [1, 2]);
+        assert_eq!(rows[1].label, "reader");
+        assert_eq!(rows[1].acked_per_second_millis, [400_000, 380_000]);
+    }
+
+    #[test]
     fn recording_error_preserves_unknown_publication_identity() {
         let unknown = ArchivePublicationUnknownV1 {
             archive_format_version: 1,
@@ -2377,6 +3908,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000001"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &error,
         };
 
@@ -2476,6 +4008,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &[],
+            not_finished: &[],
             error: &recording,
         };
 
@@ -2515,8 +4048,11 @@ mod tests {
             runner_output_version: RUNNER_OUTPUT_VERSION,
             suite: "suite".to_string(),
             suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
             completed_run_count: 1,
+            not_finished: Vec::new(),
             runs: None,
+            store_records: None,
             durable_archive: Some(DurableArchiveOutput {
                 archive_format_version: 1,
                 archive_root: PathBuf::from("archive"),
@@ -2590,6 +4126,7 @@ mod tests {
             archive_session_id: Some("01K00000000000000000000000"),
             archive_root: Some("archive".to_string()),
             published_records: &records,
+            not_finished: &[],
             error: &error,
         };
 
@@ -2611,6 +4148,154 @@ mod tests {
             ],
         );
         assert_json_object_keys(&encoded["error"], &["code", "message"]);
+    }
+
+    #[test]
+    fn not_finished_scenarios_are_in_the_summary_only_when_there_are_any() {
+        let mut output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 1,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            store_records: None,
+            durable_archive: None,
+        };
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert!(encoded.get("not_finished").is_none());
+
+        output.not_finished.push(NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::DeclaredDeadline,
+            budget_seconds: 1,
+            requested_repetitions: 5,
+            completed_repetitions: 2,
+            completed_elapsed_us: vec![412_000, 388_000],
+            code: "operation_deadline_exceeded".to_string(),
+            message: "repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped".to_string(),
+        });
+        let encoded = serde_json::to_value(&output).expect("suite output JSON");
+        assert_eq!(encoded["completed_run_count"], 1);
+        let rows = encoded["not_finished"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["case_id"], "tiny-slow");
+        assert_eq!(rows[0]["budget"], "declared-deadline");
+        assert_eq!(rows[0]["budget_seconds"], 1);
+        assert_eq!(rows[0]["requested_repetitions"], 5);
+        assert_eq!(rows[0]["completed_repetitions"], 2);
+        assert_eq!(
+            rows[0]["completed_elapsed_us"],
+            serde_json::json!([412_000, 388_000])
+        );
+        assert_eq!(rows[0]["code"], "operation_deadline_exceeded");
+        assert_eq!(
+            output.not_finished[0].summary_line(),
+            "tiny-slow not finished within 1 s (2 of 5 repetitions completed; operation_deadline_exceeded: repetition 2 did not settle before the supervisor ceiling within the declared 1 second deadline; the worker process group was killed and reaped)"
+        );
+    }
+
+    #[test]
+    fn a_suite_with_every_scenario_finished_has_the_base_key_set() {
+        let output = SuiteRunOutput {
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite".to_string(),
+            suite_path: PathBuf::from("suite.yaml"),
+            local_route: None,
+            completed_run_count: 2,
+            not_finished: Vec::new(),
+            runs: Some(Vec::new()),
+            durable_archive: None,
+            store_records: None,
+        };
+        let text = serde_json::to_string(&output).expect("suite output JSON");
+        assert_eq!(
+            text,
+            r#"{"runner_output_version":2,"suite":"suite","suite_path":"suite.yaml","completed_run_count":2,"runs":[]}"#
+        );
+    }
+
+    #[test]
+    fn the_failure_documents_carry_the_not_finished_rows_gathered_before_them() {
+        let rows = [NotFinishedRun {
+            case_id: "tiny-slow".to_string(),
+            budget: omnigraph_bench::NotFinishedBudget::Watchdog,
+            budget_seconds: 3_600,
+            requested_repetitions: 5,
+            completed_repetitions: 0,
+            completed_elapsed_us: Vec::new(),
+            code: "worker_measurement_watchdog_exceeded".to_string(),
+            message: "repetition 1 did not settle".to_string(),
+        }];
+        let error = RunnerError {
+            code: "worker_protocol_error".to_string(),
+            message: "worker sent a malformed frame".to_string(),
+            context: Box::default(),
+        };
+        let failure = RunnerFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            completed_runs: Some(&[]),
+            archive_session_id: None,
+            archive_root: None,
+            published_records: &[],
+            not_finished: &rows,
+            error: &error,
+        };
+        let encoded = serde_json::to_value(failure).expect("runner failure JSON");
+        assert_json_object_keys(
+            &encoded,
+            &[
+                "completed_run_count",
+                "completed_runs",
+                "error",
+                "not_finished",
+                "ok",
+                "runner_output_version",
+                "suite",
+                "suite_path",
+            ],
+        );
+        let row = &encoded["not_finished"].as_array().expect("rows")[0];
+        assert_json_object_keys(
+            row,
+            &[
+                "budget",
+                "budget_seconds",
+                "case_id",
+                "code",
+                "completed_elapsed_us",
+                "completed_repetitions",
+                "message",
+                "requested_repetitions",
+            ],
+        );
+        assert_eq!(row["budget"], "watchdog");
+        assert_eq!(row["budget_seconds"], 3_600);
+
+        let recording = RecordingError::new("archive_write_failed", "disk full");
+        let failure = RecordingFailure {
+            ok: false,
+            runner_output_version: RUNNER_OUTPUT_VERSION,
+            suite: "suite",
+            suite_path: Path::new("suite.yaml"),
+            completed_run_count: 1,
+            unpublished_run: None,
+            archive_session_id: Some("01K00000000000000000000000"),
+            archive_root: Some("archive".to_string()),
+            published_records: &[],
+            not_finished: &rows,
+            error: &recording,
+        };
+        let encoded = serde_json::to_value(failure).expect("recording failure JSON");
+        assert_eq!(encoded["not_finished"][0]["case_id"], "tiny-slow");
+        assert_eq!(encoded["error"]["code"], "archive_write_failed");
+        assert_eq!(not_finished_note(&rows), ", 1 not finished");
+        assert_eq!(not_finished_note(&[]), "");
     }
 
     #[test]

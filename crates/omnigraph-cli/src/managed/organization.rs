@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 mod custody;
+mod m2m_applications;
 
 const TEAM_TIMEOUT: Duration = Duration::from_secs(35);
 const CREDENTIAL_LIFETIME: u64 = 86400;
@@ -214,6 +215,100 @@ struct Invitation {
 struct InvitationPage {
     invitations: Vec<Invitation>,
     after: Option<String>,
+}
+
+/// One organization the signed-in person is an active member of. The
+/// control plane reads the name from the identity provider, which may hold
+/// none.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Membership {
+    pub(super) organization_id: String,
+    pub(super) name: Option<String>,
+}
+
+impl Membership {
+    /// `ID (Name)`, or the ID alone when the provider holds no name.
+    pub(super) fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{} ({name})", self.organization_id),
+            None => self.organization_id.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Memberships {
+    organizations: Vec<Membership>,
+}
+
+/// The directory returns a complete list within ten pages of 100 memberships.
+const MEMBERSHIPS_MAX: usize = 1000;
+
+fn memberships(data: &Value) -> Result<Vec<Membership>> {
+    let listed: Memberships = parse(data)?;
+    let mut seen = BTreeSet::new();
+    if listed.organizations.len() > MEMBERSHIPS_MAX
+        || listed.organizations.iter().any(|organization| {
+            organization_id(&organization.organization_id).is_err()
+                || !optional_text(&organization.name, 256)
+                || !seen.insert(&organization.organization_id)
+        })
+    {
+        return Err(Failure::protocol());
+    }
+    Ok(listed.organizations)
+}
+
+/// The active memberships of the person `api`'s credential belongs to:
+/// `GET /v1/organizations`, validated. The answer describes the person, not
+/// the credential's organization, so unlike the team responses it names no
+/// organization of its own to check against the selected one.
+pub(super) async fn list_memberships(api: &Api) -> Result<(Value, Vec<Membership>)> {
+    let body = api
+        .request_with_timeout(Method::GET, "/v1/organizations", None, None, TEAM_TIMEOUT)
+        .await?;
+    let listed = memberships(&body["data"])?;
+    Ok((body, listed))
+}
+
+fn memberships_human(listed: &[Membership], selected: &str) -> String {
+    let mut human = String::from("Organizations you are an active member of\n");
+    for organization in listed {
+        writeln!(
+            human,
+            "{} {}  {}{}",
+            if organization.organization_id == selected {
+                "*"
+            } else {
+                " "
+            },
+            organization.organization_id,
+            organization.name.as_deref().unwrap_or("(no name)"),
+            if organization.organization_id == selected {
+                "  · this profile"
+            } else {
+                ""
+            },
+        )
+        .unwrap();
+    }
+    if listed.is_empty() {
+        human.push_str("No active organization memberships.\n");
+    }
+    if !listed
+        .iter()
+        .any(|organization| organization.organization_id == selected)
+    {
+        writeln!(
+            human,
+            "This profile's organization, {selected}, is not among them."
+        )
+        .unwrap();
+    }
+    human.push_str(
+        "\nA profile signs in to one organization. For another, create a profile with `omnigraph login --create-profile NAME --organization ORG_ID`.\n",
+    );
+    human
 }
 
 fn plain(value: &str, max: usize) -> bool {
@@ -779,16 +874,73 @@ fn mutation_human(
     }
 }
 
-pub(super) async fn dispatch(
+/// A refusal when an M2M application's client secret file would coincide
+/// with another file this invocation writes; see
+/// [`m2m_applications::output_collision`].
+pub(super) fn output_collision(
+    command: &OrganizationCommand,
     input: &crate::operator::InvocationConfig,
-    binding: &Binding,
+    stats: Option<&std::path::Path>,
+) -> Option<Failure> {
+    match command {
+        OrganizationCommand::M2mApplications { command } => {
+            m2m_applications::output_collision(command, input, stats)
+        }
+        _ => None,
+    }
+}
+
+/// What an organization command needs beyond its arguments.
+pub(super) struct Invocation<'a, 'i> {
+    pub input: &'a crate::operator::InvocationConfig,
+    pub binding: &'a Binding,
+    /// `--profile`, when given; M2M application profiles derive from it.
+    pub profile: Option<&'a str>,
+    /// `--yes` consents to a destructive write without a prompt.
+    pub yes: bool,
+    pub prompt: &'a mut crate::input::Input<'i>,
+}
+
+pub(super) async fn dispatch(
+    invocation: Invocation<'_, '_>,
     args: &OrganizationArgs,
     command: &OrganizationCommand,
     stderr: &mut dyn Write,
 ) -> Output {
+    let Invocation {
+        input,
+        binding,
+        profile,
+        yes,
+        prompt,
+    } = invocation;
     let operation = Operation::from_command(command);
-    let key = operation.as_ref().map(|(_, key)| *key);
+    let key = match command {
+        OrganizationCommand::M2mApplications { command } => m2m_applications::key(command),
+        _ => operation.as_ref().map(|(_, key)| *key),
+    };
     let result = async {
+        if let OrganizationCommand::M2mApplications { command } = command {
+            if let Some(key) = key {
+                idempotency_key(Some(key), stderr)?;
+            }
+            binding.organization()?;
+            let api = binding.client().await?;
+            return m2m_applications::dispatch(
+                m2m_applications::Invocation {
+                    input,
+                    binding,
+                    api: &api,
+                    admin_profile: profile,
+                    yes,
+                    json: args.json,
+                    prompt,
+                    stderr,
+                },
+                command,
+            )
+            .await;
+        }
         if let Some((operation, key)) = &operation {
             idempotency_key(Some(key), stderr)?;
             operation.validate()?;
@@ -808,6 +960,10 @@ pub(super) async fn dispatch(
         binding.organization()?;
         let api = binding.client().await?;
         let organization = api.account_id()?;
+        if matches!(command, OrganizationCommand::List) {
+            let (body, listed) = list_memberships(&api).await?;
+            return Ok((body, memberships_human(&listed, organization), 0));
+        }
         if let Some((operation, key)) = &operation {
             let mut journal = custody::Journal::open(input, binding, &api)?;
             // Look up original custody before any selector read, even after a failed write.
@@ -863,7 +1019,11 @@ pub(super) async fn dispatch(
                 && key.bytes().all(|b| b.is_ascii_graphic())
             {
                 error.body["idempotency_key"] = json!(key);
-                if error.body["type"] != "output_delivery_failed" {
+                // A lost client secret's own detail names its recovery; repeating
+                // the request cannot recover the value.
+                if error.body["type"] != "output_delivery_failed"
+                    && error.body["type"] != "m2m_application_secret_undelivered"
+                {
                     if let Err(mut delivery) = write_diagnostic(
                         stderr,
                         format_args!(
