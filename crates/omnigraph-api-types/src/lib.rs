@@ -29,11 +29,11 @@ pub use omnigraph_compiler::settings;
 
 pub mod operations;
 
-/// The single request/response discriminator for the v0.14 HTTP contract.
+/// The single request/response discriminator for the HTTP contract.
 /// This is independent of the package version and graph-storage stamp.
 pub const HTTP_API_CONTRACT_HEADER: &str = "omnigraph-http-api";
 /// Exact header value; consumers must reject missing or repeated values.
-pub const HTTP_API_CONTRACT: &str = "0.14";
+pub const HTTP_API_CONTRACT: &str = "0.18";
 /// An optional request header naming the actor the caller expects its
 /// credential to resolve to. The server refuses a mismatch with
 /// [`ErrorCode::ActorMismatch`] before graph lookup or effects; a matching
@@ -4593,5 +4593,61 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// The contract value has one source, `HTTP_API_CONTRACT`. Every place a
+    /// guide or the skill spells it as the value a client sends or a binary
+    /// reports must equal it, so a bump that misses one fails here.
+    #[test]
+    fn documented_contract_values_equal_the_constant() {
+        const MARKERS: [&str; 4] = [
+            "Omnigraph-Http-Api: ",
+            "\"http_contract\": \"",
+            "http-contract ",
+            "using HTTP contract ",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "md") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![root.join("README.md"), root.join("openapi.json")];
+        for dir in ["docs/user", "docs/dev", "skills"] {
+            walk(&root.join(dir), &mut files);
+        }
+        let mut seen = 0;
+        for file in files {
+            // The 0.14 upgrade checklist is the record of that release.
+            if file.ends_with("upgrade-0.14.md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            for marker in MARKERS {
+                for (at, _) in text.match_indices(marker) {
+                    let rest = &text[at + marker.len()..];
+                    let value: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    assert_eq!(
+                        value.trim_end_matches('.'),
+                        super::HTTP_API_CONTRACT,
+                        "{} spells contract {value:?} after {marker:?}",
+                        file.display()
+                    );
+                }
+            }
+        }
+        assert!(seen > 10, "the scan found only {seen} spellings");
     }
 }

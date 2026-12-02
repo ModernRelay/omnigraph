@@ -38,6 +38,7 @@ libc = "0.2"
 nix = { version = "0.30", features = ["fs", "process", "signal"] }
 
 [dev-dependencies]
+omnigraph-api-types = { path = "../omnigraph-api-types", version = "0.17.2" }
 assert_cmd = "2"
 predicates = "3"
 tempfile = { workspace = true }

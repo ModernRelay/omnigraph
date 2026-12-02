@@ -87,7 +87,7 @@ had no earlier effects. A direct command whose `--claim` advanced the writer
 epoch before the mismatch exits `2`. Re-read the data before choosing a new
 condition. Fetching a head id after the read does not close the race.
 
-Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
+Over HTTP, beside the `Omnigraph-Http-Api: 0.18` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
 `POST /graphs/{graph_id}/mutate/if-graph-commit` or
 `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that

@@ -1154,7 +1154,7 @@ async fn owned_server_record(
             sut: GqtSutIdentityV1::Product(Box::new(ProductSutIdentityV1 {
                 kind: ProductSutKind::ProductBinary,
                 package_version: "0.14.0".into(),
-                http_contract: "0.14".into(),
+                http_contract: omnigraph_api_types::HTTP_API_CONTRACT.into(),
                 internal_schema_writes: 1,
                 executable_sha256: "e".repeat(64),
                 source_commit: None,
@@ -1615,7 +1615,7 @@ mod process {
         let product = crate::gqt_runner::ProductBinary {
             path: PathBuf::from("/omnigraph"),
             package_version: "0.14.0".into(),
-            http_contract: "0.14".into(),
+            http_contract: omnigraph_api_types::HTTP_API_CONTRACT.into(),
             internal_schema_writes: 1,
             executable_sha256: "e".repeat(64),
             source_commit: None,

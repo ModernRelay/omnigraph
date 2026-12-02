@@ -7663,7 +7663,7 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
             .headers
             .get("omnigraph-http-api")
             .map(String::as_str),
-        Some("0.14")
+        Some(omnigraph_api_types::HTTP_API_CONTRACT)
     );
     assert!(!stdout_string(&output).contains(&tokens[0]));
     api.assert_complete();

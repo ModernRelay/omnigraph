@@ -74,12 +74,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -101,7 +101,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -122,7 +122,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -143,7 +143,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -170,7 +170,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -191,7 +191,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -218,7 +218,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -239,7 +239,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -260,7 +260,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -281,7 +281,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -308,7 +308,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -329,7 +329,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -365,12 +365,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -402,7 +402,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -423,7 +423,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -444,7 +444,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -465,7 +465,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -492,7 +492,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -513,7 +513,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -540,7 +540,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -561,7 +561,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -582,7 +582,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -603,7 +603,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -624,7 +624,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -645,7 +645,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -666,7 +666,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -693,7 +693,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -714,7 +714,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -761,12 +761,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -788,7 +788,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -809,7 +809,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -830,7 +830,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -857,7 +857,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -878,7 +878,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -905,7 +905,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -926,7 +926,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -947,7 +947,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -968,7 +968,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -995,7 +995,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1016,7 +1016,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1054,12 +1054,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -1091,7 +1091,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1112,7 +1112,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1133,7 +1133,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1160,7 +1160,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1181,7 +1181,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1208,7 +1208,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1229,7 +1229,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1250,7 +1250,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1271,7 +1271,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1292,7 +1292,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1313,7 +1313,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1334,7 +1334,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1361,7 +1361,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1382,7 +1382,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1422,12 +1422,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -1449,7 +1449,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1470,7 +1470,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1491,7 +1491,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1518,7 +1518,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1539,7 +1539,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1566,7 +1566,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1587,7 +1587,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1608,7 +1608,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1640,12 +1640,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -1667,7 +1667,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1688,7 +1688,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1709,7 +1709,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1736,7 +1736,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1757,7 +1757,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1784,7 +1784,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1805,7 +1805,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1866,12 +1866,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -1893,7 +1893,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1914,7 +1914,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1935,7 +1935,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1962,7 +1962,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -1989,7 +1989,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2010,7 +2010,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2031,7 +2031,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2058,7 +2058,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2079,7 +2079,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2230,12 +2230,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -2277,7 +2277,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2328,7 +2328,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2368,7 +2368,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2406,7 +2406,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2425,7 +2425,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2446,7 +2446,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2473,7 +2473,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2494,7 +2494,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2521,7 +2521,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2552,7 +2552,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2594,7 +2594,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2620,7 +2620,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2647,7 +2647,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2668,7 +2668,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2772,12 +2772,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -2818,7 +2818,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2839,7 +2839,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2860,7 +2860,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2887,7 +2887,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2908,7 +2908,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2935,7 +2935,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2956,7 +2956,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -2977,7 +2977,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3004,7 +3004,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3025,7 +3025,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3046,7 +3046,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3067,7 +3067,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3088,7 +3088,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3115,7 +3115,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3136,7 +3136,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3240,12 +3240,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -3267,7 +3267,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3288,7 +3288,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3309,7 +3309,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3336,7 +3336,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3357,7 +3357,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3384,7 +3384,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3405,7 +3405,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3432,7 +3432,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3453,7 +3453,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3474,7 +3474,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3495,7 +3495,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3522,7 +3522,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3543,7 +3543,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3692,12 +3692,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -3739,7 +3739,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3771,7 +3771,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3809,7 +3809,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3828,7 +3828,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3842,7 +3842,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3862,7 +3862,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3876,7 +3876,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3896,7 +3896,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3920,7 +3920,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3939,7 +3939,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3959,7 +3959,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -3973,7 +3973,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4024,12 +4024,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -4051,7 +4051,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4072,7 +4072,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4093,7 +4093,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4120,7 +4120,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4141,7 +4141,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4168,7 +4168,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4189,7 +4189,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4210,7 +4210,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4237,7 +4237,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4258,7 +4258,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4305,12 +4305,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -4342,7 +4342,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4363,7 +4363,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4384,7 +4384,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4411,7 +4411,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4432,7 +4432,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4459,7 +4459,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4480,7 +4480,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4501,7 +4501,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4522,7 +4522,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4543,7 +4543,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4564,7 +4564,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4585,7 +4585,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4612,7 +4612,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4633,7 +4633,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4757,12 +4757,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -4784,7 +4784,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4805,7 +4805,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4826,7 +4826,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4853,7 +4853,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4874,7 +4874,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4901,7 +4901,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4922,7 +4922,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4943,7 +4943,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4964,7 +4964,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -4985,7 +4985,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5006,7 +5006,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5033,7 +5033,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5054,7 +5054,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5103,12 +5103,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -5140,7 +5140,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5161,7 +5161,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5182,7 +5182,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5209,7 +5209,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5230,7 +5230,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5257,7 +5257,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5278,7 +5278,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5299,7 +5299,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5320,7 +5320,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5341,7 +5341,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5362,7 +5362,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5383,7 +5383,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5410,7 +5410,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5431,7 +5431,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5498,12 +5498,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -5525,7 +5525,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5546,7 +5546,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5567,7 +5567,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5594,7 +5594,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5615,7 +5615,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5642,7 +5642,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5663,7 +5663,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5684,7 +5684,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5711,7 +5711,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5732,7 +5732,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5790,12 +5790,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -5817,7 +5817,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5838,7 +5838,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5859,7 +5859,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5886,7 +5886,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5907,7 +5907,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5934,7 +5934,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5955,7 +5955,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5976,7 +5976,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -5997,7 +5997,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6024,7 +6024,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6045,7 +6045,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6190,12 +6190,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -6217,7 +6217,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6238,7 +6238,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6259,7 +6259,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6286,7 +6286,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6307,7 +6307,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6334,7 +6334,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6355,7 +6355,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6376,7 +6376,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6397,7 +6397,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6418,7 +6418,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6439,7 +6439,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6466,7 +6466,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6487,7 +6487,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6536,12 +6536,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -6573,7 +6573,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6594,7 +6594,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6615,7 +6615,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6642,7 +6642,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6663,7 +6663,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6690,7 +6690,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6711,7 +6711,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6732,7 +6732,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6753,7 +6753,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6774,7 +6774,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6801,7 +6801,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6822,7 +6822,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6914,12 +6914,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -6941,7 +6941,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6962,7 +6962,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -6983,7 +6983,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7010,7 +7010,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7031,7 +7031,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7058,7 +7058,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7079,7 +7079,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7100,7 +7100,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7121,7 +7121,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7148,7 +7148,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7169,7 +7169,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7227,12 +7227,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -7254,7 +7254,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7275,7 +7275,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7296,7 +7296,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7323,7 +7323,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7344,7 +7344,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7371,7 +7371,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7392,7 +7392,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7413,7 +7413,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7440,7 +7440,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7461,7 +7461,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7517,12 +7517,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -7544,7 +7544,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7558,7 +7558,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7579,7 +7579,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7606,7 +7606,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7633,7 +7633,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7654,7 +7654,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7675,7 +7675,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7696,7 +7696,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7723,7 +7723,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7744,7 +7744,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7871,12 +7871,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -7898,7 +7898,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7919,7 +7919,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7940,7 +7940,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7967,7 +7967,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -7994,7 +7994,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8015,7 +8015,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8036,7 +8036,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8057,7 +8057,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8078,7 +8078,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8099,7 +8099,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8126,7 +8126,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8147,7 +8147,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8205,12 +8205,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -8232,7 +8232,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8253,7 +8253,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8274,7 +8274,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8301,7 +8301,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8328,7 +8328,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8349,7 +8349,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8370,7 +8370,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8391,7 +8391,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8418,7 +8418,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8439,7 +8439,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8563,12 +8563,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -8590,7 +8590,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8611,7 +8611,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8632,7 +8632,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8659,7 +8659,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8686,7 +8686,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8707,7 +8707,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8728,7 +8728,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8749,7 +8749,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8770,7 +8770,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8791,7 +8791,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8818,7 +8818,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8839,7 +8839,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8888,12 +8888,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -8925,7 +8925,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8942,7 +8942,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8963,7 +8963,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -8990,7 +8990,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9011,7 +9011,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9038,7 +9038,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9059,7 +9059,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9080,7 +9080,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9101,7 +9101,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9122,7 +9122,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9143,7 +9143,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9164,7 +9164,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9191,7 +9191,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9212,7 +9212,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9261,12 +9261,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -9298,7 +9298,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9319,7 +9319,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9340,7 +9340,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9367,7 +9367,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9388,7 +9388,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9415,7 +9415,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9436,7 +9436,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9457,7 +9457,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9478,7 +9478,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9499,7 +9499,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9520,7 +9520,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9541,7 +9541,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9568,7 +9568,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9589,7 +9589,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9665,12 +9665,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -9703,7 +9703,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9724,7 +9724,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9745,7 +9745,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9772,7 +9772,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9793,7 +9793,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9820,7 +9820,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9841,7 +9841,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9862,7 +9862,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9883,7 +9883,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9904,7 +9904,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9925,7 +9925,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9946,7 +9946,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9967,7 +9967,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -9994,7 +9994,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10015,7 +10015,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10064,12 +10064,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -10101,7 +10101,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10122,7 +10122,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10143,7 +10143,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10170,7 +10170,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10191,7 +10191,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10218,7 +10218,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10239,7 +10239,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10260,7 +10260,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10281,7 +10281,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10302,7 +10302,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10323,7 +10323,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10344,7 +10344,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10371,7 +10371,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10392,7 +10392,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10450,12 +10450,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -10487,7 +10487,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10508,7 +10508,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10529,7 +10529,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10556,7 +10556,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10577,7 +10577,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10604,7 +10604,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10625,7 +10625,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10646,7 +10646,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10667,7 +10667,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10688,7 +10688,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10709,7 +10709,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10730,7 +10730,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10757,7 +10757,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10778,7 +10778,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10826,12 +10826,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -10863,7 +10863,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10884,7 +10884,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10905,7 +10905,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10926,7 +10926,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10953,7 +10953,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -10974,7 +10974,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11001,7 +11001,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11022,7 +11022,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11043,7 +11043,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11064,7 +11064,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11085,7 +11085,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11106,7 +11106,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11133,7 +11133,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11154,7 +11154,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11211,12 +11211,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -11238,7 +11238,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11259,7 +11259,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11280,7 +11280,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11307,7 +11307,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11328,7 +11328,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11355,7 +11355,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11376,7 +11376,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11397,7 +11397,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11418,7 +11418,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11445,7 +11445,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11466,7 +11466,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11523,12 +11523,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -11550,7 +11550,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11571,7 +11571,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11592,7 +11592,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11613,7 +11613,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11640,7 +11640,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11661,7 +11661,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11688,7 +11688,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11709,7 +11709,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11730,7 +11730,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11751,7 +11751,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11778,7 +11778,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11799,7 +11799,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11848,12 +11848,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -11875,7 +11875,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11896,7 +11896,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11917,7 +11917,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11944,7 +11944,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11965,7 +11965,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -11992,7 +11992,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12013,7 +12013,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12034,7 +12034,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12061,7 +12061,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12082,7 +12082,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12140,12 +12140,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -12183,7 +12183,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12204,7 +12204,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12225,7 +12225,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12252,7 +12252,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12273,7 +12273,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12300,7 +12300,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12321,7 +12321,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12342,7 +12342,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12363,7 +12363,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12384,7 +12384,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12405,7 +12405,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12426,7 +12426,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12453,7 +12453,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12474,7 +12474,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12541,12 +12541,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -12584,7 +12584,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12605,7 +12605,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12626,7 +12626,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12653,7 +12653,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12674,7 +12674,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12701,7 +12701,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12722,7 +12722,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12743,7 +12743,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12764,7 +12764,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12785,7 +12785,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12806,7 +12806,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12827,7 +12827,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12854,7 +12854,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12875,7 +12875,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12924,12 +12924,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -12961,7 +12961,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -12982,7 +12982,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13003,7 +13003,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13030,7 +13030,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13051,7 +13051,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13078,7 +13078,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13099,7 +13099,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13120,7 +13120,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13141,7 +13141,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13162,7 +13162,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13183,7 +13183,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13204,7 +13204,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13231,7 +13231,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13252,7 +13252,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13301,12 +13301,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -13328,7 +13328,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13349,7 +13349,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13370,7 +13370,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13397,7 +13397,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13418,7 +13418,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13445,7 +13445,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13466,7 +13466,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13487,7 +13487,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13514,7 +13514,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13535,7 +13535,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13593,12 +13593,12 @@
           {
             "name": "Omnigraph-Http-Api",
             "in": "header",
-            "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
+            "description": "exactly one Omnigraph-Http-Api header with value 0.18 is required",
             "required": true,
             "schema": {
               "type": "string",
               "enum": [
-                "0.14"
+                "0.18"
               ]
             }
           },
@@ -13620,7 +13620,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13641,7 +13641,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13662,7 +13662,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13689,7 +13689,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13710,7 +13710,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13737,7 +13737,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13758,7 +13758,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13779,7 +13779,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13806,7 +13806,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13827,7 +13827,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13879,7 +13879,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13918,7 +13918,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13944,7 +13944,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
@@ -13965,7 +13965,7 @@
                 "schema": {
                   "type": "string",
                   "enum": [
-                    "0.14"
+                    "0.18"
                   ]
                 },
                 "description": "Supported Omnigraph HTTP API contract."
