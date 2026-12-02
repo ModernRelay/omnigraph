@@ -375,9 +375,7 @@ jobs:
 
       - name: Install public-Rust system dependencies
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Restore pinned public-Rust tooling
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
@@ -588,9 +586,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       # See the toolchain note in `fmt`. Before the cache step so the cache
       # key sees the pinned rustc.
@@ -676,9 +672,7 @@ jobs:
           df -h /
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -844,9 +838,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -950,9 +942,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1019,9 +1009,7 @@ jobs:
 
       - name: Install system dependencies
         if: needs.classify_changes.outputs.run_full_ci == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         if: needs.classify_changes.outputs.run_full_ci == 'true'
@@ -1084,9 +1072,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1163,9 +1149,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold python3-pip
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1450,9 +1434,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
