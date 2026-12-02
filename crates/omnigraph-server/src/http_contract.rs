@@ -101,14 +101,14 @@ pub(crate) async fn require_contract(request: Request, next: Next) -> Result<Res
     if !admitted {
         // Exact and stateless. The body names this server's side and never
         // echoes the received value.
-        return Err(ApiError::new(
-            ErrorCode::ApiContractMismatch,
-            mismatch_message(),
-        )
-        .with_details(crate::ApiErrorDetails::ApiContract(ApiContractOutput {
-            served: HTTP_CONTRACT.to_string(),
-            accepts: HTTP_ACCEPTS.iter().map(|value| value.to_string()).collect(),
-        })));
+        return Err(
+            ApiError::new(ErrorCode::ApiContractMismatch, mismatch_message()).with_details(
+                crate::ApiErrorDetails::ApiContract(ApiContractOutput {
+                    served: HTTP_CONTRACT.to_string(),
+                    accepts: HTTP_ACCEPTS.iter().map(|value| value.to_string()).collect(),
+                }),
+            ),
+        );
     }
     Ok(next.run(request).await)
 }

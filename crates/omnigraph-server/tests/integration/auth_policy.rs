@@ -670,8 +670,14 @@ async fn healthz_succeeds_after_startup() {
     // The declaration derives from the one table, and `/healthz` serves it whole.
     let declared = omnigraph_server::api::compat::Declaration::current();
     assert_eq!(body["http_contract"], HTTP_API_CONTRACT);
-    assert_eq!(body["http_accepts"], serde_json::json!(declared.http_accepts));
-    assert_eq!(body["capabilities"], serde_json::json!(declared.capabilities));
+    assert_eq!(
+        body["http_accepts"],
+        serde_json::json!(declared.http_accepts)
+    );
+    assert_eq!(
+        body["capabilities"],
+        serde_json::json!(declared.capabilities)
+    );
     assert_eq!(
         body["internal_schema"]["writes"].as_u64().unwrap(),
         u64::from(declared.internal_schema.writes)

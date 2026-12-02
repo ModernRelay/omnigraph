@@ -210,16 +210,20 @@ mod tests {
     #[test]
     fn capabilities_are_sorted_unique_dotted_lowercase() {
         for pair in CAPABILITIES.windows(2) {
-            assert!(pair[0].name < pair[1].name, "{} before {}", pair[0].name, pair[1].name);
+            assert!(
+                pair[0].name < pair[1].name,
+                "{} before {}",
+                pair[0].name,
+                pair[1].name
+            );
         }
         for capability in CAPABILITIES {
             assert!(
                 capability.name.contains('.')
-                    && capability
-                        .name
-                        .split('.')
-                        .all(|part| !part.is_empty()
-                            && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')),
+                    && capability.name.split('.').all(|part| !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')),
                 "{} is not a dotted lowercase name",
                 capability.name
             );
@@ -237,7 +241,12 @@ mod tests {
     fn declaration_serializes_the_documented_keys() {
         let value = serde_json::to_value(Declaration::current()).unwrap();
         let object = value.as_object().unwrap();
-        for key in ["http_contract", "http_accepts", "internal_schema", "capabilities"] {
+        for key in [
+            "http_contract",
+            "http_accepts",
+            "internal_schema",
+            "capabilities",
+        ] {
             assert!(object.contains_key(key), "{key}");
         }
         assert!(!object.contains_key("gq_language"), "absent means GQ 2");
@@ -255,7 +264,10 @@ mod tests {
     fn negotiation_is_set_membership() {
         assert_eq!(negotiated(&["0.18"], &["0.18"]), Some("0.18"));
         assert_eq!(negotiated(&["0.18"], &["0.14"]), None);
-        assert_eq!(negotiated(&["0.17", "0.18"], &["0.17", "0.18", "0.19"]), Some("0.18"));
+        assert_eq!(
+            negotiated(&["0.17", "0.18"], &["0.17", "0.18", "0.19"]),
+            Some("0.18")
+        );
         assert_eq!(missing_capabilities(&["a.b", "c.d"], &["a.b"]), vec!["c.d"]);
     }
 }

@@ -3566,14 +3566,21 @@ mod tests {
             head("0.99"),
             get(json!({"version": "0.99.0", "http_contract": "0.99",
                        "http_accepts": [CONTRACT, "0.99"]})),
-            IntentReply::json(200, json!({"graphs": []})),
+            IntentReply {
+                status: 200,
+                headers: vec![(HEADER.into(), CONTRACT.into())],
+                body: br#"{"graphs":[]}"#.to_vec(),
+            },
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
             let http = GraphHttpClient::new(&server.origin).unwrap();
             send(http, server.origin.clone()).await.unwrap();
             let requests = server.requests();
             assert_eq!(
-                requests.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(),
+                requests
+                    .iter()
+                    .map(|r| r.method.as_str())
+                    .collect::<Vec<_>>(),
                 ["HEAD", "GET", "GET"]
             );
         })

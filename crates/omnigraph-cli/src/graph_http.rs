@@ -264,9 +264,11 @@ impl ContractMismatch {
     fn new(served: Option<String>, declared: Option<ServerDeclaration>) -> Self {
         let declared = declared.unwrap_or_default();
         let server_speaks = served.or(declared.http_contract);
-        let direction = server_speaks.as_deref().map_or(Direction::Unknown, |server| {
-            Direction::between(HTTP_API_CONTRACT, server)
-        });
+        let direction = server_speaks
+            .as_deref()
+            .map_or(Direction::Unknown, |server| {
+                Direction::between(HTTP_API_CONTRACT, server)
+            });
         Self {
             client_speaks: CLIENT_SPEAKS.to_vec(),
             server_speaks,
@@ -360,7 +362,11 @@ impl ApiContractError {
     }
 
     /// The server answered with a contract this CLI does not speak.
-    fn mismatched(status: StatusCode, mismatch: ContractMismatch, request_dispatched: bool) -> Self {
+    fn mismatched(
+        status: StatusCode,
+        mismatch: ContractMismatch,
+        request_dispatched: bool,
+    ) -> Self {
         Self {
             error: mismatch.message(request_dispatched),
             code: ErrorCode::ApiContractMismatch,
@@ -612,17 +618,15 @@ impl GraphHttpClient {
         crate::command_outcome::response(response.status(), response.headers(), bearer.as_deref());
         match served_contract(&response) {
             Served::Contract(value) if value != HTTP_API_CONTRACT => {
-                // The server's accepted set is learned by a probe that is not
-                // part of this request: no effects are claimed of it.
-                let declared = self.declared().await;
-                if !declared_accepts(declared.as_ref(), CLIENT_SPEAKS) {
-                    return Err(ApiContractError::mismatched(
-                        response.status(),
-                        ContractMismatch::new(Some(value), declared),
-                        true,
-                    )
-                    .into());
-                }
+                // The request is already sent and its effects are unknown:
+                // no second request, no fallback. Discovery owns the
+                // declaration, so the error names what the header says.
+                return Err(ApiContractError::mismatched(
+                    response.status(),
+                    ContractMismatch::new(Some(value), None),
+                    true,
+                )
+                .into());
             }
             Served::Contract(_) => {}
             Served::Absent => return Err(ApiContractError::response(response.status()).into()),
