@@ -75,7 +75,8 @@ budget below the host's count and is refused.
 
 ## What it does not bound
 
-- **Operations in flight.** That is `compute_inflight_max`.
+- **Operations in flight.** That is `compute_inflight_max`, and the part of it
+  that `optimize` and `export` may hold is `bulk_compute_max`.
 - **Each process on its own.** Three servers with a budget of 4 may use 12
   threads. To bound several processes together, limit them with the container's
   or the service's CPU quota; the allowance then follows it.

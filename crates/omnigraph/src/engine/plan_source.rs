@@ -132,6 +132,18 @@ pub(crate) struct QuerySource<'a> {
     source_failure: std::sync::Mutex<Option<OmniError>>,
 }
 
+/// What one pinned table version says of itself before any query is asked:
+/// derived from the immutable version alone, so computed once per pin.
+struct PinnedTableFacts {
+    file_bytes: Option<u64>,
+    index_facts: Vec<IndexFact>,
+    fragments: usize,
+}
+
+/// The stored bytes of each column of one pinned table version, by column
+/// name (empty when Lance keeps no per-column statistics for its file format).
+struct PinnedColumnBytes(HashMap<String, u64>);
+
 struct TableStatistics {
     file_bytes: Option<u64>,
     column_bytes: HashMap<String, u64>,
@@ -244,28 +256,51 @@ impl<'a> QuerySource<'a> {
             if !self.table_stats.contains_key(&type_key) {
                 continue;
             }
-            let dataset = Arc::new(snapshot.open_lance_dataset(&type_key).await?);
-            if dataset.manifest().data_storage_format.lance_file_format() == ConcreteFileVersion::V1
-            {
-                continue;
-            }
-            let fields = match dataset.calculate_data_stats().await {
-                Ok(stats) => stats
-                    .fields
-                    .into_iter()
-                    .map(|field| (field.id, field.bytes_on_disk))
-                    .collect(),
+            let column_bytes = snapshot
+                .derived_from_table(&type_key, |dataset| async move {
+                    crate::instrumentation::record_table_fact_derivation();
+                    if dataset.manifest().data_storage_format.lance_file_format()
+                        == ConcreteFileVersion::V1
+                    {
+                        return Ok(PinnedColumnBytes(HashMap::new()));
+                    }
+                    let dataset = Arc::new(dataset);
+                    let stats = dataset
+                        .calculate_data_stats()
+                        .await
+                        .map_err(OmniError::storage)?;
+                    let fields: HashMap<u32, u64> = stats
+                        .fields
+                        .into_iter()
+                        .map(|field| (field.id, field.bytes_on_disk))
+                        .collect();
+                    Ok(PinnedColumnBytes(
+                        dataset
+                            .schema()
+                            .fields
+                            .iter()
+                            .filter_map(|field| {
+                                field_data_bytes(field, &fields)
+                                    .map(|size| (field.name.clone(), size))
+                            })
+                            .collect(),
+                    ))
+                })
+                .await;
+            let column_bytes = match column_bytes {
+                Ok(column_bytes) => column_bytes,
                 Err(error) => {
                     tracing::debug!(%error, %type_key, "column statistics unavailable; using manifest estimate");
                     continue;
                 }
             };
             if let Some(stats) = self.table_stats.get_mut(&type_key) {
-                for field in &dataset.schema().fields {
-                    if let Some(size) = field_data_bytes(field, &fields) {
-                        stats.column_bytes.insert(field.name.clone(), size);
-                    }
-                }
+                stats.column_bytes.extend(
+                    column_bytes
+                        .0
+                        .iter()
+                        .map(|(name, size)| (name.clone(), *size)),
+                );
             }
         }
         Ok(())
@@ -819,23 +854,32 @@ async fn query_table_statistics(
             continue;
         }
         fail(&QUERY_INDEX_FACTS_PRE_LOAD)?;
-        let dataset = snapshot.open_lance_dataset(&type_key).await?;
-        let size = dataset
-            .get_fragments()
-            .iter()
-            .flat_map(|fragment| fragment.metadata().files.iter())
-            .try_fold(0u64, |total, file| {
-                file.file_size_bytes
-                    .get()
-                    .map(|size| total.saturating_add(size.get()))
-            });
+        let base = snapshot
+            .derived_from_table(&type_key, |dataset| async move {
+                crate::instrumentation::record_table_fact_derivation();
+                let size = dataset
+                    .get_fragments()
+                    .iter()
+                    .flat_map(|fragment| fragment.metadata().files.iter())
+                    .try_fold(0u64, |total, file| {
+                        file.file_size_bytes
+                            .get()
+                            .map(|size| total.saturating_add(size.get()))
+                    });
+                Ok(PinnedTableFacts {
+                    file_bytes: size,
+                    index_facts: indexes::gather(&dataset).await?,
+                    fragments: dataset.get_fragments().len(),
+                })
+            })
+            .await?;
         bytes.insert(
             type_key,
             TableStatistics {
-                file_bytes: destination.then_some(size).flatten(),
+                file_bytes: destination.then_some(base.file_bytes).flatten(),
                 column_bytes: HashMap::new(),
-                index_facts: indexes::gather(&dataset).await?,
-                fragments: dataset.get_fragments().len(),
+                index_facts: base.index_facts.clone(),
+                fragments: base.fragments,
             },
         );
     }

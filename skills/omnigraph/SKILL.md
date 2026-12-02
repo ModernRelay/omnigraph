@@ -478,5 +478,6 @@ For anything beyond the basics, load the relevant reference file. Each is self-c
 | [`references/aliases.md`](references/aliases.md) | Defining aliases for agents, structured output, JSON args |
 | [`references/stored-queries.md`](references/stored-queries.md) | Cluster stored-query registry: declaration, `queries validate/list --target`, served invocation, and `invoke_query` Cedar gating |
 | [`references/server-policy.md`](references/server-policy.md) | Starting the HTTP server, routes, bearer auth, Cedar policy gating, multi-graph mode |
+| [`references/one-machine.md`](references/one-machine.md) | One host: memory, threads, scratch, indexes after a load, one server for many graphs, local S3, bulk-load recipe, local embeddings |
 | [`references/commands.md`](references/commands.md) | Current command shapes, addressing, output, and maintenance |
 | [`references/migrations.md`](references/migrations.md) | Upgrading from 0.13: the 0.14 HTTP API, operator configuration and v14/v15 graphs; converting a v8, v9 or v13 graph offline |

@@ -850,6 +850,42 @@ impl Snapshot {
         }
     }
 
+    /// The `T` that `derive` computes from the dataset `type_key` pins in this
+    /// snapshot. With read caches (a live branch read) it is computed once per
+    /// pinned version and shared: `derive` must be a pure function of that
+    /// immutable version, and an error is never stored. Without them it runs
+    /// on every call.
+    #[doc(hidden)]
+    pub async fn derived_from_table<T, F, Fut>(&self, type_key: &str, derive: F) -> Result<Arc<T>>
+    where
+        T: std::any::Any + Send + Sync,
+        F: FnOnce(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let entry = self
+            .entries
+            .get(type_key)
+            .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(type_key)))?;
+        let Some(caches) = &self.read_caches else {
+            return Ok(Arc::new(
+                derive(self.open_lance_dataset(type_key).await?).await?,
+            ));
+        };
+        let key = omnigraph_core::handle_cache::TableHandleKey::new(
+            &entry.dataset_path,
+            entry.native_dataset_branch.as_deref(),
+            entry.published_dataset_version,
+            entry.version_metadata.staged_version(),
+            entry.version_metadata.e_tag(),
+        );
+        if let Some(held) = caches.handles.derived::<T>(&key) {
+            return Ok(held);
+        }
+        let derived = Arc::new(derive(self.open_lance_dataset(type_key).await?).await?);
+        caches.handles.set_derived(&key, Arc::clone(&derived));
+        Ok(derived)
+    }
+
     /// Attach per-graph read caches (shared `Session` + handle cache) so this
     /// snapshot's dataset opens reuse handles and the session. Set by
     /// `Omnigraph::resolved_target` for live Branch reads only.
