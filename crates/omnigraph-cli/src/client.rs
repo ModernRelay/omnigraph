@@ -49,7 +49,7 @@ use crate::helpers::{
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
 
-const MANAGED_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
+const REMOTE_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
 
 /// A merge compares both sides since their base, so its time grows with what
 /// they changed. Every merge request, published or previewed, through the
@@ -162,19 +162,21 @@ fn validate_merge_output(
     }
 }
 
-/// The engine owns parsed-table limits. This bound covers only the exact
-/// UTF-8 NDJSON body sent to the existing server route, before any request.
-fn read_managed_load_data(path: &str) -> Result<String> {
+/// Read the NDJSON file a remote load sends, under the one source rule: the
+/// file's length is checked against the server's fixed ingest ceiling before a
+/// byte is read, and the read stops one byte past it. The engine owns the
+/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
+/// the existing server route, before any request.
+fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
+    let limit = REMOTE_LOAD_REQUEST_LIMIT as u64;
     let file = std::fs::File::open(path)?;
+    omnigraph::loader::check_load_source_len(file.metadata()?.len(), limit)?;
     let mut bytes = Vec::new();
-    file.take(MANAGED_LOAD_REQUEST_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MANAGED_LOAD_REQUEST_LIMIT {
-        bail!("managed load request exceeds 32 MiB; split the input into bounded batches");
-    }
-    String::from_utf8(bytes).map_err(|_| eyre!("managed load input must be valid UTF-8"))
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    omnigraph::loader::check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|_| eyre!("load input must be valid UTF-8"))
 }
 
 fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::RequestBuilder {
@@ -1362,11 +1364,7 @@ impl GraphClient {
                 if !settings.is_empty() {
                     bail!("{}", SETTINGS_AT_SERVED_LOAD);
                 }
-                let data = if response_limit.is_some() {
-                    read_managed_load_data(data)?
-                } else {
-                    std::fs::read_to_string(data)?
-                };
+                let data = read_remote_load_data(data)?;
                 let mut query = vec![("branch", branch), ("mode", mode.as_str())];
                 if let Some(from) = from {
                     query.push(("from", from));
@@ -1394,7 +1392,21 @@ impl GraphClient {
                 base,
             } => {
                 refuse_noncanonical_branches([Some(branch), from])?;
-                let data = std::fs::read_to_string(data)?;
+                // The effective `load_source_max_bytes` (environment, then
+                // `--set`) refuses an oversized file from its metadata, and
+                // the file is read, before storage is opened or claimed.
+                let mut effective = omnigraph::settings::from_env()?.0;
+                for (id, value) in settings {
+                    effective.set(*id, value)?;
+                }
+                let data = match omnigraph::loader::read_load_source_file(
+                    data,
+                    effective.load_source_max_bytes(),
+                ) {
+                    Ok(data) => data,
+                    Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
+                    Err(error) => return Err(error).engine_write(),
+                };
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
@@ -4568,18 +4580,18 @@ mod tests {
     }
 
     #[test]
-    fn managed_load_request_has_its_own_deadline_and_exact_input_bound() {
+    fn remote_load_request_has_its_own_deadline_and_exact_input_bound() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(32 * 1024 * 1024).unwrap();
         assert_eq!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap()
                 .len(),
             32 * 1024 * 1024
         );
         file.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
         assert!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("32 MiB")
