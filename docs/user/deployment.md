@@ -35,6 +35,7 @@ Use `GET /healthz` for process health and `GET /readyz` for readiness:
 It includes the applied `config_digest` it booted from
 (`booted_serving_digest`), the ledger revision, and `served_graph_count`,
 `ready_graph_count`, `loading_graph_count` and `blocked_graph_count`.
+Once its background probe has run it also reports `index_counts`, the declared indexes of the ready graphs' `main` counted by state ([index status](operations/index-status.md)).
 `served_graph_count` counts the whole registry. Graphs closed for a transition also
 contribute to `blocked_graph_count`. Readiness stays 503 while any graph is
 loading. Once startup finishes, it returns 200 when at least one graph is ready

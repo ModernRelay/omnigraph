@@ -10,6 +10,7 @@ mod extract;
 mod handlers;
 mod http_contract;
 mod http_operations;
+mod index_coverage;
 mod ingress;
 pub mod process_runtime;
 mod recorded_operations;
@@ -59,10 +60,11 @@ use api::{
     BranchCreateRequest, BranchDeleteOutput, BranchListOutput, BranchMergeOutput,
     BranchMergeRequest, ChangeOutput, ChangeRequest, CommitListOutput, CommitListQuery, ErrorCode,
     ErrorOutput, ExportRequest, GraphBatchLoadOutput, GraphBatchLoadQuery, GraphDiscoveryEntry,
-    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IngestOutput,
-    IngestRequest, InvokeStoredQueryOutput, InvokeStoredQueryRequest, QueriesCatalogOutput,
-    QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery,
-    graph_batch_load_receipt_output, ingest_receipt_output, snapshot_payload,
+    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER,
+    IndexStatusQuery, IngestOutput, IngestRequest, InvokeStoredQueryOutput,
+    InvokeStoredQueryRequest, QueriesCatalogOutput, QueryRequest, ReadOutput, ReadinessOutput,
+    SchemaOutput, SnapshotQuery, graph_batch_load_receipt_output, ingest_receipt_output,
+    snapshot_payload,
 };
 pub use auth::{AWS_SECRET_ENV, EnvOrFileTokenSource, TokenSource, resolve_token_source};
 use axum::body::{Body, Bytes};
@@ -127,6 +129,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         (name = "cluster", description = "Cluster deployment planning and execution"),
         (name = "commits", description = "Graph commit history and publication"),
         (name = "health", description = "Process health and readiness probes"),
+        (name = "indexes", description = "Read-only state of each declared index"),
         (name = "operations", description = "Recorded operations: optimize through the serving owner, looked up and cancelled by id"),
         (name = "management", description = "Server graph inventory and OAuth resource metadata"),
         (name = "mutations", description = "Graph mutations and data loading"),
@@ -146,6 +149,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_graphs_list,
         handlers::server_graphs_discovery,
         handlers::server_snapshot,
+        handlers::server_index_status,
         handlers::server_access,
         handlers::server_blob_get,
         handlers::server_blob_head,
@@ -458,6 +462,8 @@ pub struct AppState {
     export_transport: export_transport::ExportTransport,
     /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
     witness: Arc<BootWitness>,
+    /// The index-coverage figure `/readyz` reports (a derived view).
+    index_coverage: Arc<index_coverage::IndexCoverageView>,
     /// Set at the shutdown signal; `/readyz` answers 503 from then on.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Reported by `/readyz` so an orchestrator can check its own grace
@@ -899,6 +905,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -955,6 +962,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),

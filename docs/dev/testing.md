@@ -68,7 +68,7 @@ and the DST TRACE-diff instruments use `trace::capture_trace`. Each such
 test binary also installs, before any test runs, a global subscriber that
 enables nothing and answers every callsite `Interest::sometimes()`, the
 `keep_callsite_interest_dynamic` constructor in
-`crates/omnigraph-server/src/lib.rs` and
+`crates/omnigraph-cluster/src/lease.rs`, `crates/omnigraph-server/src/lib.rs`, and
 `crates/omnigraph-dst/tests/scenarios.rs`.
 
 The global subscriber is needed because tracing caches whether a callsite is
