@@ -522,7 +522,13 @@ pub(crate) async fn resolve_recorded_target(
                 false => crate::branch_control::resolve_live_native_branch(main, logical).await?,
             };
             match live {
-                Some(live) if live == native => match main.checkout_branch(native).await {
+                Some(live) if live == native => match crate::layout::checkout_manifest_branch(
+                    main,
+                    native,
+                    crate::instrumentation::VersionResolution::Latest,
+                )
+                .await
+                {
                     Ok(dataset) => Ok(Some(dataset)),
                     Err(lance::Error::RefNotFound { .. }) => Ok(None),
                     Err(error) => Err(OmniError::storage(error)),

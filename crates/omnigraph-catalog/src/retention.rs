@@ -304,13 +304,46 @@ impl ManifestTagInventory {
     }
 }
 
-/// Include both sides of retirement's archive-before-unlink crash boundary.
+/// Retired lifetimes known from the native marker or its immutable archive.
+/// A converter also needs a native address to open each historical tree.
+pub struct RetiredManifestBranches {
+    pub contents: HashMap<String, BranchContents>,
+    pub first_archive_without_ref: Option<String>,
+}
+
+pub async fn retired_manifest_branch_inventory(
+    dataset: &Dataset,
+) -> Result<RetiredManifestBranches> {
+    let mut contents =
+        crate::branch_control::list_retired_manifest_branch_contents(dataset).await?;
+    let mut first_archive_without_ref = None;
+    for (name, archive) in crate::branch_control::list_archived_manifest_branches(dataset).await? {
+        if let Some(active) = contents.get(&name) {
+            if !crate::branch_control::same_branch_contents(active, &archive) {
+                return Err(OmniError::manifest_conflict(format!(
+                    "retired ref and archive disagree for '{name}'"
+                )));
+            }
+        } else {
+            if first_archive_without_ref
+                .as_ref()
+                .is_none_or(|first| &name < first)
+            {
+                first_archive_without_ref = Some(name.clone());
+            }
+            contents.insert(name, archive);
+        }
+    }
+    Ok(RetiredManifestBranches {
+        contents,
+        first_archive_without_ref,
+    })
+}
+
 pub async fn retired_manifest_branches(
     dataset: &Dataset,
 ) -> Result<HashMap<String, BranchContents>> {
-    let mut retired = crate::branch_control::list_archived_manifest_branches(dataset).await?;
-    retired.extend(crate::branch_control::list_retired_manifest_branch_contents(dataset).await?);
-    Ok(retired)
+    Ok(retired_manifest_branch_inventory(dataset).await?.contents)
 }
 
 /// The native names of the retired lifetimes whose trees `main` still names:
@@ -457,9 +490,12 @@ impl ManifestCoordinator {
         names.sort();
         let mut graphs = Vec::new();
         for native in names.into_iter().rev() {
-            let dataset = match main
-                .checkout_version(Ref::Version(Some(native.clone()), None))
-                .await
+            let dataset = match crate::layout::checkout_manifest_branch(
+                &main,
+                &native,
+                crate::instrumentation::VersionResolution::Latest,
+            )
+            .await
             {
                 Ok(dataset) => dataset,
                 Err(error) if crate::layout::tree_has_no_head(&error) => continue,

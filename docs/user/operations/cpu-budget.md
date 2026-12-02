@@ -53,6 +53,11 @@ flight against storage, not a core count. A local disk and an object store want
 different values, so Lance chooses by store and the budget does not derive it.
 Set `LANCE_IO_THREADS` yourself to change it.
 
+Lance reserves a quarter of the CPUs visible to the process for I/O, rounded
+down and capped at two. Set `LANCE_IO_CORE_RESERVATION` to override the
+reservation. With a CPU budget, the compute pool gets the remaining threads,
+with a minimum of one. Scan partitions follow the compute pool.
+
 ## Pool variables are validated, and may lower a pool
 
 At startup, with or without a budget, each pool variable (`RAYON_NUM_THREADS`,

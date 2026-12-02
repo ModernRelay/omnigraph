@@ -46,7 +46,7 @@ whole root and run `omnigraph upgrade --target ./graph.omni --check --json`,
 then without `--check`: the stamp-only route (`stamp-v14-to-v16` in 0.14,
 `stamp-v14-to-v19` in the current binary, which stamps 19) writes one
 metadata-only commit per live branch, main first, with `main`'s commit
-recording every branch in the catalog, then removes the branch ref files; a
+recording every branch in the catalog and preserving its native ref; a
 run that stops is finished by running it again. `upgrade` refuses cluster graphs; publish ordinarily on the
 branch instead. A binary refuses a graph stamped above the formats it
 serves, so upgrade every binary first.
@@ -78,14 +78,17 @@ from its ref file into `main`'s catalog: `main`'s commit records a row for
 every branch and one for each retired ref (a deleted branch whose commits are
 kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade
 retired), so `work.rows_written` can be larger than the branch count. The
-run then removes the files under `_refs/branches/` (`work.refs_unlinked`), so
-an empty `_refs/branches/` after the run is expected and no branch is lost. `--to-format`
+native refs under `_refs/branches/` continue to address those trees. `--to-format`
 accepts 19 only. The same command is the only way a v14 to v18 graph
 reaches 19: no publication stamps a branch 17, 18 or 19, and a graph the current
 binary creates is born at 19. The upgrade is offline and cannot verify that itself: stop
 every server, reader, writer and maintenance process, take and verify a
 backup of the whole graph root (rollback is restoring that backup), then
 with the current binary:
+
+If a retired tree has an archive and no native ref, the offline upgrade reports
+`unsupported_source`. Use the originating binary to clean the stopped graph
+and retry, or export if the tree is still retained.
 
 ```bash
 omnigraph upgrade --target ./graph.omni --check --json

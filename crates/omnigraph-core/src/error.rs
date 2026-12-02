@@ -1423,8 +1423,25 @@ impl OmniError {
 }
 
 pub fn is_scratch_exhaustion(error: &datafusion::error::DataFusionError) -> bool {
-    matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(message)
+    if matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(message)
         if message.contains("disk space") || message.contains("max_temp_directory_size"))
+    {
+        return true;
+    }
+    // The local DataFusion spill writer reports its quota from Write::write.
+    // An IPC or DataFusion wrapper can carry the original I/O error.
+    let mut cause: &(dyn std::error::Error + 'static) = error;
+    for _ in 0..MAX_ENGINE_SOURCE_DEPTH {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::Other
+                && io
+                    .to_string()
+                    .contains("datafusion.runtime.max_temp_directory_size");
+        }
+        let Some(source) = cause.source() else { break };
+        cause = source;
+    }
+    false
 }
 
 // Match the storage classifier's public eight-link contract. Its constant is
@@ -1566,7 +1583,8 @@ fn classify_engine_storage_source<'a>(
             | lance::Error::TooMuchWriteContention { .. }
             | lance::Error::RefConflict { .. }
             | lance::Error::VersionConflict { .. }
-            | lance::Error::Fenced { .. } => Break(StorageFailureKind::Precondition),
+            | lance::Error::Fenced { .. }
+            | lance::Error::StaleMemWal { .. } => Break(StorageFailureKind::Precondition),
             lance::Error::CorruptFile { .. }
             | lance::Error::SchemaMismatch { .. }
             | lance::Error::Internal { .. }
@@ -1581,6 +1599,7 @@ fn classify_engine_storage_source<'a>(
             lance::Error::IO { source, .. } | lance::Error::External { source } => {
                 Continue(Some(source.as_ref()))
             }
+            lance::Error::Shared { source } => Continue(Some(source.as_ref())),
             lance::Error::Wrapped { error, .. } => Continue(Some(error.as_ref())),
             lance::Error::Namespace { source, .. } => Continue(Some(source.as_ref())),
         };

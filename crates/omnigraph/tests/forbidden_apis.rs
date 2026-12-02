@@ -989,7 +989,7 @@ gateway_surfaces! {
         "predicted_materialized_blob_batch_bytes",
         "materialize_blob_batch_bounded_with_preflight_cache", "managed_blob_payloads",
         "can_fold_index", "has_foldable_unindexed_fragments", "index_is_vector",
-        "plan_table_compaction", "managed_blob_bytes",
+        "plan_table_compaction", "compaction_remaps_index", "managed_blob_bytes",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::StageOnly => [
         "stage_create", "stage_keyed_write", "stage_proven_strict_insert", "stage_overwrite",
@@ -1221,8 +1221,9 @@ durable_calls! {
     ("omnigraph-core/lance_clone.rs", ".commit(", 1, WriteProtocol::Composed("Lance commit-handler publication forwarding")),
     ("omnigraph-core/lance_clone.rs", ".delete(", 1, WriteProtocol::Composed("Lance commit-handler deletion forwarding")),
     ("omnigraph-core/branch_control.rs", ".replace_metadata(", 1, WriteProtocol::NativeRefControl),
-    ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only exact retirement archive before native ref unlink")),
-    ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink a ref file and nothing else: the freshly validated retired ref after its exact archive is durable below the branch-row stamp, every ref once the upgrade's rows are the branch set")),
+    ("omnigraph-core/branch_control.rs", ".put_if_absent(", 1, WriteProtocol::Composed("installs immutable Lance branch identity from the accepted graph branch row and verifies the receipt on an ambiguous write")),
+    ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only archive of the exact legacy retirement record")),
+    ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink an unregistered, unprotected native ref after collection of its tree")),
     ("omnigraph-core/branch_control.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/retention.rs", ".tags(", 3, WriteProtocol::Composed("nonce-owned merge input tag creation and immutable collector tag inventories")),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
@@ -2799,7 +2800,7 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "omnigraph-core/branch_control.rs",
         ".delete(",
         1,
-        "unlinks the ref of a retired branch lifetime after archiving it; native names carry a ULID and are never reused",
+        "unlinks the physical ref of a collected lifetime; native names carry a ULID and are never reused",
     ),
     (
         "omnigraph-core/branch_control.rs",
@@ -3599,6 +3600,7 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::CommitGraph",
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::GraphCommit",
     "db/commit_graph.rs: omnigraph_catalog::commit_graph::GraphCommitKind",
+    "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_REF",
     "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_ROW",
     "db/manifest.rs: omnigraph_catalog::BRANCH_CREATE_POST_TREE",
     "db/manifest.rs: omnigraph_catalog::BRANCH_DELETE_POST_RETIRED_ROW",
@@ -4245,10 +4247,8 @@ fn snapshot_transports_read_the_stamp_from_the_snapshot_they_return() {
     );
 }
 
-/// Lance's raw `Dataset::list_branches` is safe only behind the bounded retry
-/// in `omnigraph-core/branch_control.rs`. OmniGraph's forwarding layers deliberately use
-/// distinct method names, so the ordinary structural inventory can require
-/// this to remain the sole production call.
+/// Lance's raw listing skips missing refs. Complete graph inventories must
+/// resolve the listed objects behind the bounded retry boundary.
 #[test]
 fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let src = engine_src_root();
@@ -4268,10 +4268,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     }
     sites.sort();
 
-    assert_eq!(
-        sites,
-        vec![("omnigraph-core/branch_control.rs".to_string(), 1)],
-        "raw Lance branch enumeration must remain centralized in omnigraph-core/branch_control.rs"
+    assert!(
+        sites.is_empty(),
+        "raw Lance branch listing can omit unreadable refs: {sites:?}"
     );
 
     let branch_control =
@@ -4312,9 +4311,9 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     let mut owner_inventory = CallInventory::default();
     owner_inventory.visit_item_fn(owner);
     assert_eq!(
-        owner_inventory.counts.get("list_branches"),
+        owner_inventory.counts.get("read_branch_refs"),
         Some(&1),
-        "list_branch_contents(dataset: &Dataset) must own the one raw Lance call"
+        "list_branch_contents(dataset: &Dataset) must own the bounded inventory read"
     );
 }
 

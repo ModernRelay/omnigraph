@@ -99,7 +99,9 @@ pub(crate) fn operation_is_row_set_preserving(operation: &Operation) -> bool {
         | Operation::UpdateConfig { .. }
         | Operation::UpdateMemWalState { .. }
         | Operation::Clone { .. }
-        | Operation::UpdateBases { .. } => false,
+        | Operation::UpdateBases { .. }
+        | Operation::Unknown { .. }
+        | Operation::CompositeOperation(_) => false,
     }
 }
 
@@ -936,6 +938,7 @@ mod tests {
             new_fragments: vec![Fragment::new(0)],
             fields_modified: Vec::new(),
             compacted_sstables: Vec::new(),
+            mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap: Vec::new(),
             update_mode: mode,
             inserted_rows_filter: None,

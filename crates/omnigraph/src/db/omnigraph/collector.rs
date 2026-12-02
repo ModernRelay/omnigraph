@@ -206,7 +206,11 @@ pub(crate) async fn verify_staged_objects(
         for file in fragment.referenced_lance_files() {
             base_files.insert((file.base_id, file.path.clone()));
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             base_deletions.insert(
                 deletion_file_location(base, fragment.id, deletion)
                     .await?
@@ -224,14 +228,21 @@ pub(crate) async fn verify_staged_objects(
             if base_files.contains(&(file.base_id, file.path.clone())) {
                 continue;
             }
-            let (store, path) = data_file_location(committed, file).await?;
+            let (store, path) = committed
+                .resolve_data_file_location(file)
+                .await
+                .map_err(OmniError::storage)?;
             if has_blob_columns && let Some(stem) = file.path.strip_suffix(".lance") {
                 let directory = probe_directory(committed, file.base_id, "data")?.join(stem);
                 objects.push(StagedObject::Sidecars(store.clone(), directory));
             }
             objects.push(StagedObject::File(store, path));
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let (store, path) = deletion_file_location(committed, fragment.id, deletion).await?;
             if !base_deletions.contains(&path.to_string()) {
                 objects.push(StagedObject::File(store, path));
@@ -944,23 +955,6 @@ fn probe_directory(
     })
 }
 
-/// The store and path of one data or overlay file of `dataset`, under the
-/// directory Lance's base rule gives it.
-pub(crate) async fn data_file_location(
-    dataset: &lance::Dataset,
-    file: &lance_table::format::DataFile,
-) -> Result<(
-    std::sync::Arc<lance::io::ObjectStore>,
-    object_store::path::Path,
-)> {
-    let store = dataset
-        .object_store(file.base_id)
-        .await
-        .map_err(OmniError::storage)?;
-    let path = probe_directory(dataset, file.base_id, "data")?.join(file.path.as_str());
-    Ok((store, path))
-}
-
 /// The store and path of fragment `fragment_id`'s deletion file, under the
 /// dataset root or its base, which must be a dataset root.
 pub(crate) async fn deletion_file_location(
@@ -1035,10 +1029,17 @@ pub(crate) async fn capture_dataset_paths(
     );
     for fragment in dataset.manifest().fragments.iter() {
         for file in fragment.referenced_lance_files() {
-            let (store, path) = data_file_location(dataset, file).await?;
+            let (store, path) = dataset
+                .resolve_data_file_location(file)
+                .await
+                .map_err(OmniError::storage)?;
             snapshot.insert(location, store, path);
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let (store, path) = deletion_file_location(dataset, fragment.id, deletion).await?;
             snapshot.insert(location, store, path);
         }
@@ -2311,6 +2312,7 @@ async fn borrowed_origins(
             fragment
                 .deletion_file
                 .iter()
+                .filter(|file| !file.is_inline())
                 .filter_map(|file| file.base_id),
         );
     }
@@ -2559,7 +2561,11 @@ async fn referenced_paths(
                 None => format!("data/{}", file.path),
             });
         }
-        if let Some(deletion) = &fragment.deletion_file {
+        if let Some(deletion) = fragment
+            .deletion_file
+            .as_ref()
+            .filter(|file| !file.is_inline())
+        {
             let path = lance_table::io::deletion::deletion_file_path(
                 &object_store::path::Path::default(),
                 fragment.id,
@@ -2653,7 +2659,11 @@ mod path_probe_tests {
     use object_store::ObjectStoreExt;
     use std::sync::Arc;
 
-    async fn indexed_dataset(uri: &str, legacy: bool, with_deletion: bool) -> lance::Dataset {
+    async fn indexed_dataset(
+        uri: &str,
+        legacy: bool,
+        deletion_inline_limit: Option<&str>,
+    ) -> lance::Dataset {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "value",
             DataType::Int32,
@@ -2669,8 +2679,14 @@ mod path_probe_tests {
         let mut dataset = lance::Dataset::write(reader, uri, Some(WriteParams::default()))
             .await
             .unwrap();
-        if with_deletion {
+        if let Some(limit) = deletion_inline_limit {
+            dataset
+                .update_config([("lance.deletions.inline_max_bytes", limit)])
+                .await
+                .unwrap();
+            let base = dataset.clone();
             dataset.delete("value = 2").await.unwrap();
+            verify_staged_objects(&base, &dataset, &[]).await.unwrap();
         }
         let index = dataset
             // forbidden-api-allow: test-only native BTree fixture with multiple persisted sibling files
@@ -2708,7 +2724,11 @@ mod path_probe_tests {
             index.files = None;
         }
         let transaction = dataset.read_transaction().await.unwrap();
-        let transaction = transaction.as_ref().map(Into::into);
+        let transaction = transaction
+            .as_ref()
+            .map(TryInto::try_into)
+            .transpose()
+            .unwrap();
         let mut writer = store
             .create(&dataset.manifest_location().path)
             .await
@@ -2744,7 +2764,7 @@ mod path_probe_tests {
         let dir = tempfile::tempdir().unwrap();
         for legacy in [false, true] {
             let uri = dir.path().join(format!("index-{legacy}.lance"));
-            let dataset = indexed_dataset(uri.to_str().unwrap(), legacy, false).await;
+            let dataset = indexed_dataset(uri.to_str().unwrap(), legacy, None).await;
             let index = dataset.load_indices().await.unwrap()[0].clone();
             assert_eq!(index.files.is_none(), legacy);
             let store = dataset.object_store(None).await.unwrap();
@@ -2801,9 +2821,17 @@ mod path_probe_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sources = Vec::new();
         let mut branches = Vec::new();
-        for name in ["first", "second"] {
+        for (name, limit) in [("first", "0"), ("second", "0"), ("inline", "4096")] {
             let uri = dir.path().join(format!("{name}.lance"));
-            let mut source = indexed_dataset(uri.to_str().unwrap(), false, true).await;
+            let mut source = indexed_dataset(uri.to_str().unwrap(), false, Some(limit)).await;
+            assert_eq!(
+                source.manifest().fragments[0]
+                    .deletion_file
+                    .as_ref()
+                    .unwrap()
+                    .is_inline(),
+                limit != "0"
+            );
             let version = source.version().version;
             branches.push(source.create_branch("child", version, None).await.unwrap());
             sources.push(source);
@@ -2826,18 +2854,17 @@ mod path_probe_tests {
             let base = location_base(source);
             let fragment = &source.manifest().fragments[0];
             let data = probe_join(&base.clone().join("data"), &fragment.files[0].path);
-            let deletion = lance_table::io::deletion::deletion_file_path(
-                &base,
-                fragment.id,
-                fragment.deletion_file.as_ref().expect("fixture deletion"),
-            );
+            let deletion = fragment.deletion_file.as_ref().expect("fixture deletion");
+            let deletion = (!deletion.is_inline()).then(|| {
+                lance_table::io::deletion::deletion_file_path(&base, fragment.id, deletion)
+            });
             let index = source.load_indices().await.unwrap()[0].clone();
             let indexed = probe_join(
                 &base.clone().join("_indices").join(index.uuid.to_string()),
                 &index.files.as_ref().expect("modern index inventory")[0].path,
             );
             let store = source.object_store(None).await.unwrap();
-            for path in [data, deletion, indexed] {
+            for path in [data, indexed].into_iter().chain(deletion) {
                 let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
                 store.inner.delete(&path).await.unwrap();
                 let missing = captured.missing_paths().await.unwrap();

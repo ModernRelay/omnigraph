@@ -580,7 +580,7 @@ async fn assert_lock_retired(root: &str, lock: &str) {
         "the lock `{lock}` is no live branch of the converted graph"
     );
     assert!(
-        retired_manifest_branches(&main)
+        crate::db::manifest::retention::retired_manifest_branches(&main)
             .await
             .unwrap()
             .contains_key(lock),
@@ -820,10 +820,7 @@ async fn converted_once(stamp: u32) {
         .last_durable_completed_boundary
         .as_deref()
         .unwrap_or_default();
-    assert!(
-        boundary.starts_with("unlinked:ref '"),
-        "the route ends on the last ref unlinked after the activation: {boundary}"
-    );
+    assert_eq!(boundary, "activated");
     assert_eq!(report.work, checked);
     assert_converted(&source).await;
 
@@ -900,18 +897,33 @@ async fn a_v16_graph_is_stamped_current_per_live_ref() {
 }
 
 /// A graph stamped `stamp` holds its branch as a ref, created under that
-/// stamp: main's stamp commit carries the branch's row, the ref is unlinked
-/// after the stamps, and the branch is listed from the row.
+/// stamp: main's stamp commit carries the branch's row. Lance still opens
+/// its original physical ref, and logical listing reads the row.
 async fn stamped_current_per_live_ref(stamp: u32) {
     let (dir, uri) = fresh_graph().await;
     let mut manifest = open(&uri, None).await.unwrap();
     set_stamp_for_test(&mut manifest, stamp).await.unwrap();
     let feature = forked_branch(&uri, "feature").await;
-    let ref_file = dir
-        .path()
-        .join("__manifest/_refs/branches")
-        .join(format!("{feature}.json"));
-    assert!(ref_file.exists(), "a branch below the stamp is a ref");
+    let gone = forked_branch(&uri, "gone").await;
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .branch_delete("gone")
+        .await
+        .unwrap();
+    let refs = dir.path().join("__manifest/_refs/branches");
+    assert!(refs.join(format!("{feature}.json")).exists());
+    let gone_ref = refs.join(format!("{gone}.json"));
+    let marked = std::fs::read(&gone_ref).unwrap();
+    std::fs::remove_file(&gone_ref).unwrap();
+    let archived_only = stored_files(dir.path());
+    for report in [check(&uri).await, execute(&uri).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(&gone));
+        assert_eq!(stored_files(dir.path()), archived_only);
+    }
+    std::fs::write(&gone_ref, marked).unwrap();
     let versions = (
         version_of(&uri, None).await,
         version_of(&uri, Some(&feature)).await,
@@ -923,8 +935,7 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(checked.route, [STAMP]);
     assert!(checked.completed_handlers.is_empty());
     assert_eq!(checked.work.live_refs, 2);
-    assert_eq!(checked.work.rows_written, 1);
-    assert_eq!(checked.work.refs_unlinked, 1);
+    assert_eq!(checked.work.rows_written, 2);
     assert!(checked.findings.is_empty() && checked.recovery.is_none());
     assert_eq!(stored_files(dir.path()), before);
 
@@ -934,14 +945,20 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(report.completed_handlers, [STAMP]);
     assert_eq!(
         report.last_durable_completed_boundary.as_deref(),
-        Some(format!("unlinked:ref '{feature}'").as_str())
+        Some(format!("stamped:ref '{feature}'").as_str())
     );
     assert_eq!(report.work.live_refs, 2);
-    assert_eq!(report.work.rows_written, 1);
-    assert_eq!(report.work.refs_unlinked, 1);
-    assert!(
-        !ref_file.exists(),
-        "the ref is unlinked once the row is the branch"
+    assert_eq!(report.work.rows_written, 2);
+    assert_eq!(
+        crate::branch_control::get_branch_identifier(&open(&uri, None).await.unwrap(), &feature)
+            .await
+            .unwrap(),
+        BranchRows::decode(open(&uri, None).await.unwrap().manifest())
+            .unwrap()
+            .by_logical("feature")
+            .unwrap()
+            .identifier,
+        "the readable native ref and the admitted branch name the same lifetime"
     );
     assert_eq!(
         stamp_of(&uri, None).await,
@@ -954,10 +971,10 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(version_of(&uri, None).await, versions.0 + 1);
     assert_eq!(version_of(&uri, Some(&feature)).await, versions.1 + 1);
     let main = open(&uri, None).await.unwrap();
-    let row = BranchRows::decode(main.manifest())
-        .unwrap()
+    let rows = BranchRows::decode(main.manifest()).unwrap();
+    assert!(rows.retired().any(|native| native == gone));
+    let row = rows
         .by_logical("feature")
-        .cloned()
         .expect("the stamp commit carries the branch's row");
     assert_eq!(row.native, feature);
     assert_eq!(row.parent, "main");
@@ -972,9 +989,8 @@ async fn stamped_current_per_live_ref(stamp: u32) {
     assert_eq!(graph.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
 
-/// A v18 graph holds its branch as a row of main's catalog and has no ref
-/// file. The stamp route takes one commit per live branch, writes no row and
-/// unlinks nothing: the stamp alone lets a claim record its admission.
+/// A v18 graph with native refs already has its branch catalog. The stamp
+/// route keeps both and stamps each live branch for managed admission.
 #[tokio::test]
 async fn a_v18_graph_is_stamped_current_per_live_branch() {
     let (dir, uri) = fresh_graph().await;
@@ -989,8 +1005,11 @@ async fn a_v18_graph_is_stamped_current_per_live_branch() {
         .cloned()
         .expect("a v18 branch is a row");
     assert!(
-        !dir.path().join("__manifest/_refs/branches").exists(),
-        "a branch at v18 has no ref file"
+        dir.path()
+            .join("__manifest/_refs/branches")
+            .join(format!("{feature}.json"))
+            .is_file(),
+        "the v18 branch has its native Lance address"
     );
     let versions = (
         version_of(&uri, None).await,
@@ -1004,7 +1023,6 @@ async fn a_v18_graph_is_stamped_current_per_live_branch() {
     assert_eq!(checked.route, [STAMP]);
     assert_eq!(checked.work.live_refs, 2);
     assert_eq!(checked.work.rows_written, 0);
-    assert_eq!(checked.work.refs_unlinked, 0);
     assert!(checked.findings.is_empty() && checked.recovery.is_none());
     assert_eq!(stored_files(dir.path()), before);
 
@@ -1012,7 +1030,6 @@ async fn a_v18_graph_is_stamped_current_per_live_branch() {
     assert_eq!(report.outcome, UpgradeOutcome::Completed, "{report:?}");
     assert_eq!(report.completed_handlers, [STAMP]);
     assert_eq!(report.work.rows_written, 0);
-    assert_eq!(report.work.refs_unlinked, 0);
     for native in [None, Some(feature.as_str())] {
         assert_eq!(
             stamp_of(&uri, native).await,
@@ -1122,7 +1139,7 @@ async fn a_v15_graph_is_served_and_stamped_by_its_first_publish() {
     assert_eq!(report.completed_handlers, [STAMP]);
     assert_eq!(
         report.last_durable_completed_boundary.as_deref(),
-        Some(format!("unlinked:ref '{feature}'").as_str())
+        Some(format!("stamped:ref '{feature}'").as_str())
     );
     assert_eq!(
         stamp_of(&uri, None).await,
@@ -1249,6 +1266,51 @@ async fn a_stamp_9_source_root_is_converted_once_and_is_then_current() {
 #[tokio::test]
 async fn a_stamp_8_source_root_is_converted_once_and_is_then_current() {
     converted_once(8).await;
+}
+
+#[tokio::test]
+async fn an_archived_retirement_without_its_native_address_refuses_before_writing() {
+    let source = source(13).await;
+    let native = &source.gone;
+    let native_ref = source
+        .dir
+        .path()
+        .join("__manifest/_refs/branches")
+        .join(format!("{native}.json"));
+    let archive_path = source
+        .dir
+        .path()
+        .join("__manifest/tree")
+        .join(native)
+        .join(crate::branch_control::RETIRED_BRANCH_ARCHIVE);
+    let original = std::fs::read(&archive_path).unwrap();
+    let mut archive: lance::dataset::refs::BranchContents =
+        serde_json::from_slice(&original).unwrap();
+    archive.parent_version += 1;
+    std::fs::write(&archive_path, serde_json::to_vec(&archive).unwrap()).unwrap();
+    let before = stored_files(source.dir.path());
+    let report = execute(&source.root).await;
+    assert_eq!(report.outcome, UpgradeOutcome::CheckFailed);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("retired ref and archive disagree")
+    );
+    assert_eq!(stored_files(source.dir.path()), before);
+    std::fs::write(archive_path, original).unwrap();
+    std::fs::remove_file(native_ref).unwrap();
+    let before = stored_files(source.dir.path());
+    for report in [check(&source.root).await, execute(&source.root).await] {
+        assert_eq!(report.outcome, UpgradeOutcome::CheckFailed, "{report:?}");
+        assert_eq!(codes(&report), ["unsupported_source"]);
+        assert!(report.findings[0].message.contains(native));
+        assert!(
+            report.findings[0]
+                .message
+                .contains("cleanup with the binary that wrote it")
+        );
+        assert_eq!(stored_files(source.dir.path()), before);
+    }
 }
 
 #[tokio::test]
@@ -4001,13 +4063,8 @@ mod interrupted {
             );
             let checked = check(root).await;
             if activated {
-                assert_eq!(checked.outcome, UpgradeOutcome::CheckPassed, "{context}");
-                assert_eq!(checked.route, [STAMP], "{context}");
-                assert!(
-                    checked.work.refs_unlinked > 0,
-                    "{context}: the refs are unlinked after the activation, the stamp route has \
-                     that left to do: {checked:?}"
-                );
+                assert_eq!(checked.outcome, UpgradeOutcome::AlreadyCurrent, "{context}");
+                assert!(checked.route.is_empty(), "{context}");
             } else {
                 let refusal = guard_stamp(&main).unwrap_err().to_string();
                 assert!(
@@ -4035,10 +4092,9 @@ mod interrupted {
             assert_eq!(codes(&resumed), expected_codes, "{context}: {resumed:?}");
             assert!(resumed.recovery.is_none(), "{context}: {resumed:?}");
             if activated {
-                assert_eq!(resumed.outcome, UpgradeOutcome::Completed, "{context}");
-                assert_eq!(resumed.route, [STAMP], "{context}");
+                assert_eq!(resumed.outcome, UpgradeOutcome::AlreadyCurrent, "{context}");
+                assert!(resumed.route.is_empty(), "{context}");
                 assert_eq!(resumed.work.rows_written, 0, "{context}");
-                assert!(resumed.work.refs_unlinked > 0, "{context}: {resumed:?}");
             }
             if !activated {
                 assert_eq!(resumed.outcome, UpgradeOutcome::Completed, "{context}");
@@ -4287,7 +4343,6 @@ mod interrupted {
                 id_shards: 1,
                 writer_shards: 1,
                 rows_written: 5,
-                refs_unlinked: 3,
                 ..UpgradeWork::default()
             }
         );

@@ -1261,6 +1261,7 @@ mod pure_insert_certificate_tests {
                 new_fragments: vec![fragment],
                 fields_modified: Vec::new(),
                 compacted_sstables: Vec::new(),
+                mem_wal_dir_id: None,
                 fields_for_preserving_frag_bitmap: PREORDER_FIELDS.to_vec(),
                 update_mode: Some(UpdateMode::RewriteRows),
                 inserted_rows_filter: Some(filter.build()),

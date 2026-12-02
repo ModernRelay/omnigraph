@@ -7,6 +7,12 @@ graph at v8 or v9 (release 0.11.x) or at v13 is converted in place by that offli
 format, and every cluster-managed graph below v14, is refused and takes the
 [export/import rebuild](#rebuild) with the binary that wrote the graph.
 
+Lance 15 needs a native ref to open a named tree. Use the originating binary to
+[export](#rebuild) branches created or adopted without refs by 0.17.x. An older
+source with a retired tree that has only an archive also refuses offline upgrade
+before writing. Run cleanup with the source binary and check again, or export
+if a branch, merge base or tag still needs the tree.
+
 When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
 Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
 
@@ -16,7 +22,7 @@ Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted ident
 
 ## Storage upgrade
 
-`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v19 in place, and stamps a v14 to v18 graph to v19 in place by the route `stamp-v14-to-v19`: one metadata-only commit per live branch still below v19, main first, then the branch ref files removed, and nothing else (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds, with one retired row for each retired ref (a deleted branch whose commits are kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade retired), so `work.rows_written` counts both and can be larger than the branch count, and the ref files under `_refs/branches/` are gone once the run completes (`work.refs_unlinked`); see [branching](../branching/index.md).
+`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v19 in place, and stamps a v14 to v18 graph to v19 in place by the route `stamp-v14-to-v19`: one metadata-only commit per live branch still below v19, main first (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds, with one retired row for each retired ref (a deleted branch whose commits are kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade retired), so `work.rows_written` counts both and can be larger than the branch count, and Lance retains the original ref files to open the same physical branch trees; see [branching](../branching/index.md).
 Branches, commit ids, commit history and table data are kept; no table row is
 rewritten. Only main builds from 2026-10-01 to 2026-10-04 wrote v13.
 
@@ -63,8 +69,8 @@ anything under `__history/`.
 | `outcome` | Meaning | Exit |
 |---|---|---|
 | `check_passed` | v8, v9, v13 or v14 to v18 graph, every check passed, nothing written | 0 |
-| `already_current` | v19 graph, no live branch below v19, no branch ref file left, nothing to do | 0 |
-| `completed` | converted, validated and served as v19, or every live branch stamped v19 and every branch ref file removed | 0 |
+| `already_current` | v19 graph with every live branch stamped v19 | 0 |
+| `completed` | converted, validated and served as v19, or every live branch stamped v19 | 0 |
 | `check_failed` | a finding below; nothing was written | 1 |
 | `recovery_required` | the graph is pending or holds leftover recovery files; follow `recovery.action` | 1 |
 
@@ -151,27 +157,21 @@ for the old reader ([Lance contract](../../dev/versioning.md#lance-contract), [v
 
 ## Full-text index upgrade
 
-The v0.9-to-v0.10 transition changed the English stemmer while keeping graph
-storage format v6. That historical procedure requires the matching old binaries;
-see the [v0.10 upgrade guide](https://github.com/ModernRelay/omnigraph/blob/v0.10.0/docs/user/operations/upgrade.md#full-text-index-upgrade)
-for its branch inventory, rebuild and rollback steps. The current CLI cannot open
-v6, so a graph still on that format needs an [export/import rebuild](#rebuild).
+v0.10 changed the English stemmer on format v6. The [v0.10 upgrade guide](https://github.com/ModernRelay/omnigraph/blob/v0.10.0/docs/user/operations/upgrade.md#full-text-index-upgrade)
+covers inventory, rebuild and rollback with the matching binaries. Moving a v6
+graph to the current CLI requires an [export/import rebuild](#rebuild).
 
-In v0.14, certified full-text indexes from Lance 11 remain searchable with
-Lance 13 because the analyzer generation is unchanged. Missing or incompatible
-analyzer proofs still fail closed. For a graph that normal open accepts
-(formats 14–19), use the explicit maintenance command on each branch that needs
-new indexes:
+Lance 15 retains English negation. A query for `not` now matches “not once seen”.
+On each live branch that uses full-text search, rebuild indexes built with the previous analyzer:
 
 ```bash
 omnigraph index rebuild --kind full-text --target ./graph.omni --branch main --as operator --json
 ```
 
 Follow the [full-text maintenance procedure](maintenance.md#rebuild-full-text-indexes)
-for authorization, tokenizer changes and result checks. Rebuilding a live branch
-publishes its indexes in one graph commit; it leaves earlier snapshots unchanged,
-so those snapshots may still refuse full-text search. `optimize` is not a
-replacement for an analyzer rebuild.
+for authorization, tokenizer changes and result checks. A rebuild publishes one
+graph commit. Earlier snapshots keep their original indexes and may refuse full-text search.
+Running `optimize` preserves their analyzer generation.
 
 A retained published commit under the current schema can start a branch with
 `branch create --from-commit <id>`; pre-upgrade commits are refused. See the
