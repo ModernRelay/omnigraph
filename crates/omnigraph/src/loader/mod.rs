@@ -2031,6 +2031,7 @@ async fn load_csv_overwrite_plan(
             catalog: &catalog,
             graph_index: Arc::new(GraphIndexHandle::none()),
             load: Some(&facts),
+            planned: Default::default(),
         };
         match crate::engine::execute_load(&bound, &context, memory).await {
             Ok(run) => break (run, staged),

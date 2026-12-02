@@ -90,6 +90,7 @@ pub(super) use limit::LimitExec;
 pub(super) use metadata_count::MetadataCountExec;
 pub(super) use projection::ProjectionExec;
 pub(super) use rank_fuse::{ArmOrder, RankFuseExec};
+pub(super) use scan::lance_batch;
 use scan::{Filled, Needles};
 pub(super) use scan::{RuntimeFilterSlot, ScanExec, ScanSource};
 pub(super) use sort::{SortExec, SortKey};
