@@ -11,6 +11,7 @@ mod handlers;
 mod http_contract;
 mod http_operations;
 mod ingress;
+pub mod process_runtime;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
 mod mcp;
@@ -1479,6 +1480,7 @@ impl ApiError {
             | workload::RejectReason::GlobalInFlightCountExceeded { .. }
             | workload::RejectReason::GlobalByteBudgetExceeded { .. }
             | workload::RejectReason::ActiveActorLimitExceeded { .. }
+            | workload::RejectReason::ComputeInFlightExceeded { .. }
             | workload::RejectReason::IngressInFlightCountExceeded { .. }
             | workload::RejectReason::IngressByteBudgetExceeded { .. }
             | workload::RejectReason::ReadIngressInFlightCountExceeded { .. }
@@ -4299,6 +4301,13 @@ async fn serve_config(
     let tokens = token_source.load().await?;
     let process_defaults = ProcessDefaults::from_env()
         .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
+    if let Some(budget) = omnigraph::cpu_budget::installed() {
+        info!(
+            cpu_threads = budget.cpu_threads.unwrap_or(0),
+            pools = %serde_json::to_string(&budget.pools).unwrap_or_default(),
+            "process CPU budget"
+        );
+    }
 
     // For runtime-state classification, "any policy configured" means
     // either the top-level/single-mode policy file OR a server-level

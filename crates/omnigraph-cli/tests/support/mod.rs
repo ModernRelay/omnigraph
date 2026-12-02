@@ -17,8 +17,12 @@ use tempfile::{NamedTempFile, TempDir, tempdir};
 /// Hermetic default: point OMNIGRAPH_HOME at a path that exists on no
 /// machine, so spawned binaries never read the developer's real
 /// ~/.omnigraph/ (an absent operator config is an empty layer). Tests
-/// exercising the operator layer override the var explicitly.
+/// exercising the operator layer override the var explicitly. The home must
+/// be absolute, so Windows names a drive.
+#[cfg(not(windows))]
 pub const HERMETIC_OPERATOR_HOME: &str = "/nonexistent/omnigraph-test-home";
+#[cfg(windows)]
+pub const HERMETIC_OPERATOR_HOME: &str = r"C:\nonexistent\omnigraph-test-home";
 
 /// Controlled diagnostics use the same explicit pool in fixture and SUT children.
 pub const HTTP_DIAGNOSTIC_LANCE_POOL_BYTES: &str = "104857600";

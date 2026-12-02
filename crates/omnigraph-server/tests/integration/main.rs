@@ -5,6 +5,7 @@
 
 mod auth_policy;
 mod catalogue_routes;
+mod cpu_budget;
 mod data_routes;
 mod mcp;
 mod openapi;

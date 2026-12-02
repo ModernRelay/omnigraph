@@ -1372,7 +1372,9 @@ fn remote_root_identity(root: &str) -> Result<String, Diagnostic> {
             "remote deployment requires an absolute storage root; omit storage to select the server's root",
         ));
     }
-    Ok(format!("file://{normalized}"))
+    omnigraph_storage::LocalRoot::parse_as_written(&normalized)
+        .map(|root| root.to_file_uri())
+        .map_err(|error| refusal("storage_root_invalid", error.to_string()))
 }
 
 fn capture_deployment_input(

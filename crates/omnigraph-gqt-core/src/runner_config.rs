@@ -78,9 +78,14 @@ impl Environment {
                 ));
             }
             Execution::Dst { .. } => {
-                let root = uri.strip_prefix("file://").ok_or(
-                    "invalid_case: under omnigraph-engine-dst --store takes a file:// root, read through below the in-memory environment",
-                )?;
+                if !uri.starts_with("file://") {
+                    return Err(
+                        "invalid_case: under omnigraph-engine-dst --store takes a file:// root, read through below the in-memory environment".into(),
+                    );
+                }
+                let root = omnigraph::storage::LocalRoot::parse_as_written(uri)
+                    .map_err(|e| format!("invalid_case: --store: {e}"))?;
+                let root = root.as_storage_str();
                 if !std::path::Path::new(root).is_dir() {
                     return Err(format!(
                         "invalid_case: --store root is not a directory: {root}"

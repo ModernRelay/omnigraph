@@ -136,6 +136,31 @@ pub struct StateObservations {
 }
 
 impl StateObservations {
+    /// The observations of a ledger not yet read, under `root` as written:
+    /// the raw text of a root no store could be opened at is reported as it
+    /// was given.
+    pub(crate) fn unread(root: &str) -> Self {
+        Self {
+            state_path: omnigraph_storage::join_uri(root, crate::CLUSTER_STATE_FILE),
+            lock_path: omnigraph_storage::join_uri(root, crate::CLUSTER_LOCK_FILE),
+            state_found: false,
+            applied_config_digest: None,
+            state_revision: 0,
+            state_cas: None,
+            resource_count: 0,
+            locked: false,
+            lock_id: None,
+            lock_acquired: false,
+            acquired_lock_id: None,
+            lock_operation: None,
+            lock_created_at: None,
+            lock_pid: None,
+            lock_age_seconds: None,
+        }
+    }
+}
+
+impl StateObservations {
     pub(crate) fn observe_lock_metadata(&mut self, lock: &StateLockFile) {
         if lock.is_released() {
             self.locked = false;

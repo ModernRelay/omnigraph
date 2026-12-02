@@ -79,11 +79,18 @@ struct Cli {
     mcp_setup_url: Option<String>,
 }
 
-// Every worker and blocking thread compiles and runs queries with Tokio's
-// default stack: every walk over a deep query grows its own.
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     color_eyre::install()?;
+    // The process CPU budget sizes every pool, the runtime included, before
+    // any thread exists (`omnigraph::cpu_budget`). Every worker and blocking
+    // thread compiles and runs queries with Tokio's default stack: every walk
+    // over a deep query grows its own.
+    let runtime = omnigraph_server::process_runtime::init()
+        .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let telemetry = tokio::task::spawn_blocking(omnigraph_server::telemetry::init).await??;
     let result = run(cli).await;

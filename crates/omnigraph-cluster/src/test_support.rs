@@ -10,11 +10,11 @@ pub fn applied_graph_path(cluster: &Path, graph: &str) -> PathBuf {
     let name = state["applied_revision"]["graph_roots"][graph]
         .as_str()
         .unwrap_or_else(|| panic!("missing applied root for {graph}"));
-    cluster
-        .canonicalize()
+    omnigraph_storage::LocalRoot::from_path(cluster)
+        .and_then(|root| root.join(&format!("graphs/{name}")))
         .expect("fixture cluster root")
-        .join("graphs")
-        .join(name)
+        .as_path()
+        .to_path_buf()
 }
 
 /// Relative names and full contents of every file in a local fixture.

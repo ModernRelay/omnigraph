@@ -988,6 +988,51 @@ fn cluster_e2e_force_unlock_unblocks_apply() {
     apply_cluster_fixture(temp.path());
 }
 
+/// A local root whose path holds a space, as a Windows profile directory
+/// does (`C:\Users\Jane Doe`), applies, reports a root that a URL parser
+/// reads back as its directory, plans no change and branches its graph. On
+/// Windows that root was reported as `file://\\?\C:\…`, which no URL parser
+/// maps back to the directory, and a branch create was refused as an invalid
+/// table location.
+#[test]
+fn cluster_e2e_local_root_with_a_space_applies_plans_and_branches_issue_1538() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("company data");
+    fs::create_dir(&root).unwrap();
+    write_cluster_config_fixture(&root);
+    apply_cluster_fixture(&root);
+    let status = cluster_json(&root, "status");
+    let reported = url::Url::parse(status["canonical_root"].as_str().unwrap())
+        .unwrap()
+        .to_file_path()
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(reported).unwrap(),
+        fs::canonicalize(&root).unwrap(),
+        "{status}"
+    );
+    let plan = cluster_json(&root, "plan");
+    assert!(plan["changes"].as_array().unwrap().is_empty(), "{plan}");
+
+    let graph = applied_graph_path(&root, "knowledge");
+    output_success(
+        cli()
+            .args(["--as", "act-cluster-test", "branch", "create", "feature"])
+            .arg("--target")
+            .arg(&graph),
+    );
+    unlock_cluster_fixture(&root);
+    let branches = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        Omnigraph::open_read_only(graph.to_str().unwrap())
+            .await
+            .unwrap()
+            .branch_list()
+            .await
+            .unwrap()
+    });
+    assert!(branches.contains(&"feature".to_owned()), "{branches:?}");
+}
+
 #[test]
 fn cluster_e2e_lost_ledger_does_not_adopt_existing_graphs() {
     let temp = tempdir().unwrap();

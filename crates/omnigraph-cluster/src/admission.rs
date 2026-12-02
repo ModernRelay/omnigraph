@@ -620,11 +620,7 @@ fn graph_id_for_root(
         )
     };
     let name = canonical
-        .strip_prefix(
-            canonical_root
-                .trim_start_matches("file://")
-                .trim_end_matches('/'),
-        )
+        .strip_prefix(crate::store::root_location(canonical_root).trim_end_matches('/'))
         .and_then(|path| path.strip_prefix("/graphs/"))
         .ok_or_else(mismatch)?;
     let graph = crate::graph_id::managed_graph_id(name).ok_or_else(mismatch)?;
