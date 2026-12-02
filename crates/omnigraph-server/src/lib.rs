@@ -11,11 +11,13 @@ mod handlers;
 mod http_contract;
 mod http_operations;
 mod ingress;
+pub mod process_runtime;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
 mod mcp;
 pub mod operations;
 mod redacted_cause;
+pub mod seams;
 mod settings;
 pub mod telemetry;
 use extract::{ApiJson, ApiPath, ApiQuery};
@@ -39,7 +41,7 @@ pub mod workload;
 
 pub use graph_id::GraphId;
 pub use identity::{AuthSource, AuthenticatedActor, GraphKey, ResolvedActor, Scope, TenantId};
-pub use mcp::McpSettings;
+pub use mcp::{McpSettings, ReadBudget};
 pub use registry::{
     BlockedGraph, GraphEntry, GraphHandle, GraphRegistry, InsertError, LoadingGraph,
     RegistryLookup, RegistrySnapshot, StartupFailure,
@@ -251,7 +253,7 @@ pub struct ServerConfig {
     /// in-flight requests drain, and at this deadline the process exits 2
     /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
-    /// Root-wide v2 admission captured before the serving snapshot. It is
+    /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
     /// dropping settings never removes the persisted lock.
     pub cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
@@ -762,8 +764,8 @@ impl AppState {
         let uri = normalize_root_uri(&uri.into()).wrap_err("normalize graph URI")?;
         let admission = acquire_server_graph_admission(&uri).await?;
         let expected = expected_server_schema_contract(admission.as_ref(), &uri)?;
-        let db = Omnigraph::open(&uri).await?;
-        verify_server_schema_contract(&db, expected.as_ref())?;
+        let db = open_server_engine(&uri, admission.as_ref()).await?;
+        let db = claim_serving_main(db, admission.as_ref(), expected.as_ref()).await?;
         let mut state = Self::new_with_bearer_tokens(uri, db, bearer_tokens);
         state.cluster_admission = admission;
         Ok(state)
@@ -815,12 +817,13 @@ impl AppState {
             Some(path) => Some(PolicyEngine::load_graph(path, &graph_id)?),
             None => None,
         };
-        let db = Omnigraph::open(&uri).await?;
+        let db = open_server_engine(&uri, admission.as_ref()).await?;
         verify_server_schema_contract(&db, expected.as_ref())?;
 
         // Validate the registry against the live schema and resolve it to
         // an attachable handle (refuse boot on breakage).
         let registry = validate_and_attach(queries, &db.catalog(), &graph_id)?;
+        let db = claim_serving_main(db, admission.as_ref(), expected.as_ref()).await?;
 
         let mut state = Self::new_single_with_queries(
             uri,
@@ -1465,6 +1468,7 @@ impl ApiError {
             | workload::RejectReason::GlobalInFlightCountExceeded { .. }
             | workload::RejectReason::GlobalByteBudgetExceeded { .. }
             | workload::RejectReason::ActiveActorLimitExceeded { .. }
+            | workload::RejectReason::ComputeInFlightExceeded { .. }
             | workload::RejectReason::IngressInFlightCountExceeded { .. }
             | workload::RejectReason::IngressByteBudgetExceeded { .. }
             | workload::RejectReason::ReadIngressInFlightCountExceeded { .. }
@@ -1651,11 +1655,12 @@ impl ApiError {
         self.completion_uncertain
     }
 
-    /// Whether this error's unknown outcome leaves the process's own state
-    /// unproven, so the process must be contained: an uncertain completion
-    /// the engine does not scope to its storage keys.
+    /// A newer cluster admission displaces the entire serving process. An
+    /// uncertain completion also closes admission unless scoped to its keys.
     pub(crate) fn contains_process(&self) -> bool {
-        self.completion_uncertain && !self.scoped_unknown
+        (self.completion_uncertain && !self.scoped_unknown)
+            || matches!(self.details.as_deref(), Some(ApiErrorDetails::WriterFenced(fence))
+                if fence.current_admission.is_some())
     }
 
     fn from_omni(err: OmniError) -> Self {
@@ -1762,8 +1767,29 @@ impl ApiError {
                             held,
                             read,
                             current,
+                            admission: None,
+                            current_admission: None,
                         },
                     ),
+                    Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                        held,
+                        read,
+                        current,
+                        admission,
+                        current_admission,
+                    }) => Self::writer_fenced(
+                        err.message,
+                        api::WriterFencedOutput {
+                            held,
+                            read,
+                            current,
+                            admission,
+                            current_admission: Some(current_admission),
+                        },
+                    ),
+                    Some(ManifestConflictDetails::StagedObjectExpired(_)) => {
+                        Self::new(ErrorCode::StagedObjectExpired, err.message)
+                    }
                     _ => Self::conflict(err.message),
                 },
                 ManifestErrorKind::Internal => Self::internal(err.message),
@@ -2372,18 +2398,37 @@ mod api_error_tests {
         assert!(!error.error.contains("edge:Knows"));
     }
 
+    async fn conflict_body(error: ApiError) -> serde_json::Value {
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_expired_staged_object_is_409_staged_object_expired_and_retryable() {
+        let body = conflict_body(
+            ApiError::from_omni(OmniError::staged_object_expired(
+                "data/x.lance",
+                None,
+                "2026-12-01T00:00:00+00:00",
+            ))
+            .after_owned_write(),
+        )
+        .await;
+        assert_eq!(body["code"], "staged_object_expired", "{body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "retry"}),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn branch_claim_refusal_is_409_writer_fenced_with_its_epochs() {
-        async fn body_of(error: ApiError) -> serde_json::Value {
-            let response = error.into_response();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            serde_json::from_slice(&body).unwrap()
-        }
-
-        let publish = body_of(
+        let publish = conflict_body(
             ApiError::from_omni(OmniError::manifest_writer_fenced(
                 "feature",
                 Some(1),
@@ -2405,7 +2450,7 @@ mod api_error_tests {
             "{publish}"
         );
 
-        let claim = body_of(ApiError::from_omni(OmniError::manifest_writer_fenced(
+        let claim = conflict_body(ApiError::from_omni(OmniError::manifest_writer_fenced(
             "feature",
             None,
             Some(0),
@@ -2417,6 +2462,31 @@ mod api_error_tests {
             serde_json::json!({"read": 0, "current": 1}),
             "{claim}"
         );
+    }
+
+    #[tokio::test]
+    async fn proven_newer_cluster_admission_contains_all_graphs_issue_1528() {
+        use omnigraph::error::{ManifestConflictDetails, ManifestError, ManifestErrorKind};
+        let error = ApiError::from_omni(OmniError::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, "superseded").with_details(
+                ManifestConflictDetails::WriterAdmissionSuperseded {
+                    held: Some(1),
+                    read: None,
+                    current: 2,
+                    admission: Some(10),
+                    current_admission: 11,
+                },
+            ),
+        ));
+        assert!(error.contains_process());
+        assert!(!error.completion_uncertain());
+        let body = conflict_body(error).await;
+        assert_eq!(body["code"], "writer_fenced");
+        assert_eq!(body["writer_fenced"]["current_admission"], 11);
+        assert_eq!(body["writer_fenced"]["admission"], 10);
+        let branch_only =
+            ApiError::from_omni(OmniError::manifest_writer_fenced("peer", Some(1), None, 2));
+        assert!(!branch_only.contains_process());
     }
 
     #[tokio::test]
@@ -2729,17 +2799,6 @@ mod api_error_tests {
                 assert_eq!(lines.len(), 1, "{message}: {logs}");
                 assert!(lines[0].contains(&format!("status={sent}")), "{logs}");
             };
-        // Tracing caches a log site's interest when the site is first hit, and
-        // a concurrent test reaching it under no subscriber caches it as never.
-        // Hit both sites first, so installing each capture below rebuilds it.
-        drop(failure());
-        let _ = OperationRuntime::default()
-            .submit((), async {
-                OwnedResult::from(Err::<(), _>(ApiError::internal("first")))
-            })
-            .unwrap()
-            .result()
-            .await;
 
         let read = test_log_capture::Capture::default();
         let logs = tracing::subscriber::set_default(read.subscriber("warn"));
@@ -3617,7 +3676,7 @@ mod external_blob_startup_tests {
                 policy: None,
             }),
             expected: None,
-            io_scope: None,
+            admission: None,
         };
         let error = match open_prepared_graph(prepared).await {
             Ok(_) => panic!("a missing root must not open"),
@@ -3752,6 +3811,26 @@ pub(crate) mod test_log_capture {
 
     use tracing_subscriber::EnvFilter;
 
+    /// The test binary's global subscriber, installed before any test runs:
+    /// it enables nothing and keeps every callsite's process-wide cached
+    /// interest dynamic, so each event asks its own thread's subscriber and a
+    /// capture never loses one to a callsite another thread cached as never
+    /// ([log capture](../../../docs/dev/testing.md#log-capture)).
+    #[ctor::ctor(unsafe)]
+    fn keep_callsite_interest_dynamic() {
+        use tracing::subscriber::{Interest, NoSubscriber};
+        use tracing_subscriber::filter::dynamic_filter_fn;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // No registry: a span closed outside its own subscriber's scope releases
+        // its parent through this one, which must ignore an id it never issued.
+        let keeper = NoSubscriber::new()
+            .with(dynamic_filter_fn(|_, _| false).with_callsite_filter(|_| Interest::sometimes()));
+        // Nothing else runs before `main`, so the global default is unset; a
+        // constructor must not panic, so a refusal is ignored, not unwrapped.
+        let _ = tracing::subscriber::set_global_default(keeper);
+    }
+
     #[derive(Clone, Default)]
     pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -3809,6 +3888,25 @@ pub(crate) mod test_log_capture {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A capture receives an event from a callsite that another thread, with
+    /// no subscriber, hit first. Run alone, without the global subscriber
+    /// above, that thread caches the callsite as never and the event is lost.
+    #[test]
+    fn a_capture_receives_a_callsite_another_thread_registered_first_issue_1560() {
+        fn emit() {
+            tracing::warn!("callsite first registered on another thread");
+        }
+        let capture = Capture::default();
+        let _logs = tracing::subscriber::set_default(capture.subscriber("warn"));
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+        let logs = capture.output();
+        assert!(
+            logs.contains("callsite first registered on another thread"),
+            "{logs:?}"
+        );
     }
 }
 
@@ -4038,6 +4136,16 @@ pub fn build_app(state: AppState) -> Router {
             resolve_graph_handle,
         ))
     });
+    let access = guarded(
+        &state,
+        http_operations::graph_access().into_router(),
+        |routes| {
+            routes.route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                resolve_graph_access,
+            ))
+        },
+    );
 
     // Management endpoints (`GET /graphs`) live alongside the per-graph
     // router. They go through bearer auth but NOT through
@@ -4070,7 +4178,10 @@ pub fn build_app(state: AppState) -> Router {
     // `/graphs/{graph_id}/...`; there are no flat single-graph routes.
     let protected: Router<AppState> = Router::new()
         .nest(CATALOGUE_ROUTE_PREFIX, catalogue)
-        .nest(handlers::CLUSTER_PATH_PREFIX, per_graph_protected)
+        .nest(
+            handlers::CLUSTER_PATH_PREFIX,
+            per_graph_protected.merge(access),
+        )
         .merge(management)
         .merge(deployments);
 
@@ -4196,6 +4307,13 @@ async fn serve_config(
     let tokens = token_source.load().await?;
     let process_defaults = ProcessDefaults::from_env()
         .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
+    if let Some(budget) = omnigraph::cpu_budget::installed() {
+        info!(
+            cpu_threads = budget.cpu_threads.unwrap_or(0),
+            pools = %serde_json::to_string(&budget.pools).unwrap_or_default(),
+            "process CPU budget"
+        );
+    }
 
     // For runtime-state classification, "any policy configured" means
     // either the top-level/single-mode policy file OR a server-level
@@ -4440,7 +4558,7 @@ async fn acquire_server_graph_admission(
         omnigraph_cluster::ClusterAdmissionPurpose::Serve,
     )
     .await
-    .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+    .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
 }
 
 fn expected_server_schema_contract(
@@ -4452,9 +4570,51 @@ fn expected_server_schema_contract(
             owner
                 .expected_serving_schema_contract(uri)
                 .cloned()
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+                .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
         })
         .transpose()
+}
+
+async fn open_server_engine(
+    uri: &str,
+    admission: Option<&omnigraph_cluster::ClusterAdmission>,
+) -> Result<Omnigraph> {
+    let Some(owner) = admission else {
+        return Ok(Omnigraph::open(uri).await?);
+    };
+    let scope = owner.io_scope();
+    let db = if let Some(binding) = owner.storage_binding() {
+        // The claim must reach the same provider destination as the lease,
+        // including when graph opening happens later during online activation.
+        let graph = binding.for_uri(uri)?;
+        let storage = match scope {
+            Some(scope) => omnigraph::storage::storage_for_binding_scoped(&graph, scope)?,
+            None => omnigraph::storage::storage_for_binding(&graph)?,
+        };
+        Omnigraph::open_with_storage(uri, storage).await?
+    } else if let Some(scope) = scope {
+        Omnigraph::open_with_io_scope(uri, scope).await?
+    } else {
+        Omnigraph::open(uri).await?
+    };
+    Ok(db)
+}
+
+async fn claim_serving_main(
+    db: Omnigraph,
+    admission: Option<&omnigraph_cluster::ClusterAdmission>,
+    expected: Option<&omnigraph::db::SchemaContractDigest>,
+) -> Result<Omnigraph> {
+    let Some(owner) = admission else {
+        return Ok(db);
+    };
+    verify_server_schema_contract(&db, expected)?;
+    let db = owner.bind_graph(db).await.map_err(ClusterRefusal)?;
+    db.claim_branch_writer("main").await?;
+    // An earlier publication may have won the version before the claim. The
+    // achieved contract must still match the head the new owner will serve.
+    verify_server_schema_contract(&db, expected)?;
+    Ok(db)
 }
 
 fn verify_server_schema_contract(
@@ -4523,14 +4683,11 @@ async fn prepare_multi_graph_state(
         }
     }
     if let Some(owner) = admission.as_ref() {
-        owner
-            .validate_serving()
-            .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+        owner.validate_serving().map_err(ClusterRefusal)?;
         for graph in &graphs {
             owner
-                .validate_graph_uri(&graph.uri)
-                .await
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+                .validate_serving_graph(&graph.graph_id, &graph.uri)
+                .map_err(ClusterRefusal)?;
         }
     }
 
@@ -4579,9 +4736,7 @@ async fn prepare_multi_graph_state(
         let uri = cfg.uri.clone();
         match prepare_single_graph(cfg, expected) {
             Ok(mut graph) => {
-                graph.io_scope = admission
-                    .as_ref()
-                    .and_then(omnigraph_cluster::ClusterAdmission::io_scope);
+                graph.admission = admission.clone();
                 entries.push(GraphEntry::Loading(Arc::clone(&graph.pending)));
                 prepared.opens.push(graph);
             }
@@ -4657,6 +4812,12 @@ async fn finish_graph_startup(
         };
         let result = match opened {
             Ok(opened) => GraphEntry::ready(opened.handle),
+            Err(error) if error.admission_superseded() => {
+                state.operations.contain_startup();
+                completion_failure = Some(error.cause);
+                // Already entered opens must still drain under the startup owner.
+                continue;
+            }
             Err(error) => startup.blocked(pending.key.clone(), pending.uri.clone(), error),
         };
         let blocked = matches!(result, GraphEntry::Blocked(_));
@@ -4727,6 +4888,34 @@ struct GraphOpenFailure {
     cause: color_eyre::Report,
 }
 
+impl GraphOpenFailure {
+    /// Whether this open met a successor: its claim on the graph, or its lock
+    /// or stamp on the cluster. A successor stamps the ledger before it claims
+    /// a graph, so the stamp is what a delayed open sees first.
+    fn admission_superseded(&self) -> bool {
+        self.cause
+            .downcast_ref::<OmniError>()
+            .is_some_and(OmniError::is_writer_admission_superseded)
+            || self
+                .cause
+                .downcast_ref::<ClusterRefusal>()
+                .is_some_and(|refusal| operations::displaced(&refusal.0))
+    }
+}
+
+/// A cluster refusal carried as an error, so its code reaches the caller that
+/// classifies it. It reads as the refusal always has: `[code] message`.
+#[derive(Debug)]
+struct ClusterRefusal(omnigraph_cluster::Diagnostic);
+
+impl std::fmt::Display for ClusterRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.0.code, self.0.message)
+    }
+}
+
+impl std::error::Error for ClusterRefusal {}
+
 impl std::fmt::Debug for GraphOpenFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GraphOpenFailure")
@@ -4746,7 +4935,7 @@ struct PreparedGraphOpen {
     cfg: GraphStartupConfig,
     pending: Arc<LoadingGraph>,
     expected: Option<omnigraph::db::SchemaContractDigest>,
-    io_scope: Option<omnigraph::storage::StorageIoScope>,
+    admission: Option<omnigraph_cluster::ClusterAdmission>,
 }
 
 #[cfg(test)]
@@ -4825,7 +5014,7 @@ fn prepare_single_graph(
             policy,
         }),
         expected,
-        io_scope: None,
+        admission: None,
     })
 }
 
@@ -4836,7 +5025,7 @@ async fn open_prepared_graph(
         cfg,
         pending,
         expected,
-        io_scope,
+        admission,
     } = prepared;
     let graph_id = &pending.key.graph_id;
     let uri = pending.uri.clone();
@@ -4846,10 +5035,7 @@ async fn open_prepared_graph(
         policy: policy.clone(),
         cause,
     };
-    let opened = match io_scope {
-        Some(scope) => Omnigraph::open_with_io_scope(&uri, scope).await,
-        None => Omnigraph::open(&uri).await,
-    };
+    let opened = open_server_engine(&uri, admission.as_ref()).await;
     let db = opened.map_err(|err| {
         failure(
             StartupFailure::OpenFailed,
@@ -4880,6 +5066,9 @@ async fn open_prepared_graph(
     };
     let queries = validate_and_attach(cfg.queries, &db.catalog(), graph_id.as_str())
         .map_err(|cause| failure(StartupFailure::InvalidStoredQueries, cause))?;
+    let db = claim_serving_main(db, admission.as_ref(), expected.as_ref())
+        .await
+        .map_err(|cause| failure(StartupFailure::OpenFailed, cause))?;
     let db = match &policy {
         Some(policy) => {
             let checker = Arc::clone(policy) as Arc<dyn omnigraph_policy::PolicyChecker>;

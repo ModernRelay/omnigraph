@@ -5,6 +5,8 @@
 
 use omnigraph_planner::{GatePolicy, Hop, NodeId, OverfetchRung, Prefilter, PrefilterMode};
 
+use crate::graph_index::CsrIndex;
+
 use super::*;
 
 /// How one scan's ranking runs: what the plan's `RankedAccess` asks for,
@@ -477,6 +479,7 @@ pub(super) fn nearest_property_dim_and_model(
 pub(super) async fn rrf_prefilter_gate(
     context: &EngineContext<'_>,
     prefilter: &Prefilter,
+    far: &[Option<Vec<String>>],
     policy: GatePolicy,
 ) -> (Option<EligibleIds>, RrfGateVerdict) {
     let fall_back =
@@ -523,6 +526,7 @@ pub(super) async fn rrf_prefilter_gate(
         context.catalog,
         ranked_type,
         &prefilter.hops,
+        far,
         corpus,
         forced,
         policy,
@@ -562,14 +566,24 @@ pub(super) enum EligibleOutcome {
     },
 }
 
-/// Intersect required first-hop adjacency sets into a superset of survivors.
-/// Validate endpoint types and dense-space widths before probing adjacency;
-/// count before allocating ids, and fall back on incomplete materialization.
+/// One hop's adjacency as the gate reads it: the outgoing and incoming
+/// index (one or both by direction) and, when the hop's far side is
+/// filtered, the dense far ids that filter keeps.
+type HopAdjacency<'g> = (
+    Option<&'g CsrIndex>,
+    Option<&'g CsrIndex>,
+    Option<Vec<bool>>,
+);
+
+/// Intersect required first-hop adjacency sets into a superset of survivors:
+/// per hop the ranked rows with a neighbor over it, or with a neighbor among
+/// `far` (the hop's filtered far ids, one entry per hop) when it holds some.
 pub(super) async fn adjacency_eligible_ids(
     graph_index: &GraphIndexHandle,
     catalog: &Catalog,
     ranked_type: &str,
     hops: &[Hop],
+    far: &[Option<Vec<String>>],
     corpus: u64,
     forced: bool,
     policy: GatePolicy,
@@ -585,14 +599,15 @@ pub(super) async fn adjacency_eligible_ids(
     let Some(idx) = graph.type_index(ranked_type) else {
         return fall_back(RrfGateFallback::EmptyEligible, Some(0));
     };
-    let mut adjacencies: Vec<(
-        Option<&crate::graph_index::CsrIndex>,
-        Option<&crate::graph_index::CsrIndex>,
-    )> = Vec::with_capacity(hops.len());
-    for Hop {
-        edge_type,
-        direction,
-    } in hops
+    let mut adjacencies: Vec<HopAdjacency<'_>> = Vec::with_capacity(hops.len());
+    for (
+        position,
+        Hop {
+            edge_type,
+            direction,
+            ..
+        },
+    ) in hops.iter().enumerate()
     {
         let Some(edge_def) = catalog.edge_types.get(edge_type) else {
             return fall_back(RrfGateFallback::Shape, None);
@@ -618,13 +633,39 @@ pub(super) async fn adjacency_eligible_ids(
                 return fall_back(RrfGateFallback::BuildErr, None);
             }
         }
-        adjacencies.push((out, incoming));
+        let far_mask = far.get(position).and_then(Option::as_ref).map(|ids| {
+            let far_type = match direction {
+                Direction::Out => edge_def.to_type.as_str(),
+                Direction::In => edge_def.from_type.as_str(),
+                Direction::Both => ranked_type,
+            };
+            let far_idx = graph.type_index(far_type);
+            let mut mask = vec![false; far_idx.map_or(0, |far_idx| far_idx.len())];
+            if let Some(far_idx) = far_idx {
+                for id in ids {
+                    if let Some(dense) = far_idx.to_dense(id) {
+                        mask[dense as usize] = true;
+                    }
+                }
+            }
+            mask
+        });
+        adjacencies.push((out, incoming, far_mask));
     }
 
+    let reaches = |adjacency: Option<&CsrIndex>, dense: u32, far_mask: Option<&Vec<bool>>| match (
+        adjacency, far_mask,
+    ) {
+        (None, _) => false,
+        (Some(adjacency), None) => adjacency.has_neighbors(dense),
+        (Some(adjacency), Some(far_mask)) => adjacency
+            .neighbors(dense)
+            .iter()
+            .any(|neighbor| far_mask.get(*neighbor as usize).copied().unwrap_or(false)),
+    };
     let passes = |dense: u32| {
-        adjacencies.iter().all(|(out, incoming)| {
-            out.is_some_and(|adj| adj.has_neighbors(dense))
-                || incoming.is_some_and(|adj| adj.has_neighbors(dense))
+        adjacencies.iter().all(|(out, incoming, far_mask)| {
+            reaches(*out, dense, far_mask.as_ref()) || reaches(*incoming, dense, far_mask.as_ref())
         })
     };
     let eligible_count = (0..idx.len() as u32).filter(|&dense| passes(dense)).count() as u64;
@@ -663,6 +704,7 @@ pub(super) async fn adjacency_eligible_ids(
 pub(super) async fn nearest_prefilter_gate(
     context: &EngineContext<'_>,
     prefilter: &Prefilter,
+    far: &[Option<Vec<String>>],
     policy: GatePolicy,
 ) -> (NearestGatePlan, RrfGateVerdict) {
     let forced = policy.mode != PrefilterMode::Auto;
@@ -705,6 +747,7 @@ pub(super) async fn nearest_prefilter_gate(
         context.catalog,
         ranked_type,
         &prefilter.hops,
+        far,
         corpus,
         forced,
         policy,

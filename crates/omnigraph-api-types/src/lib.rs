@@ -108,6 +108,26 @@ pub mod build {
         }
     }
 
+    /// The repository revision whose documentation a build of `package`
+    /// links: the release tag of a stable build, the commit of any other
+    /// stamped build, and none for a local or source build, which cannot
+    /// name a revision that has its pages.
+    pub fn docs_revision(package: &str) -> Option<String> {
+        revision(package, RELEASE_CHANNEL, SOURCE_COMMIT)
+    }
+
+    pub(crate) fn revision(
+        package: &str,
+        channel: Option<&str>,
+        commit: Option<&str>,
+    ) -> Option<String> {
+        match (channel, commit) {
+            (Some("stable"), Some(_)) => Some(format!("v{package}")),
+            (_, Some(commit)) => Some(commit.to_owned()),
+            (_, None) => None,
+        }
+    }
+
     /// The internal-schema stamp of a graph this build creates, the highest
     /// it writes.
     pub const INTERNAL_SCHEMA_WRITES: u32 =
@@ -508,6 +528,10 @@ pub struct BranchListOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BranchDetailOutput {
     pub name: String,
+    /// The current writer epoch on this branch incarnation, zero before its first claim.
+    pub writer_epoch: u64,
+    /// Whether the answering process holds that epoch under its current admission.
+    pub held: bool,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. Absent while the branch has
     /// no tree to read.
@@ -2386,6 +2410,52 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
+/// The process CPU budget a process reports: the `cpu_threads` setting, the
+/// CPUs the process may use and who chose them, and the size of every pool
+/// derived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in
+/// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuBudgetOutput {
+    /// The `cpu_threads` setting; absent when no budget is set, in which case
+    /// every pool keeps its own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u64>,
+    /// The CPUs this process may use.
+    pub allowance: CpuAllowanceOutput,
+    pub pools: Vec<CpuPoolOutput>,
+}
+
+/// The CPUs a process may use, and who chose that number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuAllowanceOutput {
+    pub threads: u64,
+    /// `configured` (the `cpu_threads` setting), `container` (a CPU quota or
+    /// affinity mask leaves fewer CPUs than the host has) or `host`.
+    pub source: String,
+}
+
+impl CpuBudgetOutput {
+    /// The output of an engine budget report, which serializes to this shape
+    /// (`omnigraph::cpu_budget::CpuBudget`); `None` if the shapes ever drift,
+    /// which the engine's report test pins.
+    pub fn from_report(report: &impl Serialize) -> Option<Self> {
+        serde_json::from_value(serde_json::to_value(report).ok()?).ok()
+    }
+}
+
+/// One pool's effective size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CpuPoolOutput {
+    /// `tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,
+    /// `maintenance_concurrency` or `load_concurrency`.
+    pub pool: String,
+    /// Absent when the library chooses the size per use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u64>,
+    /// `budget`, `environment` or `default`.
+    pub source: String,
+}
+
 /// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
@@ -2415,6 +2485,15 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
+    /// The `compute_inflight_max` setting: how many compute operations (read
+    /// queries, mutations, loads, merges) the server runs at once; absent when
+    /// unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_inflight_max: Option<u64>,
+    /// The process CPU budget and the pool sizes derived from it. Absent when
+    /// the host embedding the server did not install one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_budget: Option<CpuBudgetOutput>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
@@ -2524,6 +2603,11 @@ error_codes! {
     /// the branch, or the serving process holds no claim on it; see
     /// `writer_fenced`. Nothing was written.
     WriterFenced = "writer_fenced", [409];
+    /// A staged file the write added was collected, or is old enough that a
+    /// `cleanup` may collect it, before the write could publish; see
+    /// `cleanup`'s seven-day rule. The write was refused and nothing was
+    /// published, so sending it again stages fresh files and can succeed.
+    StagedObjectExpired = "staged_object_expired", [409];
     /// `branch create` names a branch that exists: a live branch has the
     /// name, or one above or below it in the `/` hierarchy. Nothing was
     /// created.
@@ -2611,9 +2695,10 @@ impl ErrorCode {
     /// the request's effects are unknown and must be reconciled first.
     pub const fn action(self) -> DispositionAction {
         match self {
-            Self::TooManyRequests | Self::ServiceUnavailable | Self::GraphUnavailable => {
-                DispositionAction::Retry
-            }
+            Self::TooManyRequests
+            | Self::ServiceUnavailable
+            | Self::GraphUnavailable
+            | Self::StagedObjectExpired => DispositionAction::Retry,
             Self::RecoveryRequired => DispositionAction::Recover,
             Self::OutcomeUnknown => DispositionAction::Reconcile,
             Self::RequestTimeout | Self::Cancelled | Self::DeadlineExceeded => {
@@ -2680,6 +2765,12 @@ pub struct WriterFencedOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<u64>,
     pub current: u64,
+    /// The refused handle's cluster admission, if it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<u64>,
+    /// The newer cluster admission proven by the branch's durable claim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_admission: Option<u64>,
 }
 
 /// A strict insert rejected because `entity_id` already names an entity in the
@@ -3353,6 +3444,8 @@ pub fn branch_list_output(listing: &omnigraph::db::BranchListing) -> BranchListO
 pub fn branch_detail_output(detail: &omnigraph::db::BranchDetail) -> BranchDetailOutput {
     BranchDetailOutput {
         name: detail.name.clone(),
+        writer_epoch: detail.writer_epoch,
+        held: detail.held,
         head: detail.head.as_ref().map(commit_output),
         from: detail.from.clone(),
         from_commit_id: detail.from_commit_id.clone(),
@@ -3818,16 +3911,6 @@ pub struct GraphListOutput {
     pub graphs: Vec<GraphInfo>,
 }
 
-/// Which graphs a discovery listing names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum GraphVisibility {
-    /// Exactly the registered graphs on which the caller holds some
-    /// permission, or every graph for a `graph_list` holder: a registered
-    /// graph is listed exactly when its routes do not answer `graph not found`.
-    Granted,
-}
-
 /// A graph's existence, without storage, schema, data, or serving metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -3837,72 +3920,15 @@ pub struct GraphDiscoveryEntry {
     pub display_name: String,
 }
 
-/// `GET /graphs/discovery`: who the caller is, and the graphs it holds any
-/// permission on.
+/// Authenticated minimal inventory from `GET /graphs/discovery`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphDiscoveryOutput {
-    /// The rule the listing follows; a server always sends it. A body without
-    /// it comes from an older release, whose listing is not filtered and
-    /// names no caller.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<GraphVisibility>,
-    /// The actor the credential resolves to. Absent only on a server that runs
-    /// without authentication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor_id: Option<String>,
-    /// The OAuth client the credential was issued to, when it is a verified
-    /// OIDC access token. Opaque text the client chose: render it escaped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
     pub graphs: Vec<GraphDiscoveryEntry>,
 }
 
 #[cfg(test)]
 mod tests {
-    /// Both upgrade directions of the discovery body. A 0.16 client decodes
-    /// discovery with `deny_unknown_fields` and only `graphs`, so it refuses a
-    /// body that states its rule: client and server upgrade together. This
-    /// client reads a 0.16 body, which states no rule, as one with no rule,
-    /// never as a server without authentication.
-    #[test]
-    fn discovery_body_crosses_releases_in_one_direction_only() {
-        use super::{GraphDiscoveryEntry, GraphDiscoveryOutput, GraphVisibility};
-        use serde::Deserialize;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        #[allow(dead_code)]
-        struct Release016Discovery {
-            graphs: Vec<GraphDiscoveryEntry>,
-        }
-        let current = serde_json::to_value(GraphDiscoveryOutput {
-            visibility: Some(GraphVisibility::Granted),
-            actor_id: Some("principal:alice".into()),
-            client_id: None,
-            graphs: vec![],
-        })
-        .unwrap();
-        assert_eq!(
-            current,
-            serde_json::json!({"visibility":"granted","actor_id":"principal:alice","graphs":[]})
-        );
-        assert!(serde_json::from_value::<Release016Discovery>(current).is_err());
-        let legacy: GraphDiscoveryOutput = serde_json::from_value(
-            serde_json::json!({"graphs":[{"graph_id":"a","display_name":"a"}]}),
-        )
-        .unwrap();
-        assert_eq!(legacy.visibility, None);
-        assert_eq!(legacy.actor_id, None);
-        // `granted` is the only rule on the wire; a client's own name for a
-        // body without one is not.
-        assert!(
-            serde_json::from_value::<GraphDiscoveryOutput>(
-                serde_json::json!({"visibility":"unfiltered","graphs":[]})
-            )
-            .is_err()
-        );
-    }
-
     /// Every code says what it means and whether a server sends it, under
     /// which status; one that no HTTP response carries names the surface that
     /// sends it. The published enum lists every code once, in its wire
@@ -4028,6 +4054,25 @@ mod tests {
         assert_eq!(versioned("0.14.0", Some("stable"), Some(commit)), "0.14.0");
         assert_eq!(versioned("0.14.0", None, Some(commit)), "0.14.0");
         assert_eq!(versioned("0.14.0", None, None), "0.14.0");
+    }
+
+    #[test]
+    fn docs_links_name_the_release_tag_the_commit_or_nothing() {
+        use super::build::revision;
+        let commit = "9c2b3679e8f66062252e7ed6270a9478b4b77413";
+        assert_eq!(
+            revision("0.16.1", Some("stable"), Some(commit)).as_deref(),
+            Some("v0.16.1")
+        );
+        assert_eq!(
+            revision("0.16.1", Some("edge"), Some(commit)).as_deref(),
+            Some(commit)
+        );
+        assert_eq!(
+            revision("0.16.1", None, Some(commit)).as_deref(),
+            Some(commit)
+        );
+        assert_eq!(revision("0.16.1", None, None), None);
     }
 
     #[test]

@@ -646,7 +646,6 @@ fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
             swept.definition.workload.measured_step.clone(),
             recorded_environment(),
             swept.definition.protocol.reset,
-            Some(60),
         ),
     ];
     for refusal in refusals {
@@ -678,6 +677,7 @@ mod owned_server;
 #[cfg(unix)]
 mod supervised {
     use super::*;
+    use crate::executable::Executable;
     use crate::gqt_protocol::{
         ChildFrameV2, RepetitionInputV2, WORKER_PROTOCOL_VERSION, digest_worker_executable,
         write_frame,
@@ -701,13 +701,13 @@ printf '%s\n' "$frame"
 exit 0
 "#;
 
-    fn sidecar(worker: &Path, suffix: &str) -> PathBuf {
-        let mut path = worker.as_os_str().to_owned();
+    fn sidecar(worker: &Executable, suffix: &str) -> PathBuf {
+        let mut path = worker.name().as_os_str().to_owned();
         path.push(format!(".{suffix}"));
         PathBuf::from(path)
     }
 
-    fn write_sidecar_frame(worker: &Path, suffix: &str, frame: &ChildFrameV2) {
+    fn write_sidecar_frame(worker: &Executable, suffix: &str, frame: &ChildFrameV2) {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, frame).unwrap();
         std::fs::write(sidecar(worker, suffix), bytes).unwrap();
@@ -744,7 +744,7 @@ exit 0
 
         let (_guard, scripts, worker) = worker_script(EXCHANGE);
         let mut build = worker_build();
-        build.executable_sha256 = digest_worker_executable(&worker).unwrap();
+        build.executable_sha256 = digest_worker_executable(worker.path()).unwrap();
         write_sidecar_frame(
             &worker,
             "ready",
@@ -791,6 +791,7 @@ exit 0
                 expected_machine: None,
                 execution: execution.clone(),
                 repetition: 1,
+                repetition_started: Instant::now(),
                 case: bound.clone(),
                 worker_scratch_root: scratch.clone(),
                 deadline: Some(deadline),
@@ -830,6 +831,9 @@ exit 0
             .as_ref()
             .expect("a killed worker leaves containment evidence");
         assert_eq!(child.stage, "measure-timeout");
-        assert!(child.direct_child_reaped && child.process_group_gone);
+        assert!(
+            child.direct_child_reaped && child.process_group_gone,
+            "{child:?}"
+        );
     }
 }

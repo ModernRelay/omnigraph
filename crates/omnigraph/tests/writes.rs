@@ -790,22 +790,6 @@ fn operation_refusal(error: &OmniError, label: &str) -> bool {
     )
 }
 
-fn files_under(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
-    let mut files = std::collections::BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.insert(path);
-            }
-        }
-    }
-    files
-}
-
 async fn native_heads(db: &Omnigraph, table_keys: &[&str]) -> Vec<u64> {
     let snapshot = snapshot_main(db).await.unwrap();
     let mut heads = Vec::with_capacity(table_keys.len());
@@ -1453,6 +1437,87 @@ async fn load_csv_statement_probes_and_reads_its_source_once() {
             helpers::count_rows_branch(&db, "main", "node:Person").await,
             expected_rows
         );
+    }
+}
+
+/// The source probe, no row loaded: a readable `file://` object with its size, a missing
+/// one, a symlink to nothing, one outside every base, the default `Deny`. Rust: the engine
+/// surface `check --sources` calls, over a store no `.gqt` case reaches.
+#[tokio::test]
+async fn probe_external_source_answers_readable_missing_and_denied() {
+    use omnigraph::ExternalSourceProbe;
+    const SCHEMA: &str = "node Person { id: I64 @key name: String }";
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, "id,name\n2,bob\n").unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let missing = format!("file://{}", dir.path().join("absent.csv").display());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = format!("file://{}", outside_dir.path().join("people.csv").display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let db = Omnigraph::init(graph_dir.path().join("graph").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap()
+        .with_external_blob_policy(policy)
+        .unwrap();
+
+    assert_eq!(
+        db.probe_external_source(&source).await,
+        ExternalSourceProbe::Readable {
+            size: 14,
+            versioned: false
+        }
+    );
+    match db.probe_external_source(&missing).await {
+        ExternalSourceProbe::Missing(text) => assert!(
+            text.contains("could not resolve external Blob file target"),
+            "{text}"
+        ),
+        other => panic!("a missing object: {other:?}"),
+    }
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("dangling.csv");
+        std::os::unix::fs::symlink(dir.path().join("gone.csv"), &link_path).unwrap();
+        let dangling = format!("file://{}", link_path.display());
+        match db.probe_external_source(&dangling).await {
+            ExternalSourceProbe::Missing(text) => assert!(
+                text.contains("could not resolve external Blob file target"),
+                "{text}"
+            ),
+            other => panic!("a symlink to nothing: {other:?}"),
+        }
+    }
+    match db.probe_external_source(&outside).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("URI is outside every configured external Blob base"),
+            "{text}"
+        ),
+        other => panic!("a URI outside the base: {other:?}"),
+    }
+    assert_eq!(
+        helpers::count_rows_branch(&db, "main", "node:Person").await,
+        0,
+        "a probe loads no row"
+    );
+
+    let denying = Omnigraph::init(graph_dir.path().join("denying").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap();
+    match denying.probe_external_source(&source).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("new external Blob URI ingress is denied for this graph"),
+            "{text}"
+        ),
+        other => panic!("the default policy: {other:?}"),
     }
 }
 
@@ -3506,6 +3571,148 @@ async fn chained_updates_with_overlapping_predicate_respects_intermediate_value(
         post_version,
         pre_version + 1,
         "chained update must publish exactly once",
+    );
+}
+
+/// Issue 925: repeated updates to the same row in one mutation must retain
+/// only the latest pending version per id, so 16 sequential updates stay at
+/// 1 pending entity (instead of doubling past `KEYED_WRITE_MAX_ROWS`),
+/// repeated Blob-row updates keep retained payload bytes bounded, and
+/// unordered `load` duplicate-key / `@unique` refusals stay unchanged.
+#[tokio::test]
+async fn issue_925_multi_update_keeps_one_pending_version_and_preserves_load_semantics() {
+    use omnigraph::loader::LoadMode;
+
+    const SCHEMA: &str = r#"
+node Item {
+    label: String
+    step: I64
+}
+node Doc {
+    slug: String @key
+    tag: String @unique
+    note: String?
+    body: Blob?
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+
+    db.load_jsonl(
+        concat!(
+            r#"{"type":"Item","data":{"label":"solo","step":0}}"#,
+            "\n",
+            r#"{"type":"Doc","data":{"slug":"d1","tag":"t1","note":"v0","body":"base64:AQIDBA=="}}"#,
+            "\n",
+        ),
+        LoadMode::Merge,
+    )
+    .await
+    .unwrap();
+
+    // 1. 16 sequential updates on one unkeyed row: pre-fix this reads 2^(k-2)
+    //    copies and fails at statement 15 with `keyed entities for node:Item`
+    //    (16,384 > 8,192). Post-fix it retains 1 pending row and reports 16.
+    let mut updates = String::from("query sixteen_updates() {\n");
+    for step in 1..=16 {
+        updates.push_str(&format!(
+            "    update Item set {{ step: {step} }} where label = \"solo\"\n"
+        ));
+    }
+    updates.push_str("}\n");
+    let res = db
+        .mutate(
+            "main",
+            &updates,
+            "sixteen_updates",
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("16 sequential updates on one row must stay within keyed entity cap");
+    assert_eq!(res.affected_nodes, 16);
+    assert_eq!(count_rows(&db, "node:Item").await, 1);
+
+    // 2. Four sequential non-blob updates on a keyed Blob row with a tight
+    //    `write_max_bytes` (enough for 2 copies during a scan, less than 4
+    //    accumulated copies): retained payload bytes must reflect the latest
+    //    version so 4 updates succeed and preserve the Blob bytes.
+    let blob_payload = vec![0x5Au8; 1024];
+    use base64::Engine as _;
+    let b64 = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&blob_payload)
+    );
+    let blob_query = r#"set write_max_bytes = 3072;
+query four_blob_updates($b: String) {
+    insert Doc { slug: "d2", tag: "t2", note: "n0", body: $b }
+    update Doc set { note: "n1" } where slug = "d2"
+    update Doc set { note: "n2" } where slug = "d2"
+    update Doc set { note: "n3" } where slug = "d2"
+    update Doc set { note: "n4" } where slug = "d2"
+}"#;
+    let blob_res = db
+        .mutate(
+            "main",
+            blob_query,
+            "four_blob_updates",
+            &params(&[("$b", &b64)]),
+        )
+        .await
+        .expect("4 updates on a pending Blob row must not multiply retained payload bytes");
+    assert_eq!(blob_res.affected_nodes, 5);
+    let stored_blob = read_managed_blob_bytes(
+        &db,
+        ReadTarget::branch("main"),
+        node_blob_cell("Doc", "d2", "body"),
+    )
+    .await;
+    assert_eq!(&stored_blob[..], &blob_payload[..]);
+
+    // 3. Loads do not take the statement fold: a key repeated in one load's
+    //    input is refused in `append` and in `merge` mode alike, and so is a
+    //    `@unique` value shared by two keys. None of them writes a row.
+    for (label, mode, rows, refusal) in [
+        (
+            "append load with a repeated key",
+            LoadMode::Append,
+            [
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u1"}}"#,
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u2"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'dup'",
+        ),
+        (
+            "merge load with a repeated key",
+            LoadMode::Merge,
+            [
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r1","note":"first"}}"#,
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r2","note":"last"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'rep'",
+        ),
+        (
+            "merge load with one @unique value on two keys",
+            LoadMode::Merge,
+            [
+                r#"{"type":"Doc","data":{"slug":"m1","tag":"shared"}}"#,
+                r#"{"type":"Doc","data":{"slug":"m2","tag":"shared"}}"#,
+            ],
+            "@unique violation on Doc.tag: value 'shared'",
+        ),
+    ] {
+        let error = db
+            .load_jsonl(&format!("{}\n{}\n", rows[0], rows[1]), mode)
+            .await
+            .expect_err(label)
+            .to_string();
+        assert!(error.contains(refusal), "{label} must fail loudly: {error}");
+    }
+    assert_eq!(
+        count_rows(&db, "node:Doc").await,
+        2,
+        "no refused load wrote a row: only d1 and d2 remain"
     );
 }
 

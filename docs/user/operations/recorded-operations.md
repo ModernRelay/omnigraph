@@ -88,17 +88,25 @@ once the operation is terminal. Submitting the same id with the same request
 returns the existing record without starting work again. A lookup answers
 200 with the record, or `"lookup": "unknown"` when the record does not hold
 the id. `unknown` does not prove the operation never ran, and it is never a
-reason to resubmit the same work under the same id.
+reason to resubmit the same work under the same id. If an optimize run observes
+a newer writer admission on main, the server stops. Look up its original operation
+id on the current server, which settles the saved run or publication record.
 
 Earlier edge builds wrote `tables` and `more_tables`. If the cluster's
 operation record contains either field, submit, lookup and cancel return
 HTTP 409 with `operation_record_invalid` after upgrading. No copy of that
 record is valid for this build, so restoring one does not help. To recover,
 stop the server, move `__cluster/operations.json` out of the cluster root and
-start the server again. The next submission creates a new record. The old
+start the server again. Startup creates and stamps an empty record. The old
 record's results, resume position and eviction mark are lost: an earlier
 operation id answers `unknown` and is accepted as a new operation if it is
 submitted again, and the next full-catalog run starts at the first table.
+
+When restoring a valid copy of the operation record, stop the writer, confirm
+its I/O has settled and restart after restoration. Startup verifies the ledger ID
+and the previous admission stamp before transferring ownership. An existing
+record without a stamp stays in place. Recorded operations refuse with
+`operation_record_invalid`, and healthy graphs can still answer queries.
 
 | Refusal | Status |
 |---|---|
@@ -163,13 +171,28 @@ there, so successive bounded runs reach every table that fits the server's
 per-table ceilings; a table over one never moves that position
 ([table ceilings](#table-ceilings-and-the-byte-budget)).
 
-Cancellation stops the run at its next safe boundary. A run that already
-started its publication finishes it and reports that the cancellation arrived
-late; a run that had finished its tables with nothing to publish reports that
-instead. A shutdown and a deployment that affects the graph cancel the running
-operation the same way, and the record names the reason.
+Cancellation asks the run to stop at its next safe boundary. A cancel that
+the server answers 202 is on the operation's record as `cancellation_request`
+(`by`, the actor, and `at`, the time) before the answer. The field records the
+first caller request the server accepted; a second cancel does not replace it.
+The record keeps it through every ending, and the state keeps its usual
+meaning: `cancelled` means the run stopped; `succeeded` and `failed` mean the
+run ended for its own result; `interrupted` and `unsettled` mean the server or
+the graph went away, and say nothing about whether the run would have stopped.
+The answer and the ending are decided under one hold of the record gate, so a
+cancel is either answered with the final record (200, unchanged) or kept on it.
+An actor id longer than 256 bytes cannot be recorded, so its cancel is refused
+(`cancellation_actor_too_long`) and nothing changes.
 
-The record keeps the 32 newest terminal operations and the time of the newest
+While the record shows `publishing`, a cancel is recorded but no signal
+reaches the live run: it finishes its publication. A shutdown and a deployment
+that affect the graph signal the running operation too. They are not caller
+requests, so they leave no `cancellation_request`; the server logs each one
+with the operation id. A signalled run that stops ends `cancelled` with that
+reason; one that was past its last safe boundary ends as it would have.
+
+The record keeps up to the 32 newest terminal operations, fewer when their
+encoded size reaches the record's byte cap, and the time of the newest
 id it evicted: an older id answers `unknown`, and a submission under an id
 minted at or before that time is refused as expired, so an evicted operation
 never runs again. A retained id always answers its record first, whatever the

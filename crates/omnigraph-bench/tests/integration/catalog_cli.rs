@@ -92,7 +92,7 @@ fn shared_catalog_leaves_the_volume_to_the_host() {
             .unwrap()
             .definition;
     assert_eq!(shared.defaults.protocol.reset, None);
-    assert_eq!(shared.scenarios.len(), 80);
+    assert_eq!(shared.scenarios.len(), 82);
     let (filesystem, reset) = if cfg!(target_os = "macos") {
         ("apfs", "local-clonefile")
     } else {
@@ -183,7 +183,7 @@ fn human_and_machine_help_need_no_catalog_or_cache() {
     let help = run(directory.path(), &["help", "--json"], true);
     assert_eq!(help["value"]["config_version"], 2);
     let commands = help["value"]["commands"]["subcommands"].as_array().unwrap();
-    for name in ["list", "show", "run", "cache", "init", "help"] {
+    for name in ["list", "show", "check", "run", "cache", "init", "help"] {
         assert!(commands.iter().any(|c| c["name"] == name));
     }
     assert!(
@@ -817,6 +817,257 @@ fn the_catalog_names_no_environment_and_no_twin() {
     assert!(workloads.is_empty(), "{workloads:?}");
 }
 
+/// `check` on an empty graph of the fixture's schema: a workload that compiles
+/// passes with its rows ignored; one naming a property the schema lacks fails
+/// with the step and the compiler's error.
+#[test]
+fn check_runs_a_workload_on_an_empty_graph_and_names_the_step_that_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
+    fs::write(
+        directory.path().join("workloads/broken_read.gqt"),
+        read.replace("$i.val as val", "$i.nope as val"),
+    )
+    .unwrap();
+    for (workload, name) in [
+        ("workloads/tiny_read.gqt", "custom"),
+        ("workloads/broken_read.gqt", "broken"),
+    ] {
+        run(
+            directory.path(),
+            &[
+                "init",
+                "--fixture",
+                "fixtures/tiny_graph.gqt",
+                "--workload",
+                workload,
+                "--step",
+                "1",
+                "--name",
+                name,
+                "--output",
+                &format!("{name}.yaml"),
+                "--json",
+            ],
+            true,
+        );
+    }
+    let checked = run(
+        directory.path(),
+        &["check", "custom", "--catalog", "custom.yaml", "--json"],
+        true,
+    );
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 2, "{checked}");
+    let failed = run(
+        directory.path(),
+        &["check", "broken", "--catalog", "broken.yaml", "--json"],
+        false,
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(
+        failed["diagnostics"][0]["code"], "scenario_failed",
+        "{failed}"
+    );
+    assert_eq!(failed["diagnostics"][0]["path"], "broken", "{failed}");
+    let message = failed["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("step 1 (query)") && message.contains("nope"),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["value"]["scenarios"][0]["status"], "failed",
+        "{failed}"
+    );
+    assert_eq!(failed["value"]["scenarios"][0]["steps"], 2, "{failed}");
+}
+/// `check` relaxes what depends on the data and drops the fixture's loads: a
+/// fixture loading from a path that does not exist and a workload whose rows,
+/// shape and `affected:` count are wrong check `ok`.
+#[test]
+fn check_relaxes_data_expectations_and_drops_the_fixture_loads() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
+        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode append header\n--- expect ok\n";
+    fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
+    let workload = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt"))
+        .unwrap()
+        .replace("{\"key\":\"a\",\"val\":1}", "{\"key\":\"zzz\",\"val\":0}")
+        .replace("key: String\nval: I64", "key: I64\nval: String")
+        + "\n--- mutate\nquery add() { insert Item { key: \"c\", val: 3 } }\n--- expect affected: nodes=42 edges=3\n";
+    fs::write(directory.path().join("workloads/wrong_read.gqt"), workload).unwrap();
+    run(
+        directory.path(),
+        &[
+            "init",
+            "--fixture",
+            "fixtures/loading_graph.gqt",
+            "--workload",
+            "workloads/wrong_read.gqt",
+            "--step",
+            "1",
+            "--name",
+            "relaxed",
+            "--output",
+            "relaxed.yaml",
+            "--json",
+        ],
+        true,
+    );
+    let checked = run(
+        directory.path(),
+        &["check", "relaxed", "--catalog", "relaxed.yaml", "--json"],
+        true,
+    );
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 3, "{checked}");
+}
+/// `check --sources`: a present `file://` source `ok` named once with both scenarios, a
+/// missing one `missing`, a workload's source outside the fixture's directory `ok` and its
+/// `s3://` source `denied` as the run has them, a `--- csv` section no source; exit 0, 1, 2.
+#[test]
+fn check_sources_probes_every_load_csv_source_once_by_the_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    fs::create_dir(directory.path().join("sources")).unwrap();
+    let sources = directory.path().join("sources").canonicalize().unwrap();
+    fs::write(sources.join("items.csv"), "key,val\nc,3\n").unwrap();
+    fs::create_dir(directory.path().join("other")).unwrap();
+    let other = directory.path().join("other").canonicalize().unwrap();
+    fs::write(other.join("more.csv"), "key,val\ne,5\n").unwrap();
+    let present = format!("file://{}/items.csv", sources.display());
+    let missing = format!("file://{}/absent.csv", sources.display());
+    let elsewhere = format!("file://{}/more.csv", other.display());
+    let bucket = "s3://absent-bucket/items.csv";
+    let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
+        + &format!(
+            "\n--- mutate\nload csv \"{present}\" into node:Item mode append header\n--- expect ok\n"
+        );
+    fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
+    let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
+    fs::write(
+        directory.path().join("workloads/loading_read.gqt"),
+        read + &format!(
+            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode append header\n--- expect ok\n"
+        ),
+    )
+    .unwrap();
+    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    fs::write(
+        directory.path().join("sources.yaml"),
+        format!(
+            "version: 2\nscenarios:\n- id: clean\n  fixture: fixtures/loading_graph.gqt\n  workload: workloads/tiny_read.gqt\n{step}- id: loading\n  fixture: fixtures/loading_graph.gqt\n  workload: workloads/loading_read.gqt\n{step}suites:\n  both:\n  - clean\n  - loading\nrun:\n- clean\n"
+        ),
+    )
+    .unwrap();
+    let clean = run(
+        directory.path(),
+        &[
+            "check",
+            "clean",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["value"]["selection"], "clean", "{clean}");
+    assert_eq!(
+        clean["value"]["sources"],
+        serde_json::json!([{"uri": present, "status": "ok", "detail": "12 bytes, no version id", "scenarios": ["clean"]}]),
+        "{clean}"
+    );
+    let both = run(
+        directory.path(),
+        &[
+            "check",
+            "both",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ],
+        false,
+    );
+    assert_eq!(both["ok"], false, "{both}");
+    let rows = both["value"]["sources"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{both}");
+    let by_uri = |uri: &str| {
+        rows.iter()
+            .find(|row| row["uri"] == uri)
+            .unwrap_or_else(|| panic!("no row for {uri}: {both}"))
+    };
+    let absent = by_uri(&missing);
+    assert_eq!(absent["status"], "missing", "{both}");
+    assert!(
+        absent["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not resolve external Blob file target"),
+        "{both}"
+    );
+    assert_eq!(
+        absent["scenarios"],
+        serde_json::json!(["loading"]),
+        "{both}"
+    );
+    let shared = by_uri(&present);
+    assert_eq!(shared["status"], "ok", "{both}");
+    assert_eq!(
+        shared["scenarios"],
+        serde_json::json!(["clean", "loading"]),
+        "{both}"
+    );
+    let outside = by_uri(&elsewhere);
+    assert_eq!(outside["status"], "ok", "{both}");
+    assert_eq!(outside["detail"], "12 bytes, no version id", "{both}");
+    let refused = by_uri(bucket);
+    assert_eq!(refused["status"], "denied", "{both}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("new external Blob URI ingress is denied for this graph"),
+        "{both}"
+    );
+    let diagnostics = both["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2, "{both}");
+    assert_eq!(diagnostics[0]["code"], "source_missing", "{both}");
+    assert_eq!(diagnostics[0]["path"], missing, "{both}");
+    assert_eq!(diagnostics[1]["code"], "source_denied", "{both}");
+    assert_eq!(diagnostics[1]["path"], bucket, "{both}");
+    let unknown = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(directory.path())
+        .args([
+            "check",
+            "nope",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        unknown.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&unknown.stdout)
+    );
+}
 /// Two catalogs on one call: a name resolves in the first that declares it,
 /// `show` names that catalog, `list --json` answers one inventory per catalog.
 #[test]

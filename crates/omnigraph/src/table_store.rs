@@ -657,7 +657,7 @@ fn resolved_data_file_key<'a>(
     dataset: &'a Dataset,
     base_id: Option<u32>,
     path: &'a str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
         Some(base_id) => dataset
@@ -666,15 +666,16 @@ fn resolved_data_file_key<'a>(
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
-    Some((scheme_free_root(root), path))
+    Some((local_location(root), path))
 }
 
 /// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
 /// by a stored base path compares equal; a non-file scheme stays as it is.
-fn scheme_free_root(root: &str) -> &str {
-    root.strip_prefix("file://")
-        .unwrap_or(root)
-        .trim_end_matches('/')
+fn local_location(root: &str) -> String {
+    match crate::storage::LocalRoot::parse_as_written(root) {
+        Ok(local) if omnigraph_storage::names_local_path(root) => local.as_storage_str().to_owned(),
+        _ => root.trim_end_matches('/').to_owned(),
+    }
 }
 
 /// Whether two fragment incarnations hold byte-identical row data: same
@@ -1391,6 +1392,29 @@ async fn commit_detached(
         .map_err(|error| OmniError::storage(error).unpublished())
 }
 
+/// After a detached commit lands, and before anything publishes it: prove
+/// that every object the committed version added on `base` is still on the
+/// store and protected from `cleanup`'s orphan rule
+/// (`collector::verify_staged_objects`). Every table effect of an online
+/// writer passes here, through [`TableStore::commit_staged_detached`] or
+/// [`TableStore::commit_full_text_declarations`]; a refusal leaves the
+/// detached version as unpublished staging and the graph unchanged. The
+/// offline `omnigraph upgrade` conversion of `__manifest` stages and commits
+/// attached, without this check: its graph refuses every other opener, so no
+/// `cleanup` can run between its two steps.
+async fn verify_committed_objects(
+    base: &Dataset,
+    committed: &Dataset,
+    transactions: &[Transaction],
+) -> Result<()> {
+    let transactions: Vec<&Transaction> = transactions.iter().collect();
+    // Whatever stops the check, nothing is published: an opaque failure of
+    // it carries that evidence from here.
+    crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions)
+        .await
+        .map_err(OmniError::unpublished)
+}
+
 /// The columns of `columns` that hold no full-text segment once `effect`
 /// commits on `base` (or on `base` itself, with no effect). Decided from the
 /// base and the operation as Lance's manifest build decides, never by reading
@@ -1584,6 +1608,87 @@ struct PreflightedExternalBlob {
     object_size: u64,
     e_tag: Option<String>,
     version: Option<String>,
+}
+
+/// Why an external object's `HEAD` or `GET` gave no object: the URI resolves
+/// to no store, or the store answered with an error.
+enum ExternalObjectFault {
+    Resolve(String),
+    Store(object_store::Error),
+}
+
+impl ExternalObjectFault {
+    fn text(&self) -> String {
+        match self {
+            Self::Resolve(text) => text.clone(),
+            Self::Store(error) => error.to_string(),
+        }
+    }
+
+    fn into_error(self, uri: &str) -> OmniError {
+        OmniError::external_blob_source(uri, self.text())
+    }
+
+    /// The store's answer as a probe verdict: no object is `Missing`, a
+    /// refused credential or action `Denied`, everything else `Error`.
+    fn into_probe(self) -> ExternalSourceProbe {
+        let text = self.text();
+        match self {
+            Self::Store(object_store::Error::NotFound { .. }) => ExternalSourceProbe::Missing(text),
+            Self::Store(
+                object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. },
+            ) => ExternalSourceProbe::Denied(text),
+            Self::Resolve(_) | Self::Store(_) => ExternalSourceProbe::Error(text),
+        }
+    }
+}
+
+/// What one `load csv` source answers to the engine's probe
+/// ([`TableStore::probe_external_source`]): the policy's authorization, the
+/// `HEAD` every external read starts from, then one `GET` of the first byte
+/// under the `If-Match` and version the load's reads carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalSourceProbe {
+    /// The object is readable: its size, and whether the store named a
+    /// version id that every read of it is pinned to.
+    Readable { size: u64, versioned: bool },
+    /// The policy refused the URI, or the store refused the credential or the
+    /// action; the refusal as the policy or the store worded it.
+    Denied(String),
+    /// The store has no object at the URI.
+    Missing(String),
+    /// The URI resolves to no store, or the store answered otherwise (a
+    /// timeout, an object replaced between the `HEAD` and the `GET`).
+    Error(String),
+}
+
+/// The `HEAD` every external read starts from: the store and path the
+/// registry resolves `normalized` to, then the object's metadata.
+async fn head_external_object(
+    registry: Arc<lance::io::ObjectStoreRegistry>,
+    normalized: NormalizedExternalBlobUri,
+) -> std::result::Result<PreflightedExternalBlob, ExternalObjectFault> {
+    let uri = normalized.as_str().to_string();
+    let (store, path) = lance::io::ObjectStore::from_uri_and_params(
+        registry,
+        &uri,
+        &lance::io::ObjectStoreParams::default(),
+    )
+    .await
+    .map_err(|error| ExternalObjectFault::Resolve(error.to_string()))?;
+    crate::instrumentation::record_external_blob_probe();
+    let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+        .await
+        .map_err(ExternalObjectFault::Store)?;
+    Ok(PreflightedExternalBlob {
+        normalized_uri: normalized,
+        store,
+        path,
+        object_size: meta.size,
+        e_tag: meta.e_tag,
+        version: meta.version,
+    })
 }
 
 /// One external object as a `load csv` statement captured it: the bytes of
@@ -1787,6 +1892,22 @@ impl PreflightedExternalBlob {
         Ok(Arc::<[u8]>::from(bytes.as_ref()))
     }
 
+    /// `range` as one `get_opts` request under the probe's `If-Match` and
+    /// version, the store's answer as given.
+    async fn get_range_pinned(
+        &self,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<object_store::GetResult, object_store::Error> {
+        crate::instrumentation::external_payload_read_stall().await;
+        let options = object_store::GetOptions {
+            if_match: self.e_tag.clone(),
+            version: self.version.clone(),
+            range: Some(object_store::GetRange::Bounded(range)),
+            ..Default::default()
+        };
+        self.store.inner.get_opts(&self.path, options).await
+    }
+
     /// `range` as one `get_opts` response under the probe's `If-Match` and
     /// version, its size, validator and range checked against the probe; a
     /// local object's range is one blocking read, never the 8 KiB chunk stream.
@@ -1805,17 +1926,8 @@ impl PreflightedExternalBlob {
         let capacity = usize::try_from(length).map_err(|_| {
             OmniError::external_blob_source(uri, "external Blob range does not fit usize")
         })?;
-        crate::instrumentation::external_payload_read_stall().await;
-        let options = object_store::GetOptions {
-            if_match: self.e_tag.clone(),
-            version: self.version.clone(),
-            range: Some(object_store::GetRange::Bounded(range.clone())),
-            ..Default::default()
-        };
         let response = self
-            .store
-            .inner
-            .get_opts(&self.path, options)
+            .get_range_pinned(range.clone())
             .await
             .map_err(|error| match error {
                 object_store::Error::Precondition { .. }
@@ -2281,28 +2393,10 @@ impl TableStore {
             let registry = Arc::clone(&registry);
             async move {
                 let uri = normalized.as_str().to_string();
-                let (store, path) = lance::io::ObjectStore::from_uri_and_params(
-                    registry,
-                    &uri,
-                    &lance::io::ObjectStoreParams::default(),
-                )
-                .await
-                .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                crate::instrumentation::record_external_blob_probe();
-                let meta = object_store::ObjectStoreExt::head(store.inner.as_ref(), &path)
+                let blob = head_external_object(registry, normalized)
                     .await
-                    .map_err(|error| OmniError::external_blob_source(&uri, error.to_string()))?;
-                Ok::<_, OmniError>((
-                    aliases,
-                    Arc::new(PreflightedExternalBlob {
-                        normalized_uri: normalized,
-                        store,
-                        path,
-                        object_size: meta.size,
-                        e_tag: meta.e_tag,
-                        version: meta.version,
-                    }),
-                ))
+                    .map_err(|fault| fault.into_error(&uri))?;
+                Ok::<_, OmniError>((aliases, Arc::new(blob)))
             }
         }))
         .buffer_unordered(EXTERNAL_BLOB_PROBE_CONCURRENCY)
@@ -2349,6 +2443,43 @@ impl TableStore {
         Ok(ExternalSource {
             blob: Arc::clone(entry),
         })
+    }
+
+    /// One `load csv` source as the loader would meet it, no payload read: the
+    /// policy's authorization, the `HEAD` every external read starts from,
+    /// then one `GET` of the first byte under the `If-Match` and version the
+    /// load's reads carry, so the store authorizes the exact requests a load
+    /// sends. An empty object has no byte to read, so its `HEAD` alone
+    /// answers. Nothing is parsed, staged or written.
+    pub(crate) async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
+        let normalized = match self.external_blob_policy.authorize(uri) {
+            Ok(normalized) => normalized,
+            Err(error @ OmniError::ExternalBlobPolicy { .. }) => {
+                return ExternalSourceProbe::Denied(error.to_string());
+            }
+            Err(error) if crate::blob::file_target_is_missing(uri) => {
+                return ExternalSourceProbe::Missing(error.to_string());
+            }
+            Err(error) => return ExternalSourceProbe::Error(error.to_string()),
+        };
+        let registry = crate::lance_access::external_source_registry(&self.session);
+        let blob = match head_external_object(registry, normalized).await {
+            Ok(blob) => blob,
+            Err(fault) => return fault.into_probe(),
+        };
+        if blob.object_size > 0 {
+            let bytes = match blob.get_range_pinned(0..1).await {
+                Ok(response) => response.bytes().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = bytes {
+                return ExternalObjectFault::Store(error).into_probe();
+            }
+        }
+        ExternalSourceProbe::Readable {
+            size: blob.object_size,
+            versioned: blob.version.is_some(),
+        }
     }
 
     // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no
@@ -3814,8 +3945,10 @@ impl TableStore {
     // the caller (typically `MutationStaging` or the loader's accumulator)
     // and committed at end-of-query via `commit_staged`. On failure the
     // fragments remain unreferenced; `cleanup`'s collector deletes them under
-    // its orphan rule once they are older than Lance's unverified-object age
-    // (`collector::UNVERIFIED_THRESHOLD_DAYS`).
+    // its orphan rule once the store dates them older than Lance's
+    // unverified-object age (`collector::UNVERIFIED_THRESHOLD_DAYS`). A write
+    // whose detached commit lands proves its objects younger than that before
+    // it publishes (`verify_committed_objects`).
     //
     // The extracted `Vec<Fragment>` is for read-your-writes within the same
     // query: subsequent ops construct a `Scanner` and call
@@ -4863,15 +4996,20 @@ impl TableStore {
             declared_full_text,
         )
         .await?;
+        let base = ds.clone();
+        let effect = staged.transaction.clone();
         let mut dataset =
             commit_detached(ds, staged.transaction, staged.commit_metadata.affected_rows).await?;
+        let mut committed = vec![effect];
         if let Some(mut declaration) = self
             .stage_full_text_declarations(&dataset, &undeclared)
             .await?
         {
             witness.stamp(&mut declaration);
+            committed.push(declaration.clone());
             dataset = commit_detached(Arc::new(dataset), declaration, None).await?;
         }
+        verify_committed_objects(&base, &dataset, &committed).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok((dataset, identity))
     }
@@ -4893,7 +5031,10 @@ impl TableStore {
             return Ok(None);
         };
         witness.stamp(&mut declaration);
+        let base = ds.clone();
+        let committed = declaration.clone();
         let dataset = commit_detached(ds, declaration, None).await?;
+        verify_committed_objects(&base, &dataset, &[committed]).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok(Some((dataset, identity)))
     }

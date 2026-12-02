@@ -9,6 +9,7 @@ use clap::{Args, CommandFactory, Subcommand, ValueEnum};
 use omnigraph_bench::catalog::{
     self, Catalog, ConfigV2, Defaults, FixtureInput, ProtocolOverrides, Scenario,
 };
+use omnigraph_bench::check::{PointCheck, SourceProbes, check_point};
 use omnigraph_bench::dataset_cache::{self, CacheInspection, CacheState, SourceAvailability};
 use omnigraph_bench::discovery;
 use omnigraph_bench::gqt_case::{self, GqtFixture, MeasuredStep};
@@ -52,6 +53,16 @@ pub struct ShowArgs {
     /// Inspect parser operation ordinals/text in this cwd-relative GQT file.
     #[arg(long, conflicts_with_all = ["config", "catalog"])]
     pub workload: Option<PathBuf>,
+    #[command(flatten)]
+    pub catalog: CatalogArgs,
+}
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// A suite or a scenario of the selected catalogs.
+    pub name: String,
+    /// Probe every `load csv` source of the selected scenarios instead of running them: the engine's HEAD and one GET of the first byte under the policy its load runs under (a fixture's source policy for the fixture's URIs; for the workload's, the product's own: a file:// source under its directory, any other scheme refused), no row loaded; one row per distinct URI. Exit 0 when every source is ok, 1 otherwise, 2 on a selection that names nothing.
+    #[arg(long)]
+    pub sources: bool,
     #[command(flatten)]
     pub catalog: CatalogArgs,
 }
@@ -179,9 +190,13 @@ pub fn load_for(args: &CatalogArgs, selector: Option<&str>) -> Result<Catalog, V
         format!("unknown suite or scenario '{name}' in {paths}"),
     ))
 }
+/// The JSON a failed catalog command reports, for a caller that picks the stream.
+pub fn failure_report(diagnostics: &[Diagnostic]) -> Value {
+    json!({"cli_output_version":1,"ok":false,"diagnostics":diagnostics})
+}
 pub fn failure(diagnostics: Vec<Diagnostic>, json_output: bool) -> ExitCode {
     if json_output {
-        print_json_success(&json!({"cli_output_version":1,"ok":false,"diagnostics":diagnostics}));
+        print_json_success(&failure_report(&diagnostics));
         ExitCode::FAILURE
     } else {
         print_diagnostics(&diagnostics)
@@ -287,6 +302,185 @@ pub fn list(args: ListArgs) -> ExitCode {
         success(&json!({"catalogs": inventories}), true)
     } else {
         success(&inventories.swap_remove(0), true)
+    }
+}
+
+/// One scenario under `check`: `ok`, `failed` with the step and its error,
+/// or `skipped` with the reason.
+#[derive(Debug, Serialize)]
+struct CheckedScenario {
+    id: String,
+    status: &'static str,
+    steps: usize,
+    detail: Option<String>,
+}
+
+/// Every scenario of a suite, or one scenario, run on a graph built from its
+/// fixture without its data (the schema, the declared branches and the
+/// fixture's own steps minus every `load csv`, no seed rows) with the data
+/// expectations relaxed: the proof that the entry parses, compiles, plans
+/// and executes, before any fixture is built. Exit 1 names every scenario
+/// that did not.
+pub async fn check(args: CheckArgs) -> ExitCode {
+    let json_output = args.catalog.json;
+    let selection_failure = |diagnostics: Vec<Diagnostic>| {
+        let code = failure(diagnostics, json_output);
+        if args.sources {
+            ExitCode::from(2)
+        } else {
+            code
+        }
+    };
+    let catalog = match load_for(&args.catalog, Some(&args.name)) {
+        Ok(catalog) => catalog,
+        Err(e) => return selection_failure(e),
+    };
+    let ids = match catalog.selection(Some(&args.name)) {
+        Ok(ids) => ids,
+        Err(e) => return selection_failure(e),
+    };
+    if args.sources {
+        return check_sources(&catalog, &args.name, &ids, json_output).await;
+    }
+    let mut checked = Vec::with_capacity(ids.len());
+    for id in &ids {
+        checked.push(check_scenario(&catalog, id).await);
+    }
+    let diagnostics: Vec<Diagnostic> = checked
+        .iter()
+        .filter(|scenario| scenario.status == "failed")
+        .map(|scenario| {
+            Diagnostic::error(
+                "scenario_failed",
+                &scenario.id,
+                scenario.detail.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    if json_output {
+        let value = json!({"catalog": catalog.path, "selection": args.name, "scenarios": checked});
+        if diagnostics.is_empty() {
+            return success(&value, true);
+        }
+        print_json_success(
+            &json!({"cli_output_version":1,"ok":false,"value":value,"diagnostics":diagnostics}),
+        );
+        return ExitCode::FAILURE;
+    }
+    for scenario in &checked {
+        let detail = scenario
+            .detail
+            .as_deref()
+            .map_or_else(String::new, |detail| {
+                format!(": {}", detail.replace('\n', "; "))
+            });
+        println!(
+            "{:<8}{}  {} step(s){detail}",
+            scenario.status, scenario.id, scenario.steps
+        );
+    }
+    println!(
+        "{} scenario(s), {} finding(s)",
+        checked.len(),
+        diagnostics.len()
+    );
+    if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        print_diagnostics(&diagnostics)
+    }
+}
+
+/// `check --sources`: the selection's sources through `SourceProbes`, one row
+/// per distinct URI; exit 1 names every source that is not `ok` and every
+/// scenario whose sources could not be listed.
+async fn check_sources(
+    catalog: &Catalog,
+    name: &str,
+    ids: &[String],
+    json_output: bool,
+) -> ExitCode {
+    let mut probes = SourceProbes::default();
+    let mut diagnostics = Vec::new();
+    for id in ids {
+        let points = match catalog.points(id) {
+            Ok(points) => points,
+            Err(found) => {
+                let messages: Vec<String> = found.into_iter().map(|d| d.message).collect();
+                diagnostics.push(Diagnostic::error(
+                    "scenario_failed",
+                    id,
+                    messages.join("; "),
+                ));
+                continue;
+            }
+        };
+        if let Err(detail) = probes.probe_point(id, &points.plans[0]).await {
+            diagnostics.push(Diagnostic::error("scenario_failed", id, detail));
+        }
+    }
+    let sources = probes.rows();
+    diagnostics.extend(
+        sources
+            .iter()
+            .filter(|source| source.status != "ok")
+            .map(|source| {
+                Diagnostic::error(
+                    format!("source_{}", source.status),
+                    &source.uri,
+                    source.detail.clone(),
+                )
+            }),
+    );
+    if json_output {
+        let value = json!({"catalog": catalog.path, "selection": name, "sources": sources});
+        if diagnostics.is_empty() {
+            return success(&value, true);
+        }
+        print_json_success(
+            &json!({"cli_output_version":1,"ok":false,"value":value,"diagnostics":diagnostics}),
+        );
+        return ExitCode::FAILURE;
+    }
+    for source in &sources {
+        println!(
+            "{:<8}{}  {}  [{}]",
+            source.status,
+            source.uri,
+            source.detail.replace('\n', "; "),
+            source.scenarios.join(", ")
+        );
+    }
+    println!(
+        "{} source(s), {} finding(s)",
+        sources.len(),
+        diagnostics.len()
+    );
+    if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        print_diagnostics(&diagnostics)
+    }
+}
+
+async fn check_scenario(catalog: &Catalog, id: &str) -> CheckedScenario {
+    let verdict = |status: &'static str, steps: usize, detail: Option<String>| CheckedScenario {
+        id: id.to_string(),
+        status,
+        steps,
+        detail,
+    };
+    let points = match catalog.points(id) {
+        Ok(points) => points,
+        Err(diagnostics) => {
+            let messages: Vec<String> = diagnostics.into_iter().map(|d| d.message).collect();
+            return verdict("failed", 0, Some(messages.join("; ")));
+        }
+    };
+    match check_point(&points.plans[0]).await {
+        PointCheck::Ok { steps } => verdict("ok", steps, None),
+        PointCheck::Skipped { reason } => verdict("skipped", 0, Some(reason)),
+        PointCheck::Failed { steps, detail } => verdict("failed", steps, Some(detail)),
     }
 }
 
@@ -576,7 +770,6 @@ fn generate(args: &InitArgs) -> Result<PathBuf, Vec<Diagnostic>> {
                     text: operation.source,
                 }),
             repetitions: None,
-            deadline_seconds: None,
             protocol: ProtocolOverrides::default(),
         }],
         suites: BTreeMap::new(),
@@ -596,7 +789,7 @@ fn generate(args: &InitArgs) -> Result<PathBuf, Vec<Diagnostic>> {
     Ok(output)
 }
 
-const CONFIG_HELP: &str = "Config version 2\n\nfixtures/ contains starting-state GQT; workloads/ contains operations and checks.\nbenchmarks.yaml defines scenarios once, optional suites of scenario IDs, and an explicit run list.\n\nrun NAME selects one scenario or suite. run --config FILE uses only FILE's run list.\n--catalog DIR|FILE, repeatable, reads several catalogs: a name resolves in the first that declares it, run and report use that one, list prints every catalog, show names the one it read.\nWithout --config or --catalog, explicit paths, filenames with a suffix, and existing local entries use the legacy case loader.\nUse ./NAME to force a case path; use --config to select a catalog name even if a local entry has that name.\nPaths inside YAML are relative to that YAML's directory and must stay inside it.\n--config and --catalog never fall back if a file is missing or invalid.\n\nEach scenario needs id, fixture, workload and measured_step (ordinal plus exact operation text).\nA workload with a `--- concurrent measured` block needs no measured_step: the block is the measured step, and the workload's `--- bench` section gives its warmup, duration, repetitions and one swept name, a point per value.\nrun --warmup-seconds and --duration-seconds replace the section's two values for one run without moving the point.\nA fixture is a GQT path, or {kind: registered, reference: ..., preparation: ...}.\nDefaults: repetitions=5, deadline_seconds=60; a scenario names what is measured, never where.\nThe run supplies the environment (--server, a provisioned graph; --store, a fixture store at the clone reset level, with --backend for an s3:// store; --store with --server-product, the build's omnigraph-server started per repetition at the rebuild reset level; the host's local default, APFS/clonefile on macOS or XFS/plain-copy elsewhere, otherwise) and the reset level follows it;\nenvironment and protocol are expanded before identity: per-phase attribution, manual schedule, monotonic timer.\nScenario fields override defaults; run --repetitions overrides only sample quantity.\ndeadline_seconds: null disables the measurement deadline, not the supervisor watchdog.\nProtocol overrides are attribution, schedule, reset and timer; deadline_seconds is a scenario/default field.\n\nCopy benchmarks/custom.example.yaml, or generate a checked config:\n  omnigraph-bench show --workload benchmarks/workloads/tiny_read.gqt\n  omnigraph-bench init --fixture benchmarks/fixtures/tiny_graph.gqt --workload benchmarks/workloads/tiny_read.gqt --step 1 --output custom.yaml\n  omnigraph-bench run --config custom.yaml\n";
+const CONFIG_HELP: &str = "Config version 2\n\nfixtures/ contains starting-state GQT; workloads/ contains operations and checks.\nbenchmarks.yaml defines scenarios once, optional suites of scenario IDs, and an explicit run list.\n\nrun NAME selects one scenario or suite. run --config FILE uses only FILE's run list.\n--catalog DIR|FILE, repeatable, reads several catalogs: a name resolves in the first that declares it, run and report use that one, list prints every catalog, show names the one it read.\nWithout --config or --catalog, explicit paths, filenames with a suffix, and existing local entries use the legacy case loader.\nUse ./NAME to force a case path; use --config to select a catalog name even if a local entry has that name.\nPaths inside YAML are relative to that YAML's directory and must stay inside it.\n--config and --catalog never fall back if a file is missing or invalid.\n\nEach scenario needs id, fixture, workload and measured_step (ordinal plus exact operation text).\nA workload with a `--- concurrent measured` block needs no measured_step: the block is the measured step, and the workload's `--- bench` section gives its warmup, duration, repetitions and one swept name, a point per value.\nrun --warmup-seconds and --duration-seconds replace the section's two values for one run without moving the point.\nA fixture is a GQT path, or {kind: registered, reference: ..., preparation: ...}.\nDefaults: repetitions=5; a scenario names what is measured, never where; its budget is the workload's timeout_ms.\nThe run supplies the environment (--server, a provisioned graph; --store, a fixture store at the clone reset level, with --backend for an s3:// store; --store with --server-product, the build's omnigraph-server started per repetition at the rebuild reset level; the host's local default, APFS/clonefile on macOS or XFS/plain-copy elsewhere, otherwise) and the reset level follows it;\nenvironment and protocol are expanded before identity: per-phase attribution, manual schedule, monotonic timer.\nScenario fields override defaults; run --repetitions overrides only sample quantity.\nProtocol overrides are attribution, schedule, reset and timer; the budget is never a catalog field.\n\nCopy benchmarks/custom.example.yaml, or generate a checked config:\n  omnigraph-bench show --workload benchmarks/workloads/tiny_read.gqt\n  omnigraph-bench init --fixture benchmarks/fixtures/tiny_graph.gqt --workload benchmarks/workloads/tiny_read.gqt --step 1 --output custom.yaml\n  omnigraph-bench run --config custom.yaml\n";
 const CACHE_HELP: &str = "Cache inspection is read-only and never builds, restores, cleans or quarantines data.\n\n  omnigraph-bench cache status tiny-read --json\n  omnigraph-bench cache status tiny-read --verify --json\n  omnigraph-bench cache list --limit 100 --json\n\nThe default cache is target/gqt-datasets relative to cwd. Use the same --dataset-cache path for run and status.\nKeys bind recipe, engine/builder, backend/reset, cache location, required indexes and registered-source identity.\nHistorical variants may exist while the current scenario has a cache miss.\nSource: available, missing, invalid, unbound. Cache: missing, present, cached, busy, invalid, incomplete, unknown.\npresent checks published evidence; --verify audits full bytes before reporting cached.\nbusy returns immediately for a held lease. Missing or unbound sources give unknown cache status.\nStatus inspects the host's local environment; a served run reads a provisioned graph and uses no dataset cache.\nA status is a snapshot, not a reservation. Cache missing is a successful observation; inability to inspect fails.\nrun builds missing fixtures unless --no-build is supplied. dataset build prepares fixtures explicitly.\nLegacy dataset validate acquires a lease and stages worker files; use cache status for read-only inspection.\n";
 
 pub fn help(args: HelpArgs) -> ExitCode {
@@ -615,10 +808,10 @@ pub fn help(args: HelpArgs) -> ExitCode {
         return success(
             &json!({"config_version":catalog::CONFIG_VERSION,"cli_output_version":1,"runner_output_version":RUNNER_OUTPUT_VERSION,
                 "commands":command_schema(&command),
-                "required_combinations": {"show":"exactly one of NAME or --workload; --workload conflicts with --config", "run":"NAME or config run list; --dataset/--queries overrides require a legacy YAML case path", "init":"--fixture, --workload, --step and --output", "served_run":"--server requires --graph and --server-receipt; --network-position (same-host, same-region, remote; default same-host) is a level of the point; --server-token-env names an optional credential environment variable; all selected scenarios must match one receipt and have a served door; explicit --dataset/--queries pairs refuse --server; served runs refuse --no-build and --fixture; for run, --dataset-cache is the client scratch root", "owned_server_run":"--server-product requires a local --store and refuses --server, --backend, an s3:// store and a local route; --server-product=<path> names the server binary and the bare flag takes omnigraph-server beside the product binary; under --at the flag is bare and every ref is <ref>=<path>; a measured block runs at most 64 sessions"},"config_help":CONFIG_HELP,"cache_help":CACHE_HELP,
+                "required_combinations": {"show":"exactly one of NAME or --workload; --workload conflicts with --config", "check":"NAME, a suite or a scenario; its fixture is a GQT file with a schema, a registered fixture is skipped; --sources probes every load csv source of the selection instead (exit 0 every source ok, 1 a source denied, missing or in error, 2 a selection that names nothing)", "run":"NAME or config run list; --dataset/--queries overrides require a legacy YAML case path", "init":"--fixture, --workload, --step and --output", "served_run":"--server requires --graph and --server-receipt; --network-position (same-host, same-region, remote; default same-host) is a level of the point; --server-token-env names an optional credential environment variable; all selected scenarios must match one receipt and have a served door; explicit --dataset/--queries pairs refuse --server; served runs refuse --no-build and --fixture; for run, --dataset-cache is the client scratch root", "owned_server_run":"--server-product requires a local --store and refuses --server, --backend, an s3:// store and a local route; --server-product=<path> names the server binary and the bare flag takes omnigraph-server beside the product binary; under --at the flag is bare and every ref is <ref>=<path>; a measured block runs at most 64 sessions"},"config_help":CONFIG_HELP,"cache_help":CACHE_HELP,
                 "output":{"inspection":"cli_output_version=1, ok, value, diagnostics","execution":"runner_output_version=2 with archive/partial-failure evidence","errors":"severity, code, path, message; JSON stdout only"},
-                "effects":{"help/list/show/cache":"read-only; no database execution","init":"creates one new YAML file","run/dataset":"embedded builds, restores or executes; served reads an already provisioned graph without reset; run may publish to an explicitly selected archive"},
-                "examples":["omnigraph-bench list fixtures --json","omnigraph-bench list workloads --json","omnigraph-bench list scenarios --json","omnigraph-bench show tiny-read --json","omnigraph-bench run tiny-read","omnigraph-bench run --config benchmarks/custom.example.yaml","omnigraph-bench cache status tiny-read --json"]
+                "effects":{"help/list/show/cache":"read-only; no database execution","check":"embedded: per scenario a graph in a temporary directory built from the fixture without its data (schema, branches, the fixture's steps minus load csv), the workload's steps run on it with the data expectations relaxed; nothing is cached, recorded or kept; --sources: per scenario a graph of the fixture's schema in a temporary directory, the fixture's URIs under the fixture's source policy and the workload's under the policy the product's mutate installs for a load csv (a file:// source under its own directory, any other scheme refused), one HEAD and one GET of the first byte per distinct load csv URI with the process's credentials, no row loaded","init":"creates one new YAML file","run/dataset":"embedded builds, restores or executes; served reads an already provisioned graph without reset; run may publish to an explicitly selected archive"},
+                "examples":["omnigraph-bench list fixtures --json","omnigraph-bench list workloads --json","omnigraph-bench list scenarios --json","omnigraph-bench show tiny-read --json","omnigraph-bench check tiny-read","omnigraph-bench check tiny-read --sources --json","omnigraph-bench run tiny-read","omnigraph-bench run --config benchmarks/custom.example.yaml","omnigraph-bench cache status tiny-read --json"]
             }),
             true,
         );

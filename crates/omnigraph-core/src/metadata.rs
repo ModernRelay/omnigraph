@@ -357,29 +357,15 @@ impl TableVersionMetadata {
 pub fn object_store_path_from_uri(uri: &str) -> Result<String> {
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            if uri.strip_prefix("file://").is_some() {
-                let path = url::Url::parse(uri)
-                    .map_err(|e| {
-                        OmniError::manifest_internal(format!("invalid file uri '{}': {}", uri, e))
-                    })?
-                    .to_file_path()
-                    .map_err(|_| {
-                        OmniError::manifest_internal(format!("invalid file uri '{}'", uri))
-                    })?;
-                Ok(path.to_string_lossy().to_string())
+            if omnigraph_storage::names_local_path(uri) && uri.starts_with("file://") {
+                Ok(omnigraph_storage::LocalRoot::parse_as_written(uri)?
+                    .as_storage_str()
+                    .to_owned())
             } else {
                 Ok(uri.to_string())
             }
         }
-        StorageKind::S3 => {
-            let url = url::Url::parse(uri).map_err(|e| {
-                OmniError::manifest_internal(format!(
-                    "invalid remote object-store uri '{}': {}",
-                    uri, e
-                ))
-            })?;
-            Ok(omnigraph_storage::s3_object_key(uri, &url))
-        }
+        StorageKind::S3 => Ok(omnigraph_storage::s3_object_key(uri)?),
         StorageKind::Azure | StorageKind::Gcs => {
             let url = url::Url::parse(uri).map_err(|e| {
                 OmniError::manifest_internal(format!(

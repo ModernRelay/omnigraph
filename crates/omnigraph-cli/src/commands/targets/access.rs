@@ -62,7 +62,10 @@ pub(crate) async fn run_access(
             let binding = crate::scope::capture_storage_binding(target)?;
             let snapshot = graph_snapshot(&binding, graph).await?;
             let actor = crate::helpers::resolve_actor(input, actor, stderr)?;
-            ("direct", snapshot_access(&snapshot, graph, actor, &args)?)
+            (
+                "direct",
+                snapshot_access(&snapshot, graph, None, actor, &args)?,
+            )
         }
         TargetBinding::DirectGraph { .. } => {
             let actor = crate::helpers::resolve_actor(input, actor, stderr)?;
@@ -153,7 +156,10 @@ fn quarantined(graph: &str, reasons: &[&str]) -> color_eyre::Report {
 /// quarantined graph's bundle is withheld from the snapshot and an unknown
 /// graph has none, so an absent bundle means "no policy" only for a served
 /// graph; the others refuse as a server refuses them.
-fn served_graph(snapshot: &omnigraph_cluster::ServingSnapshot, graph: &str) -> Result<()> {
+fn served_graph<'a>(
+    snapshot: &'a omnigraph_cluster::ServingSnapshot,
+    graph: &str,
+) -> Result<&'a omnigraph_cluster::ServingGraph> {
     if snapshot
         .quarantined_graphs
         .iter()
@@ -164,20 +170,19 @@ fn served_graph(snapshot: &omnigraph_cluster::ServingSnapshot, graph: &str) -> R
             &graph_reasons(&snapshot.diagnostics, graph),
         ));
     }
-    if !snapshot
+    snapshot
         .graphs
         .iter()
-        .any(|served| served.graph_id == graph)
-    {
-        return Err(CodedRefusal::report(
-            ErrorCode::NotFound,
-            format!(
-                "graph `{graph}` is not applied (applied graphs: [{}])",
-                snapshot.applied_graphs.join(", ")
-            ),
-        ));
-    }
-    Ok(())
+        .find(|served| served.graph_id == graph)
+        .ok_or_else(|| {
+            CodedRefusal::report(
+                ErrorCode::NotFound,
+                format!(
+                    "graph `{graph}` is not applied (applied graphs: [{}])",
+                    snapshot.applied_graphs.join(", ")
+                ),
+            )
+        })
 }
 
 /// Once the cluster serves `graph`, the bundle the cluster's binding rule
@@ -187,10 +192,17 @@ fn served_graph(snapshot: &omnigraph_cluster::ServingSnapshot, graph: &str) -> R
 fn snapshot_access(
     snapshot: &omnigraph_cluster::ServingSnapshot,
     graph: &str,
+    physical_root: Option<&str>,
     actor: Option<String>,
     args: &AccessArgs,
 ) -> Result<AccessOutput> {
-    served_graph(snapshot, graph)?;
+    let served = served_graph(snapshot, graph)?;
+    if physical_root.is_some_and(|root| Some(root) != served.root.to_str()) {
+        return Err(CodedRefusal::report(
+            ErrorCode::NotFound,
+            format!("the selected root is not the applied incarnation of graph `{graph}`"),
+        ));
+    }
     let engine = snapshot
         .graph_policy(graph)
         .map(|bundle| omnigraph_policy::PolicyEngine::load_graph_from_source(&bundle.source, graph))
@@ -245,7 +257,13 @@ async fn store_access(
     if let Some(member) = member {
         let root = binding.for_uri(&member.root)?;
         let snapshot = graph_snapshot(&root, &member.graph_id).await?;
-        return snapshot_access(&snapshot, &member.graph_id, actor, args);
+        return snapshot_access(
+            &snapshot,
+            &member.graph_id,
+            Some(binding.uri()),
+            actor,
+            args,
+        );
     }
     require_standalone_graph(&binding).await?;
     AccessOutput::evaluate(

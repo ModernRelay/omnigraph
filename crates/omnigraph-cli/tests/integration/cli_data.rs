@@ -1,6 +1,7 @@
 //! Data commands: load/query/mutate/branch/commit/export/snapshot/policy/embed/maintenance.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use assert_cmd::Command;
@@ -1182,6 +1183,156 @@ fn scan_access(graph: &std::path::Path, query: &std::path::Path, branch: &str) -
         detail["access"].as_str().unwrap().to_string(),
         detail["index"].clone(),
     )
+}
+
+/// The claim and the maintenance publication must run in the same CLI
+/// process. A fresh reader can inspect the epoch without adopting it.
+#[test]
+fn direct_writer_claim_ends_with_its_command_issue_1528() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let index = parse_stdout_json(&output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(index["branch"], "main");
+
+    let observe = || {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == "main")
+            .unwrap()
+            .clone()
+    };
+    let first = observe();
+    assert_eq!(first["writer_epoch"], 1);
+    assert_eq!(first["held"], false);
+
+    let stale = output_failure(
+        cli()
+            .args(["branch", "create", "peer", "--json", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(parse_stdout_json(&stale)["code"], "writer_fenced");
+    output_success(
+        cli()
+            .args(["branch", "create", "peer", "--claim", "--target"])
+            .arg(&graph),
+    );
+    let claimed = observe();
+    assert_eq!(claimed["writer_epoch"], 2);
+    for proposal in [
+        ["branch", "merge", "peer", "--as-commit"].as_slice(),
+        ["mutate", "-e", "branch merge peer as commit"].as_slice(),
+    ] {
+        let rejected = output_failure(
+            cli()
+                .args(proposal)
+                .args(["--claim", "--target"])
+                .arg(&graph),
+        );
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("--claim requires a command that publishes"),
+            "{message}"
+        );
+        assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
+    }
+
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    // A load that forks its destination publishes the branch row on `main`,
+    // so its claim is of `main`. The branch it creates starts at epoch 0.
+    let load_fork = |claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args([
+                "load", "--mode", "merge", "--branch", "forked", "--from", "main",
+            ])
+            .args(claim)
+            .arg("--json")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let fenced = output_failure(&mut load_fork(&[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+    output_success(&mut load_fork(&["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(3), Some(0)));
+
+    // A merge that deletes its source publishes the retired row on `main`
+    // after its commit on the target, so its claim is of both.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "forked", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], true, "{merged}");
+    assert_eq!(
+        (epoch_of("main"), epoch_of("peer"), epoch_of("forked")),
+        (Some(4), Some(1), None)
+    );
+
+    // Merging main into a named target still reports the source deletion
+    // failure separately. Only the target has a publication to claim.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "main", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], false, "{merged}");
+    assert_eq!(
+        merged["branch_delete_error_details"]["error"],
+        "cannot delete branch 'main'"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
+
+    // The system-column upgrade publishes on `main`: it takes the claim, and
+    // its check, which publishes nothing, refuses the flag.
+    let checked = output_failure(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--check"])
+            .args(["--claim", "--target"])
+            .arg(&graph),
+    );
+    assert!(
+        String::from_utf8_lossy(&checked.stderr)
+            .contains("--claim requires a direct graph command that publishes"),
+        "{checked:?}"
+    );
+    assert_eq!(epoch_of("main"), Some(4));
+    output_success(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--claim", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(epoch_of("main"), Some(5));
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose
@@ -5414,6 +5565,30 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
             .arg("--json"),
     );
     let output = parse_stdout_json(&output);
+    let error = output["error"].as_str().unwrap();
+    assert!(
+        error.contains(
+            "refusing destructive `load --mode overwrite` against non-local target \
+             s3://fake-bucket/g.omni without confirmation"
+        ),
+        "an admitted inline s3:// graph is refused by the consent gate, not the address rule: {error}"
+    );
+    assert_eq!(output["disposition"]["effects"], "none");
+    assert!(
+        bucket.requests().is_empty(),
+        "the consent refusal runs before any storage request"
+    );
+    let output = output_failure(
+        s3().arg("load")
+            .arg("--mode")
+            .arg("overwrite")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg("az://fake-container/g.omni")
+            .arg("--json"),
+    );
+    let output = parse_stdout_json(&output);
     assert!(
         output["error"]
             .as_str()
@@ -5560,6 +5735,7 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             "invalid duration 'invalid'",
         ),
     ] {
+        let confirmed = flags.contains(&"--confirm");
         let output = cli()
             .arg("cleanup")
             .arg("--target")
@@ -5569,11 +5745,15 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{output:?}"
-        );
+        let diagnostic = if confirmed {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            assert!(output.stdout.is_empty());
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(diagnostic.contains(message), "{diagnostic}");
         assert_eq!(manifest_dataset_version(&graph), version_before);
         let after = parse_stdout_json(&output_success(
             cli()
@@ -5622,6 +5802,33 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .arg(&graph),
     ));
     assert!(human.contains("across 4 datasets"), "{human}");
+
+    // Each direct invocation has a fresh writer identity. An explicit claim
+    // belongs to the confirmed cleanup that takes it.
+    let cleanup = |flags: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["cleanup", "--keep", "1", "--target"])
+            .arg(&graph)
+            .args(flags);
+        command
+    };
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    let version = manifest_dataset_version(&graph);
+    output_success(&mut cleanup(&[]));
+    output_failure(&mut cleanup(&["--claim"]));
+    let stale = output_failure(&mut cleanup(&["--confirm", "--json"]));
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let refusal = parse_stdout_json(&stale);
+    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+    assert_eq!(refusal["writer_fenced"], json!({"current": 1}));
+    assert_eq!(
+        refusal["disposition"],
+        json!({"effects": "none", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), version);
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    assert_eq!(manifest_dataset_version(&graph), version + 1);
 }
 
 #[test]
@@ -6934,7 +7141,7 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     // The same graph addressed by its store answers from the cluster's
     // applied ledger, exactly as the root target does, and an unapplied
     // `storage:` in the cluster's configuration moves neither answer.
-    let store = cluster.path().join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(cluster.path(), "knowledge");
     let by_store = || {
         parse_stdout_json(&output_success(
             cli().arg("access").arg("--target").arg(&store).args([
@@ -6949,6 +7156,30 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let mut expected = main.clone();
     expected["target"] = json!(store.to_string_lossy());
     assert_eq!(by_store(), expected);
+    let by_uri = |uri: &str| {
+        let mut command = cli();
+        command.args([
+            "access",
+            "--target",
+            uri,
+            "--as",
+            "act-bruno",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        command
+    };
+    let file_uri = format!("file://{}", store.display());
+    let report = parse_stdout_json(&output_success(&mut by_uri(&file_uri)));
+    assert_eq!(report["graph_id"], main["graph_id"]);
+    assert_eq!(report["actions"], main["actions"]);
+    assert_eq!(report["graph_wide"], main["graph_wide"]);
+    let retired = store.with_file_name("knowledge.01K00000000000000000000024.omni");
+    fs::create_dir(&retired).unwrap();
+    let refusal = parse_stdout_json(&output_failure(&mut by_uri(retired.to_str().unwrap())));
+    assert_eq!(refusal["code"], "not_found", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     let config = cluster.path().join("cluster.yaml");
     let applied = fs::read_to_string(&config).unwrap();
     let elsewhere = tempdir().unwrap();
@@ -7200,7 +7431,7 @@ rules:
 fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
     let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
     let root = cluster.path().to_path_buf();
-    let store = root.join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(&root, "knowledge");
     let temp = tempdir().unwrap();
     let mutation = temp.path().join("insert.gq");
     write_query_file(
@@ -7369,8 +7600,20 @@ query insert_person($name: String, $age: I32) {
         let before = manifest_dataset_version(&store);
         let refused = maintain(args, "act-writer");
         assert!(!refused.status.success(), "{args:?}: {refused:?}");
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(action), "{args:?}: {stderr}");
+        let message = if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                json!({"effects": "none", "action": "refresh"}),
+                "{refusal}"
+            );
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(refused.stderr).unwrap()
+        };
+        assert!(message.contains(action), "{args:?}: {message}");
         assert_eq!(manifest_dataset_version(&store), before, "{args:?}");
         let admitted = maintain(args, "act-maintainer");
         assert!(admitted.status.success(), "{args:?}: {admitted:?}");

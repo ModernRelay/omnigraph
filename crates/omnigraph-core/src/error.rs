@@ -84,6 +84,34 @@ pub enum ManifestConflictDetails {
         /// The branch's epoch as the refused attempt loaded it.
         current: u64,
     },
+    /// The branch's claim records a later cluster ledger generation. This is
+    /// evidence of a superseded admission, beyond lacking a branch claim.
+    WriterAdmissionSuperseded {
+        held: Option<u64>,
+        read: Option<u64>,
+        current: u64,
+        admission: Option<u64>,
+        current_admission: u64,
+    },
+    /// A write's detached commit names an object it staged that the store no
+    /// longer holds, or that the store dates more than the collector's
+    /// unverified-object age before the manifest naming it: a `cleanup` may
+    /// have collected it, or may still collect it, as an orphan. The write is
+    /// refused before publication and the graph is unchanged; sending the
+    /// request again stages fresh objects.
+    StagedObjectExpired(Box<StagedObjectExpiry>),
+}
+
+/// The object a [`ManifestConflictDetails::StagedObjectExpired`] write
+/// could not prove, boxed so every `OmniError` stays one small value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedObjectExpiry {
+    /// The object, as the store addresses it.
+    pub object: String,
+    /// Its store time, absent when the store no longer holds it.
+    pub written_at: Option<String>,
+    /// The store time of the detached manifest that names it.
+    pub named_at: String,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -1103,6 +1131,20 @@ impl OmniError {
         )
     }
 
+    /// A durable branch claim records a later admission than the caller's.
+    pub fn is_writer_admission_superseded(&self) -> bool {
+        matches!(
+            self.without_evidence(),
+            Self::Manifest(ManifestError {
+                details: Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                    admission: Some(_),
+                    ..
+                }),
+                ..
+            })
+        )
+    }
+
     /// The structured query compile diagnostic behind this error, when it is
     /// one (RFC 0047's diagnostics contract).
     pub fn diagnostic(&self) -> Option<&omnigraph_compiler::QueryDiagnostic> {
@@ -1230,6 +1272,32 @@ impl OmniError {
         )
     }
 
+    pub fn manifest_writer_admission_superseded(
+        branch: &str,
+        held: Option<u64>,
+        read: Option<u64>,
+        current: u64,
+        admission: Option<u64>,
+        current_admission: u64,
+    ) -> Self {
+        let message = format!(
+            "writer fenced on branch '{branch}': its claim records admission generation \
+             {current_admission}. Direct new work to the current owner and look up previously \
+             submitted work by its original ID"
+        );
+        Self::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
+                ManifestConflictDetails::WriterAdmissionSuperseded {
+                    held,
+                    read,
+                    current,
+                    admission,
+                    current_admission,
+                },
+            ),
+        )
+    }
+
     pub fn branch_start_refused(
         graph_commit_id: impl Into<String>,
         reason: BranchStartRefusal,
@@ -1245,6 +1313,39 @@ impl OmniError {
             ManifestError::new(ManifestErrorKind::Conflict, message)
                 .with_details(ManifestConflictDetails::RowLevelCasContention),
         )
+    }
+
+    /// A write's staged object is gone, or older than the unverified-object
+    /// age at the time its detached manifest was written, so its publication
+    /// could name an object `cleanup` collects. Nothing was published.
+    pub fn staged_object_expired(
+        object: impl Into<String>,
+        written_at: Option<String>,
+        named_at: impl Into<String>,
+    ) -> Self {
+        let object = object.into();
+        let named_at = named_at.into();
+        let message = match &written_at {
+            None => format!(
+                "staged object '{object}' is gone before its write published; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+            Some(written_at) => format!(
+                "staged object '{object}' was written at {written_at}, more than the unverified-object \
+                 age before its manifest at {named_at}, so cleanup may collect it; the write is \
+                 refused and the graph is unchanged, send it again"
+            ),
+        };
+        Self::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, message).with_details(
+                ManifestConflictDetails::StagedObjectExpired(Box::new(StagedObjectExpiry {
+                    object,
+                    written_at,
+                    named_at,
+                })),
+            ),
+        )
+        .with_completion_evidence(CompletionEvidence::Unpublished)
     }
 
     pub fn manifest_read_set_changed(

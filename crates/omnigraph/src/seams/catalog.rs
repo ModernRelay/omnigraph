@@ -94,6 +94,7 @@ omnigraph_seams::catalog! {
     crate::exec::merge::BRANCH_MERGE_BETWEEN_DELETE_CHUNKS,
     crate::exec::merge::BRANCH_MERGE_POST_AUTHORITY_CAPTURE,
     crate::exec::merge::BRANCH_MERGE_POST_CANDIDATE_VALIDATION,
+    crate::exec::merge::BRANCH_MERGE_POST_INPUT_TAGS_PRE_PROBE,
     crate::exec::merge::BRANCH_MERGE_POST_PHASE_B_PRE_MANIFEST_COMMIT,
     crate::exec::merge::BRANCH_MERGE_POST_TABLE_EFFECT,
     crate::exec::merge::BRANCH_MERGE_PRE_RETURN,
@@ -117,6 +118,7 @@ omnigraph_seams::catalog! {
     crate::db::omnigraph::collector::CLEANUP_SWEEP_BETWEEN_MANIFESTS,
     crate::db::omnigraph::collector::CLEANUP_SWEEP_PRE_FILE_DELETE,
     crate::db::omnigraph::collector::CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE,
+    crate::db::omnigraph::collector::STAGED_VERIFY_MANIFEST_HEAD,
 }
 
 /// The one string-keyed lookup: a case file or the harness names a seam, the catalog answers.

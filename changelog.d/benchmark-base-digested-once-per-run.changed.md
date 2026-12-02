@@ -1,0 +1,1 @@
+- `omnigraph-bench` digests a frozen base's whole content once per run, not before and after every scenario; the listing against the manifest still guards each scenario.

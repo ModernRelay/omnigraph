@@ -106,6 +106,7 @@ async fn execute(
     // The dispatch future contains every command variant. Keep that
     // large state off reusable callers' stacks (including libtest threads).
     let mut stdout = StartedOutput::new(stdout);
+    let explicit_claim = cli.claim;
     let invocation = Box::pin(run(
         cli,
         explicit_config,
@@ -118,10 +119,11 @@ async fn execute(
         stderr,
     ));
     let (result, evidence) = if let Some(kind) = observe {
-        let (result, evidence) = admission::scope(command_outcome::observe(kind, invocation)).await;
+        let (result, evidence) =
+            admission::scope(explicit_claim, command_outcome::observe(kind, invocation)).await;
         (result, Some(evidence))
     } else {
-        (admission::scope(invocation).await, None)
+        (admission::scope(explicit_claim, invocation).await, None)
     };
     let (evidence, observed) = if kind.is_some() {
         (evidence, None)
@@ -539,6 +541,37 @@ async fn run_resolved(
         return complete_onboarding(result, *json, stdout, stderr);
     }
     let mut target = scope::resolve(&cli, &operator, &cwd, explicit_config, stderr)?;
+    if cli.claim {
+        let direct = matches!(
+            target.as_ref().map(|target| &target.binding),
+            Some(
+                targets::TargetBinding::DirectGraph { .. }
+                    | targets::TargetBinding::DirectRoot { .. }
+            )
+        );
+        let can_claim = command_outcome::kind(&cli) == Some(command_outcome::CommandKind::Write)
+            || matches!(
+                cli.command,
+                Command::Optimize(_)
+                    | Command::Index { .. }
+                    | Command::RebuildFullTextIndexes(_)
+                    | Command::Schema {
+                        command: SchemaCommand::UpgradeSystemColumns { check: false, .. },
+                        ..
+                    }
+            );
+        let drops_commit = matches!(
+            cli.command,
+            Command::Commit {
+                command: CommitCommand::Drop { .. }
+            }
+        );
+        if !direct || !can_claim || drops_commit {
+            color_eyre::eyre::bail!(
+                "--claim requires a direct graph command that publishes or a confirmed cleanup"
+            );
+        }
+    }
     let authentication = crate::operator_routing::authentication(&cli, &operator, target.as_ref())?;
     if let Some(target) = &mut target {
         let label = target.label().to_owned();

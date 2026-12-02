@@ -2638,7 +2638,7 @@ fn materialize_returns_late(
                 "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
                 rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
             ),
-            origin: "manifest row count, at most one row under a key equality".to_string(),
+            origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
         });
         if rows.is_some_and(|rows| rows <= threshold) {
             continue;
@@ -2931,6 +2931,28 @@ impl Lowering<'_> {
         Ok(scan)
     }
 
+    /// The filtered table scan a traversal destination `dst` is read from, a
+    /// `HashJoin` build side with a pushed filter; `None` when the far side
+    /// is unfiltered (narrows nothing) or an id lookup (cannot run first).
+    fn far_scan(&self, dst: &str) -> Option<NodeId> {
+        self.physical.live().find_map(|(_, node)| match node {
+            PhysicalNode::HashJoin { build, binding, .. } if binding == dst => {
+                match self.physical.node(*build) {
+                    Some(PhysicalNode::Scan {
+                        source: ScanInput::Table,
+                        spec,
+                        ranked: None,
+                        ..
+                    }) if spec.binding.as_deref() == Some(dst) && spec.filter.is_some() => {
+                        Some(*build)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
     /// The pre-pass the top-level nodes `top` admit for `binding` (scanned by
     /// `scan`, feeding `feeds`): the `Expand`s leaving it with `min_hops > 0`,
     /// none when an `Expand` introduces it (the gate's shape fence).
@@ -2989,8 +3011,10 @@ impl Lowering<'_> {
                 }
                 Some(PhysicalNode::Expand {
                     src,
+                    dst,
                     edges,
                     min_hops,
+                    max_hops,
                     ..
                 }) if src == binding && *min_hops > 0 => {
                     let Some(member) = edges.named() else {
@@ -2998,9 +3022,11 @@ impl Lowering<'_> {
                             "an unbudgeted prefilter contains an edge selection".to_string(),
                         ));
                     };
+                    let single_hop = *min_hops == 1 && max_hops.unwrap_or(1) == 1;
                     hops.push(Hop {
                         edge_type: member.edge_type.clone(),
                         direction: member.direction,
+                        far: single_hop.then(|| self.far_scan(dst)).flatten(),
                     });
                 }
                 _ => {}
@@ -3441,6 +3467,26 @@ impl Lowering<'_> {
                     policy: None,
                 };
                 let (score, scan) = self.rank(lowered, binding, access)?;
+                let top = top_level(&self.physical, lowered);
+                let expanded_from = top.iter().any(|id| {
+                    matches!(self.physical.node(*id), Some(PhysicalNode::Expand { src, .. }) if src == binding)
+                });
+                if expanded_from {
+                    let prefilter = self.prefilter(
+                        &top,
+                        binding,
+                        scan,
+                        vec![scan],
+                        EmptyEligible::ProvenEmpty,
+                    )?;
+                    if let Some(PhysicalNode::Scan {
+                        ranked: Some(ranked),
+                        ..
+                    }) = self.physical.node_mut(scan)
+                    {
+                        ranked.prefilter = Some(prefilter);
+                    }
+                }
                 if let Some(PhysicalNode::Scan {
                     ranked: Some(ranked),
                     ..
@@ -4013,7 +4059,7 @@ impl Lowering<'_> {
     /// input's row-count estimate, the destination table's row count and its
     /// build-side bytes against the pool; `IdLookup` when a count is unknown.
     fn access_path(&mut self, input: LogicalId, spec: &ScanSpec) -> Result<AccessPath, PlanError> {
-        let frontier = estimate_rows(self.logical, input, self.source);
+        let input_rows = estimate_rows(self.logical, input, self.source);
         let node_type = node_type_of(spec, self.source)?;
         let rows = node_type.row_count;
         let build_bytes = rows.and_then(|rows| {
@@ -4026,7 +4072,7 @@ impl Lowering<'_> {
             )
         });
         let budget = self.source.query_memory_pool_bytes() / HASH_JOIN_POOL_DIVISOR;
-        let Some(access) = choose_access_path(frontier, rows, build_bytes, budget) else {
+        let Some(access) = choose_access_path(input_rows, rows, build_bytes, budget) else {
             return Ok(AccessPath::IdLookup);
         };
         self.access_path = true;
@@ -4203,7 +4249,7 @@ pub fn column_statistics_needed(
         else {
             continue;
         };
-        let frontier = estimate_rows(&logical, *input, source);
+        let input_rows = estimate_rows(&logical, *input, source);
         let node_type = node_type_of(spec, source)?;
         let Some(rows) = node_type.row_count else {
             continue;
@@ -4216,7 +4262,7 @@ pub fn column_statistics_needed(
             |_| Some(0),
         );
         if budget == 0
-            || choose_access_path(frontier, Some(rows), minimum, budget)
+            || choose_access_path(input_rows, Some(rows), minimum, budget)
                 != Some(AccessPath::HashJoin)
         {
             continue;
@@ -4228,7 +4274,8 @@ pub fn column_statistics_needed(
             spec.projection.as_deref(),
             |column| source.column_data_bytes(&spec.table.type_key, column),
         );
-        if choose_access_path(frontier, Some(rows), current, budget) != Some(AccessPath::HashJoin) {
+        if choose_access_path(input_rows, Some(rows), current, budget) != Some(AccessPath::HashJoin)
+        {
             tables.insert(spec.table.type_key.clone());
         }
     }
@@ -4719,7 +4766,7 @@ fn query_scan_rows(spec: &ScanSpec, source: &dyn PlanSource) -> (Estimate, Vec<S
             Estimate::Known(rows) => rows.to_string(),
             Estimate::Unknown => "unknown".to_string(),
         },
-        origin: "manifest row count, at most one row under a key equality".to_string(),
+        origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
     }];
     (rows, sources)
 }

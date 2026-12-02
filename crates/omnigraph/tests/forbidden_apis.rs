@@ -261,7 +261,7 @@ write_surfaces! {
     "exec/merge.rs" => MERGE_V9 => ["branch_merge", "branch_merge_as"],
     "exec/merge.rs" => WriteProtocol::Composed("Merge v9, published either as the target head or as an unpublished commit that keeps its merge-input tags") => ["branch_merge_as_with_options"],
     "db/omnigraph.rs" => WriteProtocol::Exact("unpublished commit publication: the proposal's recorded changes replayed through the manifest publisher under its captured authority, required to allocate the proposal's own id") => ["publish_commit_as"],
-    "db/omnigraph.rs" => WriteProtocol::Exact("writer epoch claim: one `__manifest` version whose only change is the `writer_epoch` row, through the manifest publisher under the branch incarnation the door opened; no head moves") => ["claim_branch_writer", "claim_branch_writer_as"],
+    "db/omnigraph.rs" => WriteProtocol::Exact("writer epoch claim: one `__manifest` version whose only change is the `writer_epoch` row, through the manifest publisher under the branch incarnation the door opened; no head moves") => ["claim_branch_writer", "claim_branch_writer_as", "claim_branch_writer_with_outcome_as"],
     "db/omnigraph.rs" => WriteProtocol::Composed("proposal tag removal confirmed by a readback, then merge-input tag release") => ["drop_commit_as"],
     "db/omnigraph.rs" => INDICES_V9 => [
         "ensure_indices_as", "ensure_indices_on_as", "rebuild_full_text_indices_on_as",
@@ -292,6 +292,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
         "reconcile_prepared_graph_create_with_storage",
     ),
     ("db/omnigraph.rs", "open_read_only"),
+    ("db/omnigraph.rs", "probe_external_source"),
     ("db/omnigraph.rs", "refresh"),
     ("db/omnigraph.rs", "cleanup_plan"),
     ("db/omnigraph.rs", "cleanup_plan_missing_paths"),
@@ -314,6 +315,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "prepare_schema_apply_as"),
     ("db/omnigraph.rs", "prepare_schema_apply_with_plan_as"),
     ("db/omnigraph.rs", "prepare_schema_settlement_as"),
+    ("db/omnigraph.rs", "inspect_prepared_schema_settlement_as"),
     ("db/omnigraph.rs", "reconcile_schema_apply_as"),
     ("db/omnigraph.rs", "snapshot_of"),
     ("db/omnigraph.rs", "graph_manifest_version_of"),
@@ -326,6 +328,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "merge_base"),
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
+    ("loader/mod.rs", "load_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
     ("db/omnigraph.rs", "poll_change_feed"),
@@ -371,6 +374,11 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
 // crate-visible wrapper would otherwise create a new internal route to the
 // manifest publisher without changing the durable gateway count.
 const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
+    (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
+        "check_main_writer",
+    ),
     (
         "omnigraph-catalog/lib.rs",
         "ManifestCoordinator",
@@ -974,6 +982,7 @@ gateway_surfaces! {
         "has_btree_index", "has_fts_index", "has_fts_postings",
         "has_vector_index", "first_row_id_for_filter",
         "with_external_blob_policy", "preflight_external_blob_uris", "external_source",
+        "probe_external_source",
         "preflight_persisted_blob_selection", "prepare_keyed_write_batch_with_preflight",
         "prepare_overwrite_blob_references_with_preflight",
         "prepare_keyed_write_batch", "validate_keyed_write_batch", "first_existing_id",
@@ -1025,6 +1034,7 @@ gateway_surfaces! {
         "cached_rows",
         "adopt_image",
         "rekey_image",
+        "writer_admission",
         "held_writer_version",
         "withdraw_held_version",
         "release_writer_epoch",
@@ -1047,6 +1057,7 @@ gateway_surfaces! {
     "omnigraph-catalog/publisher.rs" => "ManifestBatchPublisher" => GatewayDisposition::ReadOrPure => [
         "refuse_if_fenced",
         "main_publisher",
+        "bound_to_admission",
     ],
     "omnigraph-catalog/publisher.rs" => "GraphNamespacePublisher" => GatewayDisposition::ReadOrPure => [
         "new_with_session",
@@ -1242,7 +1253,8 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 19, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 23, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: freed files, then the published manifests no retained `__manifest` version pins (links before tips) and the dead stagings; an interrupted pass is re-swept by the next")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
     // The sixth accessor reports deferred FTS coverage from an immutable
@@ -3691,6 +3703,7 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "db/manifest.rs: omnigraph_catalog::BRANCH_DELETE_POST_RETIRED_ROW",
     "db/manifest.rs: omnigraph_catalog::BRANCH_DELETE_POST_TOMBSTONE",
     "db/manifest.rs: omnigraph_catalog::BRANCH_DELETE_PRE_TOMBSTONE",
+    "db/manifest.rs: omnigraph_catalog::ClaimPublication",
     "db/manifest.rs: omnigraph_catalog::DatasetEntry",
     "db/manifest.rs: omnigraph_catalog::DatasetUpdate",
     "db/manifest.rs: omnigraph_catalog::INTERNAL_MANIFEST_SCHEMA_VERSION",
@@ -3772,6 +3785,7 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "storage.rs: omnigraph_core::storage::CapturedStorageBinding",
     "storage.rs: omnigraph_core::storage::DecorateStorage",
     "storage.rs: omnigraph_core::storage::ListDirBounds",
+    "storage.rs: omnigraph_core::storage::LocalRoot",
     "storage.rs: omnigraph_core::storage::ObjectStorageAdapter",
     "storage.rs: omnigraph_core::storage::ReadThroughMount",
     "storage.rs: omnigraph_core::storage::STORAGE",
@@ -4458,9 +4472,8 @@ fn branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder() {
     );
 }
 
-/// The publisher puts a head-moving `__manifest` version at two sites. A
-/// publish records the held version at its two landed returns, under the guard
-/// that withdraws it otherwise; the claim withdraws before its put.
+/// Each manifest put settles the claim captured for that attempt. A late
+/// acknowledgement or a dropped future must leave a later claim's version alone.
 #[test]
 fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let src = engine_src_root();
@@ -4471,34 +4484,40 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let calls = call_inventory(&ast).counts;
     let count = |name: &str| calls.get(name).copied().unwrap_or(0);
     assert_eq!(
-        (count("merge_rows"), count("record_landed")),
-        (2, 2),
-        "{publisher}: the puts that move a head, and the records of a landed publish; a third \
-         put, or a landed return that does not record, moves a held head with no record of it"
+        (
+            count("merge_rows"),
+            count("merge_config"),
+            count("settle"),
+            count("settle_claim_version")
+        ),
+        (2, 1, 4, 4),
+        "{publisher}: every manifest put and held-version settlement needs an owner below"
     );
+
     let within = |function: &str, method: &str| {
         let owners = function_blocks(&ast, function);
         assert_eq!(owners.len(), 1, "{publisher} defines one `{function}`");
         method_call_count(&owners[0], method)
     };
-    assert_eq!(
-        (
-            within("publish_attempts", "merge_rows"),
-            within("publish_attempts", "record_landed"),
-            within("publish_with_precondition", "publish_attempts"),
-        ),
-        (1, 2, 1),
-        "an ordinary publish puts once and records at both landed returns, under the guard \
-         `publish_with_precondition` builds"
-    );
-    assert_eq!(
-        (
-            within("put_claim", "merge_rows"),
-            within("put_claim", "withdraw_version"),
-        ),
-        (1, 1),
-        "a claim withdraws the held version before its put"
-    );
+    for (function, method, expected) in [
+        ("publish_with_precondition", "captured_claim_order", 1),
+        ("publish_with_precondition", "publish_attempts", 1),
+        ("publish_attempts", "merge_rows", 1),
+        ("publish_attempts", "settle", 2), // acknowledgement and confirming read-back
+        ("loaded", "settle", 1),
+        ("drop", "settle", 1),
+        ("settle", "settle_claim_version", 1),
+        ("put_claim", "merge_rows", 1),
+        ("put_claim", "settle_claim_version", 1),
+        ("put_row", "merge_config", 1),
+        ("put_row", "settle_claim_version", 2), // withdrawal and landed return
+    ] {
+        assert_eq!(
+            within(function, method),
+            expected,
+            "{function} owns {method}"
+        );
+    }
 }
 
 /// A branch delete retires the ref in one catalog function, between the

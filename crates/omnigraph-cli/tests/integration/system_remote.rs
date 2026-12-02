@@ -1,3 +1,4 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use serde_json::json;
@@ -59,10 +60,7 @@ fn remote_server_and_cli_end_to_end_flow() {
     let cluster = converged_loaded_cluster(GRAPH_ID, None);
     let server = spawn_server_with_cluster(cluster.path());
     // The served graph's storage root — used for embedded-side cross checks.
-    let served_root = cluster
-        .path()
-        .join("graphs")
-        .join(format!("{GRAPH_ID}.omni"));
+    let served_root = applied_graph_path(cluster.path(), GRAPH_ID);
     let temp = tempfile::tempdir().unwrap();
     let mutation_file = temp.path().join("system-remote-change.gq");
     fs::write(
@@ -2147,8 +2145,7 @@ query insert_person($name: String, $age: I32) {
 ///   1. Build a converged cluster serving one graph `alpha` with a
 ///      server-scoped policy granting `act-admin` the `graph_list` action.
 ///   2. Spawn the server with `--target` + a bearer-token map.
-///   3. `omnigraph graphs list [--catalog] --target <url>` (admin token, which
-///      holds `graph_list`) — expect `alpha` in the catalog and the listing.
+///   3. `omnigraph graphs list --target <url>` (admin token) — expect `alpha`.
 ///   4. Addressing the server via `--target <url>` with NO `--graph` errors and
 ///      lists the candidate graphs (RFC-011 D7).
 ///
@@ -2178,29 +2175,23 @@ fn graphs_list_against_multi_graph_server() {
         )],
     );
 
-    // `graphs list --catalog` lists `alpha`, and so does the listing: a
-    // `graph_list` holder may know every graph.
-    for (catalog, expected) in [(true, vec!["alpha"]), (false, vec!["alpha"])] {
-        let mut command = cli();
-        command
+    // `graphs list` lists `alpha`.
+    let payload = parse_stdout_json(&output_success(
+        cli()
             .envs(server.credential("admin-token"))
             .arg("graphs")
             .arg("list")
             .arg("--target")
             .fixture_target(&server.base_url)
-            .arg("--json");
-        if catalog {
-            command.arg("--catalog");
-        }
-        let payload = parse_stdout_json(&output_success(&mut command));
-        let ids: Vec<&str> = payload["graphs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|g| g["graph_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, expected, "catalog {catalog}");
-    }
+            .arg("--json"),
+    ));
+    let ids: Vec<&str> = payload["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["graph_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["alpha"]);
 
     // Target resolution requires explicit graph selection without discovering
     // a candidate or changing the destination from the server inventory.

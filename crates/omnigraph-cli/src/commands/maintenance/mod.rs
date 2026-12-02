@@ -6,6 +6,7 @@ use color_eyre::eyre::{Result, bail};
 use omnigraph::db::CleanupPolicyOptions;
 
 use crate::app::Completion;
+use crate::command_outcome::EngineWrite;
 use crate::helpers::{confirm_destructive, parse_duration_arg, resolve_actor};
 use crate::output::{write_cleanup, write_full_text_rebuild, write_index_build, write_optimize};
 
@@ -121,6 +122,7 @@ pub(crate) async fn run_optimize(
         stderr,
     )
     .await?;
+    crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
     let report = db.optimize_as(actor.as_deref(), request).await?;
     write_optimize(&uri, &report, json, stdout)?;
     Ok(Completion::success())
@@ -144,6 +146,7 @@ pub(crate) async fn run_index(
                 stderr,
             )
             .await?;
+            crate::admission::claim_for_write(&db, &branch, actor.as_deref()).await?;
             let result = db.ensure_indices_on_as(&branch, actor.as_deref()).await?;
             write_index_build(binding.uri(), &result, json, stdout)?;
         }
@@ -203,6 +206,7 @@ pub(crate) async fn rebuild_full_text_indexes(
         stderr,
     )
     .await?;
+    crate::admission::claim_for_write(&db, branch, actor).await?;
     let result = db.rebuild_full_text_indices_on_as(branch, actor).await?;
     write_full_text_rebuild(uri, &result, json, stdout, stderr)
 }
@@ -258,7 +262,11 @@ pub(crate) async fn run_cleanup(
         stderr,
     )
     .await?;
-    let stats = db.cleanup_as(options.clone(), actor.as_deref()).await?;
+    crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
+    let stats = db
+        .cleanup_as(options.clone(), actor.as_deref())
+        .await
+        .engine_write()?;
     write_cleanup(&uri, &options, &policy_desc, &stats, json, stdout)?;
     Ok(Completion::success())
 }

@@ -14,6 +14,107 @@ const EXPECT_OK: &str = "--- expect ok\n";
 
 const GENERATED_PERSON: &str = "tables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: person-, width: 3}\n";
 
+/// `source_policy`: one embedded-only base per directory a `load csv` reads by
+/// URI, a base inside another dropped, `None` without a URI source, and a
+/// `file://` directory that does not exist refused with the source named.
+#[test]
+fn source_policy_is_one_base_per_source_directory_with_nested_bases_dropped() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+        load("s3://bucket/data/people.csv"),
+        load("s3://bucket/data/more/people2.csv"),
+        load("s3://bucket/data/people3.csv"),
+        load("s3://other/x.csv"),
+    );
+    let case = parse_case("sources", &text).unwrap();
+    assert_eq!(
+        case.load_sources(),
+        [
+            "s3://bucket/data/people.csv",
+            "s3://bucket/data/more/people2.csv",
+            "s3://bucket/data/people3.csv",
+            "s3://other/x.csv",
+        ]
+    );
+    let policy = case
+        .source_policy()
+        .unwrap()
+        .expect("four URI sources give a policy");
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://bucket/data/", "s3://other/"]);
+    let none = parse_case("no_sources", &format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}")).unwrap();
+    assert!(none.source_policy().unwrap().is_none());
+    let missing = parse_case(
+        "missing",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}",
+            load("file:///definitely/not/a/directory/x.csv")
+        ),
+    )
+    .unwrap();
+    let refused = missing.source_policy().unwrap_err();
+    assert!(
+        refused.contains("file:///definitely/not/a/directory/x.csv"),
+        "{refused}"
+    );
+}
+
+/// `source_policy` cuts after the path's last `/`, never inside the authority:
+/// sibling directories sharing a prefix stay apart, a pathless source is refused,
+/// and one `file://` directory under two spellings (a symlink) is one base.
+#[test]
+fn source_policy_cuts_segments_refuses_a_pathless_uri_and_canonicalizes_file_directories() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let siblings = parse_case(
+        "siblings",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+            load("s3://b/data/x.csv"),
+            load("s3://b/data2/y.csv"),
+            load("s3://b/data-x/z.csv"),
+            load("s3://b/data/sub/w.csv"),
+        ),
+    )
+    .unwrap();
+    let policy = siblings.source_policy().unwrap().unwrap();
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://b/data-x/", "s3://b/data/", "s3://b/data2/"]);
+    let pathless = parse_case(
+        "pathless",
+        &format!("{HDR}{SCHEMA}{SEED}{}", load("s3://bucket")),
+    )
+    .unwrap();
+    let refused = pathless.source_policy().unwrap_err();
+    assert!(refused.contains("the URI has no path"), "{refused}");
+    let real = tempfile::tempdir().unwrap();
+    let holder = tempfile::tempdir().unwrap();
+    let link = holder.path().join("alias");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let aliased = parse_case(
+        "aliased",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}",
+            load(&format!("file://{}/a.csv", real.path().display())),
+            load(&format!("file://{}/b.csv", link.display())),
+        ),
+    )
+    .unwrap();
+    let policy = aliased
+        .source_policy()
+        .expect("one directory under two spellings is one base, not an overlap refusal")
+        .unwrap();
+    assert_eq!(policy.bases().len(), 1, "{:?}", policy.bases());
+}
+
 #[test]
 fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
     let text = format!(
@@ -688,6 +789,34 @@ fn admits_case_without_a_query_or_mutate_step() {
 fn admits_restart_only_step_list() {
     let text = format!("{HDR}{SCHEMA}{SEED}--- restart\n");
     assert_eq!(parse_case("x", &text).unwrap().items.len(), 1);
+}
+
+/// `--- optimize` is a step like `--- restart`: bare, no body, no expect,
+/// one ordinal, admitted on its own and inside a loop.
+#[test]
+fn admits_optimize_as_a_bare_step_without_an_expect() {
+    let text = format!("{HDR}{SCHEMA}{SEED}--- optimize\n");
+    let case = parse_case("x", &text).unwrap();
+    assert_eq!(case.items.len(), 1);
+    assert!(matches!(
+        case.items[0],
+        Item::Step(Step::Optimize { ordinal: 1 })
+    ));
+    let between = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\n{QUERY}{EXPECT}");
+    let steps = parse_case("x", &between).unwrap().steps();
+    assert_eq!(
+        steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        [StepKind::Query, StepKind::Optimize, StepKind::Query]
+    );
+    assert_eq!(steps[1].source, "--- optimize");
+    let looped =
+        format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 2\n--- optimize\n{QUERY}{EXPECT}--- endloop\n");
+    assert!(parse_case("x", &looped).is_ok());
+    let expected = format!("{HDR}{SCHEMA}{SEED}--- optimize\n{EXPECT_OK}");
+    assert!(
+        refusal("x", &expected).contains("step to bind to"),
+        "an expect after `--- optimize` has no step to complete"
+    );
 }
 
 #[test]
@@ -1427,6 +1556,16 @@ fn refuses_second_params_for_one_step() {
 fn refuses_restart_with_a_body() {
     let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- restart\nstray\n");
     assert!(refusal("x", &text).contains("carries no body"));
+}
+
+#[test]
+fn refuses_optimize_with_a_body_or_an_argument() {
+    let body = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\nstray\n");
+    assert!(refusal("x", &body).contains("carries no body"));
+    let argument = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize main\n");
+    assert!(refusal("x", &argument).contains("`--- optimize` takes no arguments"));
+    let pending = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- optimize\n");
+    assert!(refusal("x", &pending).contains("expect"));
 }
 
 #[test]
@@ -3101,6 +3240,29 @@ fn refuses_a_process_setting_anywhere_in_a_case_body() {
     assert_eq!(case.items.len(), 2);
 }
 
+/// A setting read only when the process starts cannot be set by a case body
+/// either: its `set` is refused at parse time with the definition's message,
+/// before the process-scope rule, and `show` of it still parses. A case file
+/// cannot carry the refusal as an expectation, since the runner refuses the
+/// whole case. Issue 1608.
+#[test]
+fn refuses_a_start_only_setting_in_a_case_body_issue_1608() {
+    for name in ["cpu_threads", "compute_inflight_max"] {
+        let text = format!("{HDR}{SCHEMA}{SEED}--- mutate\nset {name} = 2;\n--- expect ok\n");
+        let reason = refusal("x", &text);
+        assert!(
+            reason.contains(&format!(
+                "setting `{name}` is read once when the process starts"
+            )),
+            "{reason}"
+        );
+        let show = format!(
+            "{HDR}{SCHEMA}{SEED}--- query\nshow {name};\n--- expect unordered\n{{\"name\": \"{name}\", \"value\": \"0\", \"default\": \"0\", \"source\": \"default\", \"scope\": \"process\"}}\n--- expect shape\nname: String\nvalue: String\ndefault: String\nsource: String\nscope: String\n"
+        );
+        parse_case("x", &show).unwrap();
+    }
+}
+
 #[test]
 fn settings_step_and_show_take_their_section_and_expect() {
     let text = format!("{HDR}{SCHEMA}{SEED}{SET_MERGE_OFF}{SHOW_MERGE_LINEAGE}");
@@ -3390,6 +3552,7 @@ fn step_descriptors_preserve_source_and_loop_membership() {
 #[derive(Default)]
 struct RecordingHost {
     events: std::sync::Mutex<Vec<String>>,
+    records: std::sync::Mutex<Vec<(String, Value)>>,
     faults: std::sync::atomic::AtomicUsize,
     storage: Option<Arc<dyn StorageAdapter>>,
     refuse_start: bool,
@@ -3452,12 +3615,14 @@ impl Observer for RecordingHost {
     }
 
     fn record(&self, kind: &str, value: impl FnOnce() -> Value) {
+        let value = value();
         if kind == "assertion" {
             self.events
                 .lock()
                 .unwrap()
-                .push(format!("assertion {}", value()["status"]));
+                .push(format!("assertion {}", value["status"]));
         }
+        self.records.lock().unwrap().push((kind.into(), value));
     }
 }
 
@@ -3564,6 +3729,61 @@ async fn restart_preserves_supplied_storage_and_returns_current_session() {
             "finished 3",
             "assertion \"passed\""
         ]
+    );
+}
+
+/// `--- optimize` runs on the case's handle between the operation hooks with
+/// no reopen: the write before it is read after it and its report is recorded.
+#[tokio::test]
+async fn optimize_runs_on_the_session_between_the_operation_hooks() {
+    let both = "--- expect unordered\n{\"p.name\":\"alice\"}\n{\"p.name\":\"bob\"}\n--- expect shape\np.name: String\n";
+    let text = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- optimize\n{QUERY}{both}");
+    let case = parse_case("optimize_session", &text).unwrap();
+    let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
+    let host = RecordingHost::default();
+    execute_steps(
+        &case,
+        Path::new("unused.gqt"),
+        false,
+        session,
+        &uri,
+        None,
+        &host,
+        &host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        [
+            "started 1",
+            "finished 1",
+            "assertion \"passed\"",
+            "started 2",
+            "finished 2",
+            "assertion \"passed\"",
+            "started 3",
+            "finished 3",
+            "assertion \"passed\""
+        ]
+    );
+    let records = host.records.lock().unwrap();
+    let optimize = records
+        .iter()
+        .find(|(kind, _)| kind == "optimize")
+        .map(|(_, value)| value.clone())
+        .expect("the step records its report");
+    assert_eq!(
+        optimize["artifact"], "skipped",
+        "a schema with no edge type builds no artifact: {optimize}"
+    );
+    assert!(
+        optimize["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| table["type_key"] == "node:Person"),
+        "{optimize}"
     );
 }
 
@@ -3682,6 +3902,7 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             "body_shape_branches_count_above_the_cap",
             &[(BodyShape, 14)],
         ),
+        ("body_shape_optimize_with_an_argument", &[(BodyShape, 20)]),
         ("body_shape_recipe_rows_above_the_limit", &[(BodyShape, 12)]),
         ("body_shape_restart_with_an_argument", &[(BodyShape, 20)]),
         (

@@ -54,7 +54,10 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     // Equality with the whole object pins the field set: a field added or
     // renamed changes this test.
     let output = output_success(cli().args(["version", "--json"]));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The pool sizes depend on the host and its environment; the CPU budget
+    // test below owns them.
+    assert!(json.as_object_mut().unwrap().remove("cpu_budget").is_some());
     assert_eq!(
         json,
         serde_json::json!({
@@ -66,6 +69,98 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
+}
+
+const POOL_VARIABLES: [&str; 8] = [
+    "OMNIGRAPH_CPU_THREADS",
+    "TOKIO_WORKER_THREADS",
+    "LANCE_CPU_THREADS",
+    "LANCE_IO_THREADS",
+    "LANCE_IO_CORE_RESERVATION",
+    "RAYON_NUM_THREADS",
+    "OMNIGRAPH_MAINTENANCE_CONCURRENCY",
+    "OMNIGRAPH_LOAD_CONCURRENCY",
+];
+
+fn pool_free_cli() -> assert_cmd::Command {
+    let mut command = cli();
+    for variable in POOL_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+}
+
+// The CLI builds its runtime from `cpu_threads`, the same derivation table the
+// server uses (`omnigraph::cpu_budget::POOLS`), and reports every pool.
+// Issue 1608.
+#[test]
+fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
+    let output = output_success(
+        pool_free_cli()
+            .env("OMNIGRAPH_CPU_THREADS", "3")
+            .args(["version", "--json"]),
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["cpu_budget"],
+        serde_json::json!({
+            "cpu_threads": 3,
+            "allowance": {"threads": 3, "source": "configured"},
+            "pools": [
+                {"pool": "tokio_workers", "threads": 3, "source": "budget"},
+                {"pool": "lance_cpu", "threads": 1, "source": "budget"},
+                // Lance's I/O width is concurrency against storage, not cores:
+                // the budget leaves it to Lance's store-aware default.
+                {"pool": "lance_io", "source": "default"},
+                {"pool": "rayon", "threads": 3, "source": "budget"},
+                {"pool": "scan_partitions", "threads": 1, "source": "budget"},
+                {"pool": "maintenance_concurrency", "threads": 3, "source": "budget"},
+                {"pool": "load_concurrency", "threads": 3, "source": "budget"},
+            ],
+        }),
+    );
+
+    // No budget: no `cpu_threads`, and a pool keeps the library's default.
+    let output = output_success(pool_free_cli().args(["version", "--json"]));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json["cpu_budget"].get("cpu_threads").is_none());
+    // The allowance is the host's or the container's, never `configured`.
+    let source = json["cpu_budget"]["allowance"]["source"].as_str().unwrap();
+    assert!(["host", "container"].contains(&source), "{source}");
+    assert!(json["cpu_budget"]["allowance"]["threads"].as_u64().unwrap() >= 1);
+    let pools = json["cpu_budget"]["pools"].as_array().unwrap();
+    let rayon = pools.iter().find(|pool| pool["pool"] == "rayon").unwrap();
+    assert_eq!(rayon["source"], "default");
+}
+
+// A bad value is refused with its name before any pool starts; it never panics
+// inside Lance or Tokio. Issue 1608.
+#[test]
+fn cpu_budget_refuses_bad_values_without_panicking_issue_1608() {
+    for (variable, value) in [
+        ("OMNIGRAPH_CPU_THREADS", "many"),
+        ("OMNIGRAPH_CPU_THREADS", "2000"),
+        ("LANCE_IO_THREADS", "eight"),
+        ("LANCE_CPU_THREADS", "0"),
+        ("TOKIO_WORKER_THREADS", "0"),
+    ] {
+        let output = output_failure(
+            pool_free_cli()
+                .env(variable, value)
+                .args(["version", "--json"]),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(variable), "{variable}={value}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{variable}={value}: {stderr}");
+    }
+    // A pool variable above the budget is ambiguous, so it is refused.
+    let output = output_failure(
+        pool_free_cli()
+            .env("OMNIGRAPH_CPU_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "16")
+            .args(["version", "--json"]),
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("RAYON_NUM_THREADS"));
 }
 
 #[cfg(unix)]
@@ -102,6 +197,7 @@ fn clap_exit_status_survives_closed_output() {
 /// A failure the CLI cannot deliver keeps the exit its outcome chose: a write
 /// whose receipt meets a closed stdout may have committed, so it exits 2,
 /// never the 1 that says nothing changed; a read still exits 1.
+#[cfg(unix)]
 #[test]
 fn an_undelivered_failure_keeps_its_exit() {
     use std::os::fd::OwnedFd;
@@ -1054,26 +1150,11 @@ fn explicit_graph_discovery_preserves_jwt_shaped_static_catalog_and_skips_contex
         "header.{}.signature",
         URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    // `graphs list` names the caller and the graphs it holds a permission
-    // on; `--catalog` asks for the full registry with each graph's state and
-    // root. The deprecated `--discovery` is accepted and selects the default
-    // listing. A listing without `visibility` comes from an older server: it is
-    // reported as `unfiltered`, never as a server without authentication.
-    for (catalog, json_output, discovery, legacy) in [
-        (false, false, false, false),
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, false, false),
-        (false, true, true, false),
-        (false, false, false, true),
-        (false, true, false, true),
-    ] {
-        let reply = if catalog {
-            serde_json::json!({"graphs":[{"graph_id":"alpha","uri":"file:///private/alpha","state":"ready","read_available":true,"write_available":true,"action":"none"},{"graph_id":"beta","uri":"file:///private/beta","state":"blocked","read_available":false,"write_available":false,"failure":"open_failed","action":"apply_correction_or_restart"}]})
-        } else if legacy {
+    for (discovery, json_output) in [(false, false), (false, true), (true, true)] {
+        let reply = if discovery {
             serde_json::json!({"graphs":[{"graph_id":"alpha","display_name":"alpha"}]})
         } else {
-            serde_json::json!({"visibility":"granted","actor_id":"principal:alice","graphs":[{"graph_id":"alpha","display_name":"alpha"}]})
+            serde_json::json!({"graphs":[{"graph_id":"alpha","uri":"file:///private/alpha","state":"ready","read_available":true,"write_available":true,"action":"none"},{"graph_id":"beta","uri":"file:///private/beta","state":"blocked","read_available":false,"write_available":false,"failure":"open_failed","action":"apply_correction_or_restart"}]})
         };
         let server = IntentApiFixture::graph(vec![IntentReply::json(200, reply.clone())]);
         let operator = KeyedServer::new(&server.origin);
@@ -1086,41 +1167,25 @@ fn explicit_graph_discovery_preserves_jwt_shaped_static_catalog_and_skips_contex
         if json_output {
             command.arg("--json");
         }
-        if catalog {
-            command.arg("--catalog");
-        }
         if discovery {
             command.arg("--discovery");
         }
         let output = output_success(&mut command);
         if json_output {
             let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
-            let mut expected = reply.clone();
-            if legacy {
-                expected["visibility"] = serde_json::json!("unfiltered");
-            }
-            assert_eq!(actual, expected);
-        } else if catalog {
+            assert_eq!(actual, reply);
+        } else {
             assert_eq!(
                 stdout_string(&output),
                 "alpha\tready\tfile:///private/alpha\nbeta\tblocked\tfile:///private/beta\n"
             );
-        } else {
-            assert_eq!(stdout_string(&output), "alpha\n");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if legacy {
-                assert!(stderr.contains("predates the filtered listing"), "{stderr}");
-                assert!(!stderr.contains("without authentication"), "{stderr}");
-            } else {
-                assert!(stderr.contains("as principal:alice"), "{stderr}");
-            }
         }
         assert_eq!(
             server.workflow_requests()[0].path,
-            if catalog {
-                "/graphs"
-            } else {
+            if discovery {
                 "/graphs/discovery"
+            } else {
+                "/graphs"
             }
         );
         assert_eq!(

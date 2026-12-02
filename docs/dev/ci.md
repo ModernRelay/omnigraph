@@ -150,8 +150,6 @@ altering one fails `Check Workflow Action Pins` and this job. The 120-minute
 budget covers a cold predecessor cache, two source builds of about 25 minutes
 each, then the current tree's test targets.
 
-The released 0.12 cluster-ledger journey is separate
-[manual release qualification](test-ownership.md#manual-012-cluster-upgrade-qualification).
 The complete current-version live-apply CLI journey runs in `Tests slow nightly`.
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 
@@ -457,7 +455,10 @@ when red (`cache-on-failure`): dependency artifacts are valid
 whatever the test verdict, and a red seed run would otherwise leave every
 pull request cold until `main` is green again.
 
-The active PR-path Rust jobs also install `sccache` through the
+The active PR-path Rust jobs, and the `Bench Binaries` build job (three
+release builds of the lab's binaries, one package per call, where the
+workspace crates `rust-cache` drops were about sixteen minutes of each
+call), also install `sccache` through the
 commit-pinned `mozilla-actions/sccache-action`, with the binary version
 pinned to `v0.16.0`. Each job sets `RUSTC_WRAPPER=sccache` and
 `SCCACHE_GHA_ENABLED=true`. `SCCACHE_GHA_RW_MODE` is `READ_WRITE` on
@@ -518,6 +519,7 @@ The remaining jobs own contracts that need special infrastructure. They run afte
   public Rust against the reviewed terminology inventory (audit steps currently
   disabled; see above).
 - **V5 ↔ V10 format fence** provisions the `stamp-5` predecessor (the final v5-writing commit, built from source) and proves mutual refusal plus the documented export/init/load rebuild. It also runs on every pull request that changes engine input, as a reporting context: the rebuild check compares the rebuilt export against the predecessor's, so a loss or a spelling change in what it compares reports on the pull request; wait for it before clicking Merge when ready. A red fence on a pull request that touched neither the export, the loader, nor the format is inherited from `main`: compare with the latest `main` run before reading it as the pull request's.
+- **Windows Local Roots** (`windows_local_roots` in `ci.yml`) runs the storage and cluster lib tests on `windows-latest` on every pull request that changes engine input, as a reporting context: the `cfg(windows)` code of `LocalRoot` (verbatim prefixes, drive letters, shares, reserved names) runs nowhere else. It is not part of `CI Gate`.
 - **RustFS S3 integration** runs configured engine, server, cluster, CLI, and recovery owners. A configured test that skips is a failure. It also runs on every pull request that changes engine input, as a reporting context: the configured S3 owners run nowhere else, so a contract change that updates only the local-FS twin of an object-store test reports on the pull request instead of first appearing on `main`; wait for both shards before clicking Merge when ready. A red shard on a pull request that touched no object-store code, or one that names no test (the 60-minute ceiling, the image pull, RustFS readiness), is inherited from `main` or from infrastructure: compare with the latest `main` run before reading it as the pull request's. To reproduce locally, the job's `env` block and its `Start RustFS` and `Create RustFS test bucket` steps in `ci.yml` are the complete recipe.
 - **Azurite Azure integration** exercises configured storage, admission-lease,
   recovery, cluster, server, and CLI owners against a digest-pinned Azurite

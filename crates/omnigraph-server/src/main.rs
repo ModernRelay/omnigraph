@@ -71,11 +71,24 @@ struct Cli {
     /// comma-separated from `OMNIGRAPH_MCP_ALLOWED_HOSTS`.
     #[arg(long = "mcp-allowed-host", value_name = "HOST")]
     mcp_allowed_hosts: Vec<String>,
+    /// An `https` page where a user can create a graph. When a caller's
+    /// `graphs` list is successful and empty, MCP returns it as a `setup`
+    /// link. No userinfo, query or fragment; also read from
+    /// `OMNIGRAPH_MCP_SETUP_URL`.
+    #[arg(long = "mcp-setup-url", value_name = "URL")]
+    mcp_setup_url: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     color_eyre::install()?;
+    // The process CPU budget sizes every pool, the runtime included, before
+    // any thread exists (`omnigraph::cpu_budget`).
+    let runtime = omnigraph_server::process_runtime::init()
+        .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let telemetry = tokio::task::spawn_blocking(omnigraph_server::telemetry::init).await??;
     let result = run(cli).await;
@@ -84,7 +97,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let mcp = McpSettings::resolve(cli.mcp_allowed_hosts)?;
+    let mcp = McpSettings::resolve(cli.mcp_allowed_hosts, cli.mcp_setup_url)?;
     if let Some(receipt_path) = cli.bootstrap_handoff.as_deref() {
         let shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
         let settings = load_server_settings_with_bootstrap_handoff(

@@ -65,6 +65,7 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
 | Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the RFC 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize, system-column-upgrade and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
 | Writer epoch: the row, the check, the holder and the claim | In-source `crates/omnigraph-catalog/src/tests.rs` (`v17_…`) owns the row's round trip, the check's outcomes, the claim's one version, two claims racing, the branch-identity precondition and the refusal below stamp 17, a second process being a publisher with a holder registry of its own; `failpoints.rs` (`branch_claim_…`) owns the door across two real processes through the child-process helper, since the holder is process-wide: a parked publish fenced, a claim above a late write, the race, a recreated branch, a lost acknowledgement, an in-doubt claim, a write whose future is dropped after its commit, a replaced owner's delete that matches nothing in its view and its claim left in doubt, a branch its own process deletes, and what an owner reads of a bound branch another process deleted, until its next write; `policy_engine_chassis.rs` owns the `branch_claim` gate; `integration/write_cost.rs`, `integration/write_cost_s3.rs` and `integration/branch_control_cost.rs` own that a write on a held bound branch issues the requests of an unclaimed one less its head probes, and that a claim costs one publish; `integration/warm_read_cost.rs` (`held_bound_branch_…`) owns that a read there issues no probe, that a second handle of the owner process reaches its publish without one, and that a held branch that is not the bound one is read as before its claim; in-source `v17_the_holder_version_follows_each_landed_publication` owns the version the skip compares and its withdrawal by a failed or dropped attempt; `forbidden_apis.rs` owns that the claim alone writes the row and the holder, that a held head moves only where its version is recorded or withdrawn, and that a branch is retired only where its holder is dropped; DST `WorldOp::WriterClaim` (`Scenario::writer_claims`, fault-free universes only) runs claims among random operations of one process, and the `WriterClaim` rows of the [storage-cost golden](#dst-storage-cost-golden) pin a first claim's object-store calls; the `.gqt` case `held_branch_owner_reads_its_own_writes_across_restart.gqt` owns that the branch's owner reads back its own writes before and after a restart, through the `# writer: held` header pin ([GQT README](../../crates/omnigraph-gqt/README.md#plan-expectations)), which is how a case runs on a held branch; `held_branch_owner_reads_a_write_whose_publish_stays_in_doubt.gqt`, `held_branch_contended_writes_land_and_are_read.gqt` and `held_branch_write_that_fails_before_its_publish_changes_nothing.gqt` own a held publish left in doubt, held writes under contention, and a held write that fails before its publish followed by one that matches nothing; gqt-core's `writer_header_…` tests own the pin's one value, its refusal on `--store` and the runner's claim, and the bench's `raw_dataset_plan_…` and `writer_pin_is_refused_on_a_workload_file` tests the refusal of a dataset recipe and of a workload file |
+| Process CPU budget (pool sizes) and compute admission | In-source `crates/omnigraph/src/cpu_budget.rs` owns the table (`cpu_threads` to each pool), the allowance, and the refusals; `tests/cpu_budget_install.rs` and `tests/cpu_budget_pool_fixed.rs` own `install` in their own processes (it writes the environment, and Lance fixes a pool once); server `workload.rs` owns the compute weight row and `integration/data_routes.rs::compute_inflight_max_*` its 429 on a read, a mutation and a load; the compiler `settings.rs` owns the `read` property (start-only rows) and `omnigraph-gqt-core` `refuses_a_start_only_setting_*` its refusal at the case door; CLI `integration/cli_schema_config.rs` owns the reported sizes and the refusals. `scripts/measure-cpu-budget.py` is the instrument for threads and cores, evidence and never a gate |
 | Maintenance and substrate fences | `integration/maintenance.rs`, `lance_surface_guards.rs`, `integration/lance_version_columns.rs`, `forbidden_apis.rs` |
 | Export and lineage | `integration/export.rs`, `integration/lineage_projection.rs` |
 | Legacy-vintage graphs (`id`/`src`/`dst` spellings, born at the current stamp) | `integration/legacy_columns.rs` — load, query, export round trip, evolution; needs `--features failpoints` |
@@ -355,7 +356,11 @@ CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on
 Deployment tests extend these owners: cluster `tests.rs` pins no-reset
 ledger conversion, captured source bytes, exact-ID lookup, bounded results and
 exact applied schema identity after receipt eviction; `admission.rs` pins lifetime
-exclusion and exact reconciliation admission. Cluster `tests/failpoints.rs` owns
+exclusion and exact reconciliation admission. The storage faults in
+`deployment/bootstrap_fault_tests/admission_stamps.rs` start each case with a
+fresh cluster. They control which conditional write lands first, interrupt
+serving between the ledger and operation-record stamps, and check the next
+owner’s records and retry count. Cluster `tests/failpoints.rs` owns
 interruption windows, killed-process recovery and corrective successors, including
 deletion before start, during partial removal, after root absence and before
 terminal ledger acknowledgement, same-lifetime older manifest survivors,
@@ -480,40 +485,6 @@ atomic contract publication, first-touch retry and current-contract historical
 reads. The catalog tests own row uniqueness, projection and validation;
 `lance_surface_guards.rs` owns the filtered packed-record scan. See the
 [support matrix](versioning.md#storage-upgrade-support-matrix).
-
-### Manual 0.12 cluster upgrade qualification
-
-`genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment` is an ignored,
-Unix-only release qualification test. It creates genuine 0.12 receipts, stops
-the old server, converts the ledger, checks data/history/schema identity and
-historical reads, then applies live schema and policy changes. Storage is
-served at format 14 until the candidate's first publish stamps a branch 16.
-Ordinary CI keeps current-version live-deployment coverage; it does
-not download 0.12 or run this journey.
-
-Run explicitly from the repository root when qualifying that upgrade path,
-using a native build with Cargo's default `target/` directory. The test
-requires the `release-0.12.0` row, CLI and server, and fails without it.
-Copy the freshly built candidate server so another build cannot replace it
-during qualification:
-
-```bash
-set -euo pipefail
-qualification_dir=$(mktemp -d)
-python3 scripts/predecessors.py provision release-0.12.0
-qualification_features=omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-cargo build --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster --features "$qualification_features"
-cp target/debug/omnigraph-server "$qualification_dir/omnigraph-server"
-env RUST_MIN_STACK=16777216 \
-  "CARGO_BIN_EXE_omnigraph-server=$qualification_dir/omnigraph-server" \
-  cargo test --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-engine -p omnigraph-cluster \
-    --features "$qualification_features" --test integration \
-    crossversion_upgrade::genuine_v0_12_0_cluster_ledger_upgrade_preserves_live_deployment \
-    -- --exact --ignored --test-threads=1 --nocapture
-```
-
-Qualification requires `1 passed; 0 failed; 0 ignored`; an empty or ignored run
-is not evidence. Keep its output with the release qualification record.
 
 ## Commands
 
@@ -689,7 +660,10 @@ objects behind `StorageAdapter`. `dst_bench_cost_count_golden` in
 `crates/omnigraph-dst/tests/scenarios.rs` builds the table from a seeded run of
 random operations and from labeled scenarios (`labeled_cost_rows`), refuses a
 build that does not replay identically, and compares it with the file, so a
-cost change fails as a named line. The `DST pinned suite` job of `dst.yml` runs
+cost change fails as a named line. The direct CLI admission rows count the
+cluster adapter requests at the simulated S3 bucket, including the single
+ledger stamp for a new command and the reads when it reuses that admission.
+The `DST pinned suite` job of `dst.yml` runs
 it on every pull request that changes engine input, as a reporting context.
 
 Add or update a row when:
@@ -737,7 +711,7 @@ pairs through the same
 production core used by GQT correctness tests. It selects one engine operation
 by ordinal and exact header/body echo, then closes its clock and logical
 counters before expectations and subsequent explicit verification. Reads,
-mutations, branch controls, single-call generated loads, and engine restart
+mutations, branch controls, single-call generated loads, engine restart and optimize
 use the same adapter. A workload's `--- concurrent measured` block is the one
 selected step that is not a single operation: the adapter loops its workers
 for the declared warmup and duration, and the sample carries the block's

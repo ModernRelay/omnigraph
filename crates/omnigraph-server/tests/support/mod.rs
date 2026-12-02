@@ -1134,8 +1134,7 @@ pub async fn http_change_decision(
     .await;
     match status {
         StatusCode::OK => ParityDecision::Allow,
-        // A caller granted nothing on the graph is told it does not exist.
-        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => ParityDecision::Deny,
+        StatusCode::FORBIDDEN => ParityDecision::Deny,
         other => panic!("unexpected HTTP status for change: {other}"),
     }
 }
@@ -1192,13 +1191,12 @@ pub async fn http_merge_decision(
     .await;
     match status {
         StatusCode::OK => ParityDecision::Allow,
-        // A caller granted nothing on the graph is told it does not exist.
-        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => ParityDecision::Deny,
+        StatusCode::FORBIDDEN => ParityDecision::Deny,
         other => panic!("unexpected HTTP status for branch_merge: {other}"),
     }
 }
 
-/// Bootstrap through the production v2 protocol and hand off a fully settled
+/// Bootstrap through the production deployment protocol and hand off a fully settled
 /// fixture to the server. These tests own every writer of the temporary root.
 pub async fn apply_cluster_fixture(config_dir: &Path) {
     let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);

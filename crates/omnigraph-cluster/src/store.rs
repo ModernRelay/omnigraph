@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use omnigraph_storage::{
-    StorageAdapter, StorageError, StorageHandle, StorageKind, normalize_root_uri,
-    redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
+    LocalRoot, StorageAdapter, StorageError, StorageHandle, StorageKind, join_uri,
+    normalize_root_uri, redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
 };
 
 use crate::deployment::{DeploymentBundle, MAX_BUNDLE_BYTES, MAX_LEDGER_BYTES, validate_state};
@@ -56,22 +56,41 @@ pub(crate) struct StateSnapshot {
     pub(crate) state: Option<ClusterState>,
     /// Content identity (`sha256:<hex>`) — the public CAS vocabulary.
     pub(crate) state_cas: Option<String>,
+    /// Backend token of the exact bytes decoded above. A stamp uses this
+    /// token so an intervening write cannot fit between validation and CAS.
+    pub(crate) version_token: Option<String>,
 }
 
 /// Canonical address equality never initializes an ambient provider client.
+/// A local root is its [`LocalRoot::to_file_uri`], the one spelling every
+/// reader parses back (`file:///abs/dir`, on Windows `file:///C:/abs/dir`).
 pub(crate) fn canonical_storage_root(root: &str) -> Result<String, Diagnostic> {
-    let normalized = normalize_root_uri(root)
-        .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))?;
-    match storage_kind_for_uri(&normalized)
-        .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))?
-    {
+    let invalid = |error: StorageError| {
+        Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+    };
+    let normalized = normalize_root_uri(root).map_err(invalid)?;
+    match storage_kind_for_uri(&normalized).map_err(invalid)? {
         StorageKind::Local => {
-            let path = std::fs::canonicalize(normalized.trim_start_matches("file://")).map_err(
-                |error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()),
-            )?;
-            Ok(format!("file://{}", path.to_string_lossy()))
+            let local = LocalRoot::parse(&normalized).map_err(invalid)?;
+            // A cluster's root is a directory that exists; `LocalRoot` alone
+            // also names one not yet created.
+            std::fs::metadata(local.as_path()).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+            Ok(local.to_file_uri())
         }
         _ => Ok(normalized),
+    }
+}
+
+/// The location a canonical cluster root names, in the spelling graph
+/// locations use: a local root's storage string, an object-store URL as is.
+pub(crate) fn root_location(canonical_root: &str) -> String {
+    match storage_kind_for_uri(canonical_root) {
+        Ok(StorageKind::Local) => LocalRoot::parse_as_written(canonical_root)
+            .map(|root| root.as_storage_str().to_owned())
+            .unwrap_or_else(|_| canonical_root.to_owned()),
+        _ => canonical_root.to_owned(),
     }
 }
 
@@ -95,7 +114,7 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
             return Err(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
-                "completed receipts contain obsolete runtime fields; stop serving, writers and maintenance, establish prior I/O quiescence, then run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`",
+                "completed receipts contain obsolete runtime fields; for read-only inspection, stop serving, writers and maintenance, settle prior I/O, and run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`; serving and writing this root require its compatible build",
             ));
         }
         return Err(invalid(strict_error.to_string()));
@@ -205,23 +224,24 @@ impl ClusterStore {
     }
 
     /// The default layout: storage root = the config directory itself
-    /// (`file://<abs config dir>`), byte-compatible with every pre-existing
-    /// cluster on disk.
-    pub(crate) fn for_config_dir(config_dir: &Path) -> Self {
-        let absolute = std::path::absolute(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-        let display_root = absolute.to_string_lossy().trim_end_matches('/').to_string();
-        let root = format!("file://{display_root}");
+    /// (its `file://` URI). A directory no [`LocalRoot`] names, such as one
+    /// whose path holds `?`, is refused before any read.
+    pub(crate) fn for_config_dir(config_dir: &Path) -> Result<Self, Diagnostic> {
+        let local = LocalRoot::from_path(config_dir).map_err(|error| {
+            Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+        })?;
+        let root = local.to_file_uri();
         let storage = storage_handle_for_uri(&root)
             .expect("local storage adapter construction is infallible for file:// roots");
         let adapter = storage.adapter();
-        Self {
+        Ok(Self {
             lease_adapter: adapter.clone(),
             adapter,
             storage,
             binding: None,
             root,
-            display_root,
-        }
+            display_root: local.as_storage_str().to_owned(),
+        })
     }
 
     /// An explicit `storage:` root. `file://` URIs and plain paths normalize
@@ -245,7 +265,7 @@ impl ClusterStore {
             )
         })?;
         if kind == StorageKind::Local {
-            return Ok(Self::for_config_dir(Path::new(&normalized)));
+            return Self::for_config_dir(Path::new(&normalized));
         }
         if kind == StorageKind::Gcs {
             // Graphs may live at gs:// roots; the cluster ledger's serving
@@ -286,11 +306,13 @@ impl ClusterStore {
         let normalized = normalize_root_uri(binding.uri()).map_err(|error| {
             Diagnostic::error("storage_root_invalid", "storage", error.to_string())
         })?;
-        let display_root = normalized.trim_start_matches("file://").to_owned();
-        let root = if binding.kind() == StorageKind::Local {
-            format!("file://{display_root}")
+        let (root, display_root) = if binding.kind() == StorageKind::Local {
+            let local = LocalRoot::parse(&normalized).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+            (local.to_file_uri(), local.as_storage_str().to_owned())
         } else {
-            normalized
+            (normalized.clone(), normalized)
         };
         Ok(Self {
             adapter: storage.adapter(),
@@ -428,58 +450,114 @@ impl ClusterStore {
     /// Canonical identity of the same store used for the serving snapshot.
     /// This is metadata only; it does not reread the config or ledger.
     pub(crate) fn canonical_root(&self) -> Result<String, Diagnostic> {
-        if self.kind() == StorageKind::Local {
-            let path = std::fs::canonicalize(&self.display_root).map_err(|err| {
-                Diagnostic::error("storage_root_invalid", "storage", err.to_string())
-            })?;
-            Ok(format!("file://{}", path.to_string_lossy()))
-        } else {
-            Ok(self.root.clone())
-        }
+        canonical_storage_root(&self.root)
     }
 
     fn uri(&self, relative: &str) -> String {
-        format!("{}/{}", self.root, relative)
+        let root = self.root.strip_suffix('/').unwrap_or(&self.root);
+        format!("{root}/{relative}")
     }
 
     fn display(&self, relative: &str) -> String {
-        format!("{}/{}", self.display_root, relative)
+        omnigraph_storage::join_uri(&self.display_root, relative)
     }
 
-    /// Derived graph root for `<id>`: `<storage>/graphs/<id>.omni`. A plain
-    /// local path for `file://` roots (byte-compatible, directly usable by
-    /// the engine); the remote URI the engine opens natively otherwise.
-    pub(crate) fn graph_root(&self, graph_id: &str) -> String {
-        let root = if self.kind().is_object_store() {
-            &self.root
-        } else {
-            &self.display_root
-        };
-        format!("{root}/graphs/{graph_id}.omni")
-    }
-
-    /// Refuse symlink/alias substitution before accepting or resuming deletion.
-    /// The immutable intent stores this exact layout identity, never a caller's
-    /// arbitrary prefix or the target of a graph-directory symlink.
-    pub(crate) fn canonical_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
-        let mut diagnostics = Vec::new();
-        crate::config::validate_id("graph", "graph", graph, &mut diagnostics);
-        if let Some(error) = diagnostics.into_iter().next() {
-            return Err(error);
+    /// Locate an original name-based graph for the stopped v1 ledger inspection.
+    pub(crate) fn legacy_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
+            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
         }
-        let expected = format!(
-            "{}/graphs/{graph}.omni",
-            self.canonical_root()?.trim_start_matches("file://")
-        );
-        let actual = crate::admission::canonical_graph_uri(&self.graph_root(graph))?;
-        if actual != expected {
+        Ok(join_uri(
+            &self.canonical_root()?,
+            &format!("graphs/{graph}.omni"),
+        ))
+    }
+
+    /// Name a new graph lifetime. The name is the leaf of its root under
+    /// `graphs/`. The achieved revision records the name and never where the
+    /// cluster itself is stored.
+    pub(crate) fn new_managed_graph_root_name(graph: &str) -> Result<String, Diagnostic> {
+        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
+            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
+        }
+        Ok(format!("{graph}.{}.omni", ulid::Ulid::new()))
+    }
+
+    /// Allocate a physical root for a new graph lifetime. The deployment
+    /// records the result before its first graph write and reuses it on recovery.
+    pub(crate) fn new_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, &Self::new_managed_graph_root_name(graph)?)
+    }
+
+    /// The root a recorded name selects under this cluster. A name carries no
+    /// location, so one ledger resolves wherever its cluster is read from.
+    pub(crate) fn managed_graph_root(&self, graph: &str, name: &str) -> Result<String, Diagnostic> {
+        let root = join_uri(&self.canonical_root()?, &format!("graphs/{name}"));
+        self.validate_managed_graph_root(graph, &root)?;
+        Ok(root)
+    }
+
+    /// The name the achieved revision records for an exact root, which its
+    /// create validated before the first graph write.
+    pub(crate) fn managed_graph_root_name(root: &str) -> &str {
+        root.rsplit_once('/').map_or(root, |(_, name)| name)
+    }
+
+    /// Accept only an exact root that is an incarnation of `graph` under this
+    /// exact cluster. An outstanding create or delete records such a root.
+    /// Check local path identity too, including when only an ancestor exists.
+    pub(crate) fn validate_managed_graph_root(
+        &self,
+        graph: &str,
+        root: &str,
+    ) -> Result<(), Diagnostic> {
+        let cluster = root_location(&self.canonical_root()?);
+        let leaf = root
+            .strip_prefix(cluster.trim_end_matches('/'))
+            .and_then(|path| path.strip_prefix("/graphs/"));
+        if leaf.and_then(crate::graph_id::managed_graph_id) != Some(graph)
+            || crate::admission::canonical_graph_uri(root)? != root
+        {
             return Err(Diagnostic::error(
                 "cluster_graph_root_mismatch",
                 graph,
-                "graph root is outside the admitted cluster's canonical graph layout",
+                "recorded graph root differs from the graph's canonical cluster layout",
             ));
         }
-        Ok(expected)
+        if self.kind() == StorageKind::Local {
+            // A dangling link has no canonical target yet. Reject it as well
+            // so a later create or recovery cannot follow it outside the root.
+            for path in Path::new(root).ancestors().take(2) {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(Diagnostic::error(
+                            "cluster_graph_root_mismatch",
+                            graph,
+                            "managed graph storage contains a symbolic link",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Diagnostic::error(
+                            "storage_root_invalid",
+                            graph,
+                            err.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The applied root of `graph`: its recorded name, under this cluster.
+    pub(crate) fn applied_graph_root(
+        &self,
+        state: &ClusterState,
+        graph: &str,
+    ) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, state.graph_root_name(graph)?)
     }
 
     pub(crate) async fn delete_managed_graph_root(
@@ -487,13 +565,7 @@ impl ClusterStore {
         graph: &str,
         recorded_root: &str,
     ) -> Result<(), Diagnostic> {
-        if self.canonical_managed_graph_root(graph)? != recorded_root {
-            return Err(Diagnostic::error(
-                "cluster_graph_root_mismatch",
-                graph,
-                "graph deletion root differs from its accepted identity",
-            ));
-        }
+        self.validate_managed_graph_root(graph, recorded_root)?;
         self.adapter
             .delete_prefix(recorded_root)
             .await
@@ -632,7 +704,8 @@ impl ClusterStore {
         if storage_kind_for_uri(graph_uri)? != StorageKind::Local {
             return Ok(false);
         }
-        let root = Path::new(graph_uri.trim_start_matches("file://"));
+        let local = LocalRoot::parse_as_written(graph_uri)?;
+        let root = local.as_path();
         if !std::fs::symlink_metadata(root)?.file_type().is_dir() {
             return Ok(false);
         }
@@ -674,9 +747,11 @@ impl ClusterStore {
             // remains present, while list/authorization failures stay loud.
             return self.adapter.exists(graph_uri).await;
         }
-        Path::new(graph_uri.trim_start_matches("file://"))
-            .try_exists()
-            .map_err(StorageError::from)
+        match std::fs::symlink_metadata(LocalRoot::parse_as_written(graph_uri)?.as_path()) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StorageError::from(err)),
+        }
     }
 
     // ---- recovery sidecars ----
@@ -944,23 +1019,7 @@ impl ClusterStore {
     // ---- observations ----
 
     pub(crate) fn observations(&self) -> StateObservations {
-        StateObservations {
-            state_path: self.display(CLUSTER_STATE_FILE),
-            lock_path: self.display(CLUSTER_LOCK_FILE),
-            state_found: false,
-            applied_config_digest: None,
-            state_revision: 0,
-            state_cas: None,
-            resource_count: 0,
-            locked: false,
-            lock_id: None,
-            lock_acquired: false,
-            acquired_lock_id: None,
-            lock_operation: None,
-            lock_created_at: None,
-            lock_pid: None,
-            lock_age_seconds: None,
-        }
+        StateObservations::unread(&self.display_root)
     }
 
     // ---- state ledger ----
@@ -986,13 +1045,14 @@ impl ClusterStore {
         upgrade: bool,
     ) -> Result<(StateSnapshot, bool), Diagnostic> {
         let state_uri = self.uri(CLUSTER_STATE_FILE);
-        let (text, _version) = match self.read_versioned_opt(&state_uri).await {
+        let (text, version) = match self.read_versioned_opt(&state_uri).await {
             Ok(Some(read)) => read,
             Ok(None) => {
                 return Ok((
                     StateSnapshot {
                         state: None,
                         state_cas: None,
+                        version_token: None,
                     },
                     false,
                 ));
@@ -1027,6 +1087,7 @@ impl ClusterStore {
             StateSnapshot {
                 state: Some(state),
                 state_cas: Some(state_cas),
+                version_token: Some(version),
             },
             converted,
         ))
@@ -1050,6 +1111,34 @@ impl ClusterStore {
             .await
     }
 
+    /// Only admission transfers use this entry point. The holder has already
+    /// checked the decoded predecessor and the lock against this backend token.
+    pub(crate) async fn write_ledger_stamp(
+        &self,
+        state: &ClusterState,
+        version: &str,
+    ) -> Result<(crate::OperationWrite, String), Diagnostic> {
+        use crate::OperationWrite;
+        let payload = encode_ledger(state, false)?;
+        let key = self.uri(CLUSTER_STATE_FILE);
+        let result = match self
+            .adapter
+            .write_text_if_match(&key, &payload, version)
+            .await
+        {
+            Ok(Some(version)) => OperationWrite::Written { version },
+            Ok(None) => OperationWrite::Conflict,
+            Err(error) if error.is_unresolved_conditional() => OperationWrite::InDoubt {
+                error: error.to_string(),
+            },
+            Err(error) => OperationWrite::Refused {
+                error: error.to_string(),
+            },
+        };
+        let cas = format!("sha256:{}", sha256_hex(payload.as_bytes()));
+        Ok((result, cas))
+    }
+
     pub(crate) async fn write_state_for_ledger_upgrade(
         &self,
         state: &ClusterState,
@@ -1066,17 +1155,7 @@ impl ClusterStore {
         observations: &mut StateObservations,
         upgrade: bool,
     ) -> Result<(), Diagnostic> {
-        validate_state(state)?;
-        if state.version != 2 {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "v1 ledgers are read only; explicit conversion must publish v2",
-            ));
-        }
-        // Every operational ledger uses the same compact bounded encoding.
-        let payload = encode_json_bounded(state, MAX_LEDGER_BYTES, false)
-            .map_err(|err| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, err))?;
+        let payload = encode_ledger(state, upgrade)?;
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let current = self.read_versioned_opt(&state_uri).await.map_err(|err| {
             Diagnostic::error(
@@ -1089,11 +1168,24 @@ impl ClusterStore {
         if let Some((text, _)) = &current {
             let (previous, _) = decode_ledger(text, upgrade)?;
             validate_state(&previous)?;
-            if previous.version == 2 && state.version != 2 {
+            if previous.version > state.version {
                 return Err(Diagnostic::error(
                     "unsupported_state_version",
                     CLUSTER_STATE_FILE,
-                    "ledger v2 cannot be downgraded",
+                    "cannot downgrade a cluster ledger",
+                ));
+            }
+            if !upgrade {
+                crate::admission::require_current_version(&previous)?;
+            }
+            if previous.admission_stamp != state.admission_stamp {
+                let stamp = state
+                    .admission_stamp
+                    .as_ref()
+                    .expect("validated stamped ledger");
+                return Err(crate::admission::superseded(
+                    CLUSTER_STATE_FILE,
+                    &stamp.lock_id,
                 ));
             }
         }
@@ -1415,6 +1507,23 @@ impl ClusterStore {
             }
         }
     }
+}
+
+fn encode_ledger(state: &ClusterState, legacy_upgrade: bool) -> Result<String, Diagnostic> {
+    validate_state(state)?;
+    if legacy_upgrade {
+        if state.version != 2 {
+            return Err(Diagnostic::error(
+                "unsupported_state_version",
+                CLUSTER_STATE_FILE,
+                "the historical ledger conversion only produces v2",
+            ));
+        }
+    } else {
+        crate::admission::require_current_version(state)?;
+    }
+    encode_json_bounded(state, MAX_LEDGER_BYTES, false)
+        .map_err(|error| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, error))
 }
 
 /// Refuse during serialization, before an oversized encoded body is collected.

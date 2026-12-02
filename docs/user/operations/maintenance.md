@@ -20,7 +20,7 @@ omnigraph optimize --target ./cluster-root --graph knowledge
 
 Follow the command-specific concurrency requirements below. Registered direct
 targets accept local files only; an inline [S3 cluster root](s3-cluster-roots.md)
-is the one cloud-direct exception. See
+is maintenance's cloud-direct exception (reads and loads take an `s3://` graph). See
 [operator configuration](../cli/targets.md#transport-and-capability-boundaries).
 
 Each command acts as its `--as` actor, and the commit it publishes records
@@ -30,6 +30,11 @@ to it, and an embedded host may install its own; either checks the
 index builds and the full-text rebuild, and `reclaim` for cleanup. A standalone
 graph has no policy. The actor is self-declared, so storage permissions remain
 the trust boundary.
+
+To publish on a claimed `main`, stop the cluster server and pass `--claim` to the direct command, for example `omnigraph index build --claim --target ./cluster-root --graph knowledge`.
+The actor needs both `branch_claim` and the permission for the work. A successful claim remains effective if maintenance fails. Inspect `branch list --detailed` before retrying.
+On a cluster graph the flag claims `main` only. Before a `load --from` can claim `main` to create a branch, the actor needs `change` on the destination and `branch_create` from the source to that destination. A merge with `--delete-branch` claims `main` to retire a named source. A merge from `main` into a named branch refuses `--claim` even with `--delete-branch`, because `main` cannot be retired.
+Follow the [cluster lock release procedure](../clusters/index.md) after the command. The next serving admission claims `main` before accepting writes.
 
 ## Optimize
 
@@ -223,11 +228,14 @@ graph; it does not enumerate candidates:
 omnigraph cleanup --keep 10 --older-than 7d --target ./graph.omni
 ```
 
-Run the reviewed policy with `--confirm`:
+Run the reviewed policy with `--confirm`. On a stopped cluster with a claimed `main`, add `--claim` and use an actor allowed both `branch_claim` and `reclaim`:
 
 ```bash
 omnigraph cleanup --keep 10 --older-than 7d --confirm --target ./graph.omni
+omnigraph cleanup --target ./cluster-root --graph knowledge --keep 10 --confirm --claim
 ```
+
+Cleanup checks the current claim before inventory and again before deletion. A displaced writer receives `writer_fenced` even on an empty sweep. If the claim succeeds and `reclaim` is denied, the claim persists. With `--json`, the refusal reports `effects: partial` and exits 2. Retry with both permissions and `--claim`. Keep other writers stopped until cleanup finishes because a later takeover can overlap deletes already in flight.
 
 At least one retention option is required:
 
@@ -304,12 +312,12 @@ the snapshot, in which case its version is a root, or after it, in which
 case its staging is kept for the same reason. Staging left by a write that
 failed before publication is kept until that branch publishes again or is
 deleted; on a branch that never publishes again it stays, and its table's
-result row counts it under `unpublished_manifests`. Age alone never decides
-anything: an old staging is not proof that its writer stopped, and an old
-pinned version is never removed while a retained graph commit names it.
-Files no listed manifest references follow Lance's seven-day unverified-file
-rule, including temporary manifests. Each orphan Blob sidecar must satisfy
-that age rule itself, even when its parent data file is older.
+result row counts it under `unpublished_manifests`. Age never decides a
+table version: an old staging does not prove its writer stopped, and a
+retained commit's pin is never removed. Unreferenced files, a running write's
+included, follow Lance's seven-day rule on the storage's clock, as does each
+orphan Blob sidecar on its own; a write stalled past it is refused, unchanged,
+and can be sent again.
 
 Each table's result row (under `--json`) carries `bytes_removed`,
 `manifests_removed` (table versions deleted: published ones no retained graph

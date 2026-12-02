@@ -114,8 +114,8 @@ impl RootBoundServingSnapshot {
     }
 }
 
-/// Serving input captured while holding the v2 cluster's lifetime admission.
-/// Legacy ledgers must be explicitly converted before ordinary serving.
+/// Serving input captured while holding the cluster's lifetime admission.
+/// Serving requires a cluster ledger with recorded graph roots.
 #[derive(Debug, Clone)]
 pub struct AdmittedServingSnapshot {
     snapshot: ServingSnapshot,
@@ -151,7 +151,7 @@ impl AdmittedServingSnapshot {
     }
 }
 
-/// Acquire v2 admission before capturing the applied serving input. The caller
+/// Acquire stamped admission before capturing the applied serving input. The caller
 /// must retain the admission through graph opening and the server's lifetime.
 /// A bare path resolves `cluster.yaml`'s storage root; a URI is config-free.
 pub async fn admit_serving_snapshot(
@@ -165,36 +165,26 @@ pub async fn admit_serving_snapshot(
     let store = store
         .with_io_scope(omnigraph_storage::StorageIoScope::new())
         .map_err(|diagnostic| vec![diagnostic])?;
-    let admission = crate::admission::acquire_with_store(
+    let owner = crate::admission::acquire_with_store(
         &store,
         crate::admission::ClusterAdmissionPurpose::Serve,
     )
     .await
-    .map_err(|diagnostic| vec![diagnostic])?;
-    // Snapshot capture only reads verified control payloads; no graph engine
-    // or write-capable owner exists yet. Completed refusal can release safely.
-    let captured = async {
-        let snapshot = read_snapshot_with_store(&store).await?;
-        let canonical_root = store
-            .canonical_root()
-            .map_err(|diagnostic| vec![diagnostic])?;
-        Ok::<_, Vec<Diagnostic>>((snapshot, canonical_root))
-    }
-    .await;
-    let (snapshot, canonical_root) = match captured {
-        Ok(captured) => captured,
+    .map_err(|diagnostic| vec![diagnostic])?
+    .ok_or_else(|| vec![missing_state_diagnostic(store.display_root())])?;
+    // A capture failure follows the admission stamps, so retain its lock.
+    let snapshot = match owner.capture_serving_snapshot().await {
+        Ok(snapshot) => snapshot,
         Err(mut diagnostics) => {
-            if let Some(owner) = admission {
-                let error = diagnostics.remove(0);
-                diagnostics.insert(0, owner.release_refused_preflight(error).await);
-            }
+            let error = diagnostics.remove(0);
+            diagnostics.insert(0, owner.retain_after_stamp(error));
             return Err(diagnostics);
         }
     };
     Ok(AdmittedServingSnapshot {
         snapshot,
-        canonical_root,
-        admission,
+        canonical_root: owner.canonical_root().to_string(),
+        admission: Some(owner),
     })
 }
 
@@ -233,21 +223,8 @@ fn store_for_serving_snapshot(config_dir: &Path) -> Result<ClusterStore, Vec<Dia
     // The declared storage: root decides where the ledger/catalog/graphs
     // live; config parse errors surface through the normal validation path.
     let parsed = parse_cluster_config(config_dir);
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match storage_root.as_deref() {
-        Some(root) => match ClusterStore::for_storage_root(root) {
-            Ok(backend) => backend,
-            Err(diagnostic) => return Err(vec![diagnostic]),
-        },
-        None => ClusterStore::for_config_dir(config_dir),
-    };
-    Ok(backend)
+    crate::store_for_parsed_config(config_dir, parsed.raw.as_ref())
+        .map_err(|diagnostic| vec![diagnostic])
 }
 
 /// Read the applied revision directly from a storage root URI — config-free
@@ -284,16 +261,83 @@ pub async fn read_deployment_serving_snapshot(
     read_snapshot_impl(&backend, false, None, Some(affected), None).await
 }
 
+impl crate::ClusterAdmission {
+    /// Verify the owner of the same ledger image the server will project.
+    /// An empty inventory has no graph opens at which to catch a transfer.
+    pub(crate) async fn capture_serving_snapshot(
+        &self,
+    ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
+        let store = self.store();
+        let captured = store
+            .read_state(&mut store.observations())
+            .await
+            .map_err(|err| vec![err])?;
+        let revision = captured
+            .state
+            .zip(captured.state_cas)
+            .ok_or_else(|| vec![missing_state_diagnostic(store.display_root())])?;
+        self.verify_ledger_stamp(&revision.0)
+            .map_err(|err| vec![err])?;
+        read_snapshot_impl(&store, false, None, None, Some(revision)).await
+    }
+
+    /// Capture the achieved graph roots, runtime bindings and schema contracts
+    /// from one revision at this admission's storage destination.
+    pub async fn activation_snapshot(
+        &self,
+        result_revision: u64,
+        affected: &[String],
+    ) -> Result<
+        (
+            ServingSnapshot,
+            BTreeMap<String, omnigraph::db::SchemaContractDigest>,
+        ),
+        Diagnostic,
+    > {
+        let (state, cas) = crate::deployment::activation_state(self, result_revision).await?;
+        let contracts = state
+            .applied_revision
+            .schema_contracts
+            .clone()
+            .expect("validated ledger");
+        let snapshot = read_snapshot_impl(
+            &self.store(),
+            false,
+            None,
+            Some(affected),
+            Some((state, cas)),
+        )
+        .await
+        .map_err(|mut diagnostics| diagnostics.remove(0))?;
+        Ok((snapshot, contracts))
+    }
+}
+
 /// Test support: read a local cluster's serving snapshot through the
 /// production reader while its storage root reads as `display_root` (see
-/// `ClusterStore::with_display_root`). Graph roots derive from it too.
+/// `ClusterStore::with_display_root`). Project the verified graph leaves
+/// under that display root for consumers of this test fixture.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn read_serving_snapshot_with_display_root(
     config_dir: impl AsRef<Path>,
     display_root: &str,
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
-    let backend = ClusterStore::for_config_dir(config_dir.as_ref()).with_display_root(display_root);
-    read_snapshot_with_store(&backend).await
+    let backend = ClusterStore::for_config_dir(config_dir.as_ref())
+        .map_err(|diagnostic| vec![diagnostic])?
+        .with_display_root(display_root);
+    let mut snapshot = read_snapshot_with_store(&backend).await?;
+    let projected = |root: &Path| {
+        Path::new(display_root)
+            .join("graphs")
+            .join(root.file_name().expect("verified graph root"))
+    };
+    for graph in &mut snapshot.graphs {
+        graph.root = projected(&graph.root);
+    }
+    for graph in &mut snapshot.quarantined_graphs {
+        graph.root = projected(&graph.root);
+    }
+    Ok(snapshot)
 }
 
 /// Read an applied snapshot and its canonical store root for managed boot trust.
@@ -328,7 +372,7 @@ async fn read_root_bound_snapshot_with_store(
 }
 
 /// Cluster root for a graph **storage URI** of the cluster layout
-/// (`<root>/graphs/<id>.omni`), if `<root>` is actually a cluster (holds
+/// (`<root>/graphs/<id>.<incarnation>.omni`), if `<root>` is actually a cluster (holds
 /// `__cluster/state.json`); otherwise `None`. Used by the CLI to refuse
 /// `init` into a cluster-managed location — graphs there are created by
 /// `cluster apply`, not `init`.
@@ -356,13 +400,13 @@ pub async fn cluster_root_for_graph_binding(
 pub struct ClusterGraphLocation {
     /// The cluster root, as [`cluster_root_for_graph_binding`] reports it.
     pub root: String,
-    /// The `<id>` of `<root>/graphs/<id>.omni`. The layout names it; whether
-    /// the cluster applies or serves that graph is the ledger's to say.
+    /// The logical graph ID in the physical root's leaf. The applied
+    /// revision records the name of the root currently assigned to that ID.
     pub graph_id: String,
 }
 
 /// [`cluster_root_for_graph_binding`] with the graph id the layout names,
-/// taken from the same spelling, canonical before lexical, whose root holds
+/// taken from the same spelling, lexical before canonical, whose root holds
 /// the state ledger.
 pub async fn cluster_graph_for_graph_binding(
     binding: &omnigraph_storage::CapturedStorageBinding,
@@ -376,8 +420,8 @@ async fn cluster_graph_impl(
 ) -> Result<Option<ClusterGraphLocation>, Diagnostic> {
     // A captured destination is already canonical: resolving its original
     // alias again could probe a different graph than execution will open.
-    // Unbound callers resolve aliases here. Also inspect the lexical layout so
-    // a managed graph symlink escaping the root is refused by v2 admission.
+    // Check the lexical layout first: a symlink at a retired cluster root
+    // must not redirect a caller to another incarnation or a standalone graph.
     let canonical = match binding {
         Some(binding) => binding.uri().to_owned(),
         None => crate::admission::canonical_graph_uri(graph_uri)?,
@@ -386,8 +430,8 @@ async fn cluster_graph_impl(
         Diagnostic::error("cluster_graph_uri_error", "graph", error.to_string())
     })?;
     let mut roots = BTreeSet::new();
-    for uri in [&canonical, &lexical] {
-        let Some((root, graph_id)) = cluster_graph_of_layout(uri) else {
+    for uri in [&lexical, &canonical] {
+        let Some((root, leaf)) = cluster_graph_of_layout(uri) else {
             continue;
         };
         if !roots.insert(root.clone()) {
@@ -410,25 +454,57 @@ async fn cluster_graph_impl(
             )
         })?;
         if has_state {
+            let mismatch = || {
+                Diagnostic::error(
+                    "cluster_graph_root_mismatch",
+                    omnigraph_storage::redacted_storage_uri(graph_uri),
+                    "this path is inside cluster storage. Select the cluster target and graph ID, \
+                     or declare the graph in cluster.yaml and run `cluster apply`",
+                )
+            };
+            let Some(graph_id) = crate::graph_id::managed_graph_id(&leaf) else {
+                // No root this release records has this name. An earlier
+                // ledger names its graphs `<id>.omni`: when this release does
+                // not operate the ledger, the ledger's version refusal says
+                // which build does, as it does for the cluster target. A
+                // ledger that cannot be read keeps the path refusal.
+                match store.read_state(&mut store.observations()).await {
+                    Ok(snapshot) => {
+                        if let Some(state) = snapshot.state {
+                            crate::admission::require_current_version(&state)?;
+                        }
+                    }
+                    Err(error) if crate::admission::refused_for_version(&error) => {
+                        return Err(error);
+                    }
+                    Err(_) => {}
+                }
+                return Err(mismatch());
+            };
+            let expected =
+                omnigraph_storage::join_uri(&store.canonical_root()?, &format!("graphs/{leaf}"));
+            if canonical != expected {
+                return Err(mismatch());
+            }
             return Ok(Some(ClusterGraphLocation {
                 root: store.display_root().to_string(),
-                graph_id,
+                graph_id: graph_id.to_string(),
             }));
         }
     }
     Ok(None)
 }
 
-/// Resolve a graph's **storage URI** (`<root>/graphs/<id>.omni`) from a cluster's
+/// Resolve a graph's **storage URI** (`<root>/graphs/<id>.<incarnation>.omni`) from a cluster's
 /// applied state ledger — the lightweight path for storage-plane maintenance
 /// (`optimize`/`cleanup`).
 ///
 /// Unlike [`read_serving_snapshot`], this deliberately does NOT validate catalog
-/// payloads or recovery readiness: maintenance only needs the derivable graph
+/// payloads or recovery readiness: maintenance only needs the recorded graph
 /// root, and must not be blocked by an unrelated corrupt policy/query blob or a
 /// pending recovery sweep — a degraded cluster is exactly when an operator
 /// reaches for maintenance. It reads the state ledger, confirms the graph is in the
-/// applied revision, and returns `graph_root(id)`.
+/// applied revision, and returns its recorded storage root.
 ///
 /// `cluster` is a config directory or a storage-root URI (`s3://…` or
 /// `az://…`, config-free), mirroring the server's `--cluster` dispatch.
@@ -459,13 +535,7 @@ async fn resolve_graph_storage_uri_with_store(
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    if state.version != 2 {
-        return Err(Diagnostic::error(
-            "ledger_upgrade_required",
-            CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before using its graphs",
-        ));
-    }
+    crate::admission::require_current_version(&state)?;
     let address = format!("graph.{graph_id}");
     if !state.applied_revision.resources.contains_key(&address) {
         let applied = applied_graph_ids(&state);
@@ -479,7 +549,7 @@ async fn resolve_graph_storage_uri_with_store(
             ),
         ));
     }
-    Ok(backend.graph_root(graph_id))
+    backend.applied_graph_root(&state, graph_id)
 }
 
 /// List the graph ids applied in a cluster's served state (sorted). Reads the
@@ -506,13 +576,7 @@ async fn cluster_graph_ids_with_store(backend: &ClusterStore) -> Result<Vec<Stri
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    if state.version != 2 {
-        return Err(Diagnostic::error(
-            "ledger_upgrade_required",
-            CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before using its graphs",
-        ));
-    }
+    crate::admission::require_current_version(&state)?;
     Ok(applied_graph_ids(&state))
 }
 
@@ -520,7 +584,7 @@ fn open_cluster_backend(cluster: &str) -> Result<ClusterStore, Diagnostic> {
     if cluster.contains("://") {
         ClusterStore::for_storage_root(cluster)
     } else {
-        Ok(ClusterStore::for_config_dir(Path::new(cluster)))
+        ClusterStore::for_config_dir(Path::new(cluster))
     }
 }
 
@@ -544,17 +608,16 @@ fn applied_graph_ids(state: &crate::types::ClusterState) -> Vec<String> {
     ids
 }
 
-/// Split `<root>/graphs/<id>.omni` → `(<root>, <id>)`, gating on the exact
-/// cluster graph-layout shape (a single `<id>` segment, no nested path). `None`
-/// for anything else — no I/O is done for non-cluster-shaped URIs.
+/// Identify a possible cluster graph before probing for the ledger. Every
+/// direct `.omni` child is checked so a malformed or obsolete physical name
+/// inside a real cluster cannot be opened as a standalone graph.
 fn cluster_graph_of_layout(graph_uri: &str) -> Option<(String, String)> {
-    let trimmed = graph_uri.trim_end_matches('/');
-    let rest = trimmed.strip_suffix(".omni")?;
-    let (root, id) = rest.rsplit_once("/graphs/")?;
-    if root.is_empty() || id.is_empty() || id.contains('/') {
+    let (root, leaf) = graph_uri.trim_end_matches('/').rsplit_once("/graphs/")?;
+    if leaf.contains('/') || leaf.strip_suffix(".omni")?.is_empty() {
         return None;
     }
-    Some((root.to_string(), id.to_string()))
+    let root = if root.is_empty() { "/" } else { root };
+    Some((root.to_string(), leaf.to_string()))
 }
 
 pub(crate) async fn read_snapshot_with_store(
@@ -684,16 +747,25 @@ async fn read_snapshot_impl(
         diagnostics.extend(startup_diagnostics);
         return Err(diagnostics);
     };
-    if state.version != 2 && !legacy_conversion {
-        return Err(vec![Diagnostic::error(
-            "ledger_upgrade_required",
-            CLUSTER_STATE_FILE,
-            "convert the stopped cluster ledger to v2 before serving",
-        )]);
+    if !legacy_conversion {
+        crate::admission::require_current_version(&state).map_err(|error| vec![error])?;
     }
     if let Some(candidate) = candidate {
         // Read-only preflight projects the candidate through the same checks;
         // revision/CAS still identify the captured achieved base, not approval.
+        // A preview verifies serving settings before the deployment is
+        // accepted. A new graph has no recorded root yet. This prospective
+        // name is used only by the projection and is never opened.
+        for graph in candidate.graph_ids().into_iter().filter(|id| selected(id)) {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                state.applied_revision.graph_roots.entry(graph.clone())
+            {
+                slot.insert(
+                    ClusterStore::new_managed_graph_root_name(&graph)
+                        .map_err(|error| vec![error])?,
+                );
+            }
+        }
         state.applied_revision.resources = candidate.resources.clone();
         state.applied_revision.config_digest = Some(candidate.config_digest.clone());
     }
@@ -780,6 +852,12 @@ async fn read_snapshot_impl(
     if let Err(diagnostic) = PolicyBindings::of(&state.applied_revision.resources) {
         diagnostics.push(diagnostic);
     }
+    let projected_root = |graph: &str| -> Result<PathBuf, Diagnostic> {
+        if legacy_conversion {
+            return backend.legacy_graph_root(graph).map(PathBuf::from);
+        }
+        backend.applied_graph_root(&state, graph).map(PathBuf::from)
+    };
     let mut graphs = Vec::new();
     let mut queries = Vec::new();
     let mut policies = Vec::new();
@@ -835,9 +913,15 @@ async fn read_snapshot_impl(
                     ));
                     continue;
                 }
-                let graph_root = backend.graph_root(&graph_id);
+                let graph_root = match projected_root(&graph_id) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        diagnostics.push(error);
+                        continue;
+                    }
+                };
                 graphs.push(ServingGraph {
-                    root: PathBuf::from(graph_root),
+                    root: graph_root,
                     graph_id,
                     embedding,
                     external_blob_policy,
@@ -941,11 +1025,14 @@ async fn read_snapshot_impl(
         quarantined_graphs: quarantined_graphs
             .into_iter()
             .filter(|graph_id| boot_applied_graphs.contains(graph_id))
-            .map(|graph_id| ServingBlockedGraph {
-                root: PathBuf::from(backend.graph_root(&graph_id)),
-                graph_id,
+            .map(|graph_id| {
+                Ok(ServingBlockedGraph {
+                    root: projected_root(&graph_id)?,
+                    graph_id,
+                })
             })
-            .collect(),
+            .collect::<Result<_, Diagnostic>>()
+            .map_err(|error| vec![error])?,
         applied_graphs: boot_applied_graphs,
     })
 }
@@ -991,19 +1078,23 @@ mod tests {
 
     #[test]
     fn graph_layout_gating_does_no_io_for_non_cluster_shapes() {
-        // Only `<root>/graphs/<id>.omni` matches; everything else is None.
+        // Only `<root>/graphs/<leaf>.omni` matches; everything else is None.
         let pair = |root: &str, id: &str| Some((root.to_string(), id.to_string()));
         assert_eq!(
+            cluster_graph_of_layout("/graphs/kb.01K00000000000000000000025.omni"),
+            pair("/", "kb.01K00000000000000000000025.omni")
+        );
+        assert_eq!(
             cluster_graph_of_layout("/data/cluster/graphs/kb.omni"),
-            pair("/data/cluster", "kb")
+            pair("/data/cluster", "kb.omni")
         );
         assert_eq!(
             cluster_graph_of_layout("s3://bucket/prefix/graphs/kb.omni"),
-            pair("s3://bucket/prefix", "kb")
+            pair("s3://bucket/prefix", "kb.omni")
         );
         assert_eq!(
             cluster_graph_of_layout("az://container/prefix/graphs/kb.omni"),
-            pair("az://container/prefix", "kb")
+            pair("az://container/prefix", "kb.omni")
         );
         assert_eq!(cluster_graph_of_layout("./kb.omni"), None);
         assert_eq!(cluster_graph_of_layout("s3://bucket/kb.omni"), None);
@@ -1033,8 +1124,23 @@ mod tests {
     async fn cluster_root_detected_only_when_state_ledger_present() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        #[cfg(unix)]
+        for filesystem_root in ["/", "file:///"] {
+            std::fs::write(
+                root.join(crate::CLUSTER_CONFIG_FILE),
+                format!("version: 1\nstorage: '{filesystem_root}'\n"),
+            )
+            .unwrap();
+            let store = store_for_serving_snapshot(root).unwrap();
+            assert_eq!(store.display_root(), "/");
+            assert_eq!(store.canonical_root().unwrap(), "file:///");
+            assert_eq!(store.observations().state_path, "/__cluster/state.json");
+        }
         std::fs::create_dir_all(root.join("graphs")).unwrap();
-        let graph_uri = format!("{}/graphs/kb.omni", root.to_string_lossy());
+        let graph_uri = format!(
+            "{}/graphs/kb.01K00000000000000000000025.omni",
+            root.to_string_lossy()
+        );
 
         // No __cluster/state.json yet → not a cluster.
         assert_eq!(cluster_root_for_graph_uri(&graph_uri).await.unwrap(), None);
@@ -1064,6 +1170,8 @@ mod tests {
         assert_eq!(error.code, "storage_root_invalid");
     }
 
+    // ENOTDIR is a Unix answer; Windows answers NotFound for a file in place of a directory.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cluster_root_probe_keeps_local_enotdir_loud() {
         let temp = tempfile::tempdir().unwrap();
