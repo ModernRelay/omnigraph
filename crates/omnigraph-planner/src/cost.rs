@@ -105,6 +105,29 @@ pub const HASH_JOIN_POOL_DIVISOR: u64 = 4;
 /// scan would read the column for every row it passes.
 pub const HYDRATE_ROW_RATIO: u64 = 4;
 
+/// Where a query's return-only columns of one binding are read: by the
+/// binding's scan for every row it passes, or by row address for the rows a
+/// root `limit` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Materialization {
+    Early,
+    Late,
+}
+
+/// `Late` above a root limit of `limit` rows, unless the binding's scan
+/// `rows` are known and at most `HYDRATE_ROW_RATIO` per kept row.
+pub fn choose_materialization(rows: Option<u64>, limit: usize) -> Materialization {
+    let threshold = u64::try_from(limit)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(HYDRATE_ROW_RATIO);
+    if rows.is_some_and(|rows| rows <= threshold) {
+        Materialization::Early
+    } else {
+        Materialization::Late
+    }
+}
+
 /// The bytes one `HydrateColumns` chunk may retain under a query pool of
 /// `pool` bytes: an eighth, so the chunk, the rows it is re-attached to and
 /// the batches queued beside them fit the pool together. The planner
@@ -133,6 +156,16 @@ pub fn choose_access_path(
     } else {
         AccessPath::IdLookup
     })
+}
+
+/// What a `choose_access_path` call that decided read: both row counts
+/// known, the build side's bytes unknown or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AccessCostInputs {
+    pub input_rows: u64,
+    pub table_rows: u64,
+    pub build_bytes: Option<u64>,
+    pub build_bytes_budget: u64,
 }
 
 /// How a correlated block (`not { … }`, `count { … } > 2`) reaches the

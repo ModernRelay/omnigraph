@@ -936,6 +936,29 @@ report. Every node of the physical explain JSON carries its `id`, the key the
 report rows use, and the key the `ran` lines of a case's `--- expect plan`
 read ([test ownership](test-ownership.md#plan-replay)).
 
+### Cost decision records
+
+A query's cost pass decides through a function of named inputs in
+`omnigraph_planner::cost` (`choose_access_path`, `choose_expand_mode`,
+`choose_materialization`, `choose_anti_join_strategy`) and pushes a
+`CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
+inputs, and `rows_of`, the physical node whose output rows its row estimate
+stands for. A rule that was not asked, or that did not decide, leaves none.
+The records are `Optimized::decisions` and the explain document's
+`decisions`; the bound plan does not carry them, so a replay has none. The
+join rule of a diff or merge plan (`late_materialization_wins`) and a load's
+`choose_validate_access` record nothing. The GQT runner holds the records of
+every inspected query to the document's own physical plan
+(`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
+`Expand`, a `HydrateColumns` binding or a `key_set` block without its record
+fails every case that reaches it. The second arm of an `rrf` plan is a copy
+of the first (`PhysicalPlan::duplicate`), so its nodes stand on the first
+arm's records. A new cost pass takes the same steps: a
+`choose_*` function with no input beside its arguments, a record at the
+decision, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md), and its node in
+that check.
+
 
 
 ## Plan acceptance
