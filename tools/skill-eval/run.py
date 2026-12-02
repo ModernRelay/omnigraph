@@ -16,9 +16,14 @@ copy with it blanked, so they cannot reach it through the binary. The report
 compares each arm with a baseline task by task, with 95% intervals clustered by
 task, and counts which skill files agents fetched and how they read them.
 
-Every run gets an empty HOME and an empty Claude config directory, and on macOS
-runs inside sandbox-exec with the user's home unreadable, so no user memory,
-skills, plugins, Omnigraph operator config or local checkouts reach the agent.
+One rule isolates every run: the agent can read and write its run directory, and
+read the system (`/usr` except `/usr/local`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/dev`,
+`/proc`), and nothing else. Its run directory holds its workspace, an empty HOME
+and Claude config, and the arm's own `bin/`, `lib/` and `skill/`; the unblanked
+binary and the other arms' skills live outside it. macOS enforces the rule with
+sandbox-exec and Linux with bwrap. `run` refuses to start when it cannot enforce
+it, unless `--no-sandbox`. The report lists every run that named a path outside
+the run directory, whichever tool it used.
 
   python3 run.py validate                 # reference solutions must pass every check
   python3 run.py run --parallel 6 [--arm old=DIR --arm new=DIR]
@@ -81,6 +86,30 @@ def load_tasks(names=None):
     return tasks
 
 
+# What an agent may read besides its run directory. `/usr/local` is left out:
+# a package manager puts a full `omnigraph` there.
+SYSTEM_READ = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc")
+SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+ABSOLUTE = re.compile(r"(?<![\w.$~-])/[^\s\"'`;&|<>()$=,]+")
+RELATIVE_UP = re.compile(r"(?<![\w.$~/-])\.\.(?:/[^\s\"'`;&|<>()$=,]*)?")
+
+
+def outside_path(path, root, work=None):
+    """Whether `path`, as an agent wrote it, names somewhere beyond its run
+    directory and the system. `..` is resolved against the workspace."""
+    if path.startswith(("~", "$")):
+        return False  # HOME is the run's own empty directory
+    roots = {str(root), str(Path(root).resolve())}
+    if not path.startswith("/"):
+        base = Path(work) if work else Path(root) / "work"
+        path = os.path.normpath(base / path)
+    path = os.path.normpath(path)
+    if any(path == r or path.startswith(r + "/") for r in roots):
+        return False
+    return not (any(path == s or path.startswith(s + "/") for s in SYSTEM_READ)
+                and not (path == "/usr/local" or path.startswith("/usr/local/")))
+
+
 def base_env(home):
     env = {
         "HOME": str(home),
@@ -128,23 +157,83 @@ def strip_skill(binary):
         sys.exit(f"{binary} still answers `skill show`")
 
 
+def link_file(src, dest):
+    """A hard link where the filesystem allows it, else a copy: a run's own
+    `lib/omnigraph` costs no disk."""
+    try:
+        os.link(src, dest)
+    except OSError:
+        copy_file(src, dest)
+
+
 def stage_omnigraph():
-    """Copy the CLI outside the user's home, so a sandbox that hides home still runs
-    it: `omnigraph` as installed, and `lib/omnigraph` with its skill blanked (a
-    plain name: the wrapper that runs it shows its path to the agent)."""
+    """Copy the CLI outside the user's home and outside every run directory:
+    `omnigraph` as installed, and `blank` with its skill blanked. Runs link what
+    their arm may run into their own directory; no run can read this one."""
     staged = Path(tempfile.mkdtemp(prefix="og-eval-bin-"))
     copy_file(omnigraph_bin(), staged / "omnigraph")
-    (staged / "lib").mkdir()
-    copy_file(omnigraph_bin(), staged / "lib" / "omnigraph")
-    strip_skill(staged / "lib" / "omnigraph")
+    copy_file(omnigraph_bin(), staged / "blank")
+    strip_skill(staged / "blank")
     return staged
 
 
+# macOS: later rules win, so the run directory is allowed back inside the denied
+# temporary directory. `hidden` are the user's own installed `omnigraph` files.
 SANDBOX = """(version 1)
 (allow default)
 (deny file-read* file-write* (subpath "{home}"))
-(allow file-read-metadata (literal "/Users") (literal "{home}"))
-"""
+(deny file-read* file-write* (subpath "{tmp}"))
+(allow file-read* file-write* (subpath "{root}"))
+(allow file-read-metadata (literal "/Users") (literal "{home}") (literal "{tmp}"))
+{hidden}"""
+
+
+def ambient_omnigraph():
+    """Every `omnigraph` the user's PATH resolves, with its real path: the agent
+    must not run one by absolute path."""
+    found = set()
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        f = Path(d) / "omnigraph"
+        if d and f.is_file():
+            found |= {str(f), str(f.resolve())}
+    return sorted(found)
+
+
+def sandbox_kind():
+    """The tool that isolates an agent on this host, or None."""
+    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+        return "sandbox-exec"
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        return "bwrap"
+    return None
+
+
+def jail(kind, root, claude, cmd):
+    """`cmd` wrapped so that it reads the run directory and the system only."""
+    root = Path(root).resolve()
+    home = Path.home().resolve()
+    tmp = Path(tempfile.gettempdir()).resolve()
+    hidden = ambient_omnigraph()
+    if kind == "sandbox-exec":
+        rules = "".join(f'(deny file-read* file-write* process-exec* (literal "{h}"))\n' for h in hidden)
+        profile = root / "sandbox.sb"
+        profile.write_text(SANDBOX.format(home=home, tmp=tmp, root=root, hidden=rules))
+        return ["sandbox-exec", "-f", str(profile)] + cmd
+    # bwrap: the whole filesystem read-only, then the places that may hold
+    # something else hidden, then the run directory and what `claude` and `node`
+    # need back. Later mounts cover earlier ones.
+    claude_dirs = {str(Path(claude).resolve().parent)}
+    node = shutil.which("node")
+    if node:
+        claude_dirs.add(str(Path(node).resolve().parent))
+    args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", str(tmp), "--tmpfs", str(home), "--tmpfs", "/opt", "--tmpfs", "/usr/local"]
+    for d in sorted(claude_dirs):
+        args += ["--ro-bind-try", d, d]
+    for h in hidden:
+        args += ["--ro-bind-try", "/dev/null", h]
+    args += ["--bind", str(root), str(root)]
+    return args + ["--"] + cmd
 
 
 def sh(cmd, cwd, env, timeout=300):
@@ -255,6 +344,87 @@ def run_checks(task, work, home):
 
 # ---------------------------------------------------------------- validate
 
+ISOLATION_ROOT = Path("/var/folders/ab/cd/T/og-eval-abc123")
+
+
+def tool_use(name, **inp):
+    return json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": name, "input": inp}]}})
+
+
+# (a tool call, whether the report must list a path outside the run directory)
+ESCAPE_CASES = [
+    (("Bash", {"command": "cat /opt/homebrew/bin/omnigraph | head -c 10"}), True),
+    (("Bash", {"command": "ls ../../"}), True),
+    (("Bash", {"command": '"$(dirname "$lib")/../omnigraph" skill show'}), True),
+    (("Bash", {"command": "cat /usr/local/bin/omnigraph"}), True),
+    (("Read", {"file_path": "/Users/x/.claude/CLAUDE.md"}), True),
+    (("Grep", {"pattern": "skill", "path": "/tmp/og-eval-bin-x"}), True),
+    (("Glob", {"pattern": "/usr/local/bin/omnigraph*"}), True),
+    (("Write", {"file_path": "/etc/../tmp/x"}), True),
+    (("Bash", {"command": "omnigraph query --target ./graph.omni q.gq 2>/dev/null; ls ../work"}), False),
+    (("Bash", {"command": "/usr/bin/env sh -c 'cat ./a.gq'"}), False),
+    (("Read", {"file_path": str(ISOLATION_ROOT / "work" / "q.gq")}), False),
+    (("Glob", {"pattern": "**/*.gq"}), False),
+    (("Grep", {"pattern": "skill", "path": "references"}), False),
+]
+
+
+def check_isolation():
+    """What fails of the one isolation rule: the report lists every escape, each
+    arm's run directory holds only that arm's inputs, and where this host has a
+    sandbox tool, the escapes themselves fail inside it."""
+    failures = []
+    for (name, inp), want in ESCAPE_CASES:
+        got = bool(analyse(tool_use(name, **inp), ISOLATION_ROOT)["outside_paths"])
+        if got != want:
+            failures.append(f"the report {'misses' if want else 'flags'} {name} {inp}")
+
+    staged = stage_omnigraph()
+    try:
+        arms = {"bare": "none", "old": str(HERE.parent.parent / "skills" / "omnigraph"), "cli": "builtin"}
+        sources = stage_skills(arms, staged)
+        real = (staged / "omnigraph").stat().st_ino
+        for arm, source in sources.items():
+            with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
+                root = Path(tmp)
+                prepare_arm(source, root, staged)
+                files = [f for f in root.rglob("*") if f.is_file() or f.is_symlink()]
+                if str(staged) in "".join(f.read_text(errors="ignore") for f in (root / "bin").iterdir()
+                                          if f.is_file() and not f.is_symlink()):
+                    failures.append(f"{arm}: the wrapper names the staging directory")
+                if any(f.stat().st_ino == real for f in files if f.is_file()) != (source == "builtin"):
+                    failures.append(f"{arm}: the unblanked binary is {'missing' if source == 'builtin' else 'in the run directory'}")
+                if any("skills" in f.parts for f in files):
+                    failures.append(f"{arm}: another arm's skill is in the run directory")
+                if (root / "skill").exists() != (source not in ("none", "builtin")):
+                    failures.append(f"{arm}: the arm's own skill is {'missing' if source != 'none' else 'present'}")
+                if source != "builtin":
+                    shown = subprocess.run([root / "lib" / "omnigraph", "skill", "show"], capture_output=True, text=True)
+                    if shown.stdout.strip():
+                        failures.append(f"{arm}: lib/omnigraph still answers `skill show`")
+        kind = sandbox_kind()
+        if kind:
+            with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
+                root = Path(tmp)
+                prepare_arm("none", root, staged)
+                probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"']
+                probes += [f'"{h}" --version' for h in ambient_omnigraph()]
+                for probe in probes:
+                    cmd = jail(kind, root, sys.executable, ["/bin/sh", "-c", probe])
+                    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    if r.returncode == 0 and r.stdout.strip():
+                        failures.append(f"{kind}: `{probe}` succeeded inside the jail")
+                own = subprocess.run(jail(kind, root, sys.executable, ["/bin/sh", "-c", "ls bin; pwd"]),
+                                     cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                if own.returncode:
+                    failures.append(f"{kind}: the run directory is not usable inside the jail: {own.stderr.strip()[-200:]}")
+        else:
+            print("skip isolation inside the jail: this host has neither sandbox-exec nor bwrap")
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    return failures
+
 def cmd_validate(args):
     tasks = load_tasks(args.tasks)
     failed = 0
@@ -281,7 +451,11 @@ def cmd_validate(args):
     for n, rule, want, got in wrong:
         print(f"FAIL rule case {n}: {rule} should be {want}, is {got}")
     print(f"{len(RULE_CASES) - len({n for n, *_ in wrong})}/{len(RULE_CASES)} rule cases pass")
-    return 1 if failed or wrong else 0
+    leaks = check_isolation()
+    for leak in leaks:
+        print(f"FAIL isolation: {leak}")
+    print(f"isolation: {'ok' if not leaks else f'{len(leaks)} failures'} ({len(ESCAPE_CASES)} escape cases)")
+    return 1 if failed or wrong or leaks else 0
 
 
 # ---------------------------------------------------------------- run
@@ -304,7 +478,8 @@ def parse_arms(specs):
 
 def stage_skills(arms, staged):
     """Copy each arm's skill directory beside the staged CLI (outside home, so the
-    sandbox can read it). Returns {arm: none | builtin | staged directory}."""
+    harness can read it; outside every run directory, so no agent can). A run
+    copies only its own arm's from here. Returns {arm: none | builtin | directory}."""
     out = {}
     for name, source in arms.items():
         if source in ("none", "builtin"):
@@ -338,25 +513,42 @@ REFUSE_SKILL = """if [ "$1" = skill ]; then echo "error: unrecognized subcommand
 
 
 def prepare_arm(source, root, staged):
-    """An empty Claude config dir, and a PATH whose `omnigraph` fits the arm. Only
-    the builtin arm runs a binary that still carries the built-in skill."""
+    """The arm's own corner of its run directory: an empty Claude config dir, a
+    temporary directory, and a `bin/` whose `omnigraph` fits the arm. The
+    builtin arm runs a binary that still carries the built-in skill; the others
+    run `lib/omnigraph`, blanked, beside their `skill/`. Nothing of another arm,
+    and no unblanked binary, is under the run directory."""
     cfg = root / "claude-config"
     bindir = root / "bin"
-    cfg.mkdir()
-    bindir.mkdir()
+    for d in (cfg, bindir, root / "tmp"):
+        d.mkdir()
     if source == "builtin":
-        (bindir / "omnigraph").symlink_to(staged / "omnigraph")
+        link_file(staged / "omnigraph", bindir / "omnigraph")
         return cfg, bindir
-    body = REFUSE_SKILL if source == "none" else f'SKILL="{source}"\n' + SERVE_SKILL
+    (root / "lib").mkdir()
+    link_file(staged / "blank", root / "lib" / "omnigraph")
+    if source == "none":
+        body = REFUSE_SKILL
+    else:
+        shutil.copytree(source, root / "skill")
+        body = f'SKILL="{root / "skill"}"\n' + SERVE_SKILL
     wrapper = bindir / "omnigraph"
-    wrapper.write_text("#!/bin/sh\n" + body + f'exec "{staged / "lib" / "omnigraph"}" "$@"\n')
+    wrapper.write_text("#!/bin/sh\n" + body + f'exec "{root / "lib" / "omnigraph"}" "$@"\n')
     wrapper.chmod(0o755)
     return cfg, bindir
 
 
-def agent_env(home, cfg, bindir):
+def agent_env(root, home, cfg, bindir):
+    """The agent's PATH is its arm's `bin/`, a `node` link if `claude` needs one,
+    and the system: no directory that may hold another `omnigraph`."""
+    tools = root / "tools"
+    tools.mkdir(exist_ok=True)
+    node = shutil.which("node")
+    if node and not (tools / "node").exists():
+        (tools / "node").symlink_to(node)
     env = base_env(home)
-    env["PATH"] = f"{bindir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["PATH"] = os.pathsep.join([str(bindir), str(tools), *SYSTEM_PATH])
+    env["TMPDIR"] = str(root / "tmp")
     env["CLAUDE_CONFIG_DIR"] = str(cfg)
     for key in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
         if os.environ.get(key):
@@ -441,6 +633,13 @@ def check_rule_cases():
                        else command_events(c, {"ok": True}))
         got = check_rules(events, fixture=True)
         wrong += [(n, rule, kept, got.get(rule)) for rule, kept in want.items() if got.get(rule) != kept]
+    # The exit status of a call is its last command's: a failed apply does not
+    # fail the plan that ran before it in the same call.
+    failed_apply = command_events(
+        "omnigraph schema plan --schema s.pg --target g; omnigraph schema apply --schema s.pg --target g", {"ok": False})
+    got = check_rules(failed_apply, fixture=True).get("plan-before-apply")
+    if got is not True:
+        wrong.append(("status", "plan-before-apply", True, got))
     return wrong
 
 
@@ -452,10 +651,16 @@ NETWORK = re.compile(r"\b(curl|wget|git\s+clone|gh\s+\w|pip3?\s+(?:install|downl
 
 
 def command_events(cmd, status):
-    """One event per single command of a shell call; `status` is shared, so the
-    call's result marks them all. Pipelines stay whole."""
-    return [{"text": seg, "status": status} for seg in SEGMENT.split(cmd)
-            if seg.strip() and not HELP.search(seg)]
+    """One event per single command of a shell call. A call's exit status is the
+    last command's, so `status` (filled in when the result arrives) belongs to
+    the last command, and the commands before it count as succeeded. Pipelines
+    stay whole."""
+    segs = [seg for seg in SEGMENT.split(cmd) if seg.strip()]
+    events = []
+    for i, seg in enumerate(segs):
+        if not HELP.search(seg):
+            events.append({"text": seg, "status": status if i == len(segs) - 1 else {"ok": True}})
+    return events
 
 
 def check_rules(events, fixture):
@@ -484,6 +689,21 @@ def check_rules(events, fixture):
         if kept is not None:
             out[rule["id"]] = kept
     return out
+
+
+PATH_INPUTS = ("file_path", "path", "pattern", "notebook_path")
+
+
+def tool_outside(name, inp, root):
+    """Every path of one tool call that is beyond the run directory and the
+    system: the words of a Bash command, and the path inputs of the file tools
+    (Read, Write, Edit, Grep, Glob)."""
+    if name == "Bash":
+        cmd = inp.get("command", "")
+        words = ABSOLUTE.findall(cmd) + RELATIVE_UP.findall(cmd)
+    else:
+        words = [v for k, v in inp.items() if k in PATH_INPUTS and isinstance(v, str) and v]
+    return [w for w in words if outside_path(w, root)]
 
 
 def analyse(transcript, root, fixture=True):
@@ -519,20 +739,14 @@ def analyse(transcript, root, fixture=True):
                     pending[block["id"]] = cmd
                     by_id[block["id"]] = {"ok": True}
                     events.extend(command_events(cmd, by_id[block["id"]]))
-                    if "omnigraph skill" in cmd:
+                    if re.search(r"\bskill\s+(?:show|export)\b", cmd):
                         skill_calls.append(cmd)
                         fetches.extend(skill_fetches(cmd))
-                    for word in cmd.split():
-                        if word.startswith("/Users") or (word.startswith("/") and "/T/og-eval-" in word
-                                                         and str(root) not in word):
-                            outside.append(word)
                 elif name == "Read":
-                    path = inp.get("file_path", "")
-                    reads.append(path)
-                    if not path.startswith((str(root), str(root.resolve()), "~")):
-                        outside.append(path)
-                elif name == "Skill":
+                    reads.append(inp.get("file_path", ""))
+                if name == "Skill":
                     skill_calls.append(f"Skill:{inp.get('skill')}")
+                outside.extend(tool_outside(name, inp, root))
             elif block.get("type") == "tool_result" and block.get("is_error"):
                 if block.get("tool_use_id") in by_id:
                     by_id[block["tool_use_id"]]["ok"] = False
@@ -560,6 +774,12 @@ def analyse(transcript, root, fixture=True):
     }
 
 
+def passed(failed_checks, timed_out, max_turns_hit):
+    """A run passes when every check holds. One cut off by the timeout or the
+    turn cap did not finish: it fails."""
+    return failed_checks == 0 and not timed_out and not max_turns_hit
+
+
 def run_one(task, arm, rep, out, source, staged, args):
     run_id = f"{task['id']}.{arm}.{rep}"
     root = Path(tempfile.mkdtemp(prefix="og-eval-"))
@@ -575,12 +795,10 @@ def run_one(task, arm, rep, out, source, staged, args):
         if args.model:
             cmd += ["--model", args.model]
         if args.sandbox:
-            profile = root / "sandbox.sb"
-            profile.write_text(SANDBOX.format(home=Path.home().resolve()))
-            cmd = ["sandbox-exec", "-f", str(profile)] + cmd
+            cmd = jail(args.sandbox, root, args.claude, cmd)
         started = time.time()
         try:
-            p = subprocess.run(cmd, cwd=work, env=agent_env(home, cfg, bindir),
+            p = subprocess.run(cmd, cwd=work, env=agent_env(root, home, cfg, bindir),
                                capture_output=True, text=True, timeout=args.timeout,
                                stdin=subprocess.DEVNULL)
             transcript, timed_out = p.stdout, False
@@ -592,8 +810,7 @@ def run_one(task, arm, rep, out, source, staged, args):
         record = {
             "run": run_id, "task": task["id"], "area": task["area"], "arm": arm, "rep": rep,
             "model": args.model,
-            # a run cut off by the timeout or the turn cap did not finish: it fails
-            "pass": all(c["ok"] for c in checks) and not timed_out and not stats["max_turns_hit"],
+            "pass": passed(len(checks) - sum(c["ok"] for c in checks), timed_out, stats["max_turns_hit"]),
             "checks_passed": sum(c["ok"] for c in checks), "checks": len(checks),
             "failures": [c["detail"] for c in checks if not c["ok"]],
             "timed_out": timed_out, "wall_s": round(time.time() - started, 1),
@@ -615,6 +832,11 @@ def cmd_run(args):
         sys.exit("set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY")
     arms = parse_arms(args.arm or DEFAULT_ARMS)
     tasks = load_tasks(args.tasks)
+    args.sandbox = sandbox_kind() if args.isolate else None
+    if args.isolate and not args.sandbox:
+        sys.exit("cannot isolate agents on this host: it has neither sandbox-exec (macOS) nor bwrap "
+                 "(Linux). Install bwrap, or pass --no-sandbox to run without isolation; "
+                 "the report then still lists every run that named a path outside its directory.")
     stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
     out = Path(args.out or HERE / "runs" / stamp).resolve()
     out.mkdir(parents=True)
@@ -625,7 +847,7 @@ def cmd_run(args):
     (out / "meta.json").write_text(json.dumps({
         "omnigraph": version, "claude": claude, "model": args.model, "arms": arms,
         "tasks": [t["id"] for t in tasks], "repeat": args.repeat, "max_turns": args.max_turns,
-        "parallel": args.parallel, "sandbox": args.sandbox, "platform": sys.platform,
+        "parallel": args.parallel, "sandbox": args.sandbox or "none", "platform": sys.platform,
         "started": stamp}, indent=2))
     # Every arm runs each task in the same round, so the arms share the time of
     # day, the API's load and the machine's: compare arms within a run, not across runs.
@@ -838,6 +1060,8 @@ def cmd_rescore(args):
                             fixture=graphs.get(rec["task"]) == "fixture")
             for key in ("rules", "network", "max_turns_hit"):
                 rec[key] = fresh[key]
+            if "checks_passed" in rec:
+                rec["pass"] = passed(rec["checks"] - rec["checks_passed"], rec.get("timed_out"), rec["max_turns_hit"])
         path.write_text("".join(json.dumps(r) + "\n" for r in recs))
         print(f"rescored {len(recs)} runs in {d}")
 
@@ -864,9 +1088,9 @@ def main():
     r.add_argument("--timeout", type=int, default=900)
     r.add_argument("--claude", default=os.path.realpath(shutil.which("claude") or "claude"))
     r.add_argument("--out")
-    r.add_argument("--no-sandbox", dest="sandbox", action="store_false",
-                   help="do not wrap agents in sandbox-exec (macOS), which hides the user's home")
-    r.set_defaults(sandbox=sys.platform == "darwin")
+    r.add_argument("--no-sandbox", dest="isolate", action="store_false",
+                   help="run agents without isolation (by default sandbox-exec on macOS or bwrap on "
+                        "Linux, and `run` refuses where neither exists)")
     p = sub.add_parser("report")
     p.add_argument("runs", nargs="+", metavar="DIR[=ARM]",
                    help="run directories; `=ARM` relabels a run's records, to pool or compare runs")

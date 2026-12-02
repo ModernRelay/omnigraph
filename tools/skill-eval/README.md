@@ -30,15 +30,33 @@ reference, so the first screen of `SKILL.md` has to carry every rule an agent
 needs, with a pointer to the reference that holds the rest. The report shows
 which files agents fetched and how (whole, `head -N` and its length, `grep`).
 
-Each run gets an empty `HOME` and an empty Claude config directory, and on macOS
-runs inside `sandbox-exec` with the user's home unreadable, so no user memory,
-skills, plugins, Omnigraph operator config or local checkouts reach the agent;
-web tools are disabled. Bash can still reach the network, so the report lists
-any run that fetched something (`curl`, `git clone`, …), as well as any run that
-tried a path outside its workspace.
+One rule isolates every run: **an agent can read and write its run directory,
+and read the system, and nothing else.** The system is `/usr` (not
+`/usr/local`), `/bin`, `/sbin`, `/lib*`, `/etc`, `/dev` and `/proc`. The run
+directory holds the workspace, an empty `HOME` and Claude config directory, a
+`tmp/`, and the arm's own `bin/`, `lib/` and `skill/`. The unblanked binary and
+every other arm's skill are staged outside it, and the user's home, the
+temporary directory's other entries, `/opt`, `/usr/local` and the user's own
+installed `omnigraph` are hidden. `PATH` is the arm's `bin/`, a link to `node`
+and the system directories. So no user memory, skills, plugins, Omnigraph
+operator config, local checkouts, other run or other arm reaches the agent. Web
+tools are disabled; Bash can still reach the network, so the report lists any
+run that fetched something (`curl`, `git clone`, ...).
+
+macOS enforces the rule with `sandbox-exec` and Linux with `bwrap`. `run`
+refuses to start on a host with neither, unless you pass `--no-sandbox`. It
+records the tool in `meta.json`. The report lists every run that named an
+absolute path outside its run directory, or a `..` that leaves it, in any tool
+input: the words of a Bash command and the `file_path`, `path` and `pattern` of
+Read, Write, Edit, Grep and Glob. A run without isolation is still listed; it is
+not prevented. `validate` checks the layout of each arm's run directory and the
+escape cases the report must list, and where the host has a sandbox tool it runs
+the escapes inside it and requires them to fail. The `bwrap` path could not be
+run on the host that wrote this change, so it has been checked only up to the
+command it builds.
 
 ```bash
-python3 run.py validate          # every reference solution passes, no check passes untouched, rule cases hold
+python3 run.py validate          # every reference solution passes, no check passes untouched, rule cases and isolation hold
 python3 run.py run --parallel 6 [--model haiku] [--arm old=DIR --arm new=DIR] [task ...]
 python3 run.py report runs/<stamp> [runs/<other>=NAME ...] [--baseline NAME]
 python3 run.py rescore runs/<stamp>   # re-score stored transcripts after a rule changes

@@ -246,9 +246,10 @@ More: `references/changes.md`, `references/data.md`.
 
 ## Search
 
-- Full text: `search($d.body, $q)`, `fuzzy($d.title, $q, 2)` or
-  `match_text($d.body, $q)` in `match`; the property needs `@index` (or a
-  one-property `@key`).
+- Full text: `search($d.body, $q)` or `match_text($d.body, $q)` in `match`; the
+  property needs `@index` (or a one-property `@key`). `fuzzy(…)` exists but
+  matches nothing under the default tokenizer today, so do not use it to
+  tolerate typos.
 - Ranking goes in `order`: `bm25($d.body, $q)`, `nearest($d.embedding, $v)`
   or `rrf(…)`. `nearest` and `rrf` need `limit N`.
 - `@embed` does not fill vectors; `omnigraph embed` generates them offline.
@@ -301,7 +302,7 @@ prints its resolved target on stderr and results on stdout.
 | Managed data | `graphs list` and common served graph commands, subject to endpoint capabilities and policy; no direct maintenance fallback |
 | Direct schema | `schema plan`; `schema apply` and `schema upgrade-system-columns` require standalone graph targets |
 | Maintenance | `optimize` on a direct target, or on a cluster server as a recorded operation; `index build`, `index rebuild --kind full-text`, `cleanup` direct only; `upgrade --target ADDRESS` is standalone and offline |
-| Source-only | `lint --schema FILE --query FILE`, `cluster validate --config DIR`; no backend target |
+| Source-only | `cluster validate --config DIR`; no backend target. `lint` takes `--schema FILE` or a graph `--target`, plus `--query FILE` |
 | Root control | `queries list/validate`, `policy validate/test/explain`, `cluster observe/force-unlock/upgrade-ledger`; direct root targets; `queries list` also reads one served graph |
 | Deployment | `cluster plan/apply --config DIR` on a direct root or server; `cluster status` uses only the target |
 | Managed account | `cluster create/list`, `organization list`, `organization members/invitations/m2m-applications`; `--profile NAME` |

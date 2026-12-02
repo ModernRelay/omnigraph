@@ -186,6 +186,11 @@ stems, so `"deep"` matches `"Deep Learning"`. `search`, `fuzzy` and
 `= false`, `not search(...)` and `or` are refused (`T38`). Negate with a
 block: `not { search($d.title, $q) }`.
 
+`fuzzy` matches nothing under the default tokenizer today: a misspelled term
+such as `"pubic"` for `"public"` returns no rows, and only the exact token
+matches (the GQT case `text_search_fuzzy_and_match_text_filters` pins this).
+Use `search` or `match_text` until that changes.
+
 ## The Key Pattern: Scope First, Rank Second
 
 Filter with graph traversal before invoking vector or text ranking. Constrain the ranked binding with a traversal or filter so the ranking answers within that scope: `limit 10` then means the top ten that satisfy the pattern.
