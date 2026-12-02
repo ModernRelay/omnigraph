@@ -1,0 +1,22 @@
+[package]
+name = "omnigraph-allocator"
+version = "0.17.2"
+edition = "2024"
+description = "The process allocator of the Omnigraph binaries, chosen at build time."
+license = "MIT"
+repository = "https://github.com/ModernRelay/omnigraph"
+
+[features]
+# The one place that says which allocator a binary gets. The CLI and the server
+# forward `default`, so `--no-default-features` builds either with the platform
+# allocator.
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
+# jemalloc has no MSVC port: a Windows build links the platform allocator
+# whatever the feature says.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
+[lints]
+workspace = true

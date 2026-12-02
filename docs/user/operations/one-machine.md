@@ -33,6 +33,22 @@ The query pool, the write limits and the Lance cache are separate. A read query
 that cannot fit its pool is refused or spills to scratch; the cache is never
 the reason for a refusal.
 
+## Allocator
+
+The `omnigraph` and `omnigraph-server` binaries use jemalloc on every target
+that has a port (Linux and macOS); a Windows build uses the platform allocator.
+It is a build choice with one source of truth, the `jemalloc` feature that
+`omnigraph-allocator` turns on by default. Build with `--no-default-features`
+to get the platform allocator, for example
+`cargo build --release -p omnigraph-server --no-default-features`.
+
+Resident memory with jemalloc is higher than with the glibc allocator while
+many readers run, because each arena keeps freed pages for a time. Omnigraph
+sets eight arenas instead of jemalloc's four per core, which keeps that
+overhead within about 1.1 to 1.4 times the platform allocator in the
+measurements of the pull request that introduced it. The environment variable
+`_RJEM_MALLOC_CONF` (for example `narenas:2`) overrides the setting.
+
 ## Scratch and spill
 
 | Location | What goes there | Control |

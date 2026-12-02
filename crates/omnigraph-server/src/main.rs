@@ -1,3 +1,4 @@
+use omnigraph_allocator as _;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 

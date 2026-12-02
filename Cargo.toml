@@ -4,6 +4,7 @@ members = [
     "crates/omnigraph-compiler",
     "crates/omnigraph-storage",
     "crates/omnigraph-seams",
+    "crates/omnigraph-allocator",
     "crates/omnigraph-core",
     "crates/omnigraph-catalog",
     "crates/omnigraph-planner",

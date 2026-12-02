@@ -13,12 +13,14 @@ name = "omnigraph-server"
 path = "src/main.rs"
 
 [features]
-default = []
+# The allocator choice is `omnigraph-allocator`'s default feature; see that crate.
+default = ["omnigraph-allocator/default"]
 # Enables the AWS Secrets Manager bearer-token source. Off by default — on-prem
 # and local-dev builds don't pay the AWS SDK compile cost.
 aws = ["dep:aws-config", "dep:aws-sdk-secretsmanager"]
 
 [dependencies]
+omnigraph-allocator = { path = "../omnigraph-allocator", version = "0.17.2", default-features = false }
 omnigraph = { package = "omnigraph-engine", path = "../omnigraph", version = "0.17.2" }
 omnigraph-compiler = { path = "../omnigraph-compiler", version = "0.17.2" }
 omnigraph-policy = { path = "../omnigraph-policy", version = "0.17.2" }

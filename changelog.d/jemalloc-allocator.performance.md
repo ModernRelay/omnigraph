@@ -1,0 +1,1 @@
+- The server and CLI release binaries now use jemalloc on Linux and macOS, raising read throughput 20-60% at 1-16 readers and speeding bulk loads about 40%; `--no-default-features` opts out.

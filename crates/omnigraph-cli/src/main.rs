@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+use omnigraph_allocator as _;
+
 use std::io::Write;
 
 use color_eyre::eyre::Result;
