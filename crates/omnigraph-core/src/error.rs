@@ -59,9 +59,14 @@ pub fn resource_limit_origin(resource: &str, actual: &u64) -> String {
     } else {
         *actual
     };
+    let default = if *setting == "load_source_max_bytes" {
+        " (default 32 MiB)"
+    } else {
+        ""
+    };
     let mut note = format!(
-        "; the limit is the `{setting}` setting: set it to at least {value} with {env} or \
-         `--set {setting}={value}` (a served request only up to its server's ceiling)"
+        "; the limit is the `{setting}` setting{default}: set it to at least {value} with {env} \
+         or `--set {setting}={value}` (a served request only up to its server's ceiling)"
     );
     if resource == LOAD_SOURCE_BYTES_RESOURCE {
         note.push_str(
