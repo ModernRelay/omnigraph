@@ -1,3 +1,5 @@
+mod sort_input;
+
 use crate::storage_layer::WriteBudget;
 use arrow_array::{
     Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray, StructArray, UInt64Array,
@@ -54,7 +56,7 @@ use lance_core::{
     },
 };
 use lance_datafusion::exec::{
-    ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
+    ExecutionStatsCallback, ExecutionSummaryCounts, LanceExecutionOptions,
     collect_execution_metrics,
 };
 use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
@@ -138,10 +140,10 @@ fn budgeted_file_writer_options(write_budget: WriteBudget) -> FileWriterOptions 
 pub(crate) const ORDERED_SCAN_MEMORY_BYTES: u64 = 150 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_SCRATCH_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_EXECUTION_BATCH_ROWS: usize = 8_192;
-// Lance uses the same guard below its own SortExecs because a sorter cannot
-// spill its first input batch. One quarter of the production pool is 37.5 MiB,
-// above OmniGraph's 32 MiB logical write envelope while leaving room for sort
-// bookkeeping. Tests with smaller pools derive the same fraction dynamically.
+// The sorter cannot spill its first input batch. One quarter of the
+// production pool is 37.5 MiB, above Omnigraph's 32 MiB logical write
+// envelope while leaving room for sort bookkeeping. Tests with smaller
+// pools derive the same fraction dynamically.
 pub(crate) const ORDERED_SCAN_MAX_INPUT_BATCH_BYTES: u64 = ORDERED_SCAN_MEMORY_BYTES / 4;
 
 /// Soft scanner hints of the streamed id scans behind delete and Overwrite removal.
@@ -164,12 +166,12 @@ pub(crate) fn sort_input_batch_bytes(memory_limit: u64) -> usize {
     (memory_limit / 4).clamp(1, ORDERED_SCAN_MAX_INPUT_BATCH_BYTES) as usize
 }
 
-/// `plan` with a `HardCapBatchSizeExec` of `input_batch_bytes` under every
+/// `plan` with a `SortInputExec` of `input_batch_bytes` under every
 /// `SortExec`, its partitions merged into one stream: in order when the plan
 /// declares an output ordering, otherwise as they arrive.
 ///
-/// DataFusion cannot spill a first `SortExec` input batch larger than its
-/// memory pool; Lance applies the same hard cap below the sorts of MergeInsert.
+/// Lance splits oversized batches. Omnigraph also refuses a single row that
+/// exceeds the cap before DataFusion attempts to reserve it.
 pub(crate) fn cap_sort_inputs_and_merge_partitions(
     plan: Arc<dyn ExecutionPlan>,
     input_batch_bytes: usize,
@@ -181,7 +183,7 @@ pub(crate) fn cap_sort_inputs_and_merge_partitions(
                     .children()
                     .into_iter()
                     .map(|child| {
-                        Arc::new(HardCapBatchSizeExec::new(
+                        Arc::new(sort_input::SortInputExec::new(
                             Arc::clone(child),
                             input_batch_bytes,
                         )) as Arc<dyn ExecutionPlan>
@@ -458,9 +460,7 @@ fn mark_ordered_scan_resource_error(
     error: DataFusionError,
     memory_limit: u64,
     scratch_limit: u64,
-    input_batch_limit: u64,
 ) -> DataFusionError {
-    let message = error.to_string();
     let refused = if is_scratch_exhaustion(&error) {
         Some(("ordered_scan_scratch_bytes", scratch_limit))
     } else if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
@@ -472,33 +472,7 @@ fn mark_ordered_scan_resource_error(
         return OmniError::resource_limit(resource, limit, limit.saturating_add(1))
             .into_datafusion_external();
     }
-    if message.contains("single row is") && message.contains("maximum allowed batch size") {
-        // Report the byte count Lance actually measured, not a synthetic
-        // `limit + 1`: the measured size is the only evidence that tells a
-        // genuinely oversized decoded row from an inflated shared-buffer
-        // measurement (Lance sizes an un-split single-row batch with
-        // `get_array_memory_size`, which counts shared parent buffers). The
-        // sentinel remains only for an unparseable upstream message.
-        let actual = parse_single_row_batch_bytes(&message)
-            .unwrap_or_else(|| input_batch_limit.saturating_add(1));
-        return OmniError::resource_limit(
-            "ordered_scan_input_batch_bytes",
-            input_batch_limit,
-            actual,
-        )
-        .into_datafusion_external();
-    }
     error
-}
-
-/// Defensively extract `N` from Lance's `"a single row is N bytes which
-/// exceeds the maximum allowed batch size of M bytes"` message. Lance exposes
-/// no typed variant for this hard-cap failure yet; keep the parse tolerant so
-/// an upstream wording drift degrades to the sentinel, never to a panic.
-fn parse_single_row_batch_bytes(message: &str) -> Option<u64> {
-    let after = message.split("single row is ").nth(1)?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 fn collect_ordered_scan_spills(plan: &dyn ExecutionPlan, counts: &mut ExecutionSummaryCounts) {
@@ -3341,12 +3315,7 @@ impl TableStore {
             .map_err(OmniError::datafusion_internal)?;
         let stream = stream.map(move |result| {
             result.map_err(|error| {
-                mark_ordered_scan_resource_error(
-                    error,
-                    memory_limit,
-                    scratch_limit,
-                    input_batch_limit as u64,
-                )
+                mark_ordered_scan_resource_error(error, memory_limit, scratch_limit)
             })
         });
         let skip_logging = options.skip_logging;
@@ -9473,8 +9442,8 @@ mod tests {
         );
         assert_eq!(
             spanning_null.to_data().get_slice_memory_size().unwrap(),
-            10 + 2 * 4 + 1,
-            "the slice size counts the null's bytes"
+            10 + 3 * 4 + 1,
+            "the slice counts both offset boundaries and the null's bytes"
         );
         assert_eq!(column_logical_bytes(&spanning_null), 5 + 3 * 4 + 1);
         let copied = copy_batch_range(
@@ -9485,7 +9454,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             copied.column(0).to_data().get_slice_memory_size().unwrap(),
-            5 + 2 * 4 + 1,
+            5 + 3 * 4 + 1,
             "a copy holds the valid value's bytes alone"
         );
         assert_eq!(
@@ -10063,23 +10032,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn single_row_cap_message_parse_is_defensive() {
-        assert_eq!(
-            parse_single_row_batch_bytes(
-                "External error: a single row is 41943040 bytes which exceeds the maximum \
-                 allowed batch size of 39321600 bytes"
-            ),
-            Some(41_943_040)
-        );
-        assert_eq!(parse_single_row_batch_bytes("a single row is huge"), None);
-        assert_eq!(parse_single_row_batch_bytes("no marker at all"), None);
-    }
-
     /// An indivisible decoded row over the hard cap must surface the byte
-    /// count Lance measured, not the historical `limit + 1` sentinel: the
-    /// measured size is what tells a genuinely wide row from an inflated
-    /// shared-buffer measurement after the fact.
+    /// count of the copied row, including its Arrow overhead. The input has
+    /// two wide rows, so measuring their shared allocation would overreport.
     #[tokio::test]
     async fn ordered_scan_single_row_cap_reports_measured_bytes() {
         const WIDE_BYTES: usize = 3 * 1024 * 1024;
@@ -10090,7 +10045,7 @@ mod tests {
         let ids: Vec<String> = (0..9).rev().map(|row| format!("row-{row}")).collect();
         let payloads: Vec<String> = (0..9)
             .map(|row| {
-                if row == 3 {
+                if row == 3 || row == 6 {
                     "x".repeat(WIDE_BYTES)
                 } else {
                     "tiny".to_string()
@@ -10145,7 +10100,7 @@ mod tests {
                     limit: CAP_BYTES,
                     actual,
                 } if resource == "ordered_scan_input_batch_bytes"
-                    && *actual >= WIDE_BYTES as u64
+                    && (WIDE_BYTES as u64..POOL_BYTES).contains(actual)
             ),
             "hard-cap failure must carry the measured row bytes: {error:?}"
         );

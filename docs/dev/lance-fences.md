@@ -843,9 +843,10 @@ serves, are in [versioning](versioning.md#current-storage-contract).
 
 ### Ordered walks
 
-Lance 13's `HardCapBatchSizeExec` deep-copies a one-row slice before measuring
-it, fixing the false rejection caused by its parent buffer's capacity
-(lance#9048). `FilteredReadExec` still re-slices tails without copying in
+Lance 15's `HardCapBatchSizeExec` deep-copies a one-row slice and passes it
+through even when it exceeds the configured batch target. Omnigraph's
+`SortInputExec` checks that row's own allocation and reports its measured
+bytes before the sort can reserve it. `FilteredReadExec` still re-slices tails without copying in
 `rechunk_stream_by_size` (lance#9692), and a truly wide row still exceeds the
 37.5 MiB sorter cap. Every `id`-ordered walk (branch merge, change feed, export)
 therefore sorts only `id`, `_rowid` and `_rowaddr` and hydrates rows in bounded
