@@ -115,8 +115,9 @@ rows. The row also carries `fallback`, the path the run may take to the kept
 rows instead of its first input: `id_lookup` on an `exists` block (`count {…}
 > 0` and its equivalents included) under `key_set` whose first input is the
 unranked table scan of the block's binding with no full-text filter (every
-key the block's pattern reaches names a row that scan keeps), `null` on every
-other block. Which side ran is in the [`profile`](#profile) rows.
+key the block's pattern reaches names a row that scan keeps), over a table
+whose id index covers all of it (`index build` or `optimize` builds it; a
+load alone does not), `null` on every other block. Which side ran is in the [`profile`](#profile) rows.
 These downstream
 row keys follow the arm's score and fused node ID; selected edges use
 `$e.@type` before `$e.@id`. Fusion still scores the ranked node by its ID and

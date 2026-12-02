@@ -318,7 +318,15 @@ count or aggregate block whose comparison is not an existence test needs every
 match (`count {…} > 0`, `>= 1` and `!= 0` are `exists` blocks, as the
 compiler reads them), and an outer that is not that scan has columns one id
 read does not yield; a scan whose filter holds a full-text conjunct is not that
-scan, since it declares a score column.
+scan, since it declares a score column. The planner declares the fallback only
+when a BTREE covers every fragment of the table's id column in the plan's
+pinned index facts (`btree_covers_column`, the test `expand_mode` makes of an
+edge's endpoint column): without one Lance answers `id IN (keys)` by a scan of
+its own, so a table that never ran `index build` or `optimize` keeps reading
+the outer scan. The declaration is made when the block is lowered, and a
+search order or late materialization can change that scan afterwards; a
+fallback whose scan no longer qualifies comes off before plan acceptance
+(`settle_block_fallbacks`), so a block on a ranked binding reads its scan.
 
 A block stays `correlated` when its inner tree holds anything but `Expand`,
 dependent `TableScan` and `Filter` nodes (a nested block, a second
