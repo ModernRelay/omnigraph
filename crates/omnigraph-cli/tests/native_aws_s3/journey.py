@@ -168,12 +168,12 @@ class Journey:
     def start(self, owner, role="serve", recorded=True):
         gate = self.gate(owner)
         env = self.aws.env(role)
+        # Qualify renewal and takeover with the lease the candidate ships.
+        env.pop("OMNIGRAPH_CLUSTER_LEASE_SECONDS", None)
         env.update(gate.env())
         env.update({
             "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON": json.dumps({"qualifier": self.token}),
             "OMNIGRAPH_OPERATION_ROUTES": str(recorded).lower(),
-            # A real lease with time for the holder to renew during inventory.
-            "OMNIGRAPH_CLUSTER_LEASE_SECONDS": "12",
             "OMNIGRAPH_HOME": str(self.directory / "operator"),
             "NO_COLOR": "1",
             "RUST_LOG": "info",

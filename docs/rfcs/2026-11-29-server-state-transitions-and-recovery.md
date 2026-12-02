@@ -979,7 +979,8 @@ grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' native-aws-s3-takeo
 Keep the log with the release qualification record. It identifies the
 candidate, verified regional AWS endpoint, prefix, individual cases and
 S3 request IDs. The test passes only when six crash orderings and four
-permission trials complete. The real servers send signed requests through
+permission trials complete. The servers use the candidate’s default lease
+for renewal and takeover. They send signed requests through
 a loopback fixture that forwards them to the regional S3 endpoint over
 verified HTTPS. The [RustFS CI job](../../.github/workflows/ci.yml)
 exercises the emulator and runs the offline tests for the fixture.
