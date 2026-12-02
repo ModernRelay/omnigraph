@@ -4,7 +4,7 @@ Mutation statements live inside a named `.gq` query; run it with `omnigraph muta
 
 ```gq
 query hire($person_id: String, $company_id: String, $role: String) {
-  replace WorksAt {
+  insert WorksAt {
     @src: $person_id,
     @dst: $company_id,
     role: $role
@@ -94,8 +94,8 @@ Commits, and History](../branching/index.md)).
 - `upsert` reads the stored values of the properties a row omits, Blob bytes
   included; a row naming every property reads nothing more than `replace`.
 - An `update` that changes no stored value publishes no commit and still
-  reports the entities it selected; an unchanged `upsert` or `replace` still
-  publishes one, since proving it unchanged would need a read they do not make.
+  reports the entities it selected; one assigning a Blob, and an unchanged
+  `upsert` or `replace`, still publish one: proving them unchanged needs a read.
 - `upsert` and `replace` are statement words only where a statement starts.
 
 All declared value, uniqueness, endpoint, and cardinality constraints are

@@ -3,8 +3,8 @@
 GQ 3 replaces the query language. This release parses GQ 3 only: a source
 declares no language version, and there is no older parser. A source written
 for an earlier release fails to compile like any other invalid source, and
-every older form that GQ 3 refuses prints its fix, as text and as byte-range
-edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
+most older forms that GQ 3 refuses print a fix, as text and, where one edit
+set makes the text legal, as byte-range edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
 to a file, a directory or a cluster configuration's stored queries
 ([Lint](lint.md#fix)):
 
@@ -137,7 +137,7 @@ query near($v: Vector(3)) {
 |---|---|
 | `order { nearest($d.e, $q) }  limit n` | `from nearest($pop, $d.e, $q, k: n) as $distance` and `order { $distance }`; the window `k` and the `limit` are separate values |
 | `order { bm25($d.t, $q) }`, a bare rank key sorting descending | `from bm25($pop, $d.t, $q) as $score` and `order { $score desc }` |
-| `order { rrf(nearest($d.e, $q), bm25($d.t, $s), 60) }  limit n` | `let $all = { match { $d: T } return { $d } }, from rrf(nearest($all, $d.e, $q, k: n), bm25($all, $d.t, $s), k: 60) as $score`, the rest of the pattern after it, and `order { $score desc }`; `k: 100` in each arm when the read has no `limit` |
+| `order { rrf(nearest($d.e, $q), bm25($d.t, $s), 60) }  limit n` | `let $all = { match { $d: T } return { $d } }, from rrf(nearest($all, $d.e, $q, k: n), bm25($all, $d.t, $s)) as $score`, the rest of the pattern after it, and `order { $score desc }`; `k: 100` in each arm when the read has no `limit` |
 | an unaliased ranking in `return` | `$distance as _distance` or `$score as _score` |
 | `asc` on a rank key | refused, as before |
 | a ranking under an aggregate or `return distinct` | the ranking drawn with `from`, its `k` the old `limit`, and `limit` the cut of the groups; the refusal prints the form without an edit |
@@ -160,7 +160,7 @@ code. Scripts and agents that match codes need these changes.
 |---|---|---|
 | `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
 | `T11` | a property or meta-field the type does not have, in a write's `where` | `T6`; an assignment of one stays `T11` |
-| `T3` | list equality written in property braces | `T7` |
+| `T3` | list equality written in property braces | `Q010`, then `T7` on the fixed text |
 | `T7` | an aggregate call in a filter, `where count($m) > 2` | `T8`, whose fix is a block |
 | `T40` | a block aggregate compared with a value of another type | `T7` |
 | `T40` | a block compared with a property of the outer row | accepted |
@@ -175,6 +175,10 @@ code. Scripts and agents that match codes need these changes.
 | `T58` | an aggregate compared with an ungrouped property in `return` | `T9` |
 | `T59` | `rrf` arms ranking two bindings one traversal connects | `T75` |
 | `Q000` | a parse refusal in `lint` | the refusal's own code, `Q001` and up |
+| `T14` | a write's variable that is not a declared parameter | `T6` |
+| `T16` | an `update` of an edge type | runs: `update $k set { … }` over a bound edge |
+| `T21` | `rrf` in `order` without a `limit`, or an arm that is not `nearest` or `bm25` | `T65`: a ranking is drawn with `from`, and any ranking is an arm |
+| `T46` | `true` or `false` on a type declaring a property of that name, in a write's `where` | no longer arises: a property is always read as `$x.p` |
 
 `T23` still refuses an edge binding over a multi-hop traversal, one reusing
 a name bound in `match`, and one named like its own endpoint. `T40` still
@@ -234,8 +238,8 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   with no edit (`Q017`): `match { $p.age > 3 }`, and `optional { $p.age > 3 }`,
   which binds nothing and keeps every row whether its test holds or not. Move
   the test to the `where` if it should filter, or delete the `optional`.
-- `fuzzy(f, q, n)` with `n` above 2 is refused (`T71`: `max_edits` is 0 to 2)
-  with no edit. The older release searched with any budget, and no GQ 3 form
+- `fuzzy(f, q, n)` with `n` above 2 is refused: its `T6` edit writes
+  `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no GQ 3 form
   matches more than two edits; choose a budget of 2 or less by hand, which
   can match fewer rows.
 - Three texts the older release refused now run: an empty list `[]` assigned
@@ -243,6 +247,20 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   whole-number float literal assigned to an integer property, `n: 100.0`,
   stored as `100` (it failed at run time; a fractional one is still refused);
   and a float literal with an exponent, `4.6e+18` (a parse error, `Q001`).
+- Rows can change for the same text: a `limit` with no `order` returns the
+  first rows under the tie rule, not a scan's first rows; a float `sum` or
+  `avg` is the exact total rounded once, so its last bits no longer depend on
+  row order; a whole-number float literal beside an integer property is `F64`,
+  so a comparison above 2^53 converts the property; and a hop range above one
+  hop never returns its start node through a self-loop.
+- A source that declares one query name twice is refused (`T83`), naming both
+  declarations; rename or delete the later one. A ranked `from` names its
+  score with `as` (`T85` otherwise). `where(…)` and `and(a, b)` are `Q019`,
+  and `@name()` is `Q012`, fixed to `@name`. A selection, `(a | b)` or `*`, is
+  `T82` only when no member points along the written order.
+- The session setting `engine` and `OMNIGRAPH_ENGINE` are removed and refused
+  as unknown; delete them. A write with a `match` needs `read` on its branch
+  as well as `change` ([Policy](../operations/policy.md)).
 
 ## Schemas
 

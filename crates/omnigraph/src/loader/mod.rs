@@ -942,7 +942,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         ..KeyedInputBudget::default()
     };
     // Strict syntax is independent of the keyed-write transaction ceiling.
-    // Append/Merge route through the bounded keyed adapter; Overwrite stages a
+    // Insert/Upsert/Replace route through the bounded keyed adapter; Overwrite stages a
     // Lance replacement transaction and must retain the bulk-replacement
     // contract. Strict normalization still preflights its Arrow allocation.
     let bounded_keyed_input = matches!(

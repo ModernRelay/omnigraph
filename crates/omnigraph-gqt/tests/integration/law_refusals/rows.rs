@@ -869,6 +869,17 @@ query q() { match { $p: Person } return { $p.name } }"#,
     },
     Row {
         code: "Q013",
+        shape: "a write's elements without match, then a where",
+        schema: CHECKED,
+        source: "query w($h: String) { $p: Person where $p.handle = $h  delete $p }",
+        message: "a write's elements are written in `match { … }`",
+        fix: Some("match { $p: Person } where $p.handle = $h"),
+        intended: Some(
+            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
+        ),
+    },
+    Row {
+        code: "Q013",
         shape: "a write's elements without match, with a property map",
         schema: CHECKED,
         source: r#"query w($h: String) {
@@ -1070,6 +1081,15 @@ query q() { match { $p: Person } return { $p.name } }"#,
         message: "",
         fix: Some("remove `group by $c.name`"),
         intended: Some("query q() { match { $p worksAt $c } return { $c.name, count($p) as n } }"),
+    },
+    Row {
+        code: "Q014",
+        shape: "`=~`",
+        schema: COMMON,
+        source: r#"query q() { match { $p: Person } where $p.name =~ "A.*" return { $p.name } }"#,
+        message: "`=~` is not GQ; the string registry rows are `contains` and `starts_with`, and a lexical search is `match_terms`",
+        fix: Some(r#"contains($p.name, "…")"#),
+        intended: None,
     },
     Row {
         code: "Q014",

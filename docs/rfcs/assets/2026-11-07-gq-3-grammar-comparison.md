@@ -15,8 +15,8 @@ Reference grammars:
 | SQL | ISO/IEC 9075:2023 parts 2 (foundation) and 16 (SQL/PGQ), PostgreSQL 17 where the standard has no form, marked `(PG)` |
 | Datalog | textbook stratified Datalog with Soufflé's concrete syntax (`parser.yy`), marked `(Soufflé)` where it is Soufflé's extension |
 
-GQ 3 cells quote the production of the RFC's section 7 or today's
-`query.pest`/`schema.pest` where the draft keeps it.
+GQ 3 cells quote the production of the RFC's section 7 or of
+`grammar.pest`/`schema.pest` where section 7 does not restate it.
 
 ## 1. File and declarations
 
@@ -28,7 +28,7 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | several declarations in one request, run on one snapshot and answered with one result each (a request shape, no keyword) | a procedure body: statements joined by `NEXT` | a script of `;`-separated statements | a transaction block | a program is a set of rules |
 | `$p: Type = literal`, a typed parameter with a default (`param`) | `$p`, untyped, supplied by the session | `$p`, untyped | `$1` / `?` / `:p`, typed by context; `PREPARE p(int)`; function parameters with `DEFAULT` | none; an input relation stands in |
 | `@name(pos, k = v)` on any declaration (`annotation`) | none | none; `OPTIONS { }` on index and constraint DDL (Neo4j 5) | `COMMENT ON`, `WITH (…)` storage options, function attributes (`IMMUTABLE`) | relation qualifiers `inline`, `overridable`, `.pragma` (Soufflé) |
-| one grammar for schema and queries (`query_file` holds `schema_decl`) | one grammar: catalog, graph-type and query statements | none for schema in openCypher; Neo4j DDL (`CREATE CONSTRAINT`) shares the parser | one grammar: DDL and DML | one grammar: `.decl` and rules |
+| a query grammar and a schema grammar until the one-file loader (`query_file` holds no `schema_decl`) | one grammar: catalog, graph-type and query statements | none for schema in openCypher; Neo4j DDL (`CREATE CONSTRAINT`) shares the parser | one grammar: DDL and DML | one grammar: `.decl` and rules |
 
 ## 2. Read skeleton
 
@@ -58,7 +58,7 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 
 | GQ 3 | GQL | Cypher | SQL | Datalog |
 |---|---|---|---|---|
-| `$a e $b`, a triple, either written order, the schema fixes the orientation (`traversal`) | `(a)-[:E]->(b)` or `(b)<-[:E]-(a)`; the arrow is mandatory and carries the direction | same | `JOIN e ON e.src = a.id JOIN b ON b.id = e.dst`; SQL/PGQ arrows | `e(A, B)`, positional, no arrow |
+| `$a e $b`, a triple in the edge's declared order, source first (`traversal`) | `(a)-[:E]->(b)` or `(b)<-[:E]-(a)`; the arrow is mandatory and carries the direction | same | `JOIN e ON e.src = a.id JOIN b ON b.id = e.dst`; SQL/PGQ arrows | `e(A, B)`, positional, no arrow |
 | `$a <e> $b`, either orientation, deduplicated (`undirected_edge`) | `-[:E]-` (any direction), `~[:E]~` (undirected edges) | `-[:E]-` | a `UNION` of the two joins | two rules |
 | `(e1 \| e2)` alternation, per-member orientation (`edge_alternation`) | `-[:E1\|E2]->` | `-[:E1\|E2]->` | `WHERE e.type IN (…)` | two rules, or a union relation |
 | `*` any edge (`edge_wildcard`) | `-[]->` | `-[]->`, `-->` | a union over the edge tables | `edge(X, Y, _)` |
@@ -109,7 +109,7 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | `rrf(rel, rel, …, k: n)` (`Fuse`) | none | written by hand in `WITH` over two `CALL`s | written by hand over two CTEs with `row_number()` | none |
 | the score is a column, `$distance` / `$score`, named by the function | n/a | `YIELD score` | an aliased expression | n/a |
 | exact and approximate are different operators, never the planner's choice | n/a | a function versus a procedure: the same split, by accident of packaging | one spelling, the planner chooses; `SET enable_indexscan` to force | n/a |
-| `fuzzy`, `search`, `match_text` registry calls, kept for good | none | `=~` regex; `apoc.text.fuzzyMatch` | `LIKE`, `SIMILAR TO`, `~`, `pg_trgm` `%` (PG) | `match(re, s)`, `contains(a, b)` (Soufflé) |
+| `match_terms(f, terms(q, mode: any, max_edits: n))`; `fuzzy`, `search`, `match_text` refused with that fix | none | `=~` regex; `apoc.text.fuzzyMatch` | `LIKE`, `SIMILAR TO`, `~`, `pg_trgm` `%` (PG) | `match(re, s)`, `contains(a, b)` (Soufflé) |
 
 ## 8. Return, order, limit
 
@@ -118,8 +118,8 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | `return [distinct] { expr [as alias], … }` (`return_clause`) | `RETURN [DISTINCT] items [GROUP BY …]` | `RETURN [DISTINCT] items` | `SELECT [DISTINCT] items` | the head |
 | `return { $n }`: a whole node as a cell | `RETURN n`, a node value | `RETURN n` | `SELECT t.*` or the row value `t` | an id |
 | grouping is implicit: the non-aggregated items are the keys; no keys gives one row | implicit, plus an explicit `GROUP BY` | implicit | explicit `GROUP BY` required | implicit per aggregate: the variables outside the braces (Soufflé) |
-| aggregates `count sum avg min max`; `count(distinct x)` the one special form (`agg_distinct`) | adds `COLLECT_LIST`, `STDDEV_SAMP`, `STDDEV_POP`, `PERCENTILE_CONT`, `PERCENTILE_DISC` | adds `collect`, `stDev`, `percentileCont`, `percentileDisc` | adds `string_agg`, `array_agg`, `FILTER (WHERE …)`, window functions `OVER (…)` | `count sum min max mean` (Soufflé) |
-| `order { expr [asc \| desc], … }`; nulls `[as today]` | `ORDER BY expr [ASC \| DESC] [NULLS FIRST \| LAST]` | `ORDER BY expr [ASC \| DESC]` | `ORDER BY expr [ASC \| DESC] [NULLS FIRST \| LAST]` | none; relations are sets |
+| aggregates `count sum avg min max collect stddev percentile`; `count(distinct x)` the one special form (`agg_distinct`) | adds `COLLECT_LIST`, `STDDEV_SAMP`, `STDDEV_POP`, `PERCENTILE_CONT`, `PERCENTILE_DISC` | adds `collect`, `stDev`, `percentileCont`, `percentileDisc` | adds `string_agg`, `array_agg`, `FILTER (WHERE …)`, window functions `OVER (…)` | `count sum min max mean` (Soufflé) |
+| `order { expr [asc \| desc] [nulls first \| last], … }`; nulls last ascending by default | `ORDER BY expr [ASC \| DESC] [NULLS FIRST \| LAST]` | `ORDER BY expr [ASC \| DESC]` | `ORDER BY expr [ASC \| DESC] [NULLS FIRST \| LAST]` | none; relations are sets |
 | ties broken by node identities in column order: a total order | unspecified | unspecified | unspecified | n/a |
 | `limit n` or `limit $k` (`limit_clause`) | `LIMIT n`, `LIMIT $k` | `LIMIT n`, `LIMIT $k` | `LIMIT n` (PG), `FETCH FIRST n ROWS [ONLY \| WITH TIES]` | none; `.limitsize r(n=10)` (Soufflé) |
 | `limit` without `order`: legal and deterministic | legal, unspecified rows | legal, unspecified | legal, unspecified | n/a |
@@ -136,27 +136,27 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | `x is [not] null` (`null_test`) | `IS [NOT] NULL` | `IS [NOT] NULL` | `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` | no nulls |
 | arithmetic `+ - * / %` and unary `-`; overflow and a zero divisor are typed errors | `+ - * / %`, unary `-` | `+ - * / % ^`, unary `-` | `+ - * / %`, unary `-` | `+ - * / % ^`, `band bor bxor`, unary `-` (Soufflé) |
 | negative numbers: unary `-` over a literal | `-1` | `-1` | `-1` | `-1` |
-| float literal `1.5` only; no exponent form | `1.5`, `1e3` | `1.5`, `1e3` | `1.5`, `1e3` | `1.5`, `1e3` (Soufflé) |
+| float literal `1.5`, `1.5e3`; `1e3` refused with `1.0e3` as the fix | `1.5`, `1e3` | `1.5`, `1e3` | `1.5`, `1e3` | `1.5`, `1e3` (Soufflé) |
 | string predicates as registry calls: `starts_with($s, "x")`, `contains($s, "x")`; the infix forms print the call as the fix | none in 39075 (string functions `UPPER`, `TRIM`, `CHAR_LENGTH` and `\|\|` only) | `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` | `LIKE`, `SIMILAR TO`, `~` (PG), `\|\|` | `contains(a, b)`, `match(re, s)`, `cat`, `substr`, `strlen` (Soufflé) |
 | string concatenation: the registry row `concat(a, …)` | `\|\|` | `+`, `\|\|` (Neo4j 5) | `\|\|` | `cat(a, b)` |
 | conditional: the registry rows `if(c, a, b)` and `coalesce(a, …)`, each evaluating only the arguments it selects | `CASE … END`, `COALESCE`, `NULLIF` | `CASE … END`, `coalesce` | `CASE … END`, `COALESCE`, `NULLIF` | a rule per case |
 | type test: `$x.@type = "Person"` today, `$x is Person` once the polymorphism RFC lands | `x IS [NOT] LABELED :Person`, `x IS TYPED INT` | `x:Person`, `labels(x)`, `x IS :: INTEGER` (Neo4j 5) | none in general; `pg_typeof` (PG) | a relation per type |
 | meta-fields `$x.@id`, `$e.@src`, `$e.@dst`, `$e.@type` (`meta_field`) | `ELEMENT_ID(x)`, `e IS SOURCE OF`, `e IS DESTINATION OF` predicates | `elementId(x)`, `startNode(e)`, `endNode(e)`, `type(e)` | columns of the table | arguments |
 | `$x.prop`, one level deep (`prop_access`) | `x.prop`, nested record access `x.a.b` | `x.prop`, `x["prop"]`, map projection `x {.a, .b}` | `t.col`, `(row).field`, `j->'k'` | an argument of the relation |
-| list literal `[lit \| call, …]`; `in` is the only list operation (`list_lit`) | lists: literal, index `l[0]`, slice, `SIZE`, `IN` | lists: literal, index, slice, comprehension `[x IN l WHERE … \| …]`, `reduce`, `range` | arrays (PG): `ARRAY[…]`, `a[1]`, `unnest`, `cardinality` | none; records `[a, b]` are tuples |
+| list literal `[lit \| $param, …]`; `in` is the only list operation (`list_lit`) | lists: literal, index `l[0]`, slice, `SIZE`, `IN` | lists: literal, index, slice, comprehension `[x IN l WHERE … \| …]`, `reduce`, `range` | arrays (PG): `ARRAY[…]`, `a[1]`, `unnest`, `cardinality` | none; records `[a, b]` are tuples |
 | map or record literal: none | `{a: 1}` records | `{a: 1}` maps | `ROW(…)`, `json_build_object` (PG) | records, ADTs (Soufflé) |
 | `name(pos…, opt: v)`: every function a registry call, positional or named by the registry, never both (`call`, `option`) | the standard's built-ins only; no user functions in the language | built-ins; user functions and procedures in Java | built-ins; `CREATE FUNCTION`; named arguments `f(a => 1)` | built-in functors; `.functor` in C++ (Soufflé) |
 | `now()` | `CURRENT_TIMESTAMP`, `CURRENT_DATE` | `datetime()`, `date()` | `CURRENT_TIMESTAMP`, `now()` | none |
-| `date("…")`, `datetime("…")`: calls the compiler folds to literals | `DATE '…'`, `ZONED DATETIME '…'` typed literals | `date("…")`, `datetime("…")` | `DATE '…'`, `TIMESTAMP '…'` | none |
+| `date("…")`, `datetime("…")`: literals, not calls | `DATE '…'`, `ZONED DATETIME '…'` typed literals | `date("…")`, `datetime("…")` | `DATE '…'`, `TIMESTAMP '…'` | none |
 | `(expr)` grouping | same | same | same | same |
 
 ## 10. Literals, types and nulls
 
 | GQ 3 | GQL | Cypher | SQL | Datalog |
 |---|---|---|---|---|
-| strings `"…"` only; `'…'` is an error | `'…'` and `"…"` | `'…'` and `"…"` | `'…'`; `"…"` delimits identifiers | `"…"` |
+| strings `"…"` and `'…'` (lint `L215` writes `"…"`) | `'…'` and `"…"` | `'…'` and `"…"` | `'…'`; `"…"` delimits identifiers | `"…"` |
 | `true`, `false` (`bool_lit`) | `TRUE FALSE UNKNOWN` | `true false` | `TRUE FALSE UNKNOWN` | none; `1`/`0` |
-| `null` legal only as a whole mutation assignment value; a `null` in a read is a parse error | `NULL` anywhere | `null` anywhere | `NULL` anywhere | no nulls |
+| `null` a literal wherever its context fixes its type; `= null` a type error whose fix is `is null` | `NULL` anywhere | `null` anywhere | `NULL` anywhere | no nulls |
 | property types `I32 I64 U32 U64 F32 F64 Bool String Date DateTime Blob Vector(n) [T] enum(…)`; `?` opts into null (`type_ref`) | `INT8 … INT256`, `UINT*`, `FLOAT32 FLOAT64`, `STRING`, `BOOL`, `DATE`, `ZONED DATETIME`, `LIST<T>`, `RECORD`; `NOT NULL` opts out of null | no declared types in openCypher; Neo4j property types `INTEGER FLOAT STRING BOOLEAN DATE ZONED DATETIME LIST<T>`, type constraints `IS :: T` (Neo4j 5) | `INTEGER BIGINT REAL DOUBLE PRECISION TEXT BOOLEAN DATE TIMESTAMP BYTEA`, arrays, `vector(n)` (pgvector), enums (`CREATE TYPE`); `NOT NULL` opts out | `symbol number unsigned float`, `.type` aliases, records, ADTs (Soufflé) |
 | `Vector(n)` as a first-class property type | none | none (a `LIST<FLOAT>` with a vector index) | `vector(n)` extension type (PG) | none |
 | `Blob` | none | none | `BYTEA` | none |
@@ -170,10 +170,10 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 |---|---|---|---|---|
 | writes in a `query` whose body ends in statements, after a read's `match` and `where`; the kind is the body's shape, known at parse time, as in SQL, Cypher and GQL, not a head keyword as in GraphQL | reads and writes mix in one linear statement: `MATCH … INSERT … SET … RETURN …` | `MATCH … CREATE … SET … DELETE … RETURN …` | `INSERT … SELECT`, `UPDATE … FROM`, `DELETE … USING` | none; delta rules in Dedalus and LogicBlox |
 | `insert Type { prop: expr, … }` (`insert_stmt`) | `INSERT (n:Type {p: v})` | `CREATE (n:Type {p: v})` | `INSERT INTO t (cols) VALUES (…)` | a fact `t(…).` |
-| an edge by its endpoint keys: `insert WorksAt { from: $h, to: $slug }` (`from`/`to` reserved assignment names) | `INSERT (a)-[:E]->(b)` on bound variables | `CREATE (a)-[:E]->(b)` on bound variables | `INSERT INTO e (src, dst) VALUES (…)` | a fact |
-| `update $x set { p: v }` over a bound entity; edition 2's `update T set { … } where φ` is rewritten to `match { $x: T } where φ` (`update_stmt`) | `MATCH … SET n.p = v`, `REMOVE n.p` | `SET n.p = v`, `SET n += {…}`, `REMOVE n.p` | `UPDATE t SET p = v WHERE …` | none |
-| `delete $x` over a bound entity; edition 2's `delete T where φ` is rewritten (`delete_stmt`) | `MATCH … DELETE n`, `DETACH DELETE`, `NODETACH DELETE` | `DELETE n`, `DETACH DELETE n` | `DELETE FROM t WHERE …` | none |
-| upsert: outside the language (`load --mode`) | none | `MERGE … ON CREATE SET … ON MATCH SET …` | `MERGE INTO … WHEN MATCHED …`, `INSERT … ON CONFLICT` (PG) | n/a |
+| an edge by its endpoint keys: `insert WorksAt { @src: $h, @dst: $slug }`; `from:`/`to:` refused (`T11`) with that fix | `INSERT (a)-[:E]->(b)` on bound variables | `CREATE (a)-[:E]->(b)` on bound variables | `INSERT INTO e (src, dst) VALUES (…)` | a fact |
+| `update $x set { p: v }` over a bound entity; GQ 2's `update T set { … } where φ` is refused (`Q008`) with `match { $x: T } where φ` as its fix (`update_stmt`) | `MATCH … SET n.p = v`, `REMOVE n.p` | `SET n.p = v`, `SET n += {…}`, `REMOVE n.p` | `UPDATE t SET p = v WHERE …` | none |
+| `delete $x` over a bound entity; GQ 2's `delete T where φ` is refused (`Q008`) with its fix (`delete_stmt`) | `MATCH … DELETE n`, `DETACH DELETE`, `NODETACH DELETE` | `DELETE n`, `DETACH DELETE n` | `DELETE FROM t WHERE …` | none |
+| `upsert T { … }` and `replace T { … }` statements (`load --mode upsert` and `replace` for files) | none | `MERGE … ON CREATE SET … ON MATCH SET …` | `MERGE INTO … WHEN MATCHED …`, `INSERT … ON CONFLICT` (PG) | n/a |
 | an edge by bound references: `$p $k:worksAt $c  delete $k` | the pattern binds the endpoints | the pattern binds the endpoints | `DELETE … USING` with a join | n/a |
 | `as commit`, `as unattached branch` on the declaration | `START TRANSACTION`, `COMMIT`, `ROLLBACK` as statements | transactions are the driver's | `BEGIN`, `COMMIT`, `ROLLBACK` | none |
 | `returning { @id }` (the writes stage) | `INSERT … RETURN n` | `CREATE … RETURN n` | `RETURNING …` (PG); `NEW TABLE (INSERT …)` (standard) | n/a |
@@ -234,16 +234,16 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | `IS LABELED`, `x:Label` as a predicate | GQL, Cypher | the polymorphism stage (`is`) |
 | `UNION` of two reads | all four | present as `union(rel, …)` |
 | a list to rows (`FOR`, `UNWIND`, `unnest`) | GQL, Cypher, SQL | absent by decision (the RFC's Alternatives); a relation-typed parameter, stage RP, is the form for rows a client supplies |
-| exponent literals (`1e3`) | all four | absent; arithmetic and unary minus are present |
-| `CASE`, `NULLIF` | GQL, Cypher, SQL | absent as grammar; `if(c, a, b)` and `coalesce(a, …)` are registry rows |
-| `\|\|` concatenation | all four | absent as an operator; the registry row `concat` |
-| `NULL` as a read literal | GQL, Cypher, SQL | refused today; the comparison `is null` covers the common case, `coalesce` would cover the rest |
+| exponent literals (`1e3`) | all four | `1.5e3` admitted; `1e3` refused with `1.0e3` as the fix |
+| `CASE`, `NULLIF` | GQL, Cypher, SQL | `case` parses as a non-canonical form (`L212`, fix `if`); `if(c, a, b)` and `coalesce(a, …)` are registry rows |
+| `\|\|` concatenation | all four | `\|\|` parses as a non-canonical form (`L213`, fix `concat`) |
+| `NULL` as a read literal | GQL, Cypher, SQL | a literal wherever its context fixes its type |
 | anonymous endpoints `()`, `_` | GQL, Cypher, Datalog | absent by design: every end is a variable |
-| `MERGE` / upsert in the language | Cypher, SQL | outside the language (`load --mode`) |
-| `NULLS FIRST \| LAST` | GQL, SQL | absent; the null order is fixed `[as today]` |
+| `MERGE` / upsert in the language | Cypher, SQL | `upsert` and `replace` statements |
+| `NULLS FIRST \| LAST` | GQL, SQL | `nulls first` and `nulls last` on an order key |
 | `WITH TIES` | SQL | absent |
 | window functions | SQL | absent; `rrf` is the one rank operator |
-| `COLLECT`, `array_agg`, `COLLECT_LIST` | GQL, Cypher, SQL | absent; the relation is the collection, and nesting is the transport's |
+| `COLLECT`, `array_agg`, `COLLECT_LIST` | GQL, Cypher, SQL | `collect(x)`, the list aggregate |
 | a label set per node, `:A&B` | GQL, Cypher | absent; one type, interfaces for sharing |
 | user-defined scalar functions | SQL, Cypher (Java) | absent; the registry is a compiler table |
 
@@ -254,7 +254,7 @@ GQ 3 cells quote the production of the RFC's section 7 or today's
 | a declared, typed, defaulted parameter list on a stored read | SQL functions come closest; no query language declares `$p: T` |
 | exact and approximate ranking as two operators, with declared recall and an exhaustive flag in the result | SQL and Neo4j leave the choice to the planner or the packaging |
 | `rrf` as an operator | hand-written elsewhere |
-| a triple traversal with schema-resolved orientation and a formatter that writes schema order | Datalog is positional but has no schema to resolve against; the others carry the arrow |
+| a triple written in the edge's declared order, the other order refused (`T82`) with the swap as its fix | Datalog is positional but has no schema to resolve against; the others carry the arrow |
 | the one-spelling rule with a fix printed for each respelling | `gofmt -s` is the precedent, outside query languages |
 | `@card(m..n)` on an edge type | SQL expresses one side through `UNIQUE` |
 | branches, commits, `as unattached branch`, `merge-base`, `diff` as statements | Dolt adds branches to SQL outside the standard |

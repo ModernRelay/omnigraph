@@ -22,8 +22,9 @@
 //! - by the engine over `$<t>` parameters (the bind-time constant path);
 //! - by the reference interpreter, over the unfolded core term of the first
 //!   form;
-//! - and, for an expression without arithmetic, by the compiler's constant
-//!   folder, with the inputs written as literals.
+//! - and, for a Boolean expression without arithmetic, by the compiler's
+//!   constant folder, with the inputs written as literals (a numeric literal
+//!   has another type than its input).
 //!
 //! The law: all give the same value or refuse with the same code, and the
 //! checked result type equals [`ScalarExpr::rfc_type`]. Expressions that

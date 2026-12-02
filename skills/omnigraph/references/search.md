@@ -171,7 +171,7 @@ again after the `from` (`$t: Tag, $d tagged $t`), correlated on the target:
 query hybrid($vq: Vector(1536), $tq: String) {
     match {
         let $all = { match { $d: Doc } return { $d } },
-        from rrf(nearest($all, $d.embedding, $vq, k: 10), bm25($all, $d.title, $tq), k: 60) as $score,
+        from rrf(nearest($all, $d.embedding, $vq, k: 10), bm25($all, $d.title, $tq)) as $score,
     }
     return { $d.slug, $d.title }
     order { $score desc }
@@ -186,7 +186,7 @@ Return the score column, aliased or not:
 ```gq
 query scored_titles($q: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score }
     order { $score desc }
     limit 10
 }
@@ -224,7 +224,7 @@ partitions unsearched, so a nearer row may exist (raise `ann_nprobes`); `bm25`
 is always exhaustive, and `rrf` is when every `nearest` arm searched
 everything over its own population (its exact arms always are). `score_columns`
 lists the returned columns that hold the ranking's own score, by the names
-the read returns them under (`["score"]` above for `$score as score`). A read that
+the read returns them under (`["score"]` above for `$score`). A read that
 draws from no ranking has no `ranking`.
 
 ### Text filter (not ranking — no `limit` required)

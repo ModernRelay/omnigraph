@@ -522,8 +522,8 @@ then a terminal `PreconditionFailed`. A later attempt of a write that selects
 existing rows (an update, a delete, an overwrite load, a Blob write) that sees
 a branch incarnation or accepted schema other than its first attempt saw
 returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
-no longer means what it meant. An insert-only mutation and an append or merge
-load go on. The next attempt holds the branch's writer
+no longer means what it meant. An insert-only mutation and an `insert`, `upsert` or
+`replace` load go on. The next attempt holds the branch's writer
 gates, the shared schema permit and the branch gate, from its
 capture through its publication (`db::reprepare::PreEffectReprepares`, the
 one owner of the mutation, load and Blob write loops). Every publisher on the

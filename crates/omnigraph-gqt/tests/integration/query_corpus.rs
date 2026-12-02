@@ -1,7 +1,9 @@
-//! Every query text the repository documents or ships outside the GQT
-//! corpus parses: the fenced `gq` blocks of the user and developer guides,
+//! Every query and schema text the repository documents or ships outside
+//! the GQT corpus parses: the fenced `gq` blocks of the user and developer guides,
 //! the agent skill and the README, the inline examples of the MCP tools'
 //! descriptions, and the `.gq` files of the guides and the engine's fixtures; a `.gq` file with a `.pg` beside it also type-checks. The
+//! GQ 3 RFC and its before-and-after corpus read as their labels say
+//! (GQ 2 text refused, later stages refused, the rest compiled). The
 //! GQT runner holds the corpus's own sections; these texts have no runner, so
 //! a stale example would otherwise reach a reader.
 
@@ -61,7 +63,8 @@ fn relative(path: &Path) -> String {
 /// every fenced `gq` block of the guides, the skill and the README, which
 /// name types from several schemas and are parsed only; a block fenced
 /// `gq fragment` is part of a source (a `match` clause, a write body) and is
-/// not read. The RFCs and release notes hold texts of other times.
+/// not read. The RFCs and release notes hold texts of other times, apart
+/// from the GQ 3 design texts, which `DESIGN_TEXTS` reads by label.
 fn corpus() -> Vec<Text> {
     let mut out = Vec::new();
     for dir in ["docs", "crates/omnigraph/tests/fixtures"] {
@@ -170,5 +173,168 @@ fn every_documented_query_text_with_a_schema_type_checks() {
         }
     }
     assert!(checked > 10, "{checked}");
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// Where a schema reaches in a design document: the first `pg` block of
+/// the file reaches every block of it, or each `pg` block reaches the blocks
+/// after it up to the next `## ` heading.
+#[derive(Clone, Copy)]
+enum SchemaScope {
+    File,
+    Section,
+}
+
+/// The design documents whose fenced `gq` blocks are GQ 3 text, with the
+/// reach of their schemas.
+const DESIGN_TEXTS: &[(&str, SchemaScope)] = &[
+    ("docs/rfcs/2026-11-07-gq-3.md", SchemaScope::Section),
+    (
+        "docs/rfcs/assets/2026-11-07-gq-3-before-and-after.md",
+        SchemaScope::File,
+    ),
+];
+
+/// What a design block's first line says it is.
+#[derive(Debug, PartialEq)]
+enum Edition {
+    /// GQ 2 text (`// edition 2`, `// GQ 2`), which GQ 3 refuses.
+    Previous,
+    /// Text of a later stage (`// … stage Rec`, `// … later stages`),
+    /// which this release refuses.
+    Later,
+    /// Text this release compiles.
+    Current,
+}
+
+fn edition(source: &str) -> Edition {
+    let first = source.lines().next().unwrap_or("");
+    let Some(label) = first.trim().strip_prefix("//") else {
+        return Edition::Current;
+    };
+    if label.contains("edition 2") || label.contains("GQ 2") {
+        Edition::Previous
+    } else if label.contains("stage") {
+        Edition::Later
+    } else {
+        Edition::Current
+    }
+}
+
+/// Every fenced `gq` block of the GQ 3 RFC and its before-and-after
+/// corpus, with the schema in reach. The RFC is the language's own account
+/// and the corpus its worked examples, so a block this release reads
+/// otherwise than its label says is a stale example: a block labelled
+/// GQ 2 is refused; a block labelled with a later stage is refused when a
+/// schema is in reach (without one, an unknown name would refuse it for
+/// another reason); every other block parses, and type-checks when a schema
+/// is in reach.
+#[test]
+fn every_gq_3_design_text_reads_as_its_label_says() {
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for &(file, scope) in DESIGN_TEXTS {
+        let text = std::fs::read_to_string(root().join(file)).unwrap();
+        let mut schema: Option<String> = None;
+        let mut block: Option<(String, usize, String)> = None;
+        for (n, line) in text.lines().enumerate() {
+            if line.starts_with("## ") && matches!(scope, SchemaScope::Section) {
+                schema = None;
+            }
+            let fence = line.trim_start().strip_prefix("```");
+            match (block.as_mut(), fence) {
+                (None, Some(info)) => block = Some((info.trim().to_string(), n + 1, String::new())),
+                (Some(_), Some(_)) => {
+                    let (info, at, source) = block.take().unwrap();
+                    if info == "pg" && (schema.is_none() || matches!(scope, SchemaScope::Section)) {
+                        schema = Some(source);
+                        continue;
+                    }
+                    if info != "gq" {
+                        continue;
+                    }
+                    checked += 1;
+                    let catalog = schema
+                        .as_deref()
+                        .and_then(|s| build_catalog(&parse_schema(s).ok()?).ok());
+                    let refusal = match parse_query_diagnostic(&source) {
+                        Err(e) => Some(format!("{e}")),
+                        Ok(_) => {
+                            catalog
+                                .as_ref()
+                                .and_then(|cat| match check_source(cat, &source) {
+                                    Err(d) => Some(format!("{}: {}", d.code, d.message)),
+                                    Ok(decls) => decls.into_iter().find_map(|(name, r)| {
+                                        r.err()
+                                            .map(|d| format!("`{name}`: {}: {}", d.code, d.message))
+                                    }),
+                                })
+                        }
+                    };
+                    let label = edition(&source);
+                    match (&label, refusal) {
+                        (Edition::Current, Some(refusal)) => {
+                            wrong.push(format!("{file}:{at}: refused: {refusal}"));
+                        }
+                        (Edition::Previous, None) => {
+                            wrong.push(format!("{file}:{at}: labelled GQ 2 but compiles"));
+                        }
+                        (Edition::Later, None) if catalog.is_some() => {
+                            wrong.push(format!("{file}:{at}: labelled a later stage but compiles"));
+                        }
+                        _ => {}
+                    }
+                }
+                (Some((_, _, body)), None) => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    assert!(checked > 60, "design texts shrank: {checked}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every fenced `pg` block of the guides, the skill and the README parses as
+/// a schema: a reader copies it into a `.pg` file as written. A block fenced
+/// `pg fragment` is part of a schema (a property line) and is not read.
+#[test]
+fn every_documented_schema_text_parses() {
+    let mut pages = files(&root().join("docs"), "md");
+    pages.extend(files(&root().join("skills/omnigraph"), "md"));
+    pages.push(root().join("README.md"));
+    let mut checked = 0;
+    let mut refused = Vec::new();
+    for file in pages {
+        let origin = relative(&file);
+        if origin.starts_with("docs/rfcs") || origin.starts_with("docs/releases") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut block: Option<(String, usize, String)> = None;
+        for (n, line) in text.lines().enumerate() {
+            let fence = line.trim_start().strip_prefix("```");
+            match (block.as_mut(), fence) {
+                (None, Some(info)) => block = Some((info.trim().to_string(), n + 1, String::new())),
+                (Some(_), Some(_)) => {
+                    let (info, at, source) = block.take().unwrap();
+                    if info == "pg" {
+                        checked += 1;
+                        if let Err(e) = parse_schema(&source) {
+                            refused.push(format!("{origin}:{at}: {e}"));
+                        }
+                    }
+                }
+                (Some((_, _, body)), None) => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    assert!(checked > 20, "schema texts shrank: {checked}");
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }

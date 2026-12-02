@@ -35,6 +35,16 @@ reading the implementation.
 - Prefer current canonical names. Mention deprecated aliases only in a compact
   compatibility section.
 
+Fence query text `gq` and schema text `pg`: `query_corpus.rs` in
+`omnigraph-gqt` parses every such block of the guides, the skill and the
+README, so an example a reader copies compiles. Fence a partial text (a
+`match` clause, a write body, a property line) `gq fragment` or `pg
+fragment`, which the test does not read. In the GQ 3 RFC and its
+before-and-after corpus, a `gq` block's first line labels text this release
+does not compile: `// edition 2` or `// GQ 2` for GQ 2 text, a label naming a
+`stage` for a later stage's; the same test refuses an unlabelled block that
+does not compile and a labelled one that does.
+
 Most authored user pages should fit in 80–220 lines. Longer reference material
 must earn its size and should be generated from the defining schema when
 practical.

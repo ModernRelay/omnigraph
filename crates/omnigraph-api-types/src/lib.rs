@@ -3139,7 +3139,7 @@ pub struct SuggestionOutput {
 }
 
 /// The diagnostics contract for a refused query (RFC 0047): a stable code
-/// (`Q…` parse, `T…` typecheck); where the failure is, as a source position
+/// (`Q…` parse, `T…` typecheck, `P…` plan, `E…` execution); where the failure is, as a source position
 /// or as the stage and expression when it is post-parse; what was expected or
 /// violated; and one concrete fix, absent when `expected` names the decision.
 /// Rides `ErrorOutput.diagnostic` as an additive detail because

@@ -162,7 +162,7 @@ retired.
 
 ```bash
 cargo test -p omnigraph-engine --test integration traversal_indexed::   # one suite
-cargo test -p omnigraph-engine --test writes concurrent                  # a separate binary
+cargo test -p omnigraph-engine --test writes multi_statement             # a separate binary
 cargo test -p omnigraph-server --test integration data_routes::
 cargo test -p omnigraph-cli --test integration cli_data::
 cargo test -p omnigraph-cluster --test failpoints --features failpoints

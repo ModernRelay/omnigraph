@@ -21,9 +21,10 @@
 //! both refuse. The tree avoids the shapes whose answers the GQ 3 RFC's
 //! Compatibility section changes on purpose (a `limit` without a total
 //! `order`, an integer compared with a float literal, full-text and vector
-//! search, letter case), so every difference is a defect; the RFC's
-//! sanctioned differences are the cross-version table's
-//! (`crates/omnigraph-gqt/cross-version.tsv`).
+//! search, letter case), so every difference is a defect but one: the
+//! cross-version table's `results.hop-range-self-loop`
+//! (`crates/omnigraph-gqt/cross-version.tsv`), recognized by re-running
+//! both reads with the start node excluded.
 //!
 //! Without the binary the law prints a skip line; with
 //! `OMNIGRAPH_REQUIRE_GQ_2=1`, as the `Cross-Version Comparison` job

@@ -191,9 +191,8 @@ view_decl     = { kw_view ~ ident ~ param_list ~ annotation* ~ "{" ~ (read_body 
 query_decl = { kw_query ~ ident ~ param_list ~ annotation* ~ (as_commit_clause | as_unattached_clause)? ~ "{" ~ (read_body ~ &"}" | mutation_body ~ &"}" | swapped_read_rec) ~ "}" }
 param_list = { "(" ~ (param_item ~ ("," ~ param_item)*)? ~ ")" }
 param_item = _{ param | param_untyped_rec }
-// Section 7 writes `type_ref_or_kind` and `literal`, which it does not
-// define; the parameter kinds are a later change, so the type is `type_ref`
-// and the default a literal.
+// The parameter kinds are a later change, so the type is `type_ref` and
+// the default a literal.
 param = { variable ~ ":" ~ type_ref ~ ("=" ~ param_default)? }
 param_default = { neg_sign? ~ literal }
 neg_sign = { "-" }
@@ -349,10 +348,11 @@ binding_lower_rec = { variable ~ ":" ~ ident }
 // its statements. A later group opens with its own `match`; consecutive
 // statements are one group.
 mutation_body = { write_group+ ~ (trailing_match_rec | trailing_elements_rec)? }
-write_group    = { ((match_clause | match_nobrace_rec) ~ where_clause?)? ~ bare_elements_rec? ~ mutation_stmt+ }
+write_group    = { ((match_clause | match_nobrace_rec) ~ where_clause?)? ~ (bare_elements_rec ~ where_clause?)? ~ mutation_stmt+ }
 // Elements written before the statements without `match { }`, and elements
-// after the last statement: refused with the group form as the fix.
-bare_elements_rec = { (!(stmt_keyword | kw_match) ~ write_element ~ ","?)+ }
+// after the last statement: refused with the group form as the fix. A
+// `where` after the bare elements is their group's, not an element.
+bare_elements_rec = { (!(stmt_keyword | kw_match | kw_where) ~ write_element ~ ","?)+ }
 trailing_elements_rec = { (!("}" | kw_match) ~ write_element ~ ","?)+ }
 // A `match { … }` after the last statement, with no statement of its own.
 trailing_match_rec = { match_clause ~ where_clause? ~ &"}" }

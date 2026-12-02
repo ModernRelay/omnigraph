@@ -7,8 +7,8 @@ pub(crate) enum IndexCommand {
     /// Build the declared indexes a branch lacks and rebuild any BTREE or
     /// vector index that leaves its rows uncovered
     ///
-    /// Full-text coverage and vector properties without vectors stay pending;
-    /// `index rebuild --kind full-text` refreshes full-text coverage.
+    /// Vector properties without vectors stay pending; full-text coverage,
+    /// which no query reads, is not pending.
     Build(IndexBuildArgs),
     /// Rebuild one kind of index from a branch's current rows
     ///

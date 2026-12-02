@@ -1,18 +1,15 @@
 # issue: none
-# notes: `search`, `fuzzy` and `match_text` as match filters over full-text indexed columns.
-# notes: `search` keeps the docs whose title holds the token, an unknown token keeps none,
-# notes: `fuzzy` matches nothing under the default tokenizer (a documented limitation: if a
-# notes: Lance or tokenizer change makes it match, promote the step to a matched set), and
-# notes: `match_text` keeps exactly the docs whose body holds the phrase or, as its FTS
-# notes: fallback, its tokens. Replaces the Rust tests text_search_filters_results,
+# notes: `match_terms` as a filter over indexed String columns (the GQ 3 forms of GQ 2's
+# notes: `search`, `fuzzy` and `match_text`): a token keeps the docs whose title holds it, an
+# notes: unknown token keeps none, two edits (`max_edits: 2`) find `Introduction` from
+# notes: `Introductio`, and over the body any of a phrase's tokens matches. Replaces the Rust tests text_search_filters_results,
 # notes: text_search_no_results, fuzzy_search_tolerates_typos, fuzzy_does_not_match_under_default_tokenizer,
 # notes: phrase_search_matches_exact_phrase, phrase_search_is_documented_fts_fallback and
 # notes: match_text_matches_exact_set_excludes_unrelated (search.rs).
 # notes: `Fresh` stays empty through seed preparation, so its first rows arrive after the
-# notes: indexes are built: `search` must still match them with the index's analyzer
-# notes: (lowercased, stemmed), not Lance's bare no-index tokenizer that misses "Deep Learning".
-# notes: The update and the delete that follow keep the analyzer: no write re-declares it, so
-# notes: each relies on the table keeping its untrained segment.
+# notes: indexes are built: `match_terms` must still match them with the field's profile
+# notes: (lowercased, stemmed). The update and the delete that follow keep the profile: the
+# notes: exact lexical scan reads the rows, never an index's segments.
 
 --- runner
 timeout_ms: 10000

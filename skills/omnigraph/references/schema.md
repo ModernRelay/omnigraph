@@ -25,7 +25,7 @@ parse error: expected schema_file
 
 The compiler does **not** accept top-level `enum Foo { ... }` blocks. Put the values inline on the property:
 
-```pg
+```pg fragment
 kind: enum(product, technology, framework, concept, ops) @index
 ```
 
@@ -37,7 +37,7 @@ If the same enum appears on multiple nodes, duplicate it inline — there's no s
 
 ### `@embed` takes a source and optional model
 
-```pg
+```pg fragment
 embedding: Vector(1536) @embed("text", model="openai/text-embedding-3-large") @index
 ```
 

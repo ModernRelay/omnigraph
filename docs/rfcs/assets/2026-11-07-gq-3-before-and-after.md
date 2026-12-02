@@ -7,9 +7,10 @@ edition 2 has no way to write the query, the left side says **Not
 supported** and only the edition 3 form is shown. Where the two are the
 same, the text is shown once and marked unchanged.
 
-Edition 2 text is checked against today's `query.pest`. Edition 3 text is
-the RFC's grammar as of its 2026-11-11 decision log; edition 3 has no
-edition line.
+Edition 2 text was checked against GQ 2's `query.pest` before the break.
+`every_gq_3_design_text_reads_as_its_label_says` now holds every block:
+edition 2 refused, a later stage refused, every other block compiled by this
+release; edition 3 has no edition line.
 
 ## The schema, shared by every example
 
@@ -249,7 +250,7 @@ query around($h: String) {
 needs a bound.
 
 ```gq
-// edition 3
+// edition 3, stage Rec
 query reachable($from: String) {
   match {
     from union(
@@ -376,7 +377,8 @@ query big_employers() {
 
 **Aggregate of an aggregate.** Edition 2: **Not supported.** The block form
 keeps a company with no employees at zero; the grouped form (`from { match {
-$p worksAt $c } return { $c, count($p) as n } }`) drops it. They are
+$p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } }`)
+drops it. They are
 different terms, not two spellings of one.
 
 ```gq
@@ -728,12 +730,24 @@ query similar_fast($q: Vector(3)) {
 
 Both editions declare a write with `query`; the body's shape makes it one.
 
-**Insert a node and a keyed edge.** Unchanged.
+**Insert a node and an edge between keys.** Edition 3 assigns an edge's
+endpoints as `@src` and `@dst`, where edition 2 wrote `from` and `to`. A keyed
+`insert` on an existing key fails with `key_conflict` in edition 3, where
+edition 2 replaced the row; `replace` keeps that meaning.
 
 ```gq
+// edition 2
 query hire($h: String, $slug: String) {
   insert Person { handle: $h, name: $h }
   insert WorksAt { from: $h, to: $slug }
+}
+```
+
+```gq
+// edition 3
+query hire($h: String, $slug: String) {
+  insert Person { handle: $h, name: $h }
+  insert WorksAt { @src: $h, @dst: $slug }
 }
 ```
 
@@ -805,7 +819,9 @@ query tag_near($q: Vector(3)) {
 }
 ```
 
-**An unpublished proposal or an unattached snapshot.** Unchanged.
+**An unpublished proposal or an unattached snapshot.** The clause is
+unchanged. As in `hire`, the keyed `insert` fails with `key_conflict` on an
+existing key, where edition 2 replaced the row.
 
 ```gq
 query propose($h: String) as unattached branch {
@@ -852,8 +868,11 @@ query people_over($cutoff: I32)
 ```
 
 **Added by later stages.** Edition 2: **Not supported** and not parseable.
-Each is a parse error today and additive when its stage lands; `@if_commit`
-alone is refused by name, so that it is never silently kept as metadata.
+Each is refused today and additive when its stage lands. `@Type` and
+`@Property` are unknown types (`T1`); the `Commit` parameter kind,
+`returning` and `crm::` are parse errors that name the form (`Q015`);
+`@if_commit` and `@budget(rows = …, on_exceed = …)` are annotations refused
+by name (`T80`), so neither is ever silently kept as metadata.
 
 ```gq
 // edition 3, later stages
@@ -881,22 +900,26 @@ query namespaced() {
 
 ## 8. Statements outside a declaration
 
-Unchanged in both editions: `show`, `branch`, `commit`, `load`, `explain`,
-and the `set` settings. Edition 3 adds nothing at this level and has no
+Unchanged in both editions except `load`'s modes: `show`, `branch`,
+`commit`, `load`, `explain`, and the `set` settings. Edition 2's `append` is
+`insert` and its `merge` is `replace`; each old name is refused with the new
+one as its fix. Edition 3 adds nothing at this level and has no
 edition line.
 
 ## What a rewrite does to the edition 2 column
 
-Every difference between the columns is a row of the respelling map. Most
+Most differences between the columns are rows of the respelling map; where
+an edition 3 example also uses something new (dropping a binding, a wider
+window, a `null`), it says so or shows what edition 2 cannot. Most
 examples differ only by the respelling rows: commas between elements, items
 and assignments; filters and property maps moved into one `where`; `not { }`
 written `not exists { }`; a block's filters in its own `where`; a write's
 selection in a `match`; and the bare name of a reserved edge. The others are
 the infix string predicates, the list `contains`, the positional `fuzzy`
 option, `nearest` and `bm25` out of `order` and `return`, `rrf` out of
-`order`, and the `where` on `update` and `delete`. No rewriter is built and
-no shipped command converts text: agents apply the rows to this repository's
-text in the break, and a stored source in the old syntax fails with a
+`order`, and the `where` on `update` and `delete`. No rewriter with rules of
+its own is built: `omnigraph lint --fix` applies the fix each refusal prints,
+agents apply the rows that print none, and a stored source in the old syntax fails with a
 diagnostic whose fix applies the row. The GQT corpus keeping its rows,
 shapes and plans is the proof. Every "Not supported" above is new text that
 edition 2 never parsed, so it rewrites nothing.

@@ -20,7 +20,7 @@ edits.
 | Task | Command | Why |
 |------|---------|-----|
 | Add/update a single entity | `mutate` with a named mutation | typechecked, parameterized, auditable |
-| Bulk upsert by logical entity ID | `load --mode replace` | replaces each matched row whole (an omitted property becomes null); preserves rows not in the file; keyed node and edge IDs derive from `@key` |
+| Bulk whole-row write by logical entity ID | `load --mode replace` | replaces each matched row whole (an omitted property becomes null); preserves rows not in the file; keyed node and edge IDs derive from `@key` |
 | Additive-only bulk | `load --mode insert` | fails on key collision |
 | Replace complete batches by type | `load --mode overwrite` | **destructive for represented types**; absent types remain |
 | Bulk load onto a fresh review branch | `load --from main --mode replace --branch <name>` | forks `<name>` from `main`, loads onto it, leaves it for review |
@@ -191,7 +191,7 @@ REPO=./spike-intel.omni
 # 1. Create feature branch from main
 omnigraph branch create --from main staging-2026-04-14 --target $REPO
 
-# 2. Load delta onto the branch (merge mode is typical for review)
+# 2. Load delta onto the branch (`replace` is typical for review)
 omnigraph load --data delta.jsonl --branch staging-2026-04-14 --mode replace --target $REPO
 
 # 3. Verify on the branch (reads can target --branch or --snapshot)

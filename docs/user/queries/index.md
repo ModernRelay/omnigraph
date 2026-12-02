@@ -16,7 +16,7 @@ query engineers($title: String) @description("People with a title") {
   match { $p: Person, $p worksAt $c }
   where $p.title = $title
   return { $p.name, $c.name as company }
-  order { company asc, $p.name asc }
+  order { company, $p.name }
   limit 50
 }
 ```
@@ -38,7 +38,7 @@ Parameter types use the schema scalar types. A non-nullable parameter without
 a default must be supplied; omission fails before execution. A trailing `?`
 accepts `null` or an omitted value, which is null. `= value` declares a
 default, a literal of the type (`T3` otherwise), that an omitted parameter
-takes; a supplied value or an explicit `null` replaces it. Since a call's arguments bind by position, a parameter with a default is followed only by parameters with defaults: `($min: I32 = 18, $city: String)` is `T88` at the declaration, whose fix moves the defaulted ones last.
+takes; a supplied value replaces it, and on a nullable parameter so does an explicit `null`. Since a call's arguments bind by position, a parameter with a default is followed only by parameters with defaults: `($min: I32 = 18, $city: String)` is `T88` at the declaration, whose fix moves the defaulted ones last.
 `@description` and `@instruction` attach metadata for tool clients; an annotation without arguments takes no parentheses (`@name`, never `@name()`, which is `Q012`). An integer parameter carries
 its type's whole range: a `U64` takes `0` to `18446744073709551615`. Every reader binds an argument by one rule: a fractional number for an integer parameter is refused, a whole one is the integer, and an integer for an `F32` parameter rounds once to single precision. A source
 declares each name once, compared case-sensitively as a call resolves it; a
@@ -75,8 +75,8 @@ integer property a float literal is `F64` even when whole: an `I64` holding
 `9007199254740993` equals the literal `9007199254740992.0`. Parameters use their declared type. An `F32` property
 storing `0.1` differs from the literal `0.1`; `0.5` compares exactly. These
 rules hold for list membership and a write's filters, in a scan or in memory.
-Mixed signed and `U64` values keep integer precision. An integer literal reads from `-9223372036854775808` to `18446744073709551615`, a `U64` above the `I64` range included (`T3` beyond); `-1` and `-0.5` are unary minus over a literal, and a negative number assigned to a property is a literal of its type. A list literal of integers is `[I64]`, or `[U64]` with a member above the `I64` range, and `[F64]` with a float member; a negative member beside one above the `I64` range is `T3`. A literal outside its
-property's type is `T3` ([checked literals](diagnostics.md#checked-literals)).
+Mixed signed and `U64` values keep integer precision. An integer literal reads from `-9223372036854775808` to `18446744073709551615`, a `U64` above the `I64` range included (`T3` beyond); `-1` and `-0.5` are unary minus over a literal, and a negative number assigned to a property is a literal of its type. A list literal of integers is `[I64]`, or `[U64]` with a member above the `I64` range, and `[F64]` with a float member; a negative member beside one above the `I64` range is `T3`. A number, enum value or date literal its
+property's type cannot hold is `T3` ([checked literals](diagnostics.md#checked-literals)); a String against a number is `T7`.
 
 | `x` | `y` | `x and y` | `x or y` |
 |---|---|---|---|
@@ -114,7 +114,7 @@ under `or` or `not` a block is a Boolean operand like any other. A block is
 also a value, `let $n = count { … }` or `count { … } as n` in `return`, one
 per outer row; `collect($q.name) { … }` is the list of its values, `[]` with none. Its argument is a scalar expression in the block's scope: numeric for
 `sum`, `avg`, `stddev` and `percentile`; numeric, `String`, `Bool`, `Date` or `DateTime` for `min` and
-`max`, as in `return`. With no matches `count` is `0` and the others are null.
+`max`, as in `return`. With no matches `count` is `0`, `collect` `[]` and the others null.
 
 Integer block `sum` accumulates exactly in 128 bits, refuses overflow of that
 range, and rounds the total once to `F64` before comparison: `9007199254740993`
@@ -191,7 +191,7 @@ type: `$o: @Operator` binds the rows of the [engine catalogue](catalogue.md).
 
 ```gq fragment
 return { $person.name, count($company) as companies }
-order { companies desc, $person.name asc }
+order { companies desc, $person.name }
 limit 20
 ```
 
