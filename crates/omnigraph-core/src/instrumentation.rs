@@ -1518,6 +1518,9 @@ pub struct MergeWriteProbes {
     pub stage_append_rows: Arc<AtomicU64>,
     pub stage_merge_insert_calls: Arc<AtomicU64>,
     pub stage_merge_insert_rows: Arc<AtomicU64>,
+    /// Of the `stage_merge_insert_calls`, those that ran Lance's indexed merge
+    /// route (the id BTREE probe) instead of the full-table key join.
+    pub stage_indexed_merge_insert_calls: Arc<AtomicU64>,
     /// Update-only keyed stages whose ids were proven present by merge
     /// classification. Kept separate from insertion-capable Upsert.
     pub stage_known_present_update_calls: Arc<AtomicU64>,
@@ -1630,6 +1633,10 @@ impl MergeWriteProbes {
     }
     pub fn stage_merge_insert_rows(&self) -> u64 {
         self.stage_merge_insert_rows.load(Ordering::Relaxed)
+    }
+    pub fn stage_indexed_merge_insert_calls(&self) -> u64 {
+        self.stage_indexed_merge_insert_calls
+            .load(Ordering::Relaxed)
     }
     pub fn stage_known_present_update_calls(&self) -> u64 {
         self.stage_known_present_update_calls
@@ -1849,6 +1856,14 @@ pub fn record_stage_merge_insert(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_merge_insert_calls.fetch_add(1, Ordering::Relaxed);
         p.stage_merge_insert_rows.fetch_add(rows, Ordering::Relaxed);
+    });
+}
+
+/// Record that the merge-insert stage just recorded ran the indexed route.
+pub fn record_stage_indexed_merge_insert() {
+    let _ = MERGE_WRITE_PROBES.try_with(|p| {
+        p.stage_indexed_merge_insert_calls
+            .fetch_add(1, Ordering::Relaxed);
     });
 }
 
