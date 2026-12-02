@@ -179,7 +179,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_WRITE_MAX_BYTES",
-        doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
+        doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance, so entities wider than 4 KiB are staged, not refused",
     },
     SettingSpec {
         name: "load_source_max_bytes",
@@ -188,7 +188,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
-        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
+        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `query_memory_bytes`), and a larger source is refused by the memory admission, which names `query_memory_bytes` and the value that would admit it",
     },
     SettingSpec {
         name: "query_memory_bytes",
@@ -197,7 +197,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         read: ReadAt::Operation,
         env: "OMNIGRAPH_QUERY_MEMORY_BYTES",
-        doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
+        doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold; a load statement's allowance, when this setting is left unset, is derived from the memory the process can use (an eighth of it, between this default and 4 GiB, so an ordinary first `load csv` is admitted); a value set by the environment, a file or a request is used as given",
     },
     SettingSpec {
         name: "history_release_bytes",

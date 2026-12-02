@@ -11,20 +11,65 @@ const STORAGE_MESSAGE_PREFIX: &str = "storage: ";
 /// CSV door's own name is `csv_source_bytes`; both share one origin note.
 pub const LOAD_SOURCE_BYTES_RESOURCE: &str = "load_source_bytes";
 
-/// Where a named limit comes from, appended to a refusal of that resource:
-/// the setting that holds it, how it is raised, and the way around it. Empty
-/// for a resource whose limit is not a setting. One table, so every door that
-/// refuses a load source says the same thing.
-pub fn resource_limit_origin(resource: &str) -> &'static str {
-    match resource {
-        LOAD_SOURCE_BYTES_RESOURCE | "csv_source_bytes" => {
-            "; the limit is the `load_source_max_bytes` setting (default 32 MiB; set it with \
-             OMNIGRAPH_LOAD_SOURCE_MAX_BYTES or `--set load_source_max_bytes=<bytes>`, a served \
-             load only up to its server's ceiling); to load more, split the input, or load a \
-             CSV object with `load csv \"<uri>\" into <type> mode overwrite`"
-        }
-        _ => "",
+/// The setting that holds each named limit, with its environment variable. One
+/// table, so every door that refuses a limit says which setting and what value
+/// would pass.
+const LIMIT_SETTINGS: &[(&str, &str, &str)] = &[
+    (
+        "query_memory_bytes",
+        "query_memory_bytes",
+        "OMNIGRAPH_QUERY_MEMORY_BYTES",
+    ),
+    (
+        "csv_source_bytes",
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ),
+    (
+        LOAD_SOURCE_BYTES_RESOURCE,
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ),
+    (
+        "staged_write_input_bytes",
+        "write_max_bytes",
+        "OMNIGRAPH_WRITE_MAX_BYTES",
+    ),
+    (
+        "retained keyed batch bytes per operation",
+        "write_max_bytes",
+        "OMNIGRAPH_WRITE_MAX_BYTES",
+    ),
+];
+
+/// Where a named limit comes from, appended to a refusal of that resource: the
+/// setting that holds it, the value that would admit this request (`actual`),
+/// and how to set it. Empty for a resource whose limit is not a setting.
+pub fn resource_limit_origin(resource: &str, actual: &u64) -> String {
+    let Some((_, setting, env)) = LIMIT_SETTINGS.iter().find(|(name, _, _)| *name == resource)
+    else {
+        return String::new();
+    };
+    // A load's memory allowance is shared out across its parse partitions, and
+    // the figure a refusal reports comes from a run that held the whole share
+    // in one partition, so it is a floor: the value to set leaves half again as
+    // headroom (a run that still refuses names the next value).
+    let value = if resource == "query_memory_bytes" {
+        actual.saturating_add(actual / 2)
+    } else {
+        *actual
+    };
+    let mut note = format!(
+        "; the limit is the `{setting}` setting: set it to at least {value} with {env} or \
+         `--set {setting}={value}` (a served request only up to its server's ceiling)"
+    );
+    if resource == LOAD_SOURCE_BYTES_RESOURCE {
+        note.push_str(
+            "; to load more, split the input, or load a CSV object with \
+             `load csv \"<uri>\" into <type> mode overwrite`",
+        );
     }
+    note
 }
 
 /// Evidence supplied by the operation that owns its effect boundary, independent
@@ -416,7 +461,7 @@ pub enum OmniError {
     /// A write was rejected before publication because its bounded
     /// physical plan would exceed an explicit safety ceiling. This is a
     /// retryable input-shaping error, not a partial-success signal.
-    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource))]
+    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource, .actual))]
     ResourceLimitExceeded {
         resource: String,
         limit: u64,

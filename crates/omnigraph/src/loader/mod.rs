@@ -125,8 +125,10 @@ pub struct LoadCheckReceipt {
     pub diagnostics: LoadDiagnostics,
 }
 
-/// The outcome of a load that may only be checked.
+/// The outcome of a load that may only be checked. One value per load, built
+/// once and consumed at once, so the receipt's size is not boxed.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum LoadOutcome {
     Published(LoadReceipt),
     Checked(LoadCheckReceipt),
@@ -540,7 +542,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.settings().query_memory_bytes(),
+            self.load_memory_bytes(),
         )
         .await?
         .published()
@@ -588,7 +590,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.settings().query_memory_bytes(),
+            self.load_memory_bytes(),
         )
         .await?
         .published()
@@ -677,7 +679,7 @@ impl Session {
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
             WriteBudget::from_settings(self.settings()),
-            self.settings().query_memory_bytes(),
+            self.load_memory_bytes(),
         )
         .await
     }
@@ -700,12 +702,16 @@ impl Session {
             "",
             request.mode,
             actor_id,
-            LoadInputShape::Csv(request, self.settings().load_source_max_bytes(), self.db()),
+            LoadInputShape::Csv(request, self.load_csv_source_bound(), self.db()),
             LoadOptions::default(),
             self.settings().stage_write_concurrency(),
             HistoryReleaseBytes(self.settings().history_release_bytes()),
-            WriteBudget::from_settings(self.settings()),
-            self.settings().query_memory_bytes(),
+            if request.mode == LoadMode::Overwrite {
+                self.load_overwrite_batch_budget()
+            } else {
+                WriteBudget::from_settings(self.settings())
+            },
+            self.load_memory_bytes(),
         )
         .await?
         .published()

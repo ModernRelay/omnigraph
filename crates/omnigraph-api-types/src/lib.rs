@@ -937,8 +937,19 @@ pub struct IngestOutput {
     /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
-    #[serde(flatten)]
-    pub report: LoadReportDetails,
+    /// True when the load only checked: every validation ran, nothing was
+    /// written, `commit` is `null`, and the counts are what it would load.
+    #[serde(default)]
+    pub check: bool,
+    /// Records the load rejected (`on_error=skip`); always exact.
+    #[serde(default)]
+    pub rejected_count: usize,
+    /// The rejected records, at most the first 1000, by source line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedRecordOutput>,
+    /// How long each stage of the load took.
+    #[serde(default)]
+    pub timings: LoadTimingsOutput,
 }
 
 /// The state of one declared index. `lagging` costs time (entities written
@@ -1069,20 +1080,34 @@ pub struct LoadTimingsOutput {
 
 /// What every load door reports beside its counts, commit and index states: a
 /// check's marker, the records a `skip` load rejected and the stage timings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadReportDetails {
     /// True when the load only checked: every validation ran, nothing was
     /// written, `commit` is `null`, and the counts are what it would load.
-    #[serde(default)]
     pub check: bool,
     /// Records the load rejected (`on_error=skip`); always exact.
-    #[serde(default)]
     pub rejected_count: usize,
     /// The rejected records, at most the first 1000, by source line.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<RejectedRecordOutput>,
-    #[serde(default)]
     pub timings: LoadTimingsOutput,
+}
+
+impl IngestOutput {
+    fn apply_report(&mut self, report: LoadReportDetails) {
+        self.check = report.check;
+        self.rejected_count = report.rejected_count;
+        self.rejected = report.rejected;
+        self.timings = report.timings;
+    }
+}
+
+impl GraphBatchLoadOutput {
+    fn apply_report(&mut self, report: LoadReportDetails) {
+        self.check = report.check;
+        self.rejected_count = report.rejected_count;
+        self.rejected = report.rejected;
+        self.timings = report.timings;
+    }
 }
 
 pub fn load_report_details(diagnostics: &LoadDiagnostics, check: bool) -> LoadReportDetails {
@@ -1217,8 +1242,19 @@ pub struct GraphBatchLoadOutput {
     /// builds them; answers are unchanged. Absent when the check could not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
-    #[serde(flatten)]
-    pub report: LoadReportDetails,
+    /// True when the load only checked: every validation ran, nothing was
+    /// written, `commit` is `null`, and the counts are what it would load.
+    #[serde(default)]
+    pub check: bool,
+    /// Records the load rejected (`on_error=skip`); always exact.
+    #[serde(default)]
+    pub rejected_count: usize,
+    /// The rejected records, at most the first 1000, by source line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<RejectedRecordOutput>,
+    /// How long each stage of the load took.
+    #[serde(default)]
+    pub timings: LoadTimingsOutput,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -3991,7 +4027,10 @@ pub fn ingest_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
-        report: LoadReportDetails::default(),
+        check: false,
+        rejected_count: 0,
+        rejected: Vec::new(),
+        timings: LoadTimingsOutput::default(),
     }
 }
 
@@ -4005,7 +4044,7 @@ pub fn ingest_receipt_output(
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
     output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
-    output.report = load_report_details(&receipt.diagnostics, false);
+    output.apply_report(load_report_details(&receipt.diagnostics, false));
     output
 }
 
@@ -4018,7 +4057,7 @@ pub fn ingest_check_output(
     actor_id: Option<String>,
 ) -> IngestOutput {
     let mut output = ingest_output(uri, &receipt.result, catalog, mode, actor_id);
-    output.report = load_report_details(&receipt.diagnostics, true);
+    output.apply_report(load_report_details(&receipt.diagnostics, true));
     output
 }
 
@@ -4030,7 +4069,7 @@ pub fn graph_batch_load_check_output(
     actor_id: Option<String>,
 ) -> GraphBatchLoadOutput {
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
-    output.report = load_report_details(&receipt.diagnostics, true);
+    output.apply_report(load_report_details(&receipt.diagnostics, true));
     output
 }
 
@@ -4053,7 +4092,10 @@ pub fn graph_batch_load_output(
         actor_id,
         commit: None,
         indexes_not_current: None,
-        report: LoadReportDetails::default(),
+        check: false,
+        rejected_count: 0,
+        rejected: Vec::new(),
+        timings: LoadTimingsOutput::default(),
     }
 }
 
@@ -4101,7 +4143,7 @@ pub fn graph_batch_load_receipt_output(
     let mut output = graph_batch_load_output(&receipt.result, catalog, mode, actor_id);
     output.commit = Some(commit_output(&receipt.commit));
     output.indexes_not_current = indexes_not_current_output(&receipt.index_status);
-    output.report = load_report_details(&receipt.diagnostics, false);
+    output.apply_report(load_report_details(&receipt.diagnostics, false));
     output
 }
 

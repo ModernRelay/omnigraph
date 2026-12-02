@@ -118,6 +118,55 @@ impl Session {
         &self.settings
     }
 
+    /// Whether `id` was set by the operator (environment, file or request)
+    /// rather than left at its definition's default.
+    fn is_explicit(&self, id: SettingId) -> bool {
+        self.sources[id as usize] != Source::Default
+    }
+
+    /// The memory one load statement may track. An explicit `query_memory_bytes`
+    /// is the operator's choice and is used as given; otherwise the default is
+    /// derived from the memory this process can use
+    /// ([`crate::memory_budget`]), never below the setting's own default, so an
+    /// ordinary first load is admitted on an ordinary host.
+    pub fn load_memory_bytes(&self) -> u64 {
+        let configured = self.settings.query_memory_bytes();
+        if self.is_explicit(SettingId::QueryMemoryBytes) {
+            configured
+        } else {
+            configured.max(crate::memory_budget::default_load_memory())
+        }
+    }
+
+    /// The largest `load csv` source: an explicit `load_source_max_bytes` as
+    /// given, else the default raised to a tenth of the load allowance. A
+    /// source is read in pieces and parsed into about eight times its size in
+    /// tracked memory, so a tenth is the largest the allowance admits; a larger
+    /// one is refused by the memory admission, which names `query_memory_bytes`.
+    pub fn load_csv_source_bound(&self) -> u64 {
+        let configured = self.settings.load_source_max_bytes();
+        if self.is_explicit(SettingId::LoadSourceMaxBytes) {
+            configured
+        } else {
+            configured.max(self.load_memory_bytes() / 10)
+        }
+    }
+
+    /// The allowance of one staged-write input of a `load csv` overwrite (a
+    /// reader batch of up to 8,192 rows): an explicit `write_max_bytes` as
+    /// given, else the default raised to a sixteenth of the load allowance, so
+    /// rows wider than 4 KiB (vector columns, long text) are staged, not refused.
+    pub(crate) fn load_overwrite_batch_budget(&self) -> crate::storage_layer::WriteBudget {
+        let configured = self.settings.write_max_bytes();
+        if self.is_explicit(SettingId::WriteMaxBytes) {
+            crate::storage_layer::WriteBudget::from_bytes(configured)
+        } else {
+            crate::storage_layer::WriteBudget::from_bytes(
+                configured.max(self.load_memory_bytes() / 16),
+            )
+        }
+    }
+
     /// The settings this session started from, which `reset` returns to.
     pub fn baseline(&self) -> &SessionSettings {
         &self.baseline

@@ -29,6 +29,15 @@ edits.
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
 
+> **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
+> validation and writes nothing, reporting what would load with `commit: null`. `load --on-error
+> skip [--max-rejected N]` (`POST /load/ndjson?on_error=skip`) rejects record-level faults by line
+> and loads the rest as one commit, refusing entirely past `N`; a fault of the set (duplicate key,
+> missing edge endpoint) is never skipped, and `skip` is refused with `--mode overwrite`. Every
+> JSONL door answers one report: counts per type, `commit`, `rejected_count`/`rejected`,
+> `indexes_not_current`, `timings`. A `load csv` allowance, source bound and overwrite-batch bound
+> derive from host memory when unset; a refusal names the setting and the value that would pass.
+
 > **Per-load bounds.** One keyed load (`append`/`merge`)
 > stages at most **8,192 entities and 32 MiB of Arrow memory per touched type**; a larger
 > batch is refused up front (HTTP 413, typed `resource_limit`) with no durable

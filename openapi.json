@@ -9955,6 +9955,34 @@
             }
           },
           {
+            "name": "check",
+            "in": "query",
+            "description": "Run every validation and resolution the load would, write nothing, and\nreport what it would load. Defaults to `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "on_error",
+            "in": "query",
+            "description": "What a faulty record does: `fail` (the default) refuses the whole load,\n`skip` rejects record-level faults (an unparseable line, an unknown\ntype, a value of the wrong type), loads the rest as one atomic commit,\nand lists the rejected records. A fault of the set as a whole (a\nduplicate key, an edge with no endpoint) is never skipped. `skip` is\nrefused with `mode=overwrite`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/LoadOnError"
+            }
+          },
+          {
+            "name": "max_rejected",
+            "in": "query",
+            "description": "With `on_error=skip`, the most records a load may reject before it\nrefuses entirely and loads nothing. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
             "name": "Omnigraph-Http-Api",
             "in": "header",
             "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
@@ -16198,6 +16226,10 @@
           "branch_created": {
             "type": "boolean"
           },
+          "check": {
+            "type": "boolean",
+            "description": "True when the load only checked: every validation ran, nothing was\nwritten, `commit` is `null`, and the counts are what it would load."
+          },
           "commit": {
             "oneOf": [
               {
@@ -16245,6 +16277,22 @@
               "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
             },
             "description": "Logical node declarations touched by this batch, sorted by name."
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RejectedRecordOutput"
+            },
+            "description": "The rejected records, at most the first 1000, by source line."
+          },
+          "rejected_count": {
+            "type": "integer",
+            "description": "Records the load rejected (`on_error=skip`); always exact.",
+            "minimum": 0
+          },
+          "timings": {
+            "$ref": "#/components/schemas/LoadTimingsOutput",
+            "description": "How long each stage of the load took."
           },
           "total_entities": {
             "type": "integer",
@@ -16548,6 +16596,10 @@
           "branch_created": {
             "type": "boolean"
           },
+          "check": {
+            "type": "boolean",
+            "description": "True when the load only checked: every validation ran, nothing was\nwritten, `commit` is `null`, and the counts are what it would load."
+          },
           "commit": {
             "oneOf": [
               {
@@ -16596,6 +16648,22 @@
             },
             "description": "Logical node declarations touched by this load, sorted by name."
           },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RejectedRecordOutput"
+            },
+            "description": "The rejected records, at most the first 1000, by source line."
+          },
+          "rejected_count": {
+            "type": "integer",
+            "description": "Records the load rejected (`on_error=skip`); always exact.",
+            "minimum": 0
+          },
+          "timings": {
+            "$ref": "#/components/schemas/LoadTimingsOutput",
+            "description": "How long each stage of the load took."
+          },
           "total_entities": {
             "type": "integer",
             "minimum": 0
@@ -16617,6 +16685,13 @@
               "null"
             ],
             "description": "Target branch. Defaults to `main`. Without `from`, the branch must\nalready exist — a missing branch is a 404, never an implicit fork."
+          },
+          "check": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Run every validation and resolution the load would, write nothing, and\nreport what it would load (`check: true` in the report, no commit).\nDefaults to `false`."
           },
           "data": {
             "type": "string",
@@ -16759,6 +16834,14 @@
           "merge"
         ]
       },
+      "LoadOnError": {
+        "type": "string",
+        "description": "What a faulty record does in a load.",
+        "enum": [
+          "fail",
+          "skip"
+        ]
+      },
       "LoadOperatorExecutedOutput": {
         "type": "object",
         "description": "What one operator of an executed load plan did.",
@@ -16870,6 +16953,41 @@
             "type": "integer",
             "format": "int64",
             "description": "Nanoseconds after the source's first poll at which the slice was\nclaimed.",
+            "minimum": 0
+          }
+        }
+      },
+      "LoadTimingsOutput": {
+        "type": "object",
+        "description": "How long each stage of a load took, in milliseconds.",
+        "required": [
+          "parse_ms",
+          "validate_ms",
+          "commit_ms",
+          "total_ms"
+        ],
+        "properties": {
+          "commit_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Staging the files and publishing the commit; `0` for a check.",
+            "minimum": 0
+          },
+          "parse_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Reading and parsing the source into records.",
+            "minimum": 0
+          },
+          "total_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "validate_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Typing the records and judging the whole set against the schema.",
             "minimum": 0
           }
         }
@@ -17501,6 +17619,24 @@
           }
         }
       },
+      "RejectedRecordOutput": {
+        "type": "object",
+        "description": "One record a `skip` load rejected: where it sat in the source and why.",
+        "required": [
+          "line",
+          "reason"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "description": "The 1-based line of the source.",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
       "ResourceLimitOutput": {
         "type": "object",
         "description": "A write rejected before durable recovery ownership because its bounded\nphysical plan exceeded an explicit entity, byte, or transaction-chain ceiling.",
@@ -17596,7 +17732,7 @@
           },
           "load_source_max_bytes": {
             "type": "integer",
-            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
+            "description": "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission; for `load csv`, left unset, it is raised to a tenth of the load allowance (see `query_memory_bytes`), and a larger source is refused by the memory admission, which names `query_memory_bytes` and the value that would admit it",
             "minimum": 1
           },
           "merge_lineage": {
@@ -17610,7 +17746,7 @@
           },
           "query_memory_bytes": {
             "type": "integer",
-            "description": "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
+            "description": "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold; a load statement's allowance, when this setting is left unset, is derived from the memory the process can use (an eighth of it, between this default and 4 GiB, so an ordinary first `load csv` is admitted); a value set by the environment, a file or a request is used as given",
             "minimum": 1
           },
           "traversal_work_limit": {
@@ -17621,7 +17757,7 @@
           },
           "write_max_bytes": {
             "type": "integer",
-            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
+            "description": "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit; for the staged-write inputs of a `load csv` overwrite, left unset, it is raised to a sixteenth of the load allowance, so entities wider than 4 KiB are staged, not refused",
             "minimum": 1
           }
         },

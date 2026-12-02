@@ -2770,25 +2770,39 @@ async fn run_json_load(
         .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
+    let options = omnigraph::loader::LoadOptions {
+        check: request.check.unwrap_or(false),
+        on_error: omnigraph::loader::OnError::Fail,
+    };
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_as_with_receipt(
+        let outcome = session
+            .load_with_options_as(
                 &branch,
                 from.as_deref(),
                 &request.data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
 
-        Ok(ingest_receipt_output(
-            handle.uri.as_str(),
-            &receipt,
-            &session.catalog(),
-            mode,
-            actor_id,
-        ))
+        Ok(match outcome {
+            omnigraph::loader::LoadOutcome::Published(receipt) => ingest_receipt_output(
+                handle.uri.as_str(),
+                &receipt,
+                &session.catalog(),
+                mode,
+                actor_id,
+            ),
+            omnigraph::loader::LoadOutcome::Checked(receipt) => api::ingest_check_output(
+                handle.uri.as_str(),
+                &receipt,
+                &session.catalog(),
+                mode,
+                actor_id,
+            ),
+        })
     })
     .await
 }
@@ -2920,6 +2934,15 @@ pub(crate) async fn server_load_ndjson(
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
     let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
+    let options = omnigraph::loader::LoadOptions {
+        check: query.check.unwrap_or(false),
+        on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
+            api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
+            api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {
+                max_rejected: query.max_rejected.unwrap_or(api::DEFAULT_MAX_REJECTED),
+            },
+        },
+    };
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
 
@@ -2992,22 +3015,25 @@ pub(crate) async fn server_load_ndjson(
 
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_graph_batch_as_with_receipt(
+        let outcome = session
+            .load_graph_batch_with_options_as(
                 &branch,
                 from.as_deref(),
                 &data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
-        Ok(Json(graph_batch_load_receipt_output(
-            &receipt,
-            &session.catalog(),
-            mode,
-            actor_id,
-        )))
+        Ok(Json(match outcome {
+            omnigraph::loader::LoadOutcome::Published(receipt) => {
+                graph_batch_load_receipt_output(&receipt, &session.catalog(), mode, actor_id)
+            }
+            omnigraph::loader::LoadOutcome::Checked(receipt) => {
+                api::graph_batch_load_check_output(&receipt, &session.catalog(), mode, actor_id)
+            }
+        }))
     })
     .await
 }

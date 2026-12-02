@@ -16,6 +16,7 @@ pub mod changes;
 mod core_tests;
 pub mod cpu_budget;
 pub mod db;
+pub mod memory_budget;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
 #[cfg(not(feature = "dst"))]

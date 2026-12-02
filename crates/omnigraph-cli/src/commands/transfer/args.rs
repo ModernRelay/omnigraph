@@ -24,8 +24,33 @@ pub(crate) struct LoadArgs {
     /// stores only: no served load route carries a `settings` field.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     pub(crate) settings: Vec<String>,
+    /// Run every validation and resolution the load would, write nothing, and
+    /// report what it would load (no commit). Exits 0 when the load would
+    /// succeed and nonzero with the refusal otherwise.
+    #[arg(long)]
+    pub(crate) check: bool,
+    /// What a faulty record does: `fail` refuses the whole load (the default);
+    /// `skip` rejects record-level faults (an unparseable line, an unknown
+    /// type, a value of the wrong type), loads the rest as one atomic commit
+    /// and lists the rejected records. A fault of the set as a whole (a
+    /// duplicate key, an edge with no endpoint) is never skipped. Refused
+    /// with `--mode overwrite`, which would delete the entity a rejected
+    /// record was meant to replace.
+    #[arg(long, value_enum, default_value_t = CliOnError::Fail)]
+    pub(crate) on_error: CliOnError,
+    /// With `--on-error skip`, the most records a load may reject before it
+    /// refuses entirely and loads nothing.
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub(crate) max_rejected: usize,
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+/// What a faulty record does in a load.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliOnError {
+    Fail,
+    Skip,
 }
 
 #[derive(Debug, Args)]

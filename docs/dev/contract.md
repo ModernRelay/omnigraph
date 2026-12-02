@@ -476,6 +476,19 @@ Full rules: [queries](../user/queries/index.md),
    disconnects or stops waiting. A caller cannot cancel it, and nothing
    bounds how much later it lands. A caller that stopped waiting holds an
    unknown outcome (`E4`).
+8. `write:8` A `load` can be checked: it runs every validation and key and
+   edge resolution the load would run, writes nothing, moves no head and
+   creates no branch, and reports what it would load and no commit. A check
+   refuses with the error the load would. A load can set aside record-level
+   faults (a line that does not parse, an unknown type, a value of the wrong
+   type) up to a bound and still publish one commit of the accepted records;
+   with more rejects than the bound, or any fault of the set as a whole (a
+   duplicate key, an edge with no endpoint, a cardinality), it refuses and
+   publishes nothing. It is refused with `overwrite`. Every JSONL door
+   answers one report: counts per type, the commit, the rejected records by
+   line, the index states and stage timings. A bound the operator
+   left unset follows the memory the process can use, and a refusal names the
+   setting and the value that would admit the request.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 

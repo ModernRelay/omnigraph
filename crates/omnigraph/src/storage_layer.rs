@@ -84,6 +84,10 @@ impl WriteBudget {
         Self(settings.write_max_bytes())
     }
 
+    pub(crate) fn from_bytes(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn bytes(self) -> u64 {
         self.0
     }

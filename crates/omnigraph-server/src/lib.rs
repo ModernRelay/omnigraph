@@ -183,7 +183,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         recorded_operations::get_operation,
         recorded_operations::cancel_operation,
     ),
-    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput)),
+    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput, api::LoadOnError)),
     modifiers(&SecurityAddon),
 )]
 pub struct ApiDoc;

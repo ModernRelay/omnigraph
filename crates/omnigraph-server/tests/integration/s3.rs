@@ -231,6 +231,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     // server's shared object-store registry, and copied into managed Blob
     // storage by keyed Append.
     let load = IngestRequest {
+        check: None,
         branch: None,
         from: None,
         mode: Some(LoadMode::Append),
@@ -270,6 +271,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     let missing_input_uri = format!("{external_blob_base}/missing%7Easset.bin");
     let normalized_missing_uri = format!("{external_blob_base}/missing~asset.bin");
     let missing = IngestRequest {
+        check: None,
         branch: None,
         from: None,
         mode: Some(LoadMode::Append),

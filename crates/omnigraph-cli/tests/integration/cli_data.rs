@@ -513,7 +513,7 @@ fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
-||||||| 288c52e0
+}
 
 /// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
 /// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
@@ -554,6 +554,117 @@ fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612()
         head,
         "nothing published"
     );
+}
+
+/// `load --check` validates and writes nothing (the head does not move, the report says `check`),
+/// and refuses what the load would; `--on-error skip` loads the valid records as one commit and
+/// lists the rejected ones by line; it is refused with `--mode overwrite`. `--json` carries the one
+/// report: counts, commit (null for a check), rejected records and timings.
+// contract: write:5, E2
+#[test]
+fn load_check_and_on_error_skip_report_what_they_did() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("batch.jsonl");
+    write_jsonl(
+        &data,
+        &[
+            r#"{"type":"Person","data":{"name":"Zed","age":30}}"#,
+            "not json",
+            r#"{"type":"Nope","data":{"name":"x"}}"#,
+            r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+        ]
+        .join("\n"),
+    );
+    let load = |extra: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["load", "--mode", "merge", "--json", "--data"])
+            .arg(&data)
+            .args(extra)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+
+    // Without skip the first fault refuses the whole load; with --check nothing moves either way.
+    output_failure(&mut load(&[]));
+    output_failure(&mut load(&["--check"]));
+    assert_eq!(resolved_snapshot_id(&graph, "main"), head);
+
+    // A check under skip reports the rejected records and writes nothing.
+    let report = parse_stdout_json(&output_success(&mut load(&[
+        "--check",
+        "--on-error",
+        "skip",
+    ])));
+    assert_eq!(report["check"], true, "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(report["rejected"][0]["line"], 2);
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // The load itself: one commit of the accepted records.
+    let report = parse_stdout_json(&output_success(&mut load(&["--on-error", "skip"])));
+    assert_eq!(report["check"], false);
+    assert!(report["commit"].is_object(), "{report}");
+    assert_eq!(report["rejected_count"], 2);
+    assert!(report["timings"]["total_ms"].is_u64());
+    assert_ne!(resolved_snapshot_id(&graph, "main"), head);
+
+    // Human output: the checked line, the rejected records, the timings.
+    let human = stdout_string(&output_success(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "merge",
+                "--check",
+                "--on-error",
+                "skip",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    assert!(human.contains("would load; nothing was written"), "{human}");
+    assert!(human.contains("2 records rejected:"), "{human}");
+    assert!(
+        human.contains("line 2:") && human.contains("timings:"),
+        "{human}"
+    );
+
+    // skip with overwrite is refused before anything runs.
+    let refused = output_failure(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "overwrite",
+                "--on-error",
+                "skip",
+                "--yes",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("refused with --mode overwrite"), "{text}");
 }
 
 #[test]
