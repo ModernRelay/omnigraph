@@ -5564,6 +5564,7 @@ name = "omnigraph-cluster"
 version = "0.17.2"
 dependencies = [
  "async-trait",
+ "ctor",
  "omnigraph-compiler",
  "omnigraph-engine",
  "omnigraph-policy",
@@ -5578,6 +5579,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "yaml_serde",
 ]

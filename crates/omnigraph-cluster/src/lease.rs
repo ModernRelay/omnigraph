@@ -66,7 +66,9 @@
 //! the successor also writes, or the audited mutable keys whose late landing
 //! is harmless.
 
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use omnigraph_storage::{StorageAdapter, StorageIoScope};
@@ -233,56 +235,44 @@ impl LeaseKeeper {
             seq: 0,
             first_attempt: None,
             acknowledged: lock_sent,
-            answered: true,
+            request: HeartbeatRequest::default(),
         };
+        let initial_deadline = lock_sent + owner_deadline(seconds);
         if let Some(scope) = &scope {
-            scope.fence_at(lock_sent + owner_deadline(seconds));
+            scope.fence_at(initial_deadline);
         }
-        let first = tokio::select! {
-            biased;
-            fence = beat.first(seconds) => fence,
-            () = tokio::time::sleep_until(lock_sent + owner_deadline(seconds)) => {
-                Some(LeaseFenced::Lapsed)
-            }
+        let first = async {
+            let seq = beat.first(seconds, initial_deadline).await?;
+            beat.arm_scope(scope.as_ref(), seconds)?;
+            Ok(seq)
         };
-        if let Some(fence) = first {
-            fence_holder(scope.as_ref(), fence);
-            return Err(fence);
-        }
+        let first = before_deadline(initial_deadline, first).await;
+        let mut last_beat = Some(first.inspect_err(|&fence| {
+            beat.fence_holder(scope.as_ref(), fence);
+        })?);
         let task = tokio::spawn({
             let stop = Arc::clone(&stop);
             async move {
                 let fence = loop {
-                    // The deadline is a timer of its own: a beat request that
-                    // hangs must not postpone the owner's fence. A beat that
-                    // completes at the same moment is counted first.
-                    let deadline = beat.acknowledged + owner_deadline(seconds);
-                    // The scope fences itself at the deadline, and fenced
-                    // stays: the lease is over even if a beat counts later.
-                    if let Some(scope) = &scope
-                        && !scope.fence_at(deadline)
-                    {
-                        break LeaseFenced::Lapsed;
-                    }
-                    let pause = if beat.answered {
-                        beat_interval(seconds)
-                    } else {
-                        reissue_pause(seconds)
-                    };
+                    let deadline = beat.expires_at(seconds);
                     let next = async {
-                        tokio::time::sleep(pause).await;
-                        beat.once(deadline).await
+                        beat.wait(last_beat, seconds, deadline).await;
+                        let acknowledged = beat.once(deadline).await?;
+                        if acknowledged.is_some() {
+                            beat.arm_scope(scope.as_ref(), seconds)?;
+                        }
+                        Ok(acknowledged)
                     };
                     tokio::select! {
                         biased;
                         () = stop.notified() => return,
-                        fence = next => if let Some(fence) = fence {
-                            break fence;
+                        result = before_deadline(deadline, next) => match result {
+                            Ok(acknowledged) => last_beat = acknowledged,
+                            Err(fence) => break fence,
                         },
-                        () = tokio::time::sleep_until(deadline) => break LeaseFenced::Lapsed,
                     }
                 };
-                fence_holder(scope.as_ref(), fence);
+                beat.fence_holder(scope.as_ref(), fence);
                 let _ = sender.send(Some(fence));
             }
         });
@@ -321,6 +311,27 @@ impl Drop for LeaseKeeper {
     }
 }
 
+/// Count a ready answer at the deadline. If the runtime resumes strictly
+/// later, fence before polling a pending request or starting its next step.
+async fn before_deadline<T>(
+    deadline: Instant,
+    attempt: impl Future<Output = Result<T, LeaseFenced>>,
+) -> Result<T, LeaseFenced> {
+    let mut attempt = std::pin::pin!(attempt);
+    let checked = poll_fn(|cx| {
+        if Instant::now() > deadline {
+            Poll::Ready(Err(LeaseFenced::Lapsed))
+        } else {
+            attempt.as_mut().poll(cx)
+        }
+    });
+    tokio::select! {
+        biased;
+        result = checked => result,
+        () = tokio::time::sleep_until(deadline) => Err(LeaseFenced::Lapsed),
+    }
+}
+
 struct Beat {
     adapter: Arc<dyn StorageAdapter>,
     dir: String,
@@ -331,41 +342,81 @@ struct Beat {
     first_attempt: Option<Instant>,
     /// When the last acknowledged beat's first attempt started.
     acknowledged: Instant,
-    /// Whether the last request got an answer; one that did not is sent
-    /// again sooner.
-    answered: bool,
+    request: HeartbeatRequest,
 }
 
-/// Stop the holder's storage sends, then report the fence. A successor may
-/// claim the lock five sixths of a lease after the owner's deadline, which
-/// can be sooner than the holder's process exits. Fencing the scope here
-/// refuses every later request and cancels every admitted one, so the holder
-/// sends nothing more however long it lives; only a request already sent
-/// can still land, as after a crash.
-fn fence_holder(scope: Option<&StorageIoScope>, fence: LeaseFenced) {
-    if let Some(scope) = scope {
-        scope.fence();
+/// A dropped request has no storage result. Keep its identity across the
+/// select so the keeper can report which request its timer interrupted.
+#[derive(Default)]
+struct HeartbeatRequest {
+    pending: Option<(u64, &'static str, Instant)>,
+}
+
+impl HeartbeatRequest {
+    async fn run<T>(
+        &mut self,
+        beat: u64,
+        step: &'static str,
+        request: impl Future<Output = omnigraph_storage::Result<T>>,
+    ) -> omnigraph_storage::Result<T> {
+        self.pending = Some((beat, step, Instant::now()));
+        let result = request.await;
+        match &result {
+            Ok(_) => self.pending = None,
+            Err(error) => self.warn(format_args!("{:?}", error.failure_kind())),
+        }
+        result
     }
-    tracing::error!(
-        ?fence,
-        "cluster admission lease fenced; storage mutation closed, this process must stop"
-    );
+
+    fn warn(&mut self, kind: impl std::fmt::Display) {
+        if let Some((beat, step, started)) = self.pending.take() {
+            tracing::warn!(
+                beat,
+                step,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                kind = %kind,
+                "lease heartbeat storage request failed or was unanswered"
+            );
+        }
+    }
 }
 
 impl Beat {
-    /// Send beat 0 until it is acknowledged, or the lock is no longer this
-    /// owner's. The claim and the record are read again after the beat, so
-    /// a holder never admits work on a lock a claim already names.
-    async fn first(&mut self, seconds: u32) -> Option<LeaseFenced> {
+    fn expires_at(&self, seconds: u32) -> Instant {
+        self.acknowledged + owner_deadline(seconds)
+    }
+
+    fn arm_scope(&self, scope: Option<&StorageIoScope>, seconds: u32) -> Result<(), LeaseFenced> {
+        if let Some(scope) = scope
+            && !scope.fence_at(self.expires_at(seconds))
+        {
+            return Err(LeaseFenced::Lapsed);
+        }
+        Ok(())
+    }
+
+    /// Close storage before reporting the fence. Even a blocked log writer
+    /// must not let the holder send another mutation after its lease expires.
+    fn fence_holder(&mut self, scope: Option<&StorageIoScope>, fence: LeaseFenced) {
+        if let Some(scope) = scope {
+            scope.fence();
+        }
+        self.request.warn("unanswered");
+        tracing::error!(
+            ?fence,
+            "cluster admission lease fenced; storage mutation closed, this process must stop"
+        );
+    }
+
+    /// Read the claim and the record again after the first acknowledged beat.
+    /// All admission attempts share the original lock write's deadline.
+    async fn first(&mut self, seconds: u32, deadline: Instant) -> Result<u64, LeaseFenced> {
         loop {
-            if let Some(fence) = self.once(self.acknowledged + owner_deadline(seconds)).await {
-                return Some(fence);
-            }
-            if self.answered {
-                match self.holds().await {
-                    Ok(true) => return None,
-                    Ok(false) => return Some(LeaseFenced::Superseded),
-                    // Unanswered: beat and read again.
+            let acknowledged = self.once(deadline).await?;
+            if let Some(beat) = acknowledged {
+                match self.holds(beat).await {
+                    Ok(true) => return Ok(beat),
+                    Ok(false) => return Err(LeaseFenced::Superseded),
                     Err(_) => {}
                 }
             }
@@ -373,70 +424,94 @@ impl Beat {
         }
     }
 
-    /// Whether the lock is still this owner's: no claim names it, and
-    /// `lock.json` still records it, held. An error when either read got no
-    /// answer: the owner cannot tell.
-    async fn holds(&self) -> omnigraph_storage::Result<bool> {
-        if self
-            .adapter
-            .read_text_if_exists(&claim_uri(&self.dir))
-            .await?
-            .is_some()
-        {
+    /// Give a stale beat one delete attempt during the wait for renewal.
+    /// The next beat starts on schedule even if the delete is still in flight.
+    async fn wait(&mut self, acknowledged: Option<u64>, seconds: u32, deadline: Instant) {
+        let Some(beat) = acknowledged else {
+            tokio::time::sleep(reissue_pause(seconds)).await;
+            return;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let next = now + beat_interval(seconds);
+        if let Some(stale) = beat.checked_sub(2) {
+            let uri = beat_uri(&self.dir, stale);
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(next) => {
+                    if Instant::now() < deadline {
+                        self.request.warn("unanswered");
+                    }
+                    return;
+                }
+                _ = self.request.run(beat, "prune_beat", self.adapter.delete(&uri)) => {}
+            }
+        }
+        tokio::time::sleep_until(next).await;
+    }
+
+    /// Whether the claim and held record still identify this owner.
+    async fn holds(&mut self, beat: u64) -> omnigraph_storage::Result<bool> {
+        let claim = self
+            .request
+            .run(
+                beat,
+                "read_supersession",
+                self.adapter.read_text_if_exists(&claim_uri(&self.dir)),
+            )
+            .await?;
+        if claim.is_some() {
             return Ok(false);
         }
         let record = self
-            .adapter
-            .read_text_if_exists_bounded(&self.lock_uri, LOCK_RECORD_MAX_BYTES)
+            .request
+            .run(
+                beat,
+                "read_lock",
+                self.adapter
+                    .read_text_if_exists_bounded(&self.lock_uri, LOCK_RECORD_MAX_BYTES),
+            )
             .await?;
         Ok(record
             .and_then(|text| StateLockFile::parse(&text).ok())
             .is_some_and(|lock| !lock.is_released() && lock.lock_id() == self.lock_id))
     }
 
-    /// Confirm the lock is still this owner's, send beat `seq` (again, if an
-    /// earlier request for it got no answer), and report a fence. Past
-    /// `deadline` it sends nothing: a beat started then would count from a
-    /// moment the lease no longer covered.
-    async fn once(&mut self, deadline: Instant) -> Option<LeaseFenced> {
+    /// Report the acknowledged sequence, or None to retry the same beat.
+    /// A retry always counts from the first attempt, including its reads.
+    async fn once(&mut self, deadline: Instant) -> Result<Option<u64>, LeaseFenced> {
         if Instant::now() >= deadline {
-            return Some(LeaseFenced::Lapsed);
+            return Err(LeaseFenced::Lapsed);
         }
-        // The beat counts from before its reads, so a pause between a read
-        // and the send counts against the owner's deadline.
+        let beat = self.seq;
         let started = *self.first_attempt.get_or_insert_with(Instant::now);
-        match self.holds().await {
+        match self.holds(beat).await {
             Ok(true) => {}
-            Ok(false) => return Some(LeaseFenced::Superseded),
-            // The owner cannot vouch for a beat, so it sends none and tries
-            // again soon, until its deadline.
-            Err(_) => {
-                self.answered = false;
-                return None;
-            }
+            Ok(false) => return Err(LeaseFenced::Superseded),
+            Err(_) => return Ok(None),
         }
-        let payload = format!("{{\"seq\":{}}}", self.seq);
-        match self
-            .adapter
-            .write_text_if_absent(&beat_uri(&self.dir, self.seq), &payload)
+        let payload = format!("{{\"seq\":{beat}}}");
+        if self
+            .request
+            .run(
+                beat,
+                "write_beat",
+                self.adapter
+                    .write_text_if_absent(&beat_uri(&self.dir, beat), &payload),
+            )
             .await
+            .is_err()
         {
-            // `false`: the beat is already present, which only this owner's
-            // own earlier request for it can have done, no earlier than its
-            // first attempt. Either way it is visible now and was sent no
-            // earlier than `started`.
-            Ok(_) => {
-                self.acknowledged = started;
-                self.answered = true;
-                if let Some(stale) = self.seq.checked_sub(2) {
-                    let _ = self.adapter.delete(&beat_uri(&self.dir, stale)).await;
-                }
-                self.seq += 1;
-                self.first_attempt = None;
-            }
-            Err(_) => self.answered = false,
+            return Ok(None);
         }
-        None
+        // An already-present key proves the same owner's earlier attempt
+        // landed. Use that attempt's start for either kind of acknowledgement.
+        self.acknowledged = started;
+        self.seq += 1;
+        self.first_attempt = None;
+        Ok(Some(beat))
     }
 }
 
@@ -510,10 +585,25 @@ mod tests {
     use omnigraph_storage::{
         ListDirBounds, ObjectStorageAdapter, StorageError, StorageFailure, StorageFailureKind,
     };
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Keep the process-wide callsite cache dynamic while these tests run in
+    // parallel. See docs/dev/testing.md#log-capture.
+    #[ctor::ctor(unsafe)]
+    fn keep_callsite_interest_dynamic() {
+        use tracing::subscriber::{Interest, NoSubscriber};
+        use tracing_subscriber::filter::dynamic_filter_fn;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let keeper = NoSubscriber::new()
+            .with(dynamic_filter_fn(|_, _| false).with_callsite_filter(|_| Interest::sometimes()));
+        let _ = tracing::subscriber::set_global_default(keeper);
+    }
 
     const ROOT: &str = "cluster";
     const SECONDS: u32 = 30;
+    const BACKEND_DETAIL: &str = "request failed at private.invalid/cluster/test-object";
 
     /// An in-memory store that can stop acknowledging beats, the way a
     /// partitioned owner's requests stop coming back; fail some beats
@@ -529,6 +619,9 @@ mod tests {
         failures: AtomicUsize,
         lost_answers: AtomicUsize,
         hang: AtomicBool,
+        hang_prune: OnceLock<Notify>,
+        late_lock_read: OnceLock<Notify>,
+        lock_unreadable: AtomicBool,
         claim_with_next_beat: AtomicBool,
         unreadable: AtomicBool,
         read_failures: AtomicUsize,
@@ -544,6 +637,9 @@ mod tests {
                 failures: AtomicUsize::new(0),
                 lost_answers: AtomicUsize::new(0),
                 hang: AtomicBool::new(false),
+                hang_prune: Default::default(),
+                late_lock_read: Default::default(),
+                lock_unreadable: AtomicBool::new(false),
                 claim_with_next_beat: AtomicBool::new(false),
                 unreadable: AtomicBool::new(false),
                 read_failures: AtomicUsize::new(0),
@@ -552,15 +648,28 @@ mod tests {
             })
         }
 
+        async fn has_beat(&self, keeper: &LeaseKeeper, seq: u64) -> bool {
+            self.inner
+                .exists(&beat_uri(keeper.dir(), seq))
+                .await
+                .unwrap()
+        }
+
         /// A read of the claim or the lock record that fails, without an
         /// answer.
         fn read_fails(&self, uri: &str) -> omnigraph_storage::Result<()> {
             let checked = uri.ends_with("/superseded.json") || uri.ends_with("/lock.json");
+            if uri.ends_with("/lock.json") && self.lock_unreadable.load(Ordering::SeqCst) {
+                return Err(StorageError::Backend(StorageFailure::new(
+                    StorageFailureKind::Configuration,
+                    BACKEND_DETAIL,
+                )));
+            }
             if checked && (self.unreadable.load(Ordering::SeqCst) || take_one(&self.read_failures))
             {
                 return Err(StorageError::Backend(StorageFailure::new(
                     StorageFailureKind::Transient,
-                    "read unanswered",
+                    BACKEND_DETAIL,
                 )));
             }
             Ok(())
@@ -580,6 +689,14 @@ mod tests {
     /// Write `lock_id`'s held record, as its acquisition does, and start
     /// its lease.
     async fn start(store: &Arc<Beats>, lock_id: &str) -> LeaseKeeper {
+        start_scoped(store, lock_id, None).await
+    }
+
+    async fn start_scoped(
+        store: &Arc<Beats>,
+        lock_id: &str,
+        scope: Option<StorageIoScope>,
+    ) -> LeaseKeeper {
         store
             .write_text(&lock_uri(), &leased_lock_record(lock_id, SECONDS))
             .await
@@ -591,7 +708,7 @@ mod tests {
             lock_id,
             SECONDS,
             Instant::now(),
-            None,
+            scope,
         )
         .await
         .unwrap()
@@ -615,6 +732,12 @@ mod tests {
             max_bytes: u64,
         ) -> omnigraph_storage::Result<Option<String>> {
             self.read_fails(uri)?;
+            if let Some(started) = self.late_lock_read.get()
+                && uri.ends_with("/lock.json")
+            {
+                started.notify_one();
+                tokio::time::sleep(lease(SECONDS)).await;
+            }
             self.inner.read_text_if_exists_bounded(uri, max_bytes).await
         }
         async fn read_bytes_if_exists_bounded(
@@ -640,7 +763,7 @@ mod tests {
             let unanswered = || {
                 StorageError::Backend(StorageFailure::new(
                     StorageFailureKind::Transient,
-                    "beat request unanswered",
+                    BACKEND_DETAIL,
                 ))
             };
             let beat = uri.contains("/beat-");
@@ -670,6 +793,10 @@ mod tests {
             self.inner.rename_text(from, to).await
         }
         async fn delete(&self, uri: &str) -> omnigraph_storage::Result<()> {
+            if let Some(started) = self.hang_prune.get() {
+                started.notify_one();
+                return std::future::pending().await;
+            }
             self.inner.delete(uri).await
         }
         async fn list_dir(&self, dir_uri: &str) -> omnigraph_storage::Result<Vec<String>> {
@@ -747,6 +874,11 @@ mod tests {
             "a refusing successor claims nothing"
         );
         assert_eq!(fenced_within(&keeper, Duration::from_secs(60)).await, None);
+        assert_eq!(
+            store.inner.list_dir(keeper.dir()).await.unwrap().len(),
+            2,
+            "healthy renewal prunes all but the newest two beats"
+        );
     }
 
     /// A dead owner's beats stop. Each successor finds it silent after a
@@ -804,6 +936,163 @@ mod tests {
             );
             assert!(started.elapsed() <= owner_deadline(SECONDS) + beat_interval(SECONDS));
             assert!(started.elapsed() < successor_silence(SECONDS));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_read_returning_after_the_deadline_sends_no_beat_issue_1164() {
+        let store = Beats::new();
+        let scope = StorageIoScope::new();
+        let keeper = start_scoped(&store, "owner", Some(scope.clone())).await;
+        let reading = store.late_lock_read.get_or_init(Notify::new);
+        tokio::time::timeout(lease(SECONDS), reading.notified())
+            .await
+            .expect("the owner started checking its lock for beat 1");
+        // Resume with both the read and fence timers ready. The holder hasn't
+        // attempted any writes that would discover the expired storage scope.
+        tokio::time::advance(lease(SECONDS) + Duration::from_secs(1)).await;
+        assert_eq!(
+            fenced_within(&keeper, Duration::from_millis(1)).await,
+            Some(LeaseFenced::Lapsed)
+        );
+        assert!(scope.is_fenced());
+        assert!(
+            !store.has_beat(&keeper, 1).await,
+            "a late positive ownership read must not publish a beat"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_prune_allows_the_next_beat_and_holder_write_issue_1164() {
+        let store = Beats::new();
+        let pruning = store.hang_prune.get_or_init(Notify::new);
+        let scope = StorageIoScope::new();
+        let keeper = start_scoped(&store, "owner", Some(scope.clone())).await;
+        tokio::time::timeout(lease(SECONDS), pruning.notified())
+            .await
+            .expect("pruning starts after beat 2");
+        assert!(store.has_beat(&keeper, 2).await);
+
+        // Beat 1's deadline passes with the DELETE of beat 0 unanswered.
+        // Beat 3 lands but loses its answer. Only beat 2 can authorize the write.
+        store.lost_answers.store(1, Ordering::SeqCst);
+        tokio::time::sleep(beat_interval(SECONDS) + Duration::from_millis(1)).await;
+        assert!(store.has_beat(&keeper, 0).await);
+        assert!(
+            store.has_beat(&keeper, 3).await,
+            "an unanswered prune must yield to the next renewal"
+        );
+        assert_eq!(store.lost_answers.load(Ordering::SeqCst), 0);
+        assert!(
+            !scope.is_fenced(),
+            "beat 2 renewed the holder before pruning"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        ObjectStorageAdapter::local_scoped(scope)
+            .write_text(&format!("{}/live", dir.path().display()), "x")
+            .await
+            .expect("the acknowledged beat keeps the holder writable");
+        keeper.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_renews_the_holder_only_from_its_first_attempt_issue_1164() {
+        let store = Beats::new();
+        let scope = StorageIoScope::new();
+        let started = Instant::now();
+        let keeper = start_scoped(&store, "owner", Some(scope.clone())).await;
+        store.lost_answers.store(1, Ordering::SeqCst);
+        tokio::time::sleep(
+            beat_interval(SECONDS) + reissue_pause(SECONDS) + Duration::from_millis(1),
+        )
+        .await;
+        assert!(store.has_beat(&keeper, 1).await);
+        store.hang.store(true, Ordering::SeqCst);
+        // The acknowledged retry found the original beat. A subsequent hung
+        // PUT must fence at the first send plus the owner deadline.
+        let deadline = started + beat_interval(SECONDS) + owner_deadline(SECONDS);
+        tokio::time::sleep_until(deadline - Duration::from_millis(1)).await;
+        assert!(!scope.is_fenced());
+        assert_eq!(
+            fenced_within(&keeper, Duration::from_millis(2)).await,
+            Some(LeaseFenced::Lapsed)
+        );
+        assert!(scope.is_fenced());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_warnings_identify_failed_and_pending_operations_issue_1164() {
+        for (step, kind) in [
+            ("read_supersession", "Transient"),
+            ("read_lock", "Configuration"),
+            ("write_beat", "Transient"),
+            ("write_beat", "unanswered"),
+        ] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(log.reopen().unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let store = Beats::new();
+            let keeper = start(&store, "owner").await;
+            match (step, kind) {
+                ("read_supersession", _) => store.unreadable.store(true, Ordering::SeqCst),
+                ("read_lock", _) => store.lock_unreadable.store(true, Ordering::SeqCst),
+                (_, "Transient") => store.refuse.store(true, Ordering::SeqCst),
+                _ => store.hang.store(true, Ordering::SeqCst),
+            }
+            assert_eq!(
+                fenced_within(&keeper, lease(SECONDS)).await,
+                Some(LeaseFenced::Lapsed)
+            );
+            let records = std::fs::read_to_string(log.path())
+                .unwrap()
+                .replace('"', "");
+            let warning = records
+                .lines()
+                .find(|line| {
+                    line.contains("WARN")
+                        && line.contains(&format!("step={step}"))
+                        && line.contains(&format!("kind={kind}"))
+                        && line.contains("beat=1")
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing {step}/{kind} warning before lease fence:\n{records}")
+                });
+            let elapsed_ms = warning
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("elapsed_ms="))
+                .expect("elapsed_ms on lease warning")
+                .parse::<u128>()
+                .unwrap();
+            if kind == "unanswered" {
+                assert_eq!(
+                    elapsed_ms,
+                    (owner_deadline(SECONDS) - beat_interval(SECONDS)).as_millis()
+                );
+            } else {
+                assert!(
+                    !records.contains("kind=unanswered"),
+                    "a returned error left no outstanding request at expiry:\n{records}"
+                );
+            }
+            assert!(
+                records
+                    .split_once(warning)
+                    .unwrap()
+                    .1
+                    .contains("fence=Lapsed"),
+                "{records}"
+            );
+            assert!(
+                !records.contains(BACKEND_DETAIL)
+                    && !records.contains(&lock_uri())
+                    && !records.contains(keeper.dir()),
+                "{records}"
+            );
         }
     }
 
