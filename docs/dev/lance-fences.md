@@ -126,9 +126,20 @@ plan's recorded full coverage (`Eligibility::BeforeScoring`) and to postfilter
 otherwise. Coverage is the union of the column's inverted segments' fragment
 bitmaps. An untrained analyzer declaration has an empty bitmap.
 
+Lance 15's unbounded Boolean FTS plan gives each posting-backed clause the
+same prefilter. When a scalar index selects candidates and a residual
+predicate refines them, one clause can consume the candidate stream before
+another reads it. Matches in indexed fragments disappear. Omnigraph evaluates
+the scalar filter from rows for Boolean FTS queries. Text postings still
+serve the query, and eligibility stays on the side of scoring the plan chose.
+The cost is reading scalar columns that an index could otherwise narrow.
+Drop this fence when Lance replays the complete prefilter for every clause.
+
 **Owners:**
 `lance_surface_guards.rs::fts_prefilter_and_postfilter_preserve_scores_on_unindexed_rows`,
-`cases/v2/bm25_score_ignores_a_filter_over_an_unindexed_fragment.gqt`
+`cases/v2/bm25_score_ignores_a_filter_over_an_unindexed_fragment.gqt`,
+`cases/v2/planner/access_path_id_lookup.gqt`,
+`cases/v2/planner/access_path_hash_join.gqt`
 
 ### Full-text analyzer
 
@@ -671,10 +682,16 @@ matching ref and clones with the source dataset’s session, store and installed
 commit handler. Revisit the bound clone when Lance’s native clone preserves
 that binding.
 
+The DST shared-memory provider decodes a URI path once, as the S3 and GCS
+providers do. Lance 15's `SharedMemoryStoreProvider::extract_path` escapes
+the percent signs in the URL, so its tree for `é/ü` cannot resolve back to
+that branch. Drop the override when Lance decodes shared-memory paths once.
+
 **Owners:**
 `lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session`
 (goes red at that bump), `bound_storage.rs` (S3-configured decoy),
-`issue_1541_branch_operations_on_a_simulated_bucket.gqt`
+`issue_1541_branch_operations_on_a_simulated_bucket.gqt`,
+`branch_create_refuses_a_name_no_native_ref_can_carry.gqt`
 
 ### Table forks
 
