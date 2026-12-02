@@ -73,7 +73,10 @@ fn the_readiness_report_carries_the_allowance_and_every_pool_issue_1608() {
         by_pool["tokio_workers"],
         budget.threads(Pool::TokioWorkers).map(|n| n as u64)
     );
-    assert_eq!(by_pool["lance_cpu"], Some(2));
+    assert_eq!(
+        by_pool["lance_cpu"],
+        budget.threads(Pool::LanceCpu).map(|n| n as u64)
+    );
     assert_eq!(by_pool["lance_io"], None, "the I/O width is Lance's own");
     assert_eq!(output.pools.len(), 7);
 

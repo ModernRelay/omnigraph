@@ -96,6 +96,8 @@ impl DisplayAs for CatalogueExec {
 }
 
 impl ExecutionPlan for CatalogueExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "CatalogueExec"
     }

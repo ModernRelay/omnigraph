@@ -390,9 +390,9 @@ omnigraph index rebuild --kind full-text --target "$REPO" --branch main --json
 
 Direct storage only; `--target <root> --graph <id>` also works. Stop overlapping
 writers, preserve a verified whole-store backup, and rebuild every live branch
-that needs search when moving from uncertified pre-Lance-11 indexes. Certified
-Lance 11 indexes remain compatible under Lance 13 and need no rebuild solely
-for that dependency change. Do not mix fleets across an incompatible analyzer
+that needs search when the selected index is uncertified or uses an older
+analyzer generation. Full-text indexes built on Lance 11 or 13 require a rebuild
+on Lance 15, whose English analyzer keeps negation. Do not mix fleets across an incompatible analyzer
 transition. Rebuilds use default English analysis, replacing custom tokenizer
 settings; JSON `warnings` reports this for actual work. Check the selected
 `branch`, `graph_commit_id`, and `rebuilt_indexes`; an empty list/null commit is
@@ -429,7 +429,10 @@ still owns the claim before inventory and before the sweep, even when nothing ca
 For direct cleanup on a stopped cluster, pass `--confirm --claim` together and
 use an actor with both `branch_claim` and `reclaim`. If the claim succeeded and
 cleanup was denied, retry with both permissions and `--claim`. Keep writers
-stopped until cleanup finishes.
+stopped until cleanup finishes. On a fresh v20 graph, rerunning the same
+cleanup after taking the writer claim finishes the pending release or resumes
+its sweep. A fork or merge that returns `snapshot_released` needs a retained
+snapshot.
 
 ## Stored Queries
 

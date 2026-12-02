@@ -375,9 +375,7 @@ jobs:
 
       - name: Install public-Rust system dependencies
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Restore pinned public-Rust tooling
         if: env.VOCABULARY_AUDIT_ENABLED == 'true'
@@ -588,9 +586,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       # See the toolchain note in `fmt`. Before the cache step so the cache
       # key sees the pinned rustc.
@@ -676,9 +672,7 @@ jobs:
           df -h /
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -886,9 +880,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -992,9 +984,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1061,9 +1051,7 @@ jobs:
 
       - name: Install system dependencies
         if: needs.classify_changes.outputs.run_full_ci == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         if: needs.classify_changes.outputs.run_full_ci == 'true'
@@ -1126,9 +1114,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1161,15 +1147,11 @@ jobs:
     name: RustFS S3 Integration (${{ matrix.shard }})
     # Pull requests too, as a reporting context, same reason as the format
     # fence: the configured S3 owners run nowhere else. Independent of the
-    # workspace job on purpose: both cold compile graphs start together.
+    # workspace job on purpose so their cold builds can start together.
     #
-    # Two parallel feature graphs: the default graph compiles every selected
-    # engine/server/cluster/CLI test binary in one Cargo invocation, while the
-    # failpoints graph stays isolated. Presenting the full default DAG together
-    # avoids discovering it as a serial compile/link waterfall. The previous
-    # five-shard layout repeated the same ~26-29m cold substrate compile five
-    # times and maintained five target caches, pressuring GitHub's repository
-    # cache cap. `fail-fast: false` lets both graphs report independently.
+    # Keep one package selection per shard so a cold Lance build finishes inside
+    # the job's time budget. GQT enables DST and has its own dependency graph.
+    # The engine-only failpoint tests keep their independent feature selection.
     # Not on the merge queue's branch, same reason as the format fence.
     needs: classify_changes
     if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
@@ -1183,6 +1165,7 @@ jobs:
         shard:
           - default
           - failpoints
+          - gqt
     permissions:
       contents: read
     env:
@@ -1195,6 +1178,8 @@ jobs:
       AWS_S3_FORCE_PATH_STYLE: "true"
       OMNIGRAPH_S3_TEST_BUCKET: omnigraph-ci
       OMNIGRAPH_S3_TEST_PREFIX: github-actions
+      # The benchmark fixture records the same multi-architecture image that CI runs.
+      OMNIGRAPH_S3_TEST_RUSTFS_IMAGE: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
       CARGO_TERM_COLOR: always
       RUST_MIN_STACK: 16777216
       RUSTC_WRAPPER: sccache
@@ -1205,9 +1190,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold python3-pip
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -1232,15 +1215,6 @@ jobs:
           version: "v0.16.0"
 
       - name: Start RustFS
-        # Pinned to 1.0.0-beta.12 (2026-07-30). beta.8 carried hyper's short
-        # header_read_timeout for idle keep-alive connections (rustfs#4360,
-        # fixed in beta.10), matching the intermittent "error sending request"
-        # PUT failures observed here on pooled connections. The S3 suites
-        # (engine `s3_storage` and server `s3`, modules of their `integration`
-        # binaries, cluster s3_cluster, engine failpoints
-        # s3_) were validated against the beta.12
-        # binary locally before this bump. Keep CI pinned to the immutable
-        # multi-arch index digest so upgrades are deliberate.
         run: |
           docker rm -f rustfs >/dev/null 2>&1 || true
           docker run -d \
@@ -1249,7 +1223,7 @@ jobs:
             -p 9001:9001 \
             -e RUSTFS_ACCESS_KEY="${AWS_ACCESS_KEY_ID}" \
             -e RUSTFS_SECRET_KEY="${AWS_SECRET_ACCESS_KEY}" \
-            rustfs/rustfs:1.0.0-beta.12@sha256:41fe89380f4120a337790c02af192c3fe7bb55c3edc2e6e9357b487b47c6ab21 \
+            "${OMNIGRAPH_S3_TEST_RUSTFS_IMAGE}" \
             /data
 
       - name: Install AWS CLI
@@ -1279,11 +1253,8 @@ jobs:
             s3api create-bucket \
             --bucket "${OMNIGRAPH_S3_TEST_BUCKET}"
 
-      # Compile and execute the selected default targets in one Cargo resolve.
-      # A superset prebuild followed by narrower commands would still rebuild
-      # workspace crates under different feature fingerprints. Both calls
-      # select the same four packages, so they share that one resolve.
-      #
+      # Keep all three Cargo calls on the same package selection. The first
+      # also builds the CLI and server binaries for the benchmark rebuild test.
       # The first call selects modules of the `integration` binaries by
       # libtest substring filter: `s3_storage::`, `cli_cluster_e2e::` and
       # `system_local::` take their whole modules; the server's `s3` module is
@@ -1297,11 +1268,8 @@ jobs:
           set -euo pipefail
           test_log="$RUNNER_TEMP/rustfs-default.log"
           : >"$test_log"
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
+          selection=(-p omnigraph-engine -p omnigraph-server -p omnigraph-cluster -p omnigraph-cli -p omnigraph-bench)
+          cargo test --locked "${selection[@]}" \
             --test integration \
             -- --nocapture --test-threads=1 \
             s3_storage:: \
@@ -1312,54 +1280,17 @@ jobs:
             s3::server_boots_cluster_from_bare_storage_uri_and_serves_query \
             s3::server_boots_azure_cluster_from_bare_storage_uri_and_serves_query \
             2>&1 | tee -a "$test_log"
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
+          cargo test --locked "${selection[@]}" \
             --test lance_surface_guards \
             --test s3_cluster \
             --test bound_storage \
             -- --nocapture --test-threads=1 2>&1 | tee -a "$test_log"
 
-          # Keep the same package feature graph for this admitted-startup unit
-          # fixture; selecting only server would rebuild Lance and object_store.
-          cargo test --locked \
-            -p omnigraph-engine \
-            -p omnigraph-server \
-            -p omnigraph-cluster \
-            -p omnigraph-cli \
-            --lib \
+          cargo test --locked "${selection[@]}" --lib -- --nocapture --test-threads=1 --exact \
             settings::tests::s3_bootstrap_handoff_serves_empty_then_deploys_first_graph \
-            -- --exact --nocapture --test-threads=1 2>&1 | tee -a "$test_log"
-
-          # The GQT runner's `--base` cases (the graph shallow clone RFC's
-          # first four observations) against the bucket. The runner's crate
-          # is outside the four-package resolve above, so this is its own
-          # build.
-          cargo test --locked \
-            -p omnigraph-gqt \
-            --test runner_dispatch \
-            clone_cases_run_against_a_bucket \
-            -- --exact --nocapture 2>&1 | tee -a "$test_log"
-
-          # The benchmark store over a bucket prefix (RFC 0039 §The store):
-          # the base built in place and hit by its listing, clones leaving it
-          # unchanged, records and binaries. Its own build, as the runner's.
-          cargo test --locked \
-            -p omnigraph-bench \
-            --lib \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
-            -- --exact --nocapture 2>&1 | tee -a "$test_log"
-
-          # One `rebuild` repetition over a bucket, from the same build: the
-          # `omnigraph` and `omnigraph-server` the first call of this step
-          # left in `target/debug` apply a cluster onto a prefix and serve it.
-          cargo test --locked \
-            -p omnigraph-bench \
-            --lib \
             gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
-            -- --exact --nocapture 2>&1 | tee -a "$test_log"
+            2>&1 | tee -a "$test_log"
 
           if grep -Eiq \
             "SKIP public_physical_ref_token_rejects_s3_same_version_aba|skipping s3 " \
@@ -1389,7 +1320,6 @@ jobs:
             s3_storage::racing_updates_of_a_base_object_over_a_clone_root_admit_one \
             s3_storage::s3_read_through_adapter_masks_the_base_and_leaves_its_listing_as_it_was \
             s3_storage::s3_open_clone_reads_the_base_and_writes_only_its_own_prefix \
-            clone_cases_run_against_a_bucket \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
             gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
             public_physical_ref_token_rejects_s3_same_version_aba \
@@ -1435,6 +1365,20 @@ jobs:
             grep -Fq "test ${test_name} ... ok" "$test_log" \
               || { echo "::error::required RustFS failpoint cell did not pass: $test_name"; exit 1; }
           done
+
+      - name: Run RustFS GQT clone cases
+        if: matrix.shard == 'gqt'
+        run: |
+          set -euo pipefail
+          test_log="$RUNNER_TEMP/rustfs-gqt.log"
+          cargo test --locked -p omnigraph-gqt --test runner_dispatch \
+            clone_cases_run_against_a_bucket -- --exact --nocapture 2>&1 | tee "$test_log"
+          if grep -Eiq 'skipping s3[ _]' "$test_log"; then
+            echo "::error::the configured RustFS GQT test emitted its unconfigured skip"
+            exit 1
+          fi
+          grep -Fq 'test clone_cases_run_against_a_bucket ... ok' "$test_log" \
+            || { echo "::error::required RustFS GQT cell clone_cases_run_against_a_bucket did not pass"; exit 1; }
 
       - name: Dump RustFS diagnostics on failure
         if: failure()
@@ -1492,9 +1436,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install

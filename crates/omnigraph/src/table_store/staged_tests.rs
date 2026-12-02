@@ -467,8 +467,7 @@ async fn keyed_upsert_forces_filter_route_and_preserves_conflict_metadata() {
         .await
         .unwrap();
 
-    // An id BTREE makes pinned Lance's default merge route select v1, which emits
-    // no key filter.  The keyed adapter must override that routing choice.
+    // A mixed batch with an id BTREE takes the bounded full-table key join.
     let staged_index = store
         .stage_create_indices(
             &ds,
@@ -1305,6 +1304,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             new_fragments,
             fields_modified,
             compacted_sstables,
+            mem_wal_dir_id,
             fields_for_preserving_frag_bitmap,
             update_mode,
             inserted_rows_filter,
@@ -1315,6 +1315,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             assert!(!new_fragments.is_empty());
             assert!(fields_modified.is_empty());
             assert!(compacted_sstables.is_empty());
+            assert!(mem_wal_dir_id.is_none());
             assert_eq!(fields_for_preserving_frag_bitmap, &expected_field_ids);
             assert_eq!(
                 update_mode,
@@ -3307,28 +3308,35 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
     );
     assert!(store.has_vector_index(&new_ds, "embedding").await.unwrap());
 
-    // Metadata-only coverage cases, reusing this fixture's typed index
-    // inventory. The synthetic empty segment borrows another index UUID;
-    // no posting files are opened and these snapshots are never searched.
-    // A scalar's full union is a no-op, but a vector index split into
-    // segments costs a nearest scan one probe set per segment, so the fold
-    // still collapses it into one (RFC 0067 rebuilds it whole).
-    use lance::index::DatasetIndexExt;
+    // Model coverage withdrawn from one of two compatible segments. Lance
+    // validates the actual vector files when it commits the segment list.
+    use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
+    use lance_index::{IndexParams, IndexType, scalar::ScalarIndexParams};
+    let scalar = ScalarIndexParams::default();
+    let vector = VectorIndexParams::ivf_flat(
+        super::ENGINE_VECTOR_PARTITIONS,
+        lance_linalg::distance::MetricType::L2,
+    );
+    let cases: [(_, _, &dyn IndexParams); 2] = [
+        ("id", IndexType::BTree, &scalar),
+        ("embedding", IndexType::Vector, &vector),
+    ];
     let inventory = new_ds.load_indices().await.unwrap();
     let mut coverage_ds = new_ds;
-    for (column, expected_work) in [("id", false), ("embedding", true)] {
+    for (column, kind, params) in cases {
         let field_id = coverage_ds.schema().field(column).unwrap().id;
         let complete = inventory
             .iter()
             .find(|index| index.fields == [field_id])
             .unwrap()
             .clone();
-        let mut empty = complete.clone();
-        empty.uuid = inventory
-            .iter()
-            .find(|index| index.uuid != complete.uuid)
-            .unwrap()
-            .uuid;
+        let mut empty = coverage_ds
+            .create_index_builder(&[column], kind, params)
+            .name(complete.name.clone())
+            .replace(true)
+            .execute_uncommitted()
+            .await
+            .unwrap();
         empty.fragment_bitmap.as_mut().unwrap().clear();
         let current = coverage_ds.load_indices().await.unwrap();
         let transaction = lance::dataset::transaction::Transaction::new(
@@ -3368,7 +3376,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
             TableStore::has_foldable_unindexed_fragments(&coverage_ds)
                 .await
                 .unwrap(),
-            expected_work,
+            kind == IndexType::Vector,
             "scalar union coverage must not suppress the vector segment collapse on {column}"
         );
     }

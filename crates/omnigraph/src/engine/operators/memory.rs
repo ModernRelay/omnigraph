@@ -1211,19 +1211,20 @@ fn add_row_bytes(data: &ArrayData, rows: &mut [usize]) -> DfResult<()> {
         return Ok(());
     }
     let validity = usize::from(data.nulls().is_some());
+    // A one-row variable-width slice holds both its start and end offset.
     match data.data_type() {
         DataType::Utf8 | DataType::Binary => {
             let offsets = &data.buffers()[0].typed_data::<i32>()[data.offset()..];
             for (row, bytes) in rows.iter_mut().enumerate() {
                 let value = (offsets[row + 1] - offsets[row]) as usize;
-                *bytes = bytes.saturating_add(4 + value + validity);
+                *bytes = bytes.saturating_add(2 * size_of::<i32>() + value + validity);
             }
         }
         DataType::LargeUtf8 | DataType::LargeBinary => {
             let offsets = &data.buffers()[0].typed_data::<i64>()[data.offset()..];
             for (row, bytes) in rows.iter_mut().enumerate() {
                 let value = (offsets[row + 1] - offsets[row]) as usize;
-                *bytes = bytes.saturating_add(8 + value + validity);
+                *bytes = bytes.saturating_add(2 * size_of::<i64>() + value + validity);
             }
         }
         DataType::Struct(_) => {
@@ -1846,7 +1847,9 @@ mod tests {
 mod row_bytes_tests {
     use super::*;
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder, StringBuilder};
-    use arrow_array::{ArrayRef, BooleanArray, Int64Array, StringArray, StructArray};
+    use arrow_array::{
+        ArrayRef, BooleanArray, Int64Array, LargeStringArray, StringArray, StructArray,
+    };
     use arrow_schema::{Field, Fields};
     use datafusion::execution::context::SessionConfig;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -1897,6 +1900,15 @@ mod row_bytes_tests {
             ("ints", ints),
             ("flags", flags),
             ("names", names),
+            (
+                "large",
+                Arc::new(LargeStringArray::from(vec![
+                    Some(""),
+                    None,
+                    Some("ab"),
+                    Some("xyz"),
+                ])) as ArrayRef,
+            ),
             ("vectors", vectors),
             ("lists", lists),
             ("nested", nested),

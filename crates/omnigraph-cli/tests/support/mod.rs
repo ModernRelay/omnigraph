@@ -929,6 +929,10 @@ cases:
 "#;
 
 pub fn manifest_dataset_version(graph: &std::path::Path) -> u64 {
+    main_snapshot(graph).graph_manifest_version()
+}
+
+pub fn main_snapshot(graph: &Path) -> omnigraph::db::Snapshot {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         Omnigraph::open(graph.to_string_lossy().as_ref())
             .await
@@ -936,7 +940,6 @@ pub fn manifest_dataset_version(graph: &std::path::Path) -> u64 {
             .snapshot_of(ReadTarget::branch("main"))
             .await
             .unwrap()
-            .graph_manifest_version()
     })
 }
 
