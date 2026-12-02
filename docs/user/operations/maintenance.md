@@ -198,17 +198,12 @@ selected by the policy. Historical table lifetimes participate even after a type
 is dropped or its name is re-added under a new identity. Blob sidecars follow
 their parent data file's reachability.
 
-`omnigraph cleanup` is the only cleanup to run against a graph root. Lance's
-own cleanup (`cleanup_old_versions`, and every vacuum or retention tool built
-on it) does not trace Omnigraph's detached table versions. On Lance 13 it can
-delete files used only by detached versions once those files are older than
-seven days, leaving the manifests present but affected snapshots unreadable.
-This can affect the current graph or a recent commit that inherits an old file;
-files shared with retained attached versions remain protected. The same risk
-applies to the graph's catalog dataset, whose unpublished proposals and
-unattached snapshots are detached versions. If an external cleanup has run,
-stop writes and check for missing files; restore the whole root from a verified
-backup if data was deleted.
+`omnigraph cleanup` is the supported way to reclaim storage from a graph.
+Lance 15's dataset cleanup retains every detached version. Only Omnigraph
+can determine which table versions a retained graph snapshot needs. Use graph
+cleanup for the catalog and all of its tables. If an external tool has removed
+versions or files, stop writes and check the affected snapshots. Restore the
+graph from a verified backup if data is missing.
 
 A table version no graph commit ever named is unpublished staging: a write
 in flight, or one that failed before its publication. Unless a native tag
@@ -330,8 +325,8 @@ release beside `manifests_removed` and carries the same number. Nothing defers
 a table; from v18 a run that reclaims deleted branches adds a catalog row:
 `manifest_trees_removed` (retired trees removed), `branch_entries_removed`
 (retired entries removed), `branch_entries_deferred` (entries a concurrent
-catalog write left for the next run) and `ref_files_unlinked` (ref files the
-upgrade left, removed). When one is nonzero the text report prints their
+catalog write left for the next run) and `ref_files_unlinked` (native refs removed after their
+branch trees are reclaimable). When one is nonzero the text report prints their
 sums as `branches: N trees removed, N entries removed (N deferred), N refs unlinked`.
 
 Exit 0 means every table was visited and that nothing a retained graph

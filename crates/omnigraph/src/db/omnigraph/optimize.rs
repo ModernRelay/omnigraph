@@ -1667,12 +1667,8 @@ async fn prepare_optimize_table(
         .iter()
         .flat_map(|task| task.fragments.iter().cloned())
         .collect::<Vec<_>>();
-    // The lag measured here is complete: a stable-row-id rewrite carries every
-    // row-id-domain index's coverage to the new fragments (Lance 13's
-    // `manifest_build.rs`; only zone-map, Bloom and FM indexes report row
-    // addresses, and the engine builds none, and only a data overlay newer
-    // than an index drops a fragment from it, and no engine writer creates
-    // one), so compaction alone causes no fold after it.
+    // Staged compaction remaps address-domain indices in its Rewrite.
+    // Row-ID-domain coverage follows stable IDs without a separate fold.
     let will_index = needs_reindex || index_work.needs_commit;
     let source_bytes = match measure_plan(snapshot.dataset(), &source, will_index, limits).await? {
         Ok(source_bytes) => source_bytes,
@@ -1760,7 +1756,7 @@ async fn measure_plan(
         }
     }
     if let Some(ceiling) = ceilings.index_rows
-        && index_work
+        && (index_work || TableStore::compaction_remaps_index(ds, source.iter()).await?)
     {
         let rows = ds.count_rows(None).await.map_err(|error| {
             OmniError::storage_context("optimize: count the rows an index would cover", error)
@@ -1773,9 +1769,9 @@ async fn measure_plan(
 }
 
 /// The bytes of `source`'s data, overlay and deletion files: a data file's
-/// recorded size, or a HEAD of the file when none is recorded, and a HEAD of
-/// each deletion file, which records no size in Lance 13. Each file resolves
-/// through the collector's base rule. The recorded sizes are summed first,
+/// recorded size, or a HEAD when none is recorded. Inline deletion vectors
+/// contribute their encoded size; external deletion files require a HEAD.
+/// The recorded sizes are summed first,
 /// since they cost no request; the HEADs then run side by side, as many as
 /// the table's object store allows (`io_parallelism`), and are counted in
 /// file order. Counting stops once it passes `ceiling`, so a total above it
@@ -1803,12 +1799,21 @@ async fn source_file_bytes(
     for fragment in source {
         for file in fragment.referenced_lance_files() {
             if file.file_size_bytes.get().is_none() {
-                unsized_files.push(super::collector::data_file_location(ds, file).await?);
+                unsized_files.push(
+                    ds.resolve_data_file_location(file)
+                        .await
+                        .map_err(OmniError::storage)?,
+                );
             }
         }
         if let Some(deletion) = &fragment.deletion_file {
-            unsized_files
-                .push(super::collector::deletion_file_location(ds, fragment.id, deletion).await?);
+            if let Some(bytes) = &deletion.inline {
+                total = total.saturating_add(bytes.len() as u64);
+            } else {
+                unsized_files.push(
+                    super::collector::deletion_file_location(ds, fragment.id, deletion).await?,
+                );
+            }
         }
     }
     if unsized_files.is_empty() {
@@ -1911,12 +1916,8 @@ async fn apply_optimize_table_effects(
         links += 1;
         fail(&OPTIMIZE_POST_TABLE_EFFECT)?;
     }
-    // Fold every index whose coverage lags (appended fragments) as a detached
-    // rebuild chained on the rewrite, then build the declared indexes the
-    // table lacks. The rewrite itself leaves none lagging: Lance 13 carries a
-    // row-id-domain index's coverage to the new fragments, the engine builds
-    // no address-domain index, and no engine writer creates the data overlays
-    // that would also drop coverage.
+    // Fold lagging indices as a detached rebuild chained on the rewrite,
+    // then build the declared indices the table lacks.
     let mut pending_indexes = work.pending_indexes;
     let mut skipped_folds = Vec::new();
     let fold = stage_fold_link(
@@ -2655,6 +2656,9 @@ async fn manifest_tree_inventory(
             }
         };
     }
+    // A ref follows its registration. Snapshot every candidate key before
+    // reloading main so a concurrently created branch cannot lose its ref.
+    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     dataset
         .checkout_latest()
         .await
@@ -2675,7 +2679,6 @@ async fn manifest_tree_inventory(
         .into_values()
         .filter_map(|tag| tag.branch)
         .collect();
-    let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
     Ok(Some(ManifestTreeInventory {
         trees,
         live: rows.live().cloned().collect(),
@@ -2834,6 +2837,9 @@ async fn collect_manifest_trees(
         }
     }
     for name in &inventory.ref_files {
+        if retained.contains(name) || (inventory.trees.contains(name) && !removed.contains(name)) {
+            continue;
+        }
         match crate::branch_control::unlink_branch_ref(&dataset, name).await {
             Ok(()) => stats.ref_files_unlinked += 1,
             Err(error) => stats
@@ -3489,7 +3495,10 @@ mod tests {
             .unwrap();
         for stat in &report.datasets {
             assert!(stat.committed(), "{stat:?}");
-            assert!(stat.fragments_removed > 1, "one compaction task: {stat:?}");
+            assert_eq!(
+                stat.fragments_removed, 2,
+                "rewrite the uncovered fragments: {stat:?}"
+            );
             assert!(stat.index_failure.is_none(), "{stat:?}");
             let table = snapshot.open_dataset(&stat.type_key).await.unwrap();
             assert_eq!(

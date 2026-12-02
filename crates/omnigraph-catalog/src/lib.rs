@@ -35,6 +35,7 @@ use crate::branch_control::list_live_manifest_branch_contents;
 use crate::commit_graph::{CommitGraph, HistoryCache};
 use crate::error::{OmniError, Result, missing_graph_type_at_snapshot};
 use crate::handle_cache::TableHandleCache;
+use crate::instrumentation::VersionResolution;
 use crate::seams::{decide_seam, fail};
 use datafusion::logical_expr::Expr;
 use lance::Dataset;
@@ -1199,10 +1200,10 @@ async fn probe_latest_incarnation_by_rows(
         .ok_or_else(|| OmniError::BranchNotFound {
             branch: branch.to_string(),
         })?;
-    let replacement = main
-        .checkout_branch(&row.native)
-        .await
-        .map_err(|error| layout::branch_tree_error(error, branch))?;
+    let replacement =
+        layout::checkout_manifest_branch(&main, &row.native, VersionResolution::Latest)
+            .await
+            .map_err(|error| layout::branch_tree_error(error, branch))?;
     Ok(ManifestIncarnation {
         version: replacement.version().version,
         e_tag: None,
@@ -1646,6 +1647,12 @@ decide_seam! {
     /// failure leaves a live row with no tree, the not-ready branch, which
     /// `branch delete` removes and `cleanup` keeps the fork point for.
     pub static BRANCH_CREATE_POST_ROW = ("branch_create.post_row", BranchCreate, [Fail]);
+}
+
+decide_seam! {
+    /// The accepted registration's native ref is durable. Its shallow clone
+    /// still has no head, so this branch remains not ready.
+    pub static BRANCH_CREATE_POST_REF = ("branch_create.post_ref", BranchCreate, [Fail]);
 }
 
 decide_seam! {
@@ -2992,12 +2999,16 @@ impl ManifestCoordinator {
         for native in natives {
             let branch = match &native {
                 None => main.clone(),
-                Some(native) => match main.checkout_branch(native).await {
-                    Ok(branch) => branch,
-                    Err(lance::Error::RefNotFound { .. }) => continue,
-                    Err(error) if layout::tree_never_written(&error) => continue,
-                    Err(error) => return Err(OmniError::storage(error)),
-                },
+                Some(native) => {
+                    match layout::checkout_manifest_branch(&main, native, VersionResolution::Latest)
+                        .await
+                    {
+                        Ok(branch) => branch,
+                        Err(lance::Error::RefNotFound { .. }) => continue,
+                        Err(error) if layout::tree_never_written(&error) => continue,
+                        Err(error) => return Err(OmniError::storage(error)),
+                    }
+                }
             };
             let rows = state::read_manifest_rows_projected(&branch).await?;
             if let Some(record) = rows.record(graph_commit_id) {
@@ -3018,9 +3029,8 @@ impl ManifestCoordinator {
     /// since), or its tree is gone (`cleanup` reclaims a retired branch's tree
     /// after its commits reached `__history`); the hint is then dropped and
     /// the caller looks as before. A deleted branch keeps its hint while its
-    /// tree is on disk: the checkout opens the tree without reading the ref,
-    /// the retired tree still holds the commit and answers it, at one open
-    /// and one scan per lookup, until `cleanup` reclaims it. A stop-gap until a durable
+    /// tree and its native ref are on disk: checkout and one scan answer the
+    /// commit until `cleanup` reclaims the tree and its ref. A stop-gap until a durable
     /// commit-to-branch address (#972) removes both the hint and the scan.
     pub async fn record_in_hinted_branch(
         &self,
@@ -3050,9 +3060,8 @@ impl ManifestCoordinator {
             None => main,
             Some(native) => match main.checkout_branch(native).await {
                 Ok(branch) => branch,
-                // `NotFound`: the tree has no `_versions` listing, as after
-                // `cleanup` reclaims a retired tree. The checkout does not
-                // read the ref.
+                // Cleanup can reclaim a retired tree and its ref. A missing
+                // physical target invalidates the hint, so read settled history.
                 Err(lance::Error::RefNotFound { .. } | lance::Error::NotFound { .. }) => {
                     self.history.forget_block_home(block);
                     return Ok(None);
@@ -3369,6 +3378,16 @@ impl ManifestCoordinator {
                 .map_err(OmniError::storage)?,
             _ => source,
         };
+        crate::branch_control::install_branch_ref(
+            &source,
+            &native,
+            row.parent_version,
+            &row.identifier,
+            row.created_at,
+        )
+        .await
+        .map_err(OmniError::storage)?;
+        fail(&BRANCH_CREATE_POST_REF)?;
         crate::lance_clone::create_branch_tree(&source, &native, row.parent_version, binding)
             .await
             .map_err(OmniError::storage)?;
@@ -3602,7 +3621,13 @@ impl ManifestCoordinator {
         let held = self.native_branch.as_deref() == Some(row.native.as_str());
         let ready = held
             || chain.is_some()
-            || match self.main_manifest().checkout_branch(&row.native).await {
+            || match layout::checkout_manifest_branch(
+                self.main_manifest(),
+                &row.native,
+                VersionResolution::Latest,
+            )
+            .await
+            {
                 Ok(_) => true,
                 Err(error) if layout::tree_has_no_head(&error) => false,
                 Err(error) => return Err(OmniError::storage(error).before_effect()),

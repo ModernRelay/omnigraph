@@ -3939,6 +3939,94 @@ fn is_legal_rejection(
     false
 }
 
+/// A read-only observer cannot refresh the writer or run its recovery. In this
+/// serial universe, the same main manifest version pins the same branch row,
+/// including its native name, attempt ID, Lance identifier and fork point.
+/// A registered branch may still be waiting for its tree.
+async fn branch_registration(
+    root: &str,
+    name: &str,
+    wop: &WorldOp,
+    faults: &FailingStorage,
+) -> Option<(u64, Option<SnapshotId>)> {
+    faults.suspend();
+    crate::cost::set_label("_verify");
+    let reader = Box::pin(Omnigraph::open_read_only_with_storage(
+        root,
+        faults.inner.clone(),
+    ))
+    .await
+    .expect("inspect durable main before or after retry");
+    let names = reader
+        .branch_list()
+        .await
+        .expect("list registered branches");
+    let registration = if names.iter().any(|branch| branch == name) {
+        let version = reader
+            .graph_manifest_version_of(ReadTarget::branch("main"))
+            .await
+            .expect("read registered branch's main manifest version");
+        let head = match Box::pin(reader.resolve_snapshot(name)).await {
+            Ok(head) => Some(head),
+            Err(OmniError::BranchNotReady { .. }) => None,
+            Err(error) => panic!("cannot resolve registered branch '{name}': {error}"),
+        };
+        Some((version, head))
+    } else {
+        None
+    };
+    crate::cost::set_label(&crate::cost::debug_head(wop));
+    faults.resume();
+    registration
+}
+
+async fn retry_after_ack_loss(
+    db: &Session,
+    wop: &WorldOp,
+    world: &WorldModel,
+    expected_conflict: bool,
+    faults: &FailingStorage,
+    at_op: usize,
+) -> OmniResult<()> {
+    let registration = match wop {
+        WorldOp::BranchCreate { name } if !world.branches.contains_key(name) => {
+            branch_registration(db.uri(), name, wop, faults)
+                .await
+                .map(|before| (name, before))
+        }
+        _ => None,
+    };
+    let retry = Box::pin(exec_world_op(db, wop)).await;
+    let legal = match (&retry, &registration) {
+        // A new create request can only refuse the name the original create
+        // registered. The refusal must leave the same lifetime on disk.
+        (Err(OmniError::BranchExists { branch, live }), Some((name, before))) => {
+            branch == *name
+                && live == *name
+                && branch_registration(db.uri(), name, wop, faults)
+                    .await
+                    .as_ref()
+                    == Some(before)
+        }
+        (Err(err), _) => {
+            matches!(err, OmniError::RecoveryRequired { .. })
+                || is_legal_rejection(err, world, wop, expected_conflict)
+        }
+        (Ok(()), registered) => registered.is_none(),
+    };
+    if !legal {
+        detectors::violation(
+            DET_ACK_LOSS,
+            at_op,
+            format!(
+                "illegal retry after ack-loss (op={wop:?}, registration={registration:?}): {retry:?}"
+            ),
+            "a retry against the client's own durable success fails only in cataloged shapes",
+        );
+    }
+    retry
+}
+
 /// Classify schema settlement against the two schemas the workload permits.
 fn schema_apply_outcome(
     before_count: usize,
@@ -5200,7 +5288,7 @@ async fn crash_op(
     _at_op: usize,
     _recovery_crash: Option<&'static str>,
     _expected_conflict: bool,
-    _failing: Option<&FailingStorage>,
+    _failing: &FailingStorage,
     _heads_before: &[(String, String)],
 ) -> (Session, CrashOutcome) {
     panic!("crash scenarios require --features failpoints");
@@ -6456,28 +6544,18 @@ impl UniverseScenario<RustResources> for Scenario {
                         }
                         let mut retry_effect = RetryEffect::None;
                         if format!("{err:?}").contains(ACK_LOSS_MARKER)
-                            && sc.faults.as_ref().is_some_and(|p| p.client_retry)
+                            && let Some(faults) = failing.as_deref().filter(|f| f.plan.client_retry)
                         {
                             client_retries += 1;
-                            let retry = Box::pin(exec_world_op(&db, &wop)).await;
-                            if let Err(retry_err) = &retry
-                                && !(matches!(retry_err, OmniError::RecoveryRequired { .. })
-                                    || is_legal_rejection(
-                                        retry_err,
-                                        &world,
-                                        &wop,
-                                        expected_conflict,
-                                    ))
-                            {
-                                detectors::violation(
-                                    DET_ACK_LOSS,
-                                    i,
-                                    format!(
-                                        "illegal RETRY failure after ack-loss (op={wop:?}): {retry_err:?}"
-                                    ),
-                                    "a retry against the client's own durable success fails only in cataloged shapes",
-                                );
-                            }
+                            let retry = Box::pin(retry_after_ack_loss(
+                                &db,
+                                &wop,
+                                &world,
+                                expected_conflict,
+                                faults,
+                                i,
+                            ))
+                            .await;
                             retry_effect = RetryEffect::from_result(&err, &retry);
                         }
                         // ack-loss failures MUST reconcile —
@@ -7120,6 +7198,92 @@ mod corruption_verb_tests {
 #[cfg(test)]
 mod retry_tests {
     use super::{ACK_LOSS_MARKER, EdgePair, OmniError, ReconcileOutcome, RetryEffect};
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn branch_create_retry_preserves_registered_and_ready_branches() {
+        use super::*;
+        use futures::FutureExt;
+        use omnigraph::seams::catalog::{BRANCH_CREATE_POST_ROW, BRANCH_CREATE_POST_TREE};
+
+        let _scenario = omnigraph::seams::FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("branches.omni");
+        let root = root.to_str().unwrap();
+        let db = Session::from_defaults(
+            Arc::new(Box::pin(Omnigraph::init(root, TEST_SCHEMA)).await.unwrap()),
+            SessionSettings::default(),
+        );
+        let faults = FailingStorage::quiet(Arc::new(ObjectStorageAdapter::local()), root.into());
+        let mut world = WorldModel::default();
+        for (name, window, ready) in [
+            ("registered", &BRANCH_CREATE_POST_ROW, false),
+            ("ready", &BRANCH_CREATE_POST_TREE, true),
+        ] {
+            let source = db.resolve_snapshot("main").await.unwrap();
+            let create = WorldOp::BranchCreate { name: name.into() };
+            {
+                let _stop = window.fire_always();
+                let err = Box::pin(exec_world_op(&db, &create)).await.unwrap_err();
+                assert!(err.to_string().contains(window.name()), "{err}");
+            }
+            let before = Box::pin(Omnigraph::open_read_only(root)).await.unwrap();
+            let version = before
+                .graph_manifest_version_of(ReadTarget::branch("main"))
+                .await
+                .unwrap();
+            let retry = Box::pin(retry_after_ack_loss(
+                &db, &create, &world, false, &faults, 0,
+            ))
+            .await;
+            assert!(
+                matches!(retry, Err(OmniError::BranchExists { branch, live }) if branch == name && live == name)
+            );
+
+            let fresh = Box::pin(Omnigraph::open_read_only(root)).await.unwrap();
+            assert_eq!(
+                fresh
+                    .graph_manifest_version_of(ReadTarget::branch("main"))
+                    .await
+                    .unwrap(),
+                version
+            );
+            assert!(
+                fresh
+                    .branch_list()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|branch| branch == name)
+            );
+            let read = Box::pin(fresh.snapshot_of(ReadTarget::branch(name))).await;
+            if ready {
+                assert!(read.is_ok(), "{read:?}");
+                assert_eq!(fresh.resolve_snapshot(name).await.unwrap(), source);
+                apply_world(&mut world, &create);
+            } else {
+                assert!(matches!(read, Err(OmniError::BranchNotReady { .. })));
+                apply_registered(&mut world, &create);
+            }
+        }
+
+        // A different live branch can also produce BranchExists. The lost
+        // request could not have registered the requested child in this case.
+        let child = WorldOp::BranchCreate {
+            name: "ready/child".into(),
+        };
+        let refused = std::panic::AssertUnwindSafe(retry_after_ack_loss(
+            &db, &child, &world, false, &faults, 0,
+        ))
+        .catch_unwind()
+        .await;
+        let violation = refused
+            .expect_err("a prefix collision cannot prove the original create")
+            .downcast::<detectors::Violation>()
+            .unwrap();
+        assert_eq!(violation.detector, DET_ACK_LOSS);
+    }
 
     #[test]
     fn retry_effect_distinguishes_pending_original_from_new_attempt() {

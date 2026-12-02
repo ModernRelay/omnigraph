@@ -3322,6 +3322,80 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
     )
 }
 
+/// A cold read combining two posting-backed text predicates, an indexed ID
+/// list and a scalar refinement. Measure the row evaluation of the scalar
+/// filter while both text indexes contain postings.
+fn boolean_text_filter_cost_rows(replay: &str) -> String {
+    const LABEL: &str = "BooleanTextFilter";
+    const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
+    const QUERY: &str = r#"
+query matching() {
+    match {
+        $d: Doc { open: true }
+        $d.@id in ["hit", "closed", "body", "summary"]
+        search($d.body, "needle")
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+"#;
+
+    struct BooleanTextFilter;
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for BooleanTextFilter {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_boolean_text_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let data = [
+                r#"{"type":"Doc","data":{"slug":"hit","body":"needle","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"closed","body":"needle","summary":"beacon","open":false}}"#,
+                r#"{"type":"Doc","data":{"slug":"body","body":"needle","summary":"other","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"summary","body":"other","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"outside","body":"needle","summary":"beacon","open":true}}"#,
+            ]
+            .join("\n");
+            writer.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(LABEL);
+            let matches = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERY,
+                    "matching",
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            assert_eq!(matches, serde_json::json!([{"d.slug": "hit"}]));
+        }
+    }
+
+    labeled_cost_rows(
+        format!("shared-memory://dst-boolean-text-cost-{replay}"),
+        &BooleanTextFilter,
+        LABEL,
+    )
+}
+
 /// A `nearest` read over the vector index the engine builds, on a freshly
 /// opened handle and again on the warm one. Before it uses the index, the scan
 /// reads the column's vector index details (issue #1297, through
@@ -3791,6 +3865,33 @@ fn carried_write_cost_rows(replay: &str) -> String {
             .unwrap();
         }
 
+        async fn person_key_index(db: &Omnigraph) -> String {
+            let table = snapshot_main(db)
+                .await
+                .unwrap()
+                .open_dataset("node:Person")
+                .await
+                .unwrap();
+            let column = db.catalog().system_columns.id;
+            assert_eq!(
+                table.index_coverage(column).await.unwrap(),
+                omnigraph::IndexCoverage::Indexed
+            );
+            let key = table.schema().field(column).unwrap().id;
+            let indices = table.load_indices().await.unwrap();
+            let index = indices
+                .iter()
+                .find(|index| index.fields == [key] && index.supports_eager_remap())
+                .expect("Person must have an address-domain key index");
+            assert!(
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty())
+            );
+            index.uuid.to_string()
+        }
+
         /// Compact on the writer's handle, on another thread and runtime,
         /// while the overtaken writer's thread waits: a server's optimize
         /// runs on the handle its writes use.
@@ -3905,13 +4006,36 @@ fn carried_write_cost_rows(replay: &str) -> String {
             Self::insert(&db, "plain").await;
             omnigraph_dst::cost::set_label("_carried_verify");
             assert_eq!(count_rows(&db, "node:Person").await, 12);
+
+            // Settle key coverage over the existing compacted fragments and
+            // the last append. This rewrite must move actual address-index
+            // entries and publish its replacement segment at the graph pin.
+            db.ensure_indices_as(None).await.unwrap();
+            let before = Self::person_key_index(&db).await;
+            omnigraph_dst::cost::set_label("OptimizeWithIndexRemap");
+            let report = db
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap();
+            omnigraph_dst::cost::set_label("_carried_verify");
+            assert!(
+                report
+                    .datasets
+                    .iter()
+                    .any(|stat| stat.type_key == "node:Person" && stat.fragments_removed > 0)
+            );
+            assert_ne!(Self::person_key_index(&db).await, before);
         }
     }
 
     labeled_cost_rows_of(
         format!("shared-memory://dst-carried-write-cost-{replay}"),
         &CarriedWriteCost,
-        &["CarriedInsert", "InsertAfterOptimize"],
+        &[
+            "CarriedInsert",
+            "InsertAfterOptimize",
+            "OptimizeWithIndexRemap",
+        ],
     )
 }
 
@@ -4966,6 +5090,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
+    table.push_str(&boolean_text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
     table.push_str(&vector_index_recovery_cost_rows("a"));
     table.push_str(&carried_write_cost_rows("a"));
@@ -4987,6 +5112,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
+    table2.push_str(&boolean_text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
     table2.push_str(&vector_index_recovery_cost_rows("b"));
     table2.push_str(&carried_write_cost_rows("b"));

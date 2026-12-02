@@ -25,9 +25,10 @@ must also be non-null; vector elements must convert to finite F32 values.
 Filters in the `match` block are applied before ranking, so `limit 10` means the
 top ten matches that satisfy the graph and property filters.
 
-A `bm25()` ordering reads every matching entity before applying the final
-limit. Equal scores are then ordered by entity identity, including when the
-smallest identity lies beyond the first search candidates. When a traversal
+A `bm25()` ordering reads every match before applying the final limit. Scores
+include statistics from indexed and newly appended rows, so an append can
+change the scores and order of earlier matches. Equal scores are ordered by
+entity identity even beyond the first search candidates. When a traversal
 constrains the ranked variable, the scan first takes the entities that can
 satisfy the traversal's first hop: those with a neighbor over its edge, and
 when the traversal is a single hop whose destination carries a property

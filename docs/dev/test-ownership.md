@@ -408,23 +408,26 @@ publishes keep it; this journey calls no `upgrade`. The predecessor builds full-
 nullable outer vectors, an uncovered search tail, branches and history. Cold
 candidate reads must leave its whole root unchanged, including index UUIDs and
 analyzer certificates. Candidate writes, an explicit full-text rebuild, optimize and cleanup are followed by
-predecessor reads of the new state and retained snapshots, including an old
-untrained analyzer declaration and newly built candidate postings. Finally the test
+reads of the new state and retained snapshots. Each analyzer generation reads
+its own full-text postings and refuses the other generation, including an old
+untrained declaration on the candidate and rebuilt postings on the predecessor. Finally the test
 restores its offline whole-root byte-copy backup at the original path and reads
 it with both binaries. This qualifies those exercised shapes, not arbitrary
 external Lance datasets or every possible downgrade.
 
-The stamp-13 journey needs the `stamp-13` row, the last main commit that wrote
-stamp 13, built from source. It proves its predecessor by behaviour (that binary's `snapshot --json` reports
-`internal_schema_version` 13 and the current `upgrade --check` observes 13),
-builds branches, a merge, a deleted branch, a recreated one and a fork of a
-deleted branch with the old binary, upgrades, and compares commit history,
-rows, `cleanup` and a backup restore after it.
+The `stamp-13` row is built from the last main commit that wrote format 13.
+Its `snapshot --json` and the current `upgrade --check` must both report 13.
+The journey converts native-addressable branches with a merge and a fork,
+and compares their rows and history through cleanup and an offline backup
+restore. The original writer then retires the restored fork's parent. Its
+archive remains without a native ref, and both checking and executing the
+upgrade must refuse without changing any source object.
 
 The 0.11.x journeys need the released CLIs, rows `release-0.11.0` (writes
 stamp 9) and `release-0.10.0`.
-`genuine_v0_11_0_storage_upgrade_preserves_history` runs the same script as
-the stamp-13 journey plus a schema apply (a new type and a nullable property
+`genuine_v0_11_0_storage_upgrade_preserves_history` also deletes and recreates
+a branch, reads a deleted parent's commit through its child and applies a schema
+change (a new type and a nullable property
 on the existing `Doc`, with a commit before and one after it) and an
 `optimize` with the old binary, asserts that the three root schema objects
 are byte-identical after `completed`, and compares what the two commits
@@ -782,7 +785,10 @@ runs one repetition with the same two binaries over a prefix of a bucket:
 the apply onto the prefix, the lock read from `cluster status`, the server
 started on the prefix, and the root's deletion. It returns early without
 `OMNIGRAPH_S3_TEST_BUCKET`, and the RustFS job of `ci.yml` enrolls it after
-the call that leaves the binaries in `target/debug`. The release tests of
+the call that leaves the binaries in `target/debug`. In CI the benchmark
+reads the RustFS version and digest from `OMNIGRAPH_S3_TEST_RUSTFS_IMAGE`,
+the exact image the job starts. Local tests without that variable use a
+synthetic benchmark identity. The release tests of
 `tests/integration/cli.rs` named `the_rebuild_route_…` own the owner loop end
 to end. Each returns early unless the build is release and
 `OMNIGRAPH_BENCH_PRODUCT` and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the

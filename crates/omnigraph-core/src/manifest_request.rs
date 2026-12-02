@@ -145,16 +145,10 @@ pub fn request_error_class(error: &Error) -> &'static str {
     }
 }
 
-/// Classify a manifest put's failure by the typed error the store returned,
-/// with the storage crate's classification on a repeating client.
-///
-/// Lance's own "not found" is a refusal. The handler cannot tell Lance's
-/// provider from a storage scope's single-attempt client, so it takes the
-/// client to repeat requests: an authorization failure and a join error can
-/// then follow an earlier internal attempt that the server applied. A local
-/// filesystem failure is ambiguous too, by the shared rule: Lance's Windows
-/// rename handler can create the manifest before deleting its staging file
-/// fails. An error that is not the store's is ambiguous.
+/// Classify a single conditional create (manifest or tag) using the storage
+/// crate's rules for a client that may have retried the request. The caller
+/// must know the error came from the create. With a compound commit handler,
+/// even a missing-object error can come from a read after publication.
 pub fn classify_failed_request(error: &Error) -> FailedRequest {
     match error {
         Error::NotFound { .. } => FailedRequest::Refused,

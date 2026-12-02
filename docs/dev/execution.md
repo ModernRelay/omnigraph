@@ -588,9 +588,9 @@ indexes and storage/runtime caches have separate lifetimes.
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
 them with the query's `TaskContext`. `WorkMemory::stream` preserves a declared
-ordering when combining partitions and wraps each scan-plan `SortExec` input in
-`HardCapBatchSizeExec`, capped at one quarter of the query memory budget and at
-most 37.5 MiB.
+ordering when combining partitions and caps each scan-plan `SortExec` input at one quarter of the
+query memory budget and at most 37.5 MiB. Lance splits and deep-copies oversized
+batches. If a single copied row exceeds the cap, the scan reports its measured bytes.
 The outer plan's `SortExec` is omnigraph's and holds its whole input under the
 pool instead. Retained scan batches are admitted through the shared Arrow
 accounting.

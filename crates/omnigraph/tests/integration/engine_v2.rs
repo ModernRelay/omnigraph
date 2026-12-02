@@ -800,8 +800,8 @@ async fn explain_search_uses_vector_params_without_initializing_embeddings() {
     }
 }
 
-/// An RRF order over a cross join whose right input crosses the 8,192-row
-/// batch boundary. GQT owns the rows; it cannot observe operators or batches.
+/// RRF over a cross join fed by multiple scan batches. The scan gathers whole
+/// Lance batches, so one delivery can cross the session's target row count.
 #[tokio::test]
 #[serial]
 async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
@@ -809,10 +809,15 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
     use std::fmt::Write;
 
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    n: I64\n    text: String @index\n}\nnode Probe {\n    slug: String @key\n    n: I64\n}\n";
-    const PROBE_ROWS: usize = 8193;
-    let mut seed = String::from(
-        "{\"type\": \"Doc\", \"data\": {\"slug\": \"best\", \"n\": 8192, \"text\": \"needle needle needle needle filler\"}}\n\
-         {\"type\": \"Doc\", \"data\": {\"slug\": \"worse\", \"n\": 0, \"text\": \"needle filler\"}}\n",
+    // A scan gathers whole batches up to the 8,192-row target, including the
+    // batch that crosses it. Put a survivor at each end of two target widths.
+    const PROBE_ROWS: usize = 2 * 8192 + 1;
+    let mut seed = format!(
+        "{{\"type\": \"Doc\", \"data\": {{\"slug\": \"best\", \"n\": {}, \"text\": \"needle needle needle needle filler\"}}}}\n",
+        PROBE_ROWS - 1
+    );
+    seed.push_str(
+        "{\"type\": \"Doc\", \"data\": {\"slug\": \"worse\", \"n\": 0, \"text\": \"needle filler\"}}\n",
     );
     for n in 0..PROBE_ROWS {
         writeln!(
@@ -880,7 +885,8 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
         "the ranked query must execute its cross join"
     );
     for join in joins {
-        assert_eq!(join.values.get("input_rows"), Some(&8193));
+        assert_eq!(join.values.get("input_rows"), Some(&PROBE_ROWS));
+        assert_eq!(join.output_rows, 2, "one pair must survive from each end");
         assert!(
             join.values
                 .get("input_batches")
