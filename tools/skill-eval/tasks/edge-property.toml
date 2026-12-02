@@ -1,0 +1,27 @@
+area = "query"
+prompt = '''
+People log weekly hours on the projects they work on. Write a read query named
+`project_hours` in `queries.gq` that takes a project slug as a parameter named
+`project` and returns each contributor's name with their hours on that
+project, most hours first. Run it for `p-engine`.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query project_hours($project: String) {
+    match {
+        $j: Project { slug: $project }
+        $p $w:worksOn $j
+    }
+    return { $p.name, $w.hours }
+    order { $w.hours desc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "project_hours"
+params = { project = "p-engine" }
+ordered = true
+rows = [["Alice", 30], ["Bob", 20], ["Dan", 5]]

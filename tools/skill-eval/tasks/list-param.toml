@@ -1,0 +1,25 @@
+area = "query"
+prompt = '''
+Write a read query named `people_named` in `queries.gq` that takes a list of
+person slugs as one parameter named `slugs` and returns the name of each
+matching person, in a single query rather than one per slug. Run it for
+`alice`, `erin` and `zed`.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query people_named($slugs: [String]) {
+    match {
+        $p: Person
+        $p.slug in $slugs
+    }
+    return { $p.name }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "people_named"
+params = { slugs = ["alice", "erin", "zed"] }
+rows = [["Alice"], ["Erin"]]

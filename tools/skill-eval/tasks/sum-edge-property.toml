@@ -1,0 +1,26 @@
+area = "query"
+prompt = '''
+Write a read query named `team_hours` in `queries.gq` that returns, for each
+team, its name and the total weekly hours people log on the projects the team
+owns, highest total first. Run it.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query team_hours() {
+    match {
+        $t: Team
+        $t owns $j
+        $p $w:worksOn $j
+    }
+    return { $t.name, sum($w.hours) as hours }
+    order { hours desc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "team_hours"
+ordered = true
+rows = [["Web", 70], ["Core", 55], ["Data", 40]]

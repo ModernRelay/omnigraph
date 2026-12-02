@@ -1,0 +1,22 @@
+area = "query"
+prompt = '''
+Write a read query named `idle_people` in `queries.gq` that returns the name of
+every person who works on no project. Run it.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query idle_people() {
+    match {
+        $p: Person
+        not { $p worksOn $_ }
+    }
+    return { $p.name }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "idle_people"
+rows = [["Grace"]]

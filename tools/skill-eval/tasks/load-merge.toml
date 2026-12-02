@@ -1,0 +1,40 @@
+area = "load"
+files = ["updates.jsonl"]
+prompt = '''
+`updates.jsonl` holds corrected and new records from HR in Omnigraph's load
+format. Apply it to the graph, keeping everything that is already there.
+'''
+solution = '''
+omnigraph load --data updates.jsonl --mode merge --target ./graph.omni
+'''
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person } return { count($p) as n } }
+'''
+rows = [[8]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "bob" } } return { $p.level } }
+'''
+rows = [[3]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() {
+    match { $p: Person { slug: "ivan" } $p memberOf $t $p $w:worksOn $j }
+    return { $t.slug, $j.slug, $w.hours }
+}
+'''
+rows = [["t-web", "p-site", 15]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person $p $w:worksOn $j } return { count($w.hours) as n } }
+'''
+rows = [[8]]

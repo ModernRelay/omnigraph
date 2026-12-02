@@ -1,0 +1,36 @@
+area = "query"
+prompt = '''
+Write a read query named `team_contributors` in `queries.gq` that takes a team
+slug as a parameter named `team` and returns the names of the people who work
+on any project that team owns, each person once, sorted by name. Run it for
+the team `t-web`.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query team_contributors($team: String) {
+    match {
+        $t: Team { slug: $team }
+        $t owns $proj
+        $p worksOn $proj
+    }
+    return distinct { $p.name }
+    order { $p.name asc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "team_contributors"
+params = { team = "t-web" }
+ordered = true
+rows = [["Carol"], ["Frank"]]
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "team_contributors"
+params = { team = "t-core" }
+ordered = true
+rows = [["Alice"], ["Bob"], ["Dan"]]

@@ -1,0 +1,25 @@
+area = "query"
+prompt = '''
+Write a read query named `team_sizes` in `queries.gq` that returns, for every
+team, the team's name and its number of members, largest team first and ties
+by team name. Run it.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query team_sizes() {
+    match {
+        $t: Team
+        $p memberOf $t
+    }
+    return { $t.name, count($p) as members }
+    order { members desc, $t.name asc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "team_sizes"
+ordered = true
+rows = [["Core", 3], ["Data", 2], ["Web", 2]]

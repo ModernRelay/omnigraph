@@ -1,0 +1,24 @@
+area = "search"
+prompt = '''
+Write a read query named `find_projects` in `queries.gq` that takes a search
+string parameter named `q` and returns the slug of every project whose
+description matches it with full-text search. Run it with the word `graph`.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query find_projects($q: String) {
+    match {
+        $p: Project
+        search($p.description, $q)
+    }
+    return { $p.slug }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "find_projects"
+params = { q = "graph" }
+rows = [["p-engine"], ["p-viz"]]

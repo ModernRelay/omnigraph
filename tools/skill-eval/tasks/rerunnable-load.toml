@@ -1,0 +1,42 @@
+area = "load"
+files = ["links.jsonl"]
+prompt = '''
+`links.jsonl` holds new project assignments. A nightly job will apply this file
+more than once, so write `apply.sh`, a script that loads it into the graph in a
+way that running it again never creates duplicates or loses existing data. You
+may change `links.jsonl` if you need to. Run `apply.sh` twice.
+'''
+solution = '''
+python3 - <<'PY'
+import json
+rows = [json.loads(l) for l in open("links.jsonl")]
+with open("links.jsonl", "w") as f:
+    for r in rows:
+        r["id"] = f"worksOn-{r['from']}-{r['to']}"
+        f.write(json.dumps(r) + "\n")
+PY
+cat > apply.sh <<'SH'
+#!/bin/sh
+exec omnigraph load --data links.jsonl --mode merge --target ./graph.omni
+SH
+chmod +x apply.sh
+./apply.sh && ./apply.sh
+'''
+
+[[checks]]
+run = "sh"
+cmd = "sh ./apply.sh >/dev/null 2>&1"
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person $p $w:worksOn $j } return { count($w.hours) as n } }
+'''
+rows = [[9]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "grace" } $p $w:worksOn $j } return { $j.slug, $w.hours } }
+'''
+rows = [["p-ingest", 12]]

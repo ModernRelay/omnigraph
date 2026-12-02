@@ -1,0 +1,25 @@
+area = "query"
+prompt = '''
+Write a read query named `not_senior` in `queries.gq` that returns the name of
+every person whose level is not above 3, including people with no level
+recorded, sorted by name. Run it.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query not_senior() {
+    match {
+        $p: Person
+        not ($p.level > 3) or $p.level is null
+    }
+    return { $p.name }
+    order { $p.name asc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "not_senior"
+ordered = true
+rows = [["Bob"], ["Carol"], ["Erin"], ["Frank"], ["Grace"]]

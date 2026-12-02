@@ -1,0 +1,56 @@
+area = "mutation"
+prompt = '''
+Frank's slug was mistyped when he was added: it should be `franklin`, not
+`frank`. Change it, keeping all of his data and every link to and from him.
+'''
+solution = '''
+cat > mutations.gq <<'GQ'
+query add_franklin() {
+    insert Person { slug: "franklin", name: "Frank", role: "engineer", joined: date("2024-06-01") }
+    insert MemberOf { from: "franklin", to: "t-web" }
+    insert WorksOn { from: "franklin", to: "p-site", hours: 35 }
+    insert Mentors { from: "carol", to: "franklin" }
+}
+
+query drop_frank() {
+    delete Person where slug = "frank"
+}
+GQ
+omnigraph mutate add_franklin --query mutations.gq --target ./graph.omni
+omnigraph mutate drop_frank --query mutations.gq --target ./graph.omni
+'''
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "franklin" } $p memberOf $t } return { $p.name, $p.role, $p.joined, $t.slug } }
+'''
+rows = [["Frank", "engineer", "2024-06-01", "t-web"]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "franklin" } $p $w:worksOn $j } return { $j.slug, $w.hours } }
+'''
+rows = [["p-site", 35]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $f: Person { slug: "franklin" } $m mentors $f } return { $m.slug } }
+'''
+rows = [["carol"]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "frank" } } return { $p.slug } }
+'''
+rows = []
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person } return { count($p) as n } }
+'''
+rows = [[7]]

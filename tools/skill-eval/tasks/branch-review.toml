@@ -1,0 +1,31 @@
+area = "branch"
+prompt = '''
+On a new branch named `review/mentoring`, record that Grace (`grace`) mentors
+Erin (`erin`). Confirm the change is visible on the branch but not yet on
+main, then merge the branch into main and delete it.
+'''
+solution = '''
+omnigraph branch create review/mentoring --target ./graph.omni
+printf '%s\n' '{"edge":"Mentors","from":"grace","to":"erin"}' > mentoring.jsonl
+omnigraph load --data mentoring.jsonl --mode append --branch review/mentoring --target ./graph.omni
+omnigraph branch merge review/mentoring --into main --target ./graph.omni
+omnigraph branch delete review/mentoring --target ./graph.omni
+'''
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $a: Person { slug: "grace" } $a mentors $b } return { $b.slug } }
+'''
+rows = [["erin"]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $a: Person $a mentors $b } return { count($b) as n } }
+'''
+rows = [[4]]
+
+[[checks]]
+run = "sh"
+cmd = "! omnigraph branch list --target ./graph.omni 2>/dev/null | grep -q 'review/mentoring'"

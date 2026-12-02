@@ -1,0 +1,33 @@
+area = "schema"
+prompt = '''
+The company now hires researchers. Add `researcher` as a role people can
+have, then add Ivy (slug `ivy`), a researcher who joined on 2026-11-01 and has
+no level yet, to the Data team (`t-data`).
+'''
+solution = '''
+omnigraph schema show --target ./graph.omni > current.pg 2>/dev/null
+sed 's/enum(engineer, designer, manager)/enum(engineer, designer, manager, researcher)/' current.pg > next.pg
+omnigraph schema apply --schema next.pg --target ./graph.omni
+omnigraph mutate -e 'query a() { insert Person { slug: "ivy", name: "Ivy", role: "researcher", joined: date("2026-11-01") } insert MemberOf { from: "ivy", to: "t-data" } }' --target ./graph.omni
+'''
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "ivy" } $p memberOf $t } return { $p.name, $p.role, $p.joined, $t.slug } }
+'''
+rows = [["Ivy", "researcher", "2026-11-01", "t-data"]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person { slug: "ivy" } $p.level is null } return { $p.slug } }
+'''
+rows = [["ivy"]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person } return { count($p) as n } }
+'''
+rows = [[8]]

@@ -1,0 +1,35 @@
+{"type":"Team","data":{"slug":"t-core","name":"Core"}}
+{"type":"Team","data":{"slug":"t-web","name":"Web"}}
+{"type":"Team","data":{"slug":"t-data","name":"Data"}}
+{"type":"Person","data":{"slug":"alice","name":"Alice","role":"engineer","level":4,"joined":"2021-03-01"}}
+{"type":"Person","data":{"slug":"bob","name":"Bob","role":"engineer","level":2,"joined":"2022-07-15"}}
+{"type":"Person","data":{"slug":"carol","name":"Carol","role":"designer","level":3,"joined":"2020-01-10"}}
+{"type":"Person","data":{"slug":"dan","name":"Dan","role":"manager","level":5,"joined":"2019-05-20"}}
+{"type":"Person","data":{"slug":"erin","name":"Erin","role":"engineer","level":3,"joined":"2023-02-01"}}
+{"type":"Person","data":{"slug":"frank","name":"Frank","role":"engineer","joined":"2024-06-01"}}
+{"type":"Person","data":{"slug":"grace","name":"Grace","role":"engineer","level":3,"joined":"2021-11-11"}}
+{"type":"Project","data":{"slug":"p-engine","title":"Query engine","status":"active","budget":500000,"description":"Rewrite the graph query engine for faster traversal."}}
+{"type":"Project","data":{"slug":"p-site","title":"Marketing site","status":"active","budget":80000,"description":"Refresh the public website and its docs."}}
+{"type":"Project","data":{"slug":"p-ingest","title":"Ingest pipeline","status":"paused","description":"Stream product events into the warehouse."}}
+{"type":"Project","data":{"slug":"p-viz","title":"Graph explorer","status":"done","budget":120000,"description":"Interactive graph visualisation for analysts."}}
+{"edge":"MemberOf","from":"alice","to":"t-core"}
+{"edge":"MemberOf","from":"bob","to":"t-core"}
+{"edge":"MemberOf","from":"dan","to":"t-core"}
+{"edge":"MemberOf","from":"carol","to":"t-web"}
+{"edge":"MemberOf","from":"frank","to":"t-web"}
+{"edge":"MemberOf","from":"erin","to":"t-data"}
+{"edge":"MemberOf","from":"grace","to":"t-data"}
+{"edge":"Owns","from":"t-core","to":"p-engine"}
+{"edge":"Owns","from":"t-web","to":"p-site"}
+{"edge":"Owns","from":"t-data","to":"p-ingest"}
+{"edge":"Owns","from":"t-web","to":"p-viz"}
+{"edge":"Mentors","from":"dan","to":"alice"}
+{"edge":"Mentors","from":"alice","to":"bob"}
+{"edge":"Mentors","from":"carol","to":"frank"}
+{"edge":"WorksOn","from":"alice","to":"p-engine","data":{"hours":30}}
+{"edge":"WorksOn","from":"bob","to":"p-engine","data":{"hours":20}}
+{"edge":"WorksOn","from":"dan","to":"p-engine","data":{"hours":5}}
+{"edge":"WorksOn","from":"carol","to":"p-site","data":{"hours":25}}
+{"edge":"WorksOn","from":"carol","to":"p-viz","data":{"hours":10}}
+{"edge":"WorksOn","from":"frank","to":"p-site","data":{"hours":35}}
+{"edge":"WorksOn","from":"erin","to":"p-ingest","data":{"hours":40}}

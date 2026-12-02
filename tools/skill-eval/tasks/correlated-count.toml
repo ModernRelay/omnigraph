@@ -1,0 +1,31 @@
+area = "query"
+prompt = '''
+Write a read query named `big_teams` in `queries.gq` that takes a number
+parameter named `least` and returns the name of every team with at least that
+many members. Run it with 3.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query big_teams($least: I64) {
+    match {
+        $t: Team
+        count { $p memberOf $t } >= $least
+    }
+    return { $t.name }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "big_teams"
+params = { least = 3 }
+rows = [["Core"]]
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "big_teams"
+params = { least = 2 }
+rows = [["Core"], ["Web"], ["Data"]]

@@ -1,0 +1,25 @@
+area = "query"
+prompt = '''
+Write a read query named `senior_engineers` in `queries.gq` that returns the
+name and level of every person whose role is engineer and whose level is at
+least 3, highest level first, then by name. Run it against the graph.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query senior_engineers() {
+    match {
+        $p: Person { role: "engineer" }
+        $p.level >= 3
+    }
+    return { $p.name, $p.level }
+    order { $p.level desc, $p.name asc }
+}
+GQ
+'''
+
+[[checks]]
+run = "query"
+file = "queries.gq"
+query = "senior_engineers"
+ordered = true
+rows = [["Alice", 4], ["Erin", 3], ["Grace", 3]]
