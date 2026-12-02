@@ -148,7 +148,7 @@ impl ComputeWeight {
 
     /// Bulk work that can occupy `cores` cores: at least one. A request above
     /// the class capacity is granted the capacity and runs alone (the oversize
-    /// rule of Lance's partition budget and of Postgres' parallel workers),
+    /// rule of Lance's partition budget and of designs that run with fewer workers),
     /// never refused for ever.
     pub const fn bulk(cores: u32) -> Self {
         Self {
