@@ -124,10 +124,11 @@ compute weight (`compute_inflight_max`), an accepted run takes its weight
 before it starts, waits for it at most 10 seconds in first-in first-out order,
 and the record says `accepted` while it waits. `timings.queued_ms` includes that
 wait and `timings.compute_ms` does not. A run that does not get its weight in
-time ends `failed`, with the reason `bulk compute operations in flight are at
-the limit of N; the operation did not start`: nothing ran and nothing was
-published, and the same request under a new operation id can be submitted
-again. A cancel or a server shutdown during the wait ends the run `cancelled`.
+time ends `failed`, with a reason that starts `[bulk_compute_unavailable]` and
+ends `the operation did not start`: nothing ran and nothing was published, and
+the same request under a new operation id can be submitted again. A budget of
+one (`compute_inflight_max=1`) derives a bulk capacity of zero and refuses every
+run at once; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
 
 ## From the CLI
 

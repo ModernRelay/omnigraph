@@ -922,6 +922,22 @@ async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue
             "{route}: {refused}"
         );
     }
+    // The refusal is typed: its class, capacity and when to come back, with a
+    // `Retry-After` from the class's estimate and not the global default.
+    let response = app
+        .clone()
+        .oneshot(json_post("/query", &read))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    let typed: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        typed["compute_refusal"],
+        json!({"class": "serving", "cap": 1, "waited_ms": 0, "retry_after_ms": 1000}),
+        "{typed}"
+    );
     let (status, _) =
         json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
     assert_eq!(
@@ -980,6 +996,7 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
     let refused: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(
@@ -991,6 +1008,13 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
         message.contains("bulk compute operations in flight") && message.contains("did not start"),
         "{refused}"
     );
+    // Typed as the bulk class, with the time it waited, so a client need not
+    // parse the text to tell it from a serving refusal.
+    let typed = &refused["compute_refusal"];
+    assert_eq!(typed["class"], "bulk", "{refused}");
+    assert_eq!(typed["cap"], 1, "{refused}");
+    assert!(typed["waited_ms"].as_u64().unwrap() >= 300, "{refused}");
+    assert_eq!(typed["retry_after_ms"], 1000, "{refused}");
     // The read class keeps its share: a read runs while bulk is spent.
     let (status, answered) = json_response(&app, json_post("/query", &read)).await;
     assert_eq!(status, StatusCode::OK, "{answered}");

@@ -146,7 +146,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
-        doc: "how many compute operations a server runs at once: read queries, mutations, loads and merges; one more is refused with 429; `0` is unlimited; read once when the server starts; a count of operations, not of cores, and not per actor",
+        doc: "the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; `0` is unlimited; read once when the server starts; a claim and not a measurement of cores, and not per actor",
     },
     SettingSpec {
         name: "bulk_compute_max",
@@ -158,7 +158,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Process,
         read: ReadAt::Start,
         env: "OMNIGRAPH_BULK_COMPUTE_MAX",
-        doc: "the most compute weight bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; a bulk operation waits a bounded time for weight, then is refused with 429; `0` is half of `compute_inflight_max`, rounded up, and no limit while that is unlimited; read once when the server starts",
+        doc: "the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts",
     },
     SettingSpec {
         name: "stage_write_concurrency",

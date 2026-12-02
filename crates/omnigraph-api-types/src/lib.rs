@@ -2495,6 +2495,12 @@ pub struct ReadinessOutput {
     /// derived share; absent when unlimited.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bulk_compute_max: Option<u64>,
+    /// The compute weight held now, in cores claimed.
+    pub compute_held: u64,
+    /// The part of `compute_held` held by bulk operations.
+    pub bulk_compute_held: u64,
+    /// Bulk operations waiting for weight.
+    pub bulk_compute_waiting: u64,
     /// The process CPU budget and the pool sizes derived from it. Absent when
     /// the host embedding the server did not install one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2798,6 +2804,31 @@ pub struct ResourceLimitOutput {
     pub resource: String,
     pub limit: u64,
     pub actual: u64,
+}
+
+/// Which class of compute work a refusal is about: *serving* work (a read
+/// query, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,
+/// `changes baseline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeClass {
+    Serving,
+    Bulk,
+}
+
+/// A request refused with HTTP 429 because the compute weight in flight is at
+/// its limit. The operation did not start. A serving refusal is immediate and
+/// worth retrying soon; a bulk refusal came after `waited_ms` in the bulk
+/// queue. `retry_after_ms` is an estimate from how long operations of that
+/// class recently held their weight, and `Retry-After` carries it in seconds.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ComputeRefusalOutput {
+    pub class: ComputeClass,
+    /// The class capacity in cores claimed; `0` is a class that admits nothing
+    /// until `bulk_compute_max` is set.
+    pub cap: u64,
+    pub waited_ms: u64,
+    pub retry_after_ms: u64,
 }
 
 /// Normalized half-open range details for an unsatisfiable managed Blob read.
@@ -3127,6 +3158,10 @@ pub struct ErrorOutput {
     /// rejected attempt has no durable effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_limit: Option<ResourceLimitOutput>,
+    /// Set with HTTP 429 when the compute weight in flight is at its limit:
+    /// which class refused, its capacity, the wait, and when to come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_refusal: Option<ComputeRefusalOutput>,
     /// Set with HTTP 416 for a valid but unsatisfiable managed Blob byte range.
     /// `start..end` is half-open and `length` is the selected Blob length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3203,6 +3238,7 @@ impl ErrorOutput {
             writer_fenced: None,
             key_conflict: None,
             resource_limit: None,
+            compute_refusal: None,
             blob_range: None,
             external_blob_source: None,
             recovery_required: None,

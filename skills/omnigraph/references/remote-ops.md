@@ -96,10 +96,14 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the operation did not start, a read or a write. An `export` or a
-  change baseline waits up to 10 seconds for compute weight before it is refused; a recorded
-  `optimize` that cannot get its weight ends its record `failed` ("did not start") and is
-  submitted again under a new operation id.
+- `429 Too Many Requests`: the operation did not start, a read or a write. A compute refusal
+  carries `compute_refusal` (`class` `serving` or `bulk`, `cap`, `waited_ms`, `retry_after_ms`)
+  and a `Retry-After` from that class's recent hold times: a serving refusal is immediate and
+  worth retrying in about a second; a bulk refusal (`export`, change baseline) came after a wait
+  of up to 10 seconds, so back off for the `Retry-After`. A recorded `optimize` that cannot get
+  its weight ends its record `failed` with a reason starting `[bulk_compute_unavailable]` and is
+  submitted again under a new operation id. With `class: bulk` and `cap: 0` no bulk operation is
+  admitted until the operator sets `bulk_compute_max`; do not retry.
   Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - Structured `read_set_conflict` means the branch was recreated or its schema
