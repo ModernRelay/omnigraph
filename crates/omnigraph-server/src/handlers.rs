@@ -9,7 +9,9 @@ use crate::operations::OwnedResult;
 use crate::redacted_cause::RedactedCause;
 use crate::registry::{GraphEntry, StartupFailure};
 use crate::serving::{GraphRequest, ServingView};
-use crate::workload::{AdmissionGuard, COMPUTE_WEIGHT_OPERATION, IngressLease, WorkloadController};
+use crate::workload::{
+    self, AdmissionGuard, COMPUTE_WEIGHT_OPERATION, ComputeWeight, IngressLease, WorkloadController,
+};
 use futures::StreamExt;
 use omnigraph::Session;
 use omnigraph::db::{BranchCreated, MergeResult, SnapshotId};
@@ -126,6 +128,8 @@ pub(crate) async fn server_ready(
             .collect::<Vec<_>>();
         tokio::spawn(ticket.run(engines));
     }
+    // One snapshot, so the three held figures describe the same instant.
+    let compute = state.workload.snapshot();
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -150,6 +154,14 @@ pub(crate) async fn server_ready(
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
         index_counts: coverage,
         compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
+        bulk_compute_max: state
+            .workload
+            .limits()
+            .class_cap(workload::ComputeClass::Bulk)
+            .map(u64::from),
+        compute_held: compute.compute_count,
+        bulk_compute_held: compute.bulk_compute_count,
+        bulk_compute_waiting: compute.bulk_waiting as u64,
         cpu_budget: omnigraph::cpu_budget::installed()
             .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };
@@ -1724,6 +1736,15 @@ pub(crate) async fn server_export(
             target_branch: None,
         },
     )?;
+    // Bulk compute weight comes first and is held for the whole stream: an
+    // export is long, so a few must not take the capacity reads need. It waits
+    // a bounded time for its turn and is then refused with 429, before it
+    // holds graph authority or transport memory.
+    let compute = state
+        .workload
+        .compute(ComputeWeight::EXPORT)
+        .await
+        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the root cut so
     // a saturated client population can never hold graph authority while it
     // waits for process memory. Both operations finish before the 200 headers.
@@ -1744,6 +1765,7 @@ pub(crate) async fn server_export(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
+            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             // The producer half prevents disconnect from recycling queue bytes
@@ -5212,6 +5234,15 @@ pub(crate) async fn server_changes_baseline(
             target_branch: None,
         },
     )?;
+    // Bulk compute weight comes first and is held for the whole stream: an
+    // export is long, so a few must not take the capacity reads need. It waits
+    // a bounded time for its turn and is then refused with 429, before it
+    // holds graph authority or transport memory.
+    let compute = state
+        .workload
+        .compute(ComputeWeight::EXPORT)
+        .await
+        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the cut so a
     // saturated client population can never hold graph authority while it
     // waits for process memory (the served-export ordering).
@@ -5233,6 +5264,7 @@ pub(crate) async fn server_changes_baseline(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
+            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             let _producer_queue_lease = producer_queue_lease;

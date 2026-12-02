@@ -11392,7 +11392,7 @@
             }
           },
           "429": {
-            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help); too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -15519,6 +15519,48 @@
           }
         }
       },
+      "ComputeClass": {
+        "type": "string",
+        "description": "Which class of compute work a refusal is about: *serving* work (a read\nquery, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,\n`changes baseline`).",
+        "enum": [
+          "serving",
+          "bulk"
+        ]
+      },
+      "ComputeRefusalOutput": {
+        "type": "object",
+        "description": "A request refused with HTTP 429 because the compute weight in flight is at\nits limit. The operation did not start. A serving refusal is immediate and\nworth retrying soon; a bulk refusal came after `waited_ms` in the bulk\nqueue. `retry_after_ms` is an estimate from how long operations of that\nclass recently held their weight, and `Retry-After` carries it in seconds.",
+        "required": [
+          "class",
+          "cap",
+          "waited_ms"
+        ],
+        "properties": {
+          "cap": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The class capacity in cores claimed; `0` is a class that admits nothing\nuntil `bulk_compute_max` is set.",
+            "minimum": 0
+          },
+          "class": {
+            "$ref": "#/components/schemas/ComputeClass"
+          },
+          "retry_after_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When to come back. Absent when no retry can succeed until the operator\nchanges the configuration (`class: bulk` with `cap: 0`); the response\nthen has no `Retry-After` either.",
+            "minimum": 0
+          },
+          "waited_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "CpuAllowanceOutput": {
         "type": "object",
         "description": "The CPUs a process may use, and who chose that number.",
@@ -15931,6 +15973,17 @@
           "code": {
             "$ref": "#/components/schemas/ErrorCode",
             "description": "The failure's registry code. Servers set it on every error response; it\nis absent only from a body built outside a server."
+          },
+          "compute_refusal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComputeRefusalOutput",
+                "description": "Set with HTTP 429 when the compute weight in flight is at its limit:\nwhich class refused, its capacity, the wait, and when to come back."
+              }
+            ]
           },
           "diagnostic": {
             "oneOf": [
@@ -17436,7 +17489,10 @@
           "ready_graph_count",
           "loading_graph_count",
           "blocked_graph_count",
-          "shutdown_grace_seconds"
+          "shutdown_grace_seconds",
+          "compute_held",
+          "bulk_compute_held",
+          "bulk_compute_waiting"
         ],
         "properties": {
           "blocked_graph_count": {
@@ -17450,6 +17506,33 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
+          },
+          "bulk_compute_held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `compute_held` held by bulk operations.",
+            "minimum": 0
+          },
+          "bulk_compute_max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most compute weight bulk operations (`optimize`, `export`, a change\nbaseline) hold at once, from the `bulk_compute_max` setting or its\nderived share; absent when unlimited.",
+            "minimum": 0
+          },
+          "bulk_compute_waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bulk operations waiting for weight.",
+            "minimum": 0
+          },
+          "compute_held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The compute weight held now, in cores claimed.",
+            "minimum": 0
           },
           "compute_inflight_max": {
             "type": [

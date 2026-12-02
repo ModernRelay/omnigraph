@@ -585,6 +585,7 @@ impl GraphClient {
                 SettingId::RrfPlan
                 | SettingId::CpuThreads
                 | SettingId::ComputeInflightMax
+                | SettingId::BulkComputeMax
                 | SettingId::StageWriteConcurrency
                 | SettingId::ExplainDumpDir => {
                     bail!(
