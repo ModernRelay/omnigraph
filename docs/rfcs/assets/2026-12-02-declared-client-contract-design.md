@@ -1,7 +1,7 @@
 # Omnigraph client contract: versioning and compatibility design
 
 Date: 2026-12-02. Status: design proposal. Nothing was filed, opened or posted in the run that produced this
-document. The companion RFC draft, ready to open, is [`rfc.md`](../2026-12-02-declared-client-contract.md).
+document. The companion RFC is [the declared client contract RFC](../2026-12-02-declared-client-contract.md).
 
 Revisions read (permalinks in this document are to these):
 
@@ -21,7 +21,65 @@ what is measured is stated as measured, the rest is read from code.
 
 ---
 
+## Revision: envelope version (current; supersedes what follows where it differs)
+
+This revision (2026-12-04) replaces the release-tied dotted contract identifier with a small integer **envelope version** and
+a real range. Everything below this section was written for the dotted identifier; where it differs, this section governs.
+The measurement in section 1.2, the client survey in 1.3, the prior-art survey in 3 and the per-repo reading in 7 stay as
+evidence.
+
+**What changes**
+
+| Was (sections 0, 5.2 to 5.4, 5.6, 5.8, 5.12, 6) | Is |
+|---|---|
+| `Omnigraph-Http-Api: 0.N`, the release minor that first served the wire, ordered numerically | `Omnigraph-Api: <integer>`, decoupled from releases; covers request headers, authentication, error body shape, framing, and that served shapes are not removed or retyped |
+| `HTTP_ACCEPTS`, a set that is one element today | `[API_MIN, API_MAX]` with `API_DEPRECATED`; the server accepts any canonical integer in it and answers in the version the client asked for |
+| `/healthz` fields `http_contract`, `http_accepts`, `gq_language` | `api {min, max, deprecated}`, `gq_languages` (a list), `capabilities`, `capabilities_digest`, with `internal_schema` as before |
+| The response header `Omnigraph-Http-Api` on ordinary responses | Three headers on every response but MCP and OAuth metadata: `omnigraph-api`, `omnigraph-build`, `omnigraph-capabilities` (first 16 hex digits of SHA-256 over the sorted names) |
+| `api_contract {served, accepts}` on the 400 body | `api_contract {min, max, deprecated}`; the code `api_contract_mismatch` is unchanged |
+| Direction from numeric order of two identifiers, then from sets | From ranges only: all client versions below `min` is client-older, all above `max` is client-newer, otherwise unknown |
+| Fragment field `contract=unchanged\|bump\|reset` | `api=unchanged\|add\|retire\|reset` |
+| Second break in a minor, base-value comparison, "latest released contract", reset with an empty manifest | Not needed: an integer that releases do not set has no unreleased minor. `api=add` adds a version; `api=retire` only after the window; `api=reset` only from the legacy `0.14` to `[1, 1]` |
+
+**The rule that keeps the two apart.** The envelope answers "can this client talk to this server at all"; a capability answers
+"does this server keep this promise". A capability is a promise a client can choose to depend on. Any other behaviour change
+stays compatible or bumps the envelope; there is no third kind. The envelope never carries behaviour, a capability never
+encodes a wire shape, and neither moves for a release, GQ language or storage.
+
+**Deprecation window.** When version N+1 ships, N stays served for at least two released minors and 60 days after the
+release that first lists N in `api.deprecated`; the listing stays in the discovery document for the whole window and a
+`deprecation` fragment announces it. `api=retire` is checked against release tags and their dates.
+
+**Stamps close the mixed-fleet gap after the fact.** The routing invariant (section 5.12, R-2) still prevents a mixed pool
+from serving one route. The stamp adds a check: a client that sent version v and required capabilities compares the
+response's version with v and its digest with the discovery read's; a difference is `unknown_outcome` naming the answering
+build, and the client discovers again. This replaces the prose "outcome unknown" with a test a client can run.
+
+**The live cross-version suite is part of the sequence.** The manifest of section 5.9 (last N releases plus `edge`, each row
+with `api {min, max}`, `gq_languages`, the capability names and digest, `declared`) and each client's live suite against it
+ship with the declaration and block the reset; they are the only mechanism that catches undeclared drift. Omnigraph runs
+the reverse canary and a predecessor-row negative test (an older CLI against the new server fails typed before sending).
+
+**The control plane does not depend on Studio.** Several clients talk to the cloud. A pin bump (`conformance/upstream.yaml`)
+gates on the server's own declared-contract conformance suite (the document, range admission, stamps and each capability's
+named test, published with the release), the gateway's pass-through of `/healthz` and the three stamp headers, and the live
+and pending build identities. The first-party clients run their compatibility suites against the candidate separately and
+report; the reports do not gate the pin. The control plane's item 4 of its own issue (og-control-plane#282) says the same.
+
+**PR sequence (replaces the order in section 9 for the Omnigraph rows).** O1 the table, integer header, range admission,
+stamps and typed refusal; O2 CI (classification, lint, merge path); O6 manifest, its generator and the conformance-suite
+artifact (moved up: before the client work lands, and a prerequisite of the reset); O5 CLI range-and-capability discovery,
+stamp verification and the failure kinds; O4 open enums; O3 policy text; O7 the reset as the move from `0.14` to envelope 1 in
+release 0.18.0, folded into O1 for review and shipped last. Clients follow O1 with the matrix in their first PR.
+
+**Where the superseded text still helps.** Section 5.5 (surfaces beyond HTTP), 5.6's tolerant-reader rules R1 to R8 and the
+registry rules of 5.12 remain current, with "contract" read as "envelope version" and `http_accepts` as `api {min, max}`.
+
+---
+
 ## 0. Recommendation (one page)
+
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
 
 **The idea.** *A server declares. A client decides. CI proves.* Three verbs, applied to every surface, replace the one
 verb (*match*) the contract uses today.
@@ -337,6 +395,8 @@ identities (three of which exist) and drops three.
 
 ### 5.2 Who declares, from what single source
 
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
+
 One module in `omnigraph-api-types`, `compat`, owns every declared fact (the crate already owns `HTTP_API_CONTRACT`, the
 `build` module and `ErrorCode`):
 
@@ -366,6 +426,8 @@ A capability is a row, not code. `surface` is the changelog surface tag (`http`,
 `surface:` and a capability's `surface` come from the same enum.
 
 ### 5.3 How a client learns it, and what the server accepts
+
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
 
 **Learning it.** Three channels, one structure:
 
@@ -422,6 +484,8 @@ reopen is in section 11.
 declaration (5.10).
 
 ### 5.4 Capabilities and the contract identifier
+
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
 
 **Capability rules** (each is checkable by CI or by a unit test):
 
@@ -534,6 +598,8 @@ A revert states which capability it removes (the #1562 case), and is exempt from
 never released (a revert inside one unreleased range).
 
 ### 5.8 How CI enforces it
+
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
 
 Four jobs. The first two live in Omnigraph and run on every PR; the third runs in each client and nightly; the fourth in the
 control plane.
@@ -688,6 +754,8 @@ response stamping on success and refusal, and a real-server matrix test includin
 
 ## 6. What the in-flight contract-bump PR becomes
 
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
+
 PR #1630, `feat(server)!: declare HTTP contract 0.18` (head `819b60a`): `HTTP_API_CONTRACT` `0.14` to `0.18`, duplicates
 derived from it, a test that documented values equal the constant, `openapi.json` regenerated, docs and skill updated,
 `changelog.d/http-contract-018.breaking.md`. Its body says "A `0.14` peer is refused with `api_contract_mismatch`", that GQ 3
@@ -793,6 +861,8 @@ Per cluster, upgrades are manual and one-way once a format-18 graph exists. The 
 ---
 
 ## 9. PR sequence and dependencies
+
+> **Superseded where it differs** by [Revision: envelope version](#revision-envelope-version-current-supersedes-what-follows-where-it-differs): the contract is an integer envelope version with a range, not a dotted release-minor identifier.
 
 ```text
 O4 open enums ─────────────────────────────────────────────┐ (independent)
