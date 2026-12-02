@@ -351,6 +351,9 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("blob.rs", "read_blob_at"),
     ("db/omnigraph.rs", "branch_list"),
     ("db/omnigraph.rs", "branch_list_detailed"),
+    // The declared indexes a branch's tables have none built for: a read through
+    // the pinned handle cache, no write.
+    ("db/omnigraph.rs", "unindexed_indexes_on"),
     ("db/omnigraph.rs", "get_commit"),
     ("db/omnigraph.rs", "commit_target_branch"),
     ("db/omnigraph.rs", "list_commits"),
