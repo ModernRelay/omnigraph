@@ -2828,7 +2828,11 @@ pub struct ComputeRefusalOutput {
     /// until `bulk_compute_max` is set.
     pub cap: u64,
     pub waited_ms: u64,
-    pub retry_after_ms: u64,
+    /// When to come back. Absent when no retry can succeed until the operator
+    /// changes the configuration (`class: bulk` with `cap: 0`); the response
+    /// then has no `Retry-After` either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 /// Normalized half-open range details for an unsatisfiable managed Blob read.

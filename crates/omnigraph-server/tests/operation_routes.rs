@@ -583,7 +583,7 @@ async fn a_recorded_optimize_refused_its_weight_ends_failed_and_a_new_id_is_acce
         assert_eq!(operation["state"], "failed", "{terminal}");
         let reason = operation["reason"].as_str().unwrap();
         assert!(
-            reason.starts_with("[bulk_compute_unavailable] ")
+            reason.starts_with("[bulk_compute_disabled] ")
                 && reason.contains("`bulk_compute_max`")
                 && reason.ends_with("the operation did not start"),
             "{terminal}"

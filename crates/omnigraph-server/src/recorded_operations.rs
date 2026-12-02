@@ -696,7 +696,7 @@ type Acceptance = Result<Operation, ApiError>;
         (status = 400, description = "A non-canonical operation_id, or a max_gate_hold_ms above this server's ceiling", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): the same id with a different request (`[operation_request_mismatch]`), an id at or before the eviction mark (`[operation_id_expired]`), an outstanding deployment, four unresolved publications, a record from another ledger (`[operation_record_foreign]`), or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
-        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`", body = crate::api::ErrorOutput),
+        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help)", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing was accepted), or a record write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
         (status = 503, description = "The routes are not enabled, admission is closed, a storage read of the cluster state, its lock or the operation record failed temporarily or for an unknown reason, or the operation record write was refused; nothing was accepted (a refusal naming an earlier request of unknown outcome clears once a read sees the record change, or, for an unconditional write or a create whose record never appeared, when the server restarts)", body = crate::api::ErrorOutput),
     ),
@@ -1042,9 +1042,21 @@ async fn take_run_weight(
             state: OperationState::Cancelled,
             reason: "the server is shutting down".to_string(),
         }),
-        granted = workload.compute(weight) => granted.map_err(|refusal| NotStarted {
-            state: OperationState::Failed,
-            reason: format!("{} {refusal}", crate::workload::BULK_COMPUTE_UNAVAILABLE),
+        granted = workload.compute(weight) => granted.map_err(|refusal| {
+            // A class that admits nothing cannot be cured by a retry: it has its
+            // own code, so a client does not loop on the other.
+            let code = match &refusal {
+                crate::workload::RejectReason::ComputeExceeded(detail)
+                    if detail.retry_after.is_none() =>
+                {
+                    crate::workload::BULK_COMPUTE_DISABLED
+                }
+                _ => crate::workload::BULK_COMPUTE_UNAVAILABLE,
+            };
+            NotStarted {
+                state: OperationState::Failed,
+                reason: format!("{code} {refusal}"),
+            }
         }),
     }
 }
@@ -1643,8 +1655,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(ended.state, OperationState::Failed);
         assert!(
-            ended.reason.contains("`bulk_compute_max`"),
-            "{}",
+            ended.reason.starts_with("[bulk_compute_disabled] ")
+                && ended.reason.contains("`bulk_compute_max`"),
+            "no retry cures it, so it has its own code: {}",
             ended.reason
         );
     }
@@ -1683,20 +1696,23 @@ mod tests {
         );
         assert_eq!(controller.snapshot().bulk_waiting, 0, "it left the queue");
         drop(held);
-        // Biased to the cancel: with the weight free and the cancel pending, the
-        // run does not start.
-        let ended = take_run_weight(
-            &controller,
-            ComputeWeight::bulk(1),
-            &cancellation,
-            || None,
-            never(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(ended.state, OperationState::Cancelled);
-        assert_eq!(ended.reason, "cancelled");
-        assert_eq!(controller.snapshot().bulk_compute_count, 0);
+        // Taken first: with the weight free and the cancel already pending, the
+        // run does not start. An unbiased select picks a ready branch at random,
+        // so repeat until the chance of missing a regression is nil (2^-64).
+        for round in 0..64 {
+            let ended = take_run_weight(
+                &controller,
+                ComputeWeight::bulk(1),
+                &cancellation,
+                || None,
+                never(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(ended.state, OperationState::Cancelled, "round {round}");
+            assert_eq!(ended.reason, "cancelled", "round {round}");
+            assert_eq!(controller.snapshot().bulk_compute_count, 0, "round {round}");
+        }
     }
 
     /// A shutdown while the run waits ends it `cancelled`.

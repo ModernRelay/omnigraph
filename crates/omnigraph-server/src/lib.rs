@@ -1486,7 +1486,9 @@ impl ApiError {
                 },
                 cap: u64::from(refusal.cap),
                 waited_ms: u64::try_from(refusal.waited.as_millis()).unwrap_or(u64::MAX),
-                retry_after_ms: u64::try_from(refusal.retry_after.as_millis()).unwrap_or(u64::MAX),
+                retry_after_ms: refusal
+                    .retry_after
+                    .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX)),
             })),
             workload::RejectReason::IngressReservationExceeded { .. } => {
                 Self::internal(reject.to_string())
@@ -2137,6 +2139,8 @@ impl IntoResponse for ApiError {
             Some(ApiErrorDetails::ComputeRefusal(refusal)) => Some(refusal.retry_after_ms),
             _ => None,
         };
+        // `Some(None)`: a refusal no retry can cure has no `Retry-After`.
+        let no_retry_helps = compute_retry_after == Some(None);
         if let Some(ApiErrorDetails::BlobPreconditionFailure(failure)) = error.details.as_deref()
             && let Some(etag) = failure
                 .current_etag
@@ -2155,6 +2159,7 @@ impl IntoResponse for ApiError {
         if output
             .disposition
             .is_some_and(|disposition| disposition.action == api::DispositionAction::Retry)
+            && !no_retry_helps
             && matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
@@ -2162,7 +2167,7 @@ impl IntoResponse for ApiError {
         {
             headers.insert(
                 axum::http::header::RETRY_AFTER,
-                compute_retry_after.map_or_else(
+                compute_retry_after.flatten().map_or_else(
                     || axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS),
                     |millis| axum::http::HeaderValue::from(millis.div_ceil(1000).max(1)),
                 ),

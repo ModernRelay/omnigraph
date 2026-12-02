@@ -11100,7 +11100,7 @@
             }
           },
           "429": {
-            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help); too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -15224,8 +15224,7 @@
         "required": [
           "class",
           "cap",
-          "waited_ms",
-          "retry_after_ms"
+          "waited_ms"
         ],
         "properties": {
           "cap": {
@@ -15238,8 +15237,12 @@
             "$ref": "#/components/schemas/ComputeClass"
           },
           "retry_after_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
+            "description": "When to come back. Absent when no retry can succeed until the operator\nchanges the configuration (`class: bulk` with `cap: 0`); the response\nthen has no `Retry-After` either.",
             "minimum": 0
           },
           "waited_ms": {

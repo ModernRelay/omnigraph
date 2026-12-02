@@ -115,6 +115,8 @@ pub(crate) async fn server_ready(
     let blocked_graph_count = served_graph_count - ready_graph_count - loading_graph_count;
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
+    // One snapshot, so the three held figures describe the same instant.
+    let compute = state.workload.snapshot();
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -143,9 +145,9 @@ pub(crate) async fn server_ready(
             .limits()
             .class_cap(workload::ComputeClass::Bulk)
             .map(u64::from),
-        compute_held: state.workload.snapshot().compute_count,
-        bulk_compute_held: state.workload.snapshot().bulk_compute_count,
-        bulk_compute_waiting: state.workload.snapshot().bulk_waiting as u64,
+        compute_held: compute.compute_count,
+        bulk_compute_held: compute.bulk_compute_count,
+        bulk_compute_waiting: compute.bulk_waiting as u64,
         cpu_budget: omnigraph::cpu_budget::installed()
             .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };

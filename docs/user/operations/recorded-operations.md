@@ -128,7 +128,8 @@ time ends `failed`, with a reason that starts `[bulk_compute_unavailable]` and
 ends `the operation did not start`: nothing ran and nothing was published, and
 the same request under a new operation id can be submitted again. A budget of
 one (`compute_inflight_max=1`) derives a bulk capacity of zero and refuses every
-run at once; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
+run at once, with the reason code `[bulk_compute_disabled]` instead: no retry
+helps until the operator sets `bulk_compute_max`; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
 
 ## From the CLI
 

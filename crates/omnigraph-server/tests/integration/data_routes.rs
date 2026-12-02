@@ -1055,6 +1055,59 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
     assert_admission_open(&operations, &workload, "export finished").await;
 }
 
+/// A budget of one admits no bulk work, and no retry can change that until the
+/// operator sets `bulk_compute_max`: the 429 says `cap: 0`, carries no retry
+/// estimate and no `Retry-After`, so a client that follows the header cannot
+/// loop; and it comes at once, with no wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            bulk_admission_wait: Duration::from_secs(30),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload,
+    );
+    let app = build_app(state);
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(export_request(Vec::new()))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no wait can help"
+    );
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        response.headers().get("retry-after").is_none(),
+        "a retry cannot succeed, so there is nothing to follow"
+    );
+    let refused: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        refused["compute_refusal"],
+        json!({"class": "bulk", "cap": 0, "waited_ms": 0}),
+        "{refused}"
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("`bulk_compute_max`"),
+        "{refused}"
+    );
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every

@@ -93,11 +93,24 @@ pub struct ComputeRefusal {
     /// The class capacity; `0` is a class that admits nothing.
     pub cap: u32,
     pub waited: Duration,
-    pub retry_after: Duration,
+    /// When to come back; `None` when no retry can succeed until the operator
+    /// changes the configuration (a bulk class of capacity `0`), so a client
+    /// that follows it is never sent in a loop.
+    pub retry_after: Option<Duration>,
+    /// The total was not full: the units that were free are held for a waiting
+    /// bulk operation.
+    pub held_back: bool,
 }
 
 impl std::fmt::Display for ComputeRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.held_back {
+            return write!(
+                f,
+                "compute operations in flight are at the limit of {} or held for a waiting bulk operation; the operation did not start",
+                self.cap
+            );
+        }
         match (self.class, self.cap) {
             (ComputeClass::Serving, cap) => write!(
                 f,
@@ -118,6 +131,11 @@ impl std::fmt::Display for ComputeRefusal {
 /// The prefix of a refused recorded run's reason, stable like the other
 /// bracketed codes of the operation record.
 pub const BULK_COMPUTE_UNAVAILABLE: &str = "[bulk_compute_unavailable]";
+
+/// The prefix of a run refused because the bulk class admits nothing (a budget
+/// of one, `bulk_compute_max` unset): no retry succeeds until the operator
+/// sets the limit, so it is a different code from a refusal worth retrying.
+pub const BULK_COMPUTE_DISABLED: &str = "[bulk_compute_disabled]";
 
 /// The compute weight of one operation: its class and its units. A unit is one
 /// core of the process budget, so a weight is a claim on cores.
@@ -666,7 +684,7 @@ impl WorkloadController {
                 return Err(match refusal {
                     RejectReason::ComputeExceeded(mut refusal) => {
                         refusal.waited = started.elapsed();
-                        refusal.retry_after = self.retry_after(&state, weight.class);
+                        refusal.retry_after = Some(self.retry_after(&state, weight.class));
                         RejectReason::ComputeExceeded(refusal)
                     }
                     other => other,
@@ -688,7 +706,9 @@ impl WorkloadController {
             class,
             cap,
             waited,
-            retry_after: self.retry_after(state, class),
+            retry_after: (!(class == ComputeClass::Bulk && cap == 0))
+                .then(|| self.retry_after(state, class)),
+            held_back: false,
         })
     }
 
@@ -757,7 +777,11 @@ impl WorkloadController {
             };
             if state.compute_count + u64::from(units) + reserved > u64::from(total) {
                 let cap = class_cap.unwrap_or(total);
-                return Err(self.refusal(state, weight.class, cap, Duration::ZERO));
+                let mut refusal = self.refusal(state, weight.class, cap, Duration::ZERO);
+                if let RejectReason::ComputeExceeded(detail) = &mut refusal {
+                    detail.held_back = state.compute_count + u64::from(units) <= u64::from(total);
+                }
+                return Err(refusal);
             }
         }
         state.compute_count += u64::from(units);
@@ -1480,8 +1504,15 @@ mod tests {
         // unit, and nothing is lost for the work already running.
         reads.pop();
         let arrival = controller.try_compute(ONE);
+        let arrival = arrival.unwrap_err();
+        assert!(
+            arrival
+                .to_string()
+                .contains("held for a waiting bulk operation"),
+            "{arrival}"
+        );
         assert_eq!(
-            shape(arrival.unwrap_err()),
+            shape(arrival),
             (ComputeClass::Serving, 4),
             "the freed unit is held for the bulk waiter"
         );
@@ -1557,6 +1588,13 @@ mod tests {
             "no wait can help"
         );
         assert_eq!(shape(refused.clone()), (ComputeClass::Bulk, 0));
+        let RejectReason::ComputeExceeded(detail) = &refused else {
+            panic!("a compute refusal")
+        };
+        assert_eq!(
+            detail.retry_after, None,
+            "no retry succeeds until the operator sets the limit"
+        );
         assert!(
             refused.to_string().contains("`bulk_compute_max`"),
             "{refused}"
@@ -1591,7 +1629,7 @@ mod tests {
         assert_eq!(serving.waited, Duration::ZERO);
         assert_eq!(
             serving.retry_after,
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             "no history: one second"
         );
         let RejectReason::ComputeExceeded(bulk) =
@@ -1603,7 +1641,7 @@ mod tests {
         assert!(bulk.waited >= Duration::from_millis(60));
         assert_eq!(
             bulk.retry_after,
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             "no history: the bulk wait, within the one-second floor"
         );
         // The mean follows recent holds and is clamped.

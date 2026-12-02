@@ -68,14 +68,28 @@ A compute refusal is typed. The 429 body carries `compute_refusal`:
 {"class": "bulk", "cap": 4, "waited_ms": 10003, "retry_after_ms": 90000}
 ```
 
-`class` is `serving` or `bulk`, `cap` the class capacity in cores claimed (`0`
-is a class that admits nothing), `waited_ms` how long the operation waited (`0`
-for serving), and `retry_after_ms` when to come back. `Retry-After` carries the
-same estimate in seconds. The estimate is the recent mean time operations of that
-class held their weight (within one second and ten minutes), so a serving
-refusal says one second and a bulk refusal, after a run of `optimize` calls,
-says about the length of one. Before the class has run anything, serving says
-one second and bulk says its own wait. Every other 429 keeps `Retry-After: 60`.
+`class` is `serving` or `bulk` (a closed set: a third class would be a change
+of the wire format), `cap` the class capacity in cores claimed, `waited_ms` how
+long the operation waited (`0` for serving), and `retry_after_ms` when to come
+back. `Retry-After` carries the same estimate in seconds. The estimate is the
+recent mean time operations of that class held their weight (within one second
+and ten minutes): a typical hold, not the time left in the run now in flight. A
+serving refusal says one second, and a bulk refusal, after a run of `optimize`
+calls, says about the length of one. Before the class has run anything, serving
+says one second and bulk says its own wait. Every other 429 keeps
+`Retry-After: 60`.
+
+A refusal that no retry can cure has **no** `retry_after_ms` and no
+`Retry-After`: `class: bulk` with `cap: 0` means the bulk class admits nothing
+(see [a budget of one](#reads-keep-a-share-and-bulk-keeps-a-floor)) until the
+operator sets `bulk_compute_max`, so a client that follows the header cannot loop.
+A refused `optimize` says it by its reason code: `[bulk_compute_unavailable]` is
+worth submitting again under a new id; `[bulk_compute_disabled]` is not.
+
+A serving refusal can also come while the total is not full: the units that
+were free are held for a waiting bulk operation (below). Its message then says
+`at the limit of N or held for a waiting bulk operation`, and the one-second
+estimate holds, since the hold-back ends when the work in flight does.
 
 ## Reads keep a share, and bulk keeps a floor
 
@@ -90,7 +104,9 @@ first bulk operation waits and the total capacity is what blocks it, the units
 that running work frees are held back for it: a new read arriving at that
 moment is refused instead of taking the unit. The waiter is admitted as soon as
 the work already running ends, which for a read is milliseconds. The hold-back
-lasts at most the bulk wait, and applies only while the total blocks the waiter:
+lasts at most the bulk wait of that waiter (waiters that queue one after
+another each start their own clock, so a steady stream of bulk submissions can
+extend it), and applies only while the total blocks the waiter:
 when the bulk class is at its own capacity (another export is running), reads
 are not delayed for a waiter they cannot help.
 
