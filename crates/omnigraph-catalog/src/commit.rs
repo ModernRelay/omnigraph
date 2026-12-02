@@ -238,11 +238,10 @@ async fn overwrite_probed(
         config_upsert_values,
         initial_bases: None,
     };
-    let mut transaction = TransactionBuilder::new(dataset.version().version, operation).build();
-    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe)
-        .await
-        .map_err(OmniError::storage)?;
-    transaction.transaction_properties = properties;
+    let transaction = TransactionBuilder::new(dataset.version().version, operation)
+        .transaction_properties(properties)
+        .build();
+    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe);
     let builder = crate::lance_commit::commit_builder(dataset);
     let builder = if detached {
         builder

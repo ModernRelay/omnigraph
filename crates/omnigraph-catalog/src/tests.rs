@@ -14999,6 +14999,12 @@ enum ManifestFault {
     /// The first numbered manifest create is applied, then answered by a
     /// lost acknowledgement.
     LostAcknowledgement,
+    /// A direct manifest create is refused. Optionally break the native
+    /// verification reads so the commit itself returns a structured unknown.
+    RefusedCreate { verification_unavailable: bool },
+    /// A native rename succeeds. Its final HEAD reports a missing object,
+    /// once or throughout native verification and the publisher's read-back.
+    RenameHeadMissing { keep_missing: bool },
     /// Every numbered manifest create fails unapplied with an ambiguous error.
     EveryManifestPut,
     /// The first numbered manifest create fails at once, and its request is
@@ -15008,6 +15014,9 @@ enum ManifestFault {
     /// first one's request is held and applied when the test lands it, after
     /// every re-issue gave up.
     LandsAfterGiveUp,
+    /// A store client has already retried an abandoned create: the reply
+    /// forwarded for this first handler call is a conflict with that copy.
+    InFlightConflict,
     /// A tag create succeeds after an internal retry, while an earlier copy
     /// remains pending. Its authority probe fails, and the test lands the
     /// earlier copy after the publisher has deleted the acknowledged tag.
@@ -15028,7 +15037,7 @@ struct ManifestRequestFault {
     fired: Arc<std::sync::atomic::AtomicBool>,
     manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
     deferred: Arc<std::sync::Mutex<Option<DeferredCreate>>>,
-    /// Set when the store answers manifest creates again.
+    /// Set once the injected create or read failure has healed.
     healed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -15166,10 +15175,17 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                 self.original.put_opts(location, payload, options).await?;
                 Err(ambiguous_store_error("connection reset after the request"))
             }
+            ManifestFault::RefusedCreate { .. } if numbered_manifest => {
+                self.fault.fired.store(true, Ordering::SeqCst);
+                Err(object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: std::io::Error::other("container unavailable for create").into(),
+                })
+            }
             ManifestFault::EveryManifestPut if numbered_manifest => {
                 Err(ambiguous_store_error("503 Service Unavailable"))
             }
-            ManifestFault::LandsAfterGiveUp
+            ManifestFault::LandsAfterGiveUp | ManifestFault::InFlightConflict
                 if numbered_manifest && !self.fault.healed.load(Ordering::SeqCst) =>
             {
                 if first(true) {
@@ -15180,7 +15196,17 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                         options,
                     ));
                 }
-                Err(ambiguous_store_error("request timed out"))
+                if self.fault.fault == ManifestFault::InFlightConflict {
+                    Err(object_store::Error::AlreadyExists {
+                        path: location.to_string(),
+                        source: std::io::Error::other(
+                            "conditional request conflicts with pending create",
+                        )
+                        .into(),
+                    })
+                } else {
+                    Err(ambiguous_store_error("request timed out"))
+                }
             }
             ManifestFault::LandsLate if first(numbered_manifest) => {
                 let original = Arc::clone(&self.original);
@@ -15212,6 +15238,26 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
     ) -> object_store::Result<object_store::GetResult> {
         if self.fault.candidate_probe_unavailable() {
             return Err(ambiguous_store_error("post-tag authority read unavailable"));
+        }
+        use std::sync::atomic::Ordering;
+
+        if self.fault.fired.load(Ordering::SeqCst) && location.as_ref().ends_with(".manifest") {
+            match self.fault.fault {
+                ManifestFault::RefusedCreate {
+                    verification_unavailable: true,
+                } => {
+                    return Err(ambiguous_store_error("verification read unavailable"));
+                }
+                ManifestFault::RenameHeadMissing { keep_missing }
+                    if keep_missing || !self.fault.healed.swap(true, Ordering::SeqCst) =>
+                {
+                    return Err(object_store::Error::NotFound {
+                        path: location.to_string(),
+                        source: std::io::Error::other("missing after rename").into(),
+                    });
+                }
+                _ => {}
+            }
         }
         self.original.get_opts(location, options).await
     }
@@ -15261,6 +15307,24 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
     ) -> object_store::Result<()> {
         self.original.copy_opts(from, to, options).await
     }
+
+    async fn rename_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        let result = self.original.rename_opts(from, to, options).await;
+        if matches!(self.fault.fault, ManifestFault::RenameHeadMissing { .. })
+            && to.as_ref().ends_with(".manifest")
+            && result.is_ok()
+        {
+            self.fault
+                .fired
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    }
 }
 
 /// Publish one lineage commit through `fault` on `__manifest`; returns the
@@ -15295,16 +15359,17 @@ async fn publish_through_in(
         std::fs::write(&transactions, b"not a directory").unwrap();
     }
     let fault = ManifestRequestFault::new(fault);
-    let probes = crate::instrumentation::QueryIoProbes {
-        manifest_wrapper: Some(Arc::new(fault.clone())),
-        ..Default::default()
-    };
     let publisher = GraphNamespacePublisher::new(&uri, None);
-    let result = crate::instrumentation::with_query_io_probes(
-        probes,
-        publisher.publish(&[], &HashMap::new(), Some(&lineage_intent(None, None))),
-    )
-    .await;
+    if fault.fault == ManifestFault::InFlightConflict {
+        adopt_manifest_handler(
+            &publisher,
+            &uri,
+            file_object_store_session(),
+            native_conditional_put_handler().await,
+        )
+        .await;
+    }
+    let result = publish_with_manifest_fault(&publisher, &fault).await;
     if fault.fault == ManifestFault::TransactionPut {
         std::fs::remove_file(&transactions).unwrap();
         std::fs::rename(&parked, &transactions).unwrap();
@@ -15406,10 +15471,27 @@ async fn manifest_create_without_a_definite_answer_stays_in_doubt_issue_1067() {
 /// embedded or CLI open.
 #[tokio::test]
 async fn unresolved_manifest_create_keeps_its_transaction_file_issue_1067() {
+    assert_pending_manifest_keeps_transaction(ManifestFault::LandsAfterGiveUp).await;
+}
+
+#[tokio::test]
+async fn first_manifest_create_conflict_preserves_the_pending_transaction_issue_1067() {
+    assert_pending_manifest_keeps_transaction(ManifestFault::InFlightConflict).await;
+}
+
+async fn assert_pending_manifest_keeps_transaction(mode: ManifestFault) {
     let dir = tempfile::tempdir().unwrap();
-    let (result, before, after, fault) =
-        publish_through_in(dir.path(), ManifestFault::LandsAfterGiveUp).await;
-    let error = result.expect_err("no manifest create is answered");
+    let (result, before, after, fault) = publish_through_in(dir.path(), mode).await;
+    if mode == ManifestFault::InFlightConflict {
+        assert_eq!(
+            fault
+                .manifest_puts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first reply is a conflict; Lance verifies it without sending another create"
+        );
+    }
+    let error = result.expect_err("no manifest create has an observable winner");
     assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
     assert_eq!(after, before, "nothing visible yet");
 
@@ -15558,6 +15640,173 @@ impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
     }
 }
 
+/// A refused direct create cannot land even if Lance cannot verify it.
+/// The same error through an opaque backend cannot identify which step
+/// failed; a missing verification result leaves the publication in doubt.
+#[tokio::test]
+async fn manifest_create_refusal_respects_request_evidence_issue_1067() {
+    use lance_table::io::commit::ConditionalPutCommitHandler;
+
+    for (known_create, unreadable) in [(true, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let coordinator = ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let session = file_object_store_session();
+        let publisher = GraphNamespacePublisher::new_with_session(uri, None, Arc::clone(&session));
+        let handler = if known_create {
+            native_conditional_put_handler().await
+        } else {
+            Arc::new(ConditionalPutCommitHandler)
+        };
+        adopt_manifest_handler(&publisher, uri, session, handler).await;
+        let fault = ManifestRequestFault::new(ManifestFault::RefusedCreate {
+            verification_unavailable: unreadable,
+        });
+        let error = publish_with_manifest_fault(&publisher, &fault)
+            .await
+            .expect_err("the manifest create was refused");
+        let expected = if known_create {
+            crate::error::CompletionEvidence::Unpublished
+        } else {
+            crate::error::CompletionEvidence::Uncertain
+        };
+        assert_eq!(error.completion_evidence(), Some(expected), "{error:?}");
+        assert_eq!(
+            error.is_manifest_publish_in_doubt(),
+            !known_create,
+            "{error:?}"
+        );
+        assert_eq!(
+            coordinator.version(),
+            open_manifest_dataset(uri, None)
+                .await
+                .unwrap()
+                .version()
+                .version
+        );
+        let puts = fault
+            .manifest_puts
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if known_create {
+            assert_eq!(puts, 1, "the direct create was definitively refused");
+        } else {
+            assert!(
+                (1..=1 + crate::manifest_request::CONDITIONAL_REQUEST_REISSUES as usize)
+                    .contains(&puts)
+            );
+        }
+    }
+}
+
+/// Select the S3 conditional-put protocol on every OS. The dataset and all
+/// its I/O still use the local fixture's object store.
+async fn native_conditional_put_handler() -> Arc<dyn lance_table::io::commit::CommitHandler> {
+    crate::lance_clone::configured_commit_handler("s3://test/manifest", &None, None)
+        .await
+        .unwrap()
+}
+
+async fn adopt_manifest_handler(
+    publisher: &GraphNamespacePublisher,
+    uri: &str,
+    session: Arc<lance::session::Session>,
+    handler: Arc<dyn lance_table::io::commit::CommitHandler>,
+) {
+    let dataset = DatasetBuilder::from_uri(&manifest_uri(uri))
+        .with_session(session)
+        .with_store_params(Default::default())
+        .with_commit_handler(handler)
+        .load()
+        .await
+        .unwrap();
+    let (_, batch) = super::state::read_manifest_rows_and_batch(&dataset)
+        .await
+        .unwrap();
+    publisher.adopt_image(&dataset, batch).await;
+}
+
+async fn publish_with_manifest_fault(
+    publisher: &GraphNamespacePublisher,
+    fault: &ManifestRequestFault,
+) -> Result<PublishOutcome> {
+    let probes = crate::instrumentation::QueryIoProbes {
+        manifest_wrapper: Some(Arc::new(fault.clone())),
+        ..Default::default()
+    };
+    crate::instrumentation::with_query_io_probes(
+        probes,
+        publisher.publish(&[], &HashMap::new(), Some(&lineage_intent(None, None))),
+    )
+    .await
+}
+
+/// Lance publishes by rename before its final HEAD. A temporary missing
+/// answer can be reconciled. A persistent one must preserve the commit ID
+/// and the transaction file referenced by the already-durable manifest.
+#[tokio::test]
+async fn manifest_create_by_rename_survives_a_missing_final_head_issue_1067() {
+    use lance_table::io::commit::RenameCommitHandler;
+
+    for keep_missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let coordinator = ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let session = file_object_store_session();
+        let publisher = GraphNamespacePublisher::new_with_session(uri, None, Arc::clone(&session));
+        adopt_manifest_handler(
+            &publisher,
+            uri,
+            session,
+            crate::lance_clone::wrap_commit_handler(Arc::new(RenameCommitHandler)),
+        )
+        .await;
+        let fault = ManifestRequestFault::new(ManifestFault::RenameHeadMissing { keep_missing });
+        let result = publish_with_manifest_fault(&publisher, &fault).await;
+        assert!(
+            fault.fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the native rename must publish the version"
+        );
+        let durable = open_manifest_dataset(uri, None).await.unwrap();
+        assert_eq!(durable.version().version, coordinator.version() + 1);
+        let head = read_manifest_rows(&durable).await.unwrap().head;
+        if keep_missing {
+            let error = result.expect_err("verification cannot see the published manifest");
+            assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+            assert_eq!(
+                error.completion_evidence(),
+                Some(crate::error::CompletionEvidence::Uncertain)
+            );
+            assert_eq!(error.publication_id(), Some(head.graph_commit_id.as_str()));
+        } else {
+            assert_eq!(
+                result
+                    .expect("native verification can see the manifest")
+                    .head,
+                head
+            );
+        }
+        let transaction = durable.manifest().transaction_file.as_deref().unwrap();
+        assert!(
+            dir.path()
+                .join("__manifest/_transactions")
+                .join(transaction)
+                .is_file(),
+            "Lance must keep a landed manifest's transaction file"
+        );
+    }
+}
+
+fn file_object_store_session() -> Arc<lance::session::Session> {
+    let registry = lance::io::ObjectStoreRegistry::default();
+    let provider = registry.get_provider("file-object-store").unwrap();
+    registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
+    Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+}
+
 /// A successful tag deletion does not fence an earlier conditional create
 /// that the remote client retried. The candidate can become addressable again
 /// after the failed authority probe, so that failure must stay uncertain.
@@ -15581,10 +15830,7 @@ async fn candidate_tag_reappearing_after_rollback_stays_uncertain_issue_1067() {
             lance::dataset::refs::BranchIdentifier::main(),
             mc.exact_graph_head(),
         );
-        let registry = lance::io::ObjectStoreRegistry::default();
-        let provider = registry.get_provider("file-object-store").unwrap();
-        registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
-        let session = Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)));
+        let session = file_object_store_session();
         let publisher = GraphNamespacePublisher::new_with_session(uri, None, session);
         let fault = ManifestRequestFault::new(ManifestFault::CandidateTagReplay);
         let probes = crate::instrumentation::QueryIoProbes {

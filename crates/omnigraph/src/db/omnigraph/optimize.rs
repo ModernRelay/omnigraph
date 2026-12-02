@@ -1769,8 +1769,8 @@ async fn measure_plan(
 
 /// The bytes of `source`'s data, overlay and deletion files: a data file's
 /// recorded size, or a HEAD when none is recorded. Inline deletion vectors
-/// contribute their encoded size; external deletion files require a HEAD. Each file resolves
-/// through the collector's base rule. The recorded sizes are summed first,
+/// contribute their encoded size; external deletion files require a HEAD.
+/// The recorded sizes are summed first,
 /// since they cost no request; the HEADs then run side by side, as many as
 /// the table's object store allows (`io_parallelism`), and are counted in
 /// file order. Counting stops once it passes `ceiling`, so a total above it
@@ -1798,7 +1798,11 @@ async fn source_file_bytes(
     for fragment in source {
         for file in fragment.referenced_lance_files() {
             if file.file_size_bytes.get().is_none() {
-                unsized_files.push(super::collector::data_file_location(ds, file).await?);
+                unsized_files.push(
+                    ds.resolve_data_file_location(file)
+                        .await
+                        .map_err(OmniError::storage)?,
+                );
             }
         }
         if let Some(deletion) = &fragment.deletion_file {
