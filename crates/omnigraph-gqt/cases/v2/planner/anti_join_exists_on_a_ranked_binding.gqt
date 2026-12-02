@@ -1,0 +1,140 @@
+# issue: none
+# notes: An `exists` block whose correlation binding is also the binding a search order ranks.
+# notes: The scan of that binding is a ranked scan, so the block declares no `id_lookup`
+# notes: fallback: one id read does not yield the rank's score column. The plan is accepted
+# notes: under `key_set` and the rows come back in rank order, with bm25, nearest and rrf. The
+# notes: `--- optimize` builds the id BTREE without which no block declares the fallback at all.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    text: String @index
+    embedding: Vector(4) @index
+}
+node Section {
+    slug: String @key
+}
+node Tag {
+    slug: String @key
+}
+edge Holds: Doc -> Section
+edge Tagged: Section -> Tag
+
+--- seed
+{"type":"Doc","data":{"slug":"d000","embedding":[0.0,0.0,0.0,0.0],"text":"needle needle needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d001","embedding":[1.0,0.0,0.0,0.0],"text":"needle needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d002","embedding":[2.0,0.0,0.0,0.0],"text":"needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d003","embedding":[3.0,0.0,0.0,0.0],"text":"needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d004","embedding":[4.0,0.0,0.0,0.0],"text":"needle needle filler"}}
+{"type":"Doc","data":{"slug":"d005","embedding":[5.0,0.0,0.0,0.0],"text":"needle filler"}}
+{"type":"Doc","data":{"slug":"d006","embedding":[6.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d007","embedding":[7.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d008","embedding":[8.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d009","embedding":[9.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d010","embedding":[10.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d011","embedding":[11.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d012","embedding":[12.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d013","embedding":[13.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d014","embedding":[14.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d015","embedding":[15.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d016","embedding":[16.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d017","embedding":[17.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d018","embedding":[18.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Doc","data":{"slug":"d019","embedding":[19.0,0.0,0.0,0.0],"text":"filler"}}
+{"type":"Section","data":{"slug":"s1"}}
+{"type":"Section","data":{"slug":"s3"}}
+{"type":"Section","data":{"slug":"s9"}}
+{"type":"Tag","data":{"slug":"hot"}}
+{"type":"Tag","data":{"slug":"cold"}}
+{"edge":"Holds","from":"d001","to":"s1"}
+{"edge":"Holds","from":"d003","to":"s3"}
+{"edge":"Holds","from":"d009","to":"s9"}
+{"edge":"Tagged","from":"s1","to":"hot"}
+{"edge":"Tagged","from":"s3","to":"hot"}
+{"edge":"Tagged","from":"s9","to":"cold"}
+
+--- optimize
+
+--- query
+set engine = v2;
+query tagged_by_text($t: String, $tag: String) {
+    match {
+        $d: Doc
+        exists {
+            $s: Section
+            $g: Tag { slug: $tag }
+            $s tagged $g
+            $d holds $s
+        }
+    }
+    return { $d.slug }
+    order { bm25($d.text, $t) }
+    limit 2
+}
+--- params
+{"t": "needle", "tag": "hot"}
+--- expect ordered
+{"d.slug":"d001"}
+{"d.slug":"d003"}
+--- expect shape
+d.slug: String
+--- expect plan
+anti join $d: key_set
+
+--- query
+set engine = v2;
+query tagged_by_vector($q: Vector(4), $tag: String) {
+    match {
+        $d: Doc
+        exists {
+            $s: Section
+            $g: Tag { slug: $tag }
+            $s tagged $g
+            $d holds $s
+        }
+    }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 2
+}
+--- params
+{"q": [0.0, 0.0, 0.0, 0.0], "tag": "hot"}
+--- expect ordered
+{"d.slug":"d001"}
+{"d.slug":"d003"}
+--- expect shape
+d.slug: String
+--- expect plan
+anti join $d: key_set
+
+--- query
+set engine = v2;
+query tagged_by_fusion($q: Vector(4), $t: String, $tag: String) {
+    match {
+        $d: Doc
+        exists {
+            $s: Section
+            $g: Tag { slug: $tag }
+            $s tagged $g
+            $d holds $s
+        }
+    }
+    return { $d.slug }
+    order { rrf(nearest($d.embedding, $q), bm25($d.text, $t)) }
+    limit 2
+}
+--- params
+{"q": [0.0, 0.0, 0.0, 0.0], "t": "needle", "tag": "hot"}
+--- expect ordered
+{"d.slug":"d001"}
+{"d.slug":"d003"}
+--- expect shape
+d.slug: String
+--- expect plan
+anti join $d: key_set

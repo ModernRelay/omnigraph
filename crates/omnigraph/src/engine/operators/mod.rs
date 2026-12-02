@@ -72,7 +72,7 @@ mod text_match;
 mod validate;
 
 pub(super) use anti_join::{
-    AntiJoinMaskExec, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
+    AntiJoinMaskExec, KeptByKeys, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
 };
 pub(super) use catalogue::CatalogueExec;
 pub(super) use contains_join::ContainsJoinExec;
@@ -102,7 +102,9 @@ pub(super) use validate::ValidateExec;
 const SWITCH: &str = "switch";
 
 /// One side of a switch the plan declares on a node: the access path a
-/// `HashJoin` ran through, the mode an `Expand` ended on.
+/// `HashJoin` ran through, the mode an `Expand` ended on, the way an
+/// `AntiJoin` with a declared fallback reached its kept rows (`Sequential`,
+/// its outer scan read whole, or `IdLookup`, the inner tree's keys fetched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Switch {
@@ -110,10 +112,17 @@ pub(crate) enum Switch {
     IdLookup,
     Csr,
     IndexedScan,
+    Sequential,
 }
 
 impl Switch {
-    const ALL: [Self; 4] = [Self::HashJoin, Self::IdLookup, Self::Csr, Self::IndexedScan];
+    const ALL: [Self; 5] = [
+        Self::HashJoin,
+        Self::IdLookup,
+        Self::Csr,
+        Self::IndexedScan,
+        Self::Sequential,
+    ];
 
     fn from_slot(slot: usize) -> Option<Self> {
         Self::ALL.get(slot.checked_sub(1)?).copied()

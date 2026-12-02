@@ -407,6 +407,48 @@ impl AccessPath {
     }
 }
 
+/// The `ScanSpec` of `input` when it is the unranked table scan of
+/// `outer_var` under no runtime filter: the outer side an `exists` block under
+/// `KeySet` may declare the `id_lookup` fallback over. Such a scan keeps
+/// exactly the rows of the table its pushed filters admit, and every key the
+/// block's inner tree yields names one of them, so the kept rows are the rows
+/// of the tree's distinct keys: when they are few against the table, the run
+/// fetches them by id through the scan's filters and projection and never
+/// reads the table; otherwise it reads the scan and keeps its rows by the key
+/// set. A `not` block keeps the complement and a count or aggregate block
+/// whose comparison is not an existence test (`count {…} > 0`, `>= 1` and
+/// `!= 0` are `exists` blocks) needs every match, so neither declares the
+/// fallback. A scan whose filter holds a full-text conjunct (`search`,
+/// `fuzzy`, `match_text`) declares a score column the id read does not yield,
+/// so it is not this scan either.
+pub fn outer_scan_of<'p>(
+    plan: &'p PhysicalPlan,
+    input: NodeId,
+    outer_var: &str,
+) -> Option<&'p ScanSpec> {
+    let Some(PhysicalNode::Scan {
+        source: ScanInput::Table,
+        spec,
+        ordered: false,
+        keys_only: false,
+        ranked: None,
+    }) = plan.node(input)
+    else {
+        return None;
+    };
+    let bound_to_outer = spec.binding.as_deref() == Some(outer_var);
+    let scores_text = spec.filter.as_ref().is_some_and(|predicate| {
+        predicate.gq_filters().iter().any(|filter| {
+            matches!(
+                filter.comparison_parts().map(|(left, _, _)| left),
+                Some(IRExpr::Search { .. } | IRExpr::Fuzzy { .. } | IRExpr::MatchText { .. })
+            )
+        })
+    });
+    (bound_to_outer && spec.runtime_filter.is_none() && !spec.table.is_catalogue() && !scores_text)
+        .then_some(spec.as_ref())
+}
+
 impl ScanInput {
     fn input(&self) -> Option<&NodeId> {
         match self {
@@ -937,10 +979,9 @@ physical_nodes! {
         sides: vec![],
         cut: None,
         order: None;
-    /// A correlated block over `input`. Under `Correlated` the `inner` tree's
-    /// leaf is an `OuterReference` to the input rows; under `KeySet` the inner
-    /// tree reads no outer rows and ends on `outer_var`'s identity, the key
-    /// the input rows are kept by.
+    /// A correlated block over `input`: `Correlated` starts the `inner` tree
+    /// from the input rows, `KeySet` ends it on `outer_var`'s identity; the
+    /// `fallback` is the `id_lookup` of `outer_scan_of`, or none.
     AntiJoin {
         input: NodeId,
         inner: NodeId,
@@ -948,6 +989,7 @@ physical_nodes! {
         predicate: SubqueryPredicate,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
+        fallback: Option<AccessPath>,
     } => "AntiJoin" [input: NodeId, inner: NodeId]
         shape: PipelineShape::Breaker, sides: vec![*inner], cut: None, order: None;
     /// The enclosing rows, the leaf of a correlated `AntiJoin` inner tree.
@@ -1475,11 +1517,13 @@ impl PhysicalPlan {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
                 ..
             } => json!({
                 "node": node.name(),
                 "outer_var": outer_var,
                 "strategy": strategy,
+                "fallback": fallback,
                 "predicate": predicate.to_string(),
                 "aggregate": crate::typed::block_aggregate(&predicate.left, *aggregate),
                 "typed_left": crate::typed::block(&predicate.left),
