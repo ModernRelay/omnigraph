@@ -1010,7 +1010,7 @@ pub struct IndexStatusOutput {
     /// was created.
     pub property: String,
     /// `btree`, `bitmap`, `label_list`, `ngram`, `full_text` or `vector`. A
-    /// property has one row per kind its declaration builds.
+    /// property is reported once for each kind its declaration builds.
     pub kind: String,
     pub state: IndexState,
     /// A machine-readable cause of a state other than `current`; an open set

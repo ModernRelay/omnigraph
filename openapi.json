@@ -16606,7 +16606,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`btree`, `bitmap`, `label_list`, `ngram`, `full_text` or `vector`. A\nproperty has one row per kind its declaration builds."
+            "description": "`btree`, `bitmap`, `label_list`, `ngram`, `full_text` or `vector`. A\nproperty is reported once for each kind its declaration builds."
           },
           "message": {
             "type": [
