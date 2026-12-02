@@ -31,7 +31,7 @@ import urllib.request
 BIN = os.environ.get("OMNIGRAPH_BIN_DIR", "target/debug")
 HTTP_CONTRACT = "0.14"
 POOL_VARIABLES = (
-    "OMNIGRAPH_CPU_THREADS",
+    "OMNIGRAPH_CPU_CORES",
     "TOKIO_WORKER_THREADS",
     "LANCE_CPU_THREADS",
     "LANCE_IO_THREADS",
@@ -185,14 +185,14 @@ def run(args):
     cpu1, _ = proc_cpu(server.pid)
     by_name1, _ = thread_cpu(server.pid)
     with urllib.request.urlopen(base + "/readyz", timeout=5) as response:
-        budget = json.load(response).get("cpu_budget")
+        budget = (json.load(response).get("resources") or {}).get("cpu_cores")
     server.terminate()
     server.wait(timeout=60)
     cores = (cpu1 - cpu0) / wall
     pools = {p["pool"]: p.get("threads") for p in (budget or {}).get("pools", [])}
     print(f"{args.label:34s} clients={args.clients:2d} ok={counts['ok']:4d} refused={counts['refused']:4d} "
           f"error={counts['error']} qps={counts['ok'] / wall:6.1f} avg_cores={cores:5.2f} "
-          f"peak_threads={peak:3d} budget={(budget or {}).get('cpu_threads')} pools={pools}")
+          f"peak_threads={peak:3d} budget={(budget or {}).get('capacity') if (budget or {}).get('source') == 'configured' else None} pools={pools}")
     if args.breakdown:
         report_breakdown(by_name0, by_name1, wall, peak_by_name)
 

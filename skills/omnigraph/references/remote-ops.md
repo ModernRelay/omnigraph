@@ -97,14 +97,16 @@ route.
 ## Typed failures and recovery
 
 - `429 Too Many Requests`: the operation did not start, a read or a write. A compute refusal
-  carries `compute_refusal` (`class` `serving` or `bulk`, `cap`, `waited_ms`, `retry_after_ms`)
-  and a `Retry-After` from that class's recent hold times: a serving refusal is immediate and
-  worth retrying in about a second; a bulk refusal (`export`, change baseline) came after a wait
+  carries `refusal` (`resource`, `scope`, `limit`, `held`, `requested`, `cure` `retry` or
+  `raise_setting`, `retry_after_ms`, `setting`, `class` `interactive` or `batch`, `waited_ms`)
+  and a `Retry-After` from that class's recent hold times: an interactive refusal is immediate and
+  worth retrying in about a second; a batch refusal (`export`, change baseline) came after a wait
   of up to 10 seconds, so back off for the `Retry-After`. A recorded `optimize` that cannot get
-  its weight ends its record `failed` with a reason starting `[bulk_compute_unavailable]` and is
-  submitted again under a new operation id. With `class: bulk` and `cap: 0` no bulk operation is
-  admitted until the operator sets `bulk_compute_max`: that refusal has no `retry_after_ms` and
-  no `Retry-After` (an `optimize` record says `[bulk_compute_disabled]`); do not retry.
+  its weight ends its record `failed` with a reason starting `[batch_cpu_unavailable]` and is
+  submitted again under a new operation id. With `class: batch` and `limit: 0` (`cure:
+  raise_setting`) no batch operation is admitted until the operator sets `batch_cpu_claim_cores`:
+  that refusal has no `retry_after_ms` and no `Retry-After` (an `optimize` record says
+  `[batch_cpu_disabled]`); do not retry.
   Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - Structured `read_set_conflict` means the branch was recreated or its schema

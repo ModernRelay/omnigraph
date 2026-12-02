@@ -877,17 +877,17 @@ async fn assert_admission_open(
     );
 }
 
-/// With `compute_inflight_max` spent, a read, a mutation and a load are each
+/// With `cpu_claim_cores` spent, a read, a mutation and a load are each
 /// refused at once with 429 and a message saying the operation did not start,
 /// nothing is charged, and a cheap statement is still served; when the weight
 /// frees, the same requests run. Issue 1608.
 #[tokio::test(flavor = "multi_thread")]
-async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
+async fn cpu_claim_cores_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
     let temp = init_loaded_graph().await;
     let graph = graph_path(temp.path());
     let workload = omnigraph_server::workload::WorkloadController::with_limits(
         omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(1),
+            cpu_claim_cores: Some(1),
             ..Default::default()
         },
     );
@@ -934,8 +934,12 @@ async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue
     let typed: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(
-        typed["compute_refusal"],
-        json!({"class": "serving", "cap": 1, "waited_ms": 0, "retry_after_ms": 1000}),
+        typed["refusal"],
+        json!({
+            "resource": "cpu_cores", "scope": "process", "limit": 1, "held": 1,
+            "requested": 1, "cure": "retry", "retry_after_ms": 1000,
+            "setting": "cpu_claim_cores", "class": "interactive", "waited_ms": 0
+        }),
         "{typed}"
     );
     let (status, _) =
@@ -959,19 +963,19 @@ async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue
     assert_admission_open(&operations, &workload, "weight released").await;
 }
 
-/// Bulk work (an export, a change baseline) takes compute weight from its own
-/// class: with `bulk_compute_max` spent it waits its bounded time and is then
+/// Batch work (an export, a change baseline) takes compute weight from its own
+/// class: with `batch_cpu_claim_cores` spent it waits its bounded time and is then
 /// refused with 429 before it starts, reads keep the rest of the capacity, and
 /// when the weight frees the export streams.
 #[tokio::test(flavor = "multi_thread")]
-async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
+async fn batch_cpu_claim_cores_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
     let temp = init_loaded_graph().await;
     let graph = graph_path(temp.path());
     let workload = omnigraph_server::workload::WorkloadController::with_limits(
         omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(2),
-            bulk_compute_max: Some(1),
-            bulk_admission_wait: Duration::from_millis(300),
+            cpu_claim_cores: Some(2),
+            batch_cpu_claim_cores: Some(1),
+            batch_admission_wait: Duration::from_millis(300),
             ..Default::default()
         },
     );
@@ -1005,25 +1009,31 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
     );
     let message = refused["error"].as_str().unwrap();
     assert!(
-        message.contains("bulk compute operations in flight") && message.contains("did not start"),
+        message.contains("batch compute operations in flight") && message.contains("did not start"),
         "{refused}"
     );
-    // Typed as the bulk class, with the time it waited, so a client need not
-    // parse the text to tell it from a serving refusal.
-    let typed = &refused["compute_refusal"];
-    assert_eq!(typed["class"], "bulk", "{refused}");
-    assert_eq!(typed["cap"], 1, "{refused}");
+    // Typed as the batch class, with the time it waited, so a client need not
+    // parse the text to tell it from an interactive refusal.
+    let typed = &refused["refusal"];
+    assert_eq!(typed["class"], "batch", "{refused}");
+    assert_eq!(typed["resource"], "cpu_cores", "{refused}");
+    assert_eq!(typed["scope"], "process", "{refused}");
+    assert_eq!(typed["setting"], "batch_cpu_claim_cores", "{refused}");
+    assert_eq!(typed["limit"], 1, "{refused}");
+    assert_eq!(typed["held"], 1, "{refused}");
+    assert_eq!(typed["requested"], 1, "{refused}");
+    assert_eq!(typed["cure"], "retry", "{refused}");
     assert!(typed["waited_ms"].as_u64().unwrap() >= 300, "{refused}");
     assert_eq!(typed["retry_after_ms"], 1000, "{refused}");
-    // The read class keeps its share: a read runs while bulk is spent.
+    // The read class keeps its share: a read runs while batch is spent.
     let (status, answered) = json_response(&app, json_post("/query", &read)).await;
     assert_eq!(status, StatusCode::OK, "{answered}");
     let snapshot = workload.snapshot();
     assert_eq!(
         (
             snapshot.compute_count,
-            snapshot.bulk_compute_count,
-            snapshot.bulk_waiting
+            snapshot.batch_compute_count,
+            snapshot.batch_waiting
         ),
         (1, 1, 0),
         "the refused export charged nothing and left the queue"
@@ -1055,18 +1065,18 @@ async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_thei
     assert_admission_open(&operations, &workload, "export finished").await;
 }
 
-/// A budget of one admits no bulk work, and no retry can change that until the
-/// operator sets `bulk_compute_max`: the 429 says `cap: 0`, carries no retry
+/// A budget of one admits no batch work, and no retry can change that until the
+/// operator sets `batch_cpu_claim_cores`: the 429 says `limit: 0` and `cure: raise_setting`, carries no retry
 /// estimate and no `Retry-After`, so a client that follows the header cannot
 /// loop; and it comes at once, with no wait.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
+async fn a_budget_of_one_refuses_batch_work_with_no_retry_estimate() {
     let temp = init_loaded_graph().await;
     let graph = graph_path(temp.path());
     let workload = omnigraph_server::workload::WorkloadController::with_limits(
         omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(1),
-            bulk_admission_wait: Duration::from_secs(30),
+            cpu_claim_cores: Some(1),
+            batch_admission_wait: Duration::from_secs(30),
             ..Default::default()
         },
     );
@@ -1095,15 +1105,19 @@ async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
     let refused: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(
-        refused["compute_refusal"],
-        json!({"class": "bulk", "cap": 0, "waited_ms": 0}),
+        refused["refusal"],
+        json!({
+            "resource": "cpu_cores", "scope": "process", "limit": 0, "held": 0,
+            "requested": 1, "cure": "raise_setting", "setting": "batch_cpu_claim_cores",
+            "class": "batch", "waited_ms": 0
+        }),
         "{refused}"
     );
     assert!(
         refused["error"]
             .as_str()
             .unwrap()
-            .contains("`bulk_compute_max`"),
+            .contains("`batch_cpu_claim_cores`"),
         "{refused}"
     );
 }
@@ -4815,9 +4829,9 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
-            show_row("cpu_threads", "0", "0", "default", "process"),
-            show_row("compute_inflight_max", "0", "0", "default", "process"),
-            show_row("bulk_compute_max", "0", "0", "default", "process"),
+            show_row("cpu_cores", "", "", "default", "process"),
+            show_row("cpu_claim_cores", "", "", "default", "process"),
+            show_row("batch_cpu_claim_cores", "", "", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",

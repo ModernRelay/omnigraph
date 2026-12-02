@@ -57,7 +57,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     let mut json: Value = serde_json::from_slice(&output.stdout).unwrap();
     // The pool sizes depend on the host and its environment; the CPU budget
     // test below owns them.
-    assert!(json.as_object_mut().unwrap().remove("cpu_budget").is_some());
+    assert!(json.as_object_mut().unwrap().remove("resources").is_some());
     assert_eq!(
         json,
         serde_json::json!({
@@ -72,7 +72,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
 }
 
 const POOL_VARIABLES: [&str; 8] = [
-    "OMNIGRAPH_CPU_THREADS",
+    "OMNIGRAPH_CPU_CORES",
     "TOKIO_WORKER_THREADS",
     "LANCE_CPU_THREADS",
     "LANCE_IO_THREADS",
@@ -90,23 +90,23 @@ fn pool_free_cli() -> assert_cmd::Command {
     command
 }
 
-// The CLI builds its runtime from `cpu_threads`, the same derivation table the
+// The CLI builds its runtime from `cpu_cores`, the same derivation table the
 // server uses (`omnigraph::cpu_budget::POOLS`), and reports every pool.
 // Issue 1608.
 #[test]
 fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
     let output = output_success(
         pool_free_cli()
-            .env("OMNIGRAPH_CPU_THREADS", "3")
+            .env("OMNIGRAPH_CPU_CORES", "3")
             .env("LANCE_IO_CORE_RESERVATION", "2")
             .args(["version", "--json"]),
     );
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        json["cpu_budget"],
+        json["resources"]["cpu_cores"],
         serde_json::json!({
-            "cpu_threads": 3,
-            "allowance": {"threads": 3, "source": "configured"},
+            "capacity": 3,
+            "source": "configured",
             "pools": [
                 {"pool": "tokio_workers", "threads": 3, "source": "budget"},
                 {"pool": "lance_cpu", "threads": 1, "source": "budget"},
@@ -121,15 +121,15 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
         }),
     );
 
-    // No budget: no `cpu_threads`, and a pool keeps the library's default.
+    // No budget: the capacity is the host's or the container's, never
+    // `configured`, and a pool keeps the library's default.
     let output = output_success(pool_free_cli().args(["version", "--json"]));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(json["cpu_budget"].get("cpu_threads").is_none());
-    // The allowance is the host's or the container's, never `configured`.
-    let source = json["cpu_budget"]["allowance"]["source"].as_str().unwrap();
+    let cores = &json["resources"]["cpu_cores"];
+    let source = cores["source"].as_str().unwrap();
     assert!(["host", "container"].contains(&source), "{source}");
-    assert!(json["cpu_budget"]["allowance"]["threads"].as_u64().unwrap() >= 1);
-    let pools = json["cpu_budget"]["pools"].as_array().unwrap();
+    assert!(cores["capacity"].as_u64().unwrap() >= 1);
+    let pools = cores["pools"].as_array().unwrap();
     let rayon = pools.iter().find(|pool| pool["pool"] == "rayon").unwrap();
     assert_eq!(rayon["source"], "default");
 }
@@ -139,8 +139,10 @@ fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
 #[test]
 fn cpu_budget_refuses_bad_values_without_panicking_issue_1608() {
     for (variable, value) in [
-        ("OMNIGRAPH_CPU_THREADS", "many"),
-        ("OMNIGRAPH_CPU_THREADS", "2000"),
+        ("OMNIGRAPH_CPU_CORES", "many"),
+        ("OMNIGRAPH_CPU_CORES", "2000"),
+        // There is no `0` sentinel: unset is how the budget is left derived.
+        ("OMNIGRAPH_CPU_CORES", "0"),
         ("LANCE_IO_THREADS", "eight"),
         ("LANCE_CPU_THREADS", "0"),
         ("TOKIO_WORKER_THREADS", "0"),
@@ -157,11 +159,35 @@ fn cpu_budget_refuses_bad_values_without_panicking_issue_1608() {
     // A pool variable above the budget is ambiguous, so it is refused.
     let output = output_failure(
         pool_free_cli()
-            .env("OMNIGRAPH_CPU_THREADS", "2")
+            .env("OMNIGRAPH_CPU_CORES", "2")
             .env("RAYON_NUM_THREADS", "16")
             .args(["version", "--json"]),
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("RAYON_NUM_THREADS"));
+}
+
+// A variable removed before it shipped refuses startup and names the variable
+// that replaces it, whatever it is set to: no alias, no silent default.
+#[test]
+fn a_removed_variable_refuses_startup_naming_its_replacement() {
+    for (old, replacement) in [
+        ("OMNIGRAPH_CPU_THREADS", "OMNIGRAPH_CPU_CORES"),
+        (
+            "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+            "OMNIGRAPH_CPU_CLAIM_CORES",
+        ),
+        (
+            "OMNIGRAPH_BULK_COMPUTE_MAX",
+            "OMNIGRAPH_BATCH_CPU_CLAIM_CORES",
+        ),
+    ] {
+        let output = output_failure(pool_free_cli().env(old, "2").args(["version", "--json"]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(old) && stderr.contains("was removed") && stderr.contains(replacement),
+            "{old}: {stderr}"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -490,12 +490,12 @@ async fn wait_for_state(client: &Client, id: &str, states: &[&str]) -> Value {
     }
 }
 
-/// A recorded optimize is bulk work: while it runs it holds compute weight in
-/// the bulk class (clamped to the class capacity, so under a budget of two it
+/// A recorded optimize is batch work: while it runs it holds compute weight in
+/// the batch class (clamped to the class capacity, so under a budget of two it
 /// holds one unit), and the weight is released when it ends. Parked after its
 /// `running` write so the hold is observable on `/readyz`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
+async fn a_recorded_optimize_holds_batch_weight_while_it_runs_and_releases_it() {
     let temp = applied_cluster();
     apply_cluster_fixture(temp.path()).await;
     seed_optimize_fragments(temp.path()).await;
@@ -504,7 +504,7 @@ async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
         temp.path(),
         Some(&release),
         None,
-        &[("OMNIGRAPH_COMPUTE_INFLIGHT_MAX", "2")],
+        &[("OMNIGRAPH_CPU_CLAIM_CORES", "2")],
     );
     let client = Client {
         http: reqwest::Client::new(),
@@ -512,9 +512,15 @@ async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
     };
     client.wait_ready(&mut child.0).await;
     let ready = readyz(&client).await;
-    assert_eq!(ready["compute_inflight_max"], 2, "{ready}");
-    assert_eq!(ready["bulk_compute_max"], 1, "{ready}");
-    assert_eq!(ready["compute_held"], 0, "{ready}");
+    assert_eq!(
+        ready["resources"]["cpu_claim_cores"]["capacity"], 2,
+        "{ready}"
+    );
+    assert_eq!(
+        ready["resources"]["batch_cpu_claim_cores"]["capacity"], 1,
+        "{ready}"
+    );
+    assert_eq!(ready["resources"]["cpu_claim_cores"]["held"], 0, "{ready}");
 
     let (status, accepted) = client
         .submit("op-secret", json!({ "operation_id": OPERATION_ID }))
@@ -523,9 +529,12 @@ async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
     wait_for_state(&client, OPERATION_ID, &["running"]).await;
     let ready = readyz(&client).await;
     assert_eq!(
-        (&ready["bulk_compute_held"], &ready["compute_held"]),
+        (
+            &ready["resources"]["batch_cpu_claim_cores"]["held"],
+            &ready["resources"]["cpu_claim_cores"]["held"],
+        ),
         (&json!(1), &json!(1)),
-        "the running optimize holds its bulk weight: {ready}"
+        "the running optimize holds its batch weight: {ready}"
     );
 
     fs::write(&release, "go").unwrap();
@@ -535,7 +544,9 @@ async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let ready = readyz(&client).await;
-        if ready["compute_held"] == 0 && ready["bulk_compute_held"] == 0 {
+        if ready["resources"]["cpu_claim_cores"]["held"] == 0
+            && ready["resources"]["batch_cpu_claim_cores"]["held"] == 0
+        {
             break;
         }
         assert!(
@@ -547,7 +558,7 @@ async fn a_recorded_optimize_holds_bulk_weight_while_it_runs_and_releases_it() {
     drop(child);
 }
 
-/// A budget of one derives a bulk capacity of zero, so an optimize is refused
+/// A budget of one derives a batch capacity of zero, so an optimize is refused
 /// its weight: the record ends `failed` with the stable code and the "did not
 /// start" message, nothing ran, the active slot is free again, and the same
 /// request under a new operation id is accepted (and is refused the same way).
@@ -560,7 +571,7 @@ async fn a_recorded_optimize_refused_its_weight_ends_failed_and_a_new_id_is_acce
         temp.path(),
         None,
         None,
-        &[("OMNIGRAPH_COMPUTE_INFLIGHT_MAX", "1")],
+        &[("OMNIGRAPH_CPU_CLAIM_CORES", "1")],
     );
     let client = Client {
         http: reqwest::Client::new(),
@@ -568,7 +579,10 @@ async fn a_recorded_optimize_refused_its_weight_ends_failed_and_a_new_id_is_acce
     };
     client.wait_ready(&mut child.0).await;
     let ready = readyz(&client).await;
-    assert_eq!(ready["bulk_compute_max"], 0, "{ready}");
+    assert_eq!(
+        ready["resources"]["batch_cpu_claim_cores"]["capacity"], 0,
+        "{ready}"
+    );
 
     for id in [OPERATION_ID, "01JC0000000000000000000002"] {
         let (status, accepted) = client
@@ -583,8 +597,8 @@ async fn a_recorded_optimize_refused_its_weight_ends_failed_and_a_new_id_is_acce
         assert_eq!(operation["state"], "failed", "{terminal}");
         let reason = operation["reason"].as_str().unwrap();
         assert!(
-            reason.starts_with("[bulk_compute_disabled] ")
-                && reason.contains("`bulk_compute_max`")
+            reason.starts_with("[batch_cpu_disabled] ")
+                && reason.contains("`batch_cpu_claim_cores`")
                 && reason.ends_with("the operation did not start"),
             "{terminal}"
         );
@@ -592,7 +606,10 @@ async fn a_recorded_optimize_refused_its_weight_ends_failed_and_a_new_id_is_acce
     }
     let ready = readyz(&client).await;
     assert_eq!(
-        (&ready["compute_held"], &ready["bulk_compute_waiting"]),
+        (
+            &ready["resources"]["cpu_claim_cores"]["held"],
+            &ready["resources"]["batch_cpu_claim_cores"]["waiting"],
+        ),
         (&json!(0), &json!(0))
     );
     drop(child);

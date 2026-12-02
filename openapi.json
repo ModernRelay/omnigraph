@@ -11462,7 +11462,7 @@
             }
           },
           "429": {
-            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help); too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[batch_cpu_unavailable]` (retry under a new id) or `[batch_cpu_disabled]` (the operator must set `batch_cpu_claim_cores`; retrying does not help); too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -15604,84 +15604,25 @@
       },
       "ComputeClass": {
         "type": "string",
-        "description": "Which class of compute work a refusal is about: *serving* work (a read\nquery, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,\n`changes baseline`).",
+        "description": "Which class of compute work a refusal is about: *interactive* work (a read\nquery, a mutation, a load, a merge) or *batch* work (`optimize`, `export`,\n`changes baseline`).",
         "enum": [
-          "serving",
-          "bulk"
+          "interactive",
+          "batch"
         ]
       },
-      "ComputeRefusalOutput": {
+      "CpuCoresOutput": {
         "type": "object",
-        "description": "A request refused with HTTP 429 because the compute weight in flight is at\nits limit. The operation did not start. A serving refusal is immediate and\nworth retrying soon; a bulk refusal came after `waited_ms` in the bulk\nqueue. `retry_after_ms` is an estimate from how long operations of that\nclass recently held their weight, and `Retry-After` carries it in seconds.",
+        "description": "The `cpu_cores` resource a process reports (`resources.cpu_cores`): the\ncores the process may use and who chose that number, and the size of every\npool derived from it. It sizes pools; admission is `cpu_claim_cores`. The\nderivation lives in `crates/omnigraph/src/cpu_budget.rs`; this carries its\nresult.",
         "required": [
-          "class",
-          "cap",
-          "waited_ms"
-        ],
-        "properties": {
-          "cap": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The class capacity in cores claimed; `0` is a class that admits nothing\nuntil `bulk_compute_max` is set.",
-            "minimum": 0
-          },
-          "class": {
-            "$ref": "#/components/schemas/ComputeClass"
-          },
-          "retry_after_ms": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "When to come back. Absent when no retry can succeed until the operator\nchanges the configuration (`class: bulk` with `cap: 0`); the response\nthen has no `Retry-After` either.",
-            "minimum": 0
-          },
-          "waited_ms": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        }
-      },
-      "CpuAllowanceOutput": {
-        "type": "object",
-        "description": "The CPUs a process may use, and who chose that number.",
-        "required": [
-          "threads",
-          "source"
-        ],
-        "properties": {
-          "source": {
-            "type": "string",
-            "description": "`configured` (the `cpu_threads` setting), `container` (a CPU quota or\naffinity mask leaves fewer CPUs than the host has) or `host`."
-          },
-          "threads": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          }
-        }
-      },
-      "CpuBudgetOutput": {
-        "type": "object",
-        "description": "The process CPU budget a process reports: the `cpu_threads` setting, the\nCPUs the process may use and who chose them, and the size of every pool\nderived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in\n`crates/omnigraph/src/cpu_budget.rs`; this carries its result.",
-        "required": [
-          "allowance",
+          "capacity",
+          "source",
           "pools"
         ],
         "properties": {
-          "allowance": {
-            "$ref": "#/components/schemas/CpuAllowanceOutput",
-            "description": "The CPUs this process may use."
-          },
-          "cpu_threads": {
-            "type": [
-              "integer",
-              "null"
-            ],
+          "capacity": {
+            "type": "integer",
             "format": "int64",
-            "description": "The `cpu_threads` setting; absent when no budget is set, in which case\nevery pool keeps its own default.",
+            "description": "The cores this process may use.",
             "minimum": 0
           },
           "pools": {
@@ -15689,6 +15630,10 @@
             "items": {
               "$ref": "#/components/schemas/CpuPoolOutput"
             }
+          },
+          "source": {
+            "type": "string",
+            "description": "`configured` (the `cpu_cores` setting), `container` (a CPU quota or\naffinity mask leaves fewer CPUs than the host has) or `host`."
           }
         }
       },
@@ -16058,17 +16003,6 @@
             "$ref": "#/components/schemas/ErrorCode",
             "description": "The failure's registry code. Servers set it on every error response; it\nis absent only from a body built outside a server."
           },
-          "compute_refusal": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ComputeRefusalOutput",
-                "description": "Set with HTTP 429 when the compute weight in flight is at its limit:\nwhich class refused, its capacity, the wait, and when to come back."
-              }
-            ]
-          },
           "diagnostic": {
             "oneOf": [
               {
@@ -16178,6 +16112,17 @@
               {
                 "$ref": "#/components/schemas/RecoveryRequiredOutput",
                 "description": "Set when an overlapping durable recovery intent must be resolved before\nretry. Its dataset effects may or may not have started."
+              }
+            ]
+          },
+          "refusal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RefusalOutput",
+                "description": "Set with HTTP 429 when a resource is at its capacity: which resource and\nsetting, the limit, what is held and requested, what cures it, the\nclass that refused, the wait, and when to come back."
               }
             ]
           },
@@ -17565,9 +17510,7 @@
           "loading_graph_count",
           "blocked_graph_count",
           "shutdown_grace_seconds",
-          "compute_held",
-          "bulk_compute_held",
-          "bulk_compute_waiting"
+          "resources"
         ],
         "properties": {
           "blocked_graph_count": {
@@ -17581,53 +17524,6 @@
               "null"
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
-          },
-          "bulk_compute_held": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The part of `compute_held` held by bulk operations.",
-            "minimum": 0
-          },
-          "bulk_compute_max": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "The most compute weight bulk operations (`optimize`, `export`, a change\nbaseline) hold at once, from the `bulk_compute_max` setting or its\nderived share; absent when unlimited.",
-            "minimum": 0
-          },
-          "bulk_compute_waiting": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Bulk operations waiting for weight.",
-            "minimum": 0
-          },
-          "compute_held": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The compute weight held now, in cores claimed.",
-            "minimum": 0
-          },
-          "compute_inflight_max": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "The `compute_inflight_max` setting: how many compute operations (read\nqueries, mutations, loads, merges) the server runs at once; absent when\nunlimited.",
-            "minimum": 0
-          },
-          "cpu_budget": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/CpuBudgetOutput",
-                "description": "The process CPU budget and the pool sizes derived from it. Absent when\nthe host embedding the server did not install one."
-              }
-            ]
           },
           "index_counts": {
             "oneOf": [
@@ -17653,6 +17549,10 @@
             "type": "integer",
             "description": "Registered graphs whose startup completed successfully.",
             "minimum": 0
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourcesOutput",
+            "description": "The resources the process holds, one entry per governing setting:\n`cpu_cores`, `cpu_claim_cores` and `batch_cpu_claim_cores`, each with its\n`capacity`, what is `held` and what is `waiting`."
           },
           "served_graph_count": {
             "type": "integer",
@@ -17695,6 +17595,82 @@
           }
         }
       },
+      "RefusalCure": {
+        "type": "string",
+        "description": "What cures a refusal: waiting (`retry`) or a change to the operator's\nconfiguration (`raise_setting`). A refusal that no retry can cure has no\n`retry_after_ms` and no `Retry-After`.",
+        "enum": [
+          "retry",
+          "raise_setting"
+        ]
+      },
+      "RefusalOutput": {
+        "type": "object",
+        "description": "A request refused with HTTP 429 because a resource is at its capacity. The\noperation did not start. `resource` is the resource, `setting` the setting\nthat governs its capacity, `scope` where that capacity applies (`process`),\n`limit` the capacity of the class that refused, `held` what that class\nheld when it refused and `requested` what the operation asked for, in the\nresource's unit. An interactive refusal is immediate and worth retrying\nsoon; a batch refusal came after `waited_ms` in the batch queue.\n`retry_after_ms` is an estimate from how long operations of that class\nrecently held their weight, and `Retry-After` carries it in seconds.",
+        "required": [
+          "resource",
+          "scope",
+          "limit",
+          "held",
+          "requested",
+          "cure",
+          "setting",
+          "class",
+          "waited_ms"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/ComputeClass"
+          },
+          "cure": {
+            "$ref": "#/components/schemas/RefusalCure"
+          },
+          "held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the refusing class held, in cores claimed.",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The class capacity in cores claimed; `0` is a class that admits nothing\nuntil `batch_cpu_claim_cores` is set.",
+            "minimum": 0
+          },
+          "requested": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the operation asked for, in cores claimed.",
+            "minimum": 0
+          },
+          "resource": {
+            "type": "string",
+            "description": "`cpu_cores`."
+          },
+          "retry_after_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When to come back. Absent when no retry can succeed until the operator\nchanges the configuration (`cure: raise_setting`); the response then\nhas no `Retry-After` either.",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "string",
+            "description": "`process`."
+          },
+          "setting": {
+            "type": "string",
+            "description": "The setting that governs `limit`: `cpu_claim_cores` or\n`batch_cpu_claim_cores`."
+          },
+          "waited_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the operation waited: `0` for an interactive operation.",
+            "minimum": 0
+          }
+        }
+      },
       "RejectedRecordOutput": {
         "type": "object",
         "description": "One record a `skip` load rejected: where it sat in the source and why.",
@@ -17710,6 +17686,39 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "ResourceClaimOutput": {
+        "type": "object",
+        "description": "One claim-based capacity (`resources.cpu_claim_cores`,\n`resources.batch_cpu_claim_cores`): what the server admits at once, in\ncores claimed, and what is held now. A claim is not a measurement of cores.",
+        "required": [
+          "held"
+        ],
+        "properties": {
+          "capacity": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The capacity in force; absent when unlimited.",
+            "minimum": 0
+          },
+          "held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Held now, in cores claimed.",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Operations waiting for this capacity; present only where a class\nqueues (the batch class).",
+            "minimum": 0
           }
         }
       },
@@ -17734,6 +17743,45 @@
           },
           "resource": {
             "type": "string"
+          }
+        }
+      },
+      "ResourcesOutput": {
+        "type": "object",
+        "description": "The resources a process reports, one entry per setting that governs one:\n`resources.<setting>.{capacity, held, waiting}`.",
+        "properties": {
+          "batch_cpu_claim_cores": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ResourceClaimOutput",
+                "description": "The `batch_cpu_claim_cores` setting: the part of it that batch\noperations (`optimize`, `export`, a change baseline) may hold, from the\nsetting or its derived share."
+              }
+            ]
+          },
+          "cpu_claim_cores": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ResourceClaimOutput",
+                "description": "The `cpu_claim_cores` setting: the compute weight the server holds at\nonce, all classes together (read queries, mutations, loads, merges and\nbatch work)."
+              }
+            ]
+          },
+          "cpu_cores": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CpuCoresOutput",
+                "description": "The cores the process may use and the pools sized from them. Absent\nwhen the host embedding the process did not install a CPU budget."
+              }
+            ]
           }
         }
       },

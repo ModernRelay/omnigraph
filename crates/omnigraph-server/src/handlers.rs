@@ -153,17 +153,24 @@ pub(crate) async fn server_ready(
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
         index_counts: coverage,
-        compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
-        bulk_compute_max: state
-            .workload
-            .limits()
-            .class_cap(workload::ComputeClass::Bulk)
-            .map(u64::from),
-        compute_held: compute.compute_count,
-        bulk_compute_held: compute.bulk_compute_count,
-        bulk_compute_waiting: compute.bulk_waiting as u64,
-        cpu_budget: omnigraph::cpu_budget::installed()
-            .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
+        resources: omnigraph_api_types::ResourcesOutput {
+            cpu_cores: omnigraph::cpu_budget::installed()
+                .and_then(omnigraph_api_types::CpuCoresOutput::from_report),
+            cpu_claim_cores: Some(omnigraph_api_types::ResourceClaimOutput {
+                capacity: state.workload.limits().cpu_claim_cores.map(u64::from),
+                held: compute.compute_count,
+                waiting: None,
+            }),
+            batch_cpu_claim_cores: Some(omnigraph_api_types::ResourceClaimOutput {
+                capacity: state
+                    .workload
+                    .limits()
+                    .class_cap(workload::ComputeClass::Batch)
+                    .map(u64::from),
+                held: compute.batch_compute_count,
+                waiting: Some(compute.batch_waiting as u64),
+            }),
+        },
     };
     let status = if ready {
         StatusCode::OK
@@ -1737,7 +1744,7 @@ pub(crate) async fn server_export(
             target_branch: None,
         },
     )?;
-    // Bulk compute weight comes first and is held for the whole stream: an
+    // Batch compute weight comes first and is held for the whole stream: an
     // export is long, so a few must not take the capacity reads need. It waits
     // a bounded time for its turn and is then refused with 429, before it
     // holds graph authority or transport memory.
@@ -5253,7 +5260,7 @@ pub(crate) async fn server_changes_baseline(
             target_branch: None,
         },
     )?;
-    // Bulk compute weight comes first and is held for the whole stream: an
+    // Batch compute weight comes first and is held for the whole stream: an
     // export is long, so a few must not take the capacity reads need. It waits
     // a bounded time for its turn and is then refused with 429, before it
     // holds graph authority or transport memory.

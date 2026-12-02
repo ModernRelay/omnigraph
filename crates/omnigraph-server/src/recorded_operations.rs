@@ -696,7 +696,7 @@ type Acceptance = Result<Operation, ApiError>;
         (status = 400, description = "A non-canonical operation_id, or a max_gate_hold_ms above this server's ceiling", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): the same id with a different request (`[operation_request_mismatch]`), an id at or before the eviction mark (`[operation_id_expired]`), an outstanding deployment, four unresolved publications, a record from another ledger (`[operation_record_foreign]`), or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
-        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help)", body = crate::api::ErrorOutput),
+        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[batch_cpu_unavailable]` (retry under a new id) or `[batch_cpu_disabled]` (the operator must set `batch_cpu_claim_cores`; retrying does not help)", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing was accepted), or a record write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
         (status = 503, description = "The routes are not enabled, admission is closed, a storage read of the cluster state, its lock or the operation record failed temporarily or for an unknown reason, or the operation record write was refused; nothing was accepted (a refusal naming an earlier request of unknown outcome clears once a read sees the record change, or, for an unconditional write or a create whose record never appeared, when the server restarts)", body = crate::api::ErrorOutput),
     ),
@@ -1020,11 +1020,11 @@ struct NotStarted {
     reason: String,
 }
 
-/// Take the run's compute weight, waiting in the bulk queue for at most the
+/// Take the run's compute weight, waiting in the batch queue for at most the
 /// class's bound. A cancel (taken first when both are ready, so an accepted
 /// cancel is never lost, #1605) or a shutdown (`closed`) ends the wait with the
 /// run `cancelled`; a refusal ends it `failed` with the stable
-/// `[bulk_compute_unavailable]` prefix. The caller records the ending.
+/// `[batch_cpu_unavailable]` prefix. The caller records the ending.
 async fn take_run_weight(
     workload: &crate::workload::WorkloadController,
     weight: ComputeWeight,
@@ -1049,9 +1049,9 @@ async fn take_run_weight(
                 crate::workload::RejectReason::ComputeExceeded(detail)
                     if detail.retry_after.is_none() =>
                 {
-                    crate::workload::BULK_COMPUTE_DISABLED
+                    crate::workload::BATCH_CPU_DISABLED
                 }
-                _ => crate::workload::BULK_COMPUTE_UNAVAILABLE,
+                _ => crate::workload::BATCH_CPU_UNAVAILABLE,
             };
             NotStarted {
                 state: OperationState::Failed,
@@ -1072,13 +1072,13 @@ async fn run(
     let id = operation.operation_id.clone();
     let span = tracing::Span::current();
 
-    // The run is bulk work: it takes compute weight for the cores one heavy
+    // The run is batch work: it takes compute weight for the cores one heavy
     // step can occupy (a vector or full-text build runs on every core of the
-    // budget, which `with_concurrency` does not narrow), clamped to the bulk
+    // budget, which `with_concurrency` does not narrow), clamped to the batch
     // capacity, and holds it to the end. Until it has it, the record says
     // `accepted`: that wait is the queue time. A wait that ends in a refusal
     // or a cancel ends the record here, with nothing started.
-    let weight = ComputeWeight::bulk(omnigraph::cpu_budget::heavy_step_cores());
+    let weight = ComputeWeight::batch(omnigraph::cpu_budget::heavy_step_cores());
     let _compute = match take_run_weight(
         &state.workload,
         weight,
@@ -1572,11 +1572,11 @@ pub(crate) async fn cancel_operation(
 mod tests {
     use super::*;
 
-    fn workload(total: u32, bulk: u32) -> crate::workload::WorkloadController {
+    fn workload(total: u32, batch: u32) -> crate::workload::WorkloadController {
         crate::workload::WorkloadController::with_limits(crate::workload::WorkloadLimits {
-            compute_inflight_max: Some(total),
-            bulk_compute_max: Some(bulk),
-            bulk_admission_wait: Duration::from_millis(150),
+            cpu_claim_cores: Some(total),
+            batch_cpu_claim_cores: Some(batch),
+            batch_admission_wait: Duration::from_millis(150),
             ..crate::workload::WorkloadLimits::default()
         })
     }
@@ -1591,7 +1591,7 @@ mod tests {
         let controller = workload(4, 2);
         let guard = take_run_weight(
             &controller,
-            ComputeWeight::bulk(8),
+            ComputeWeight::batch(8),
             &OptimizeCancellation::new(),
             || None,
             never(),
@@ -1599,12 +1599,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            controller.snapshot().bulk_compute_count,
+            controller.snapshot().batch_compute_count,
             2,
             "clamped to the class"
         );
         drop(guard);
-        assert_eq!(controller.snapshot().bulk_compute_count, 0);
+        assert_eq!(controller.snapshot().batch_compute_count, 0);
     }
 
     /// A run refused its weight ends `failed` with the stable code prefix and
@@ -1615,7 +1615,7 @@ mod tests {
         let _held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
         let ended = take_run_weight(
             &controller,
-            ComputeWeight::bulk(1),
+            ComputeWeight::batch(1),
             &OptimizeCancellation::new(),
             || None,
             never(),
@@ -1625,12 +1625,12 @@ mod tests {
         assert_eq!(ended.state, OperationState::Failed);
         assert!(
             ended.reason.starts_with(
-                "[bulk_compute_unavailable] bulk compute operations in flight are at the limit of 1"
+                "[batch_cpu_unavailable] batch compute operations in flight are at the limit of 1"
             ) && ended.reason.ends_with("the operation did not start"),
             "{}",
             ended.reason
         );
-        assert_eq!(controller.snapshot().bulk_waiting, 0, "it left the queue");
+        assert_eq!(controller.snapshot().batch_waiting, 0, "it left the queue");
     }
 
     /// A budget of one refuses a run at once, with the setting named.
@@ -1638,14 +1638,14 @@ mod tests {
     async fn a_run_under_a_budget_of_one_is_refused_at_once_naming_the_setting() {
         let controller =
             crate::workload::WorkloadController::with_limits(crate::workload::WorkloadLimits {
-                compute_inflight_max: Some(1),
-                bulk_admission_wait: Duration::from_secs(30),
+                cpu_claim_cores: Some(1),
+                batch_admission_wait: Duration::from_secs(30),
                 ..crate::workload::WorkloadLimits::default()
             });
         let started = Instant::now();
         let ended = take_run_weight(
             &controller,
-            ComputeWeight::bulk(1),
+            ComputeWeight::batch(1),
             &OptimizeCancellation::new(),
             || None,
             never(),
@@ -1655,8 +1655,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(ended.state, OperationState::Failed);
         assert!(
-            ended.reason.starts_with("[bulk_compute_disabled] ")
-                && ended.reason.contains("`bulk_compute_max`"),
+            ended.reason.starts_with("[batch_cpu_disabled] ")
+                && ended.reason.contains("`batch_cpu_claim_cores`"),
             "no retry cures it, so it has its own code: {}",
             ended.reason
         );
@@ -1675,7 +1675,7 @@ mod tests {
             async move {
                 take_run_weight(
                     &controller,
-                    ComputeWeight::bulk(1),
+                    ComputeWeight::batch(1),
                     &cancellation,
                     || Some("cancelled by act-ops".to_string()),
                     never(),
@@ -1684,7 +1684,7 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(controller.snapshot().bulk_waiting, 1);
+        assert_eq!(controller.snapshot().batch_waiting, 1);
         cancellation.cancel();
         let ended = waiting.await.unwrap().unwrap_err();
         assert_eq!(
@@ -1694,7 +1694,7 @@ mod tests {
                 reason: "cancelled by act-ops".to_string()
             }
         );
-        assert_eq!(controller.snapshot().bulk_waiting, 0, "it left the queue");
+        assert_eq!(controller.snapshot().batch_waiting, 0, "it left the queue");
         drop(held);
         // Taken first: with the weight free and the cancel already pending, the
         // run does not start. An unbiased select picks a ready branch at random,
@@ -1702,7 +1702,7 @@ mod tests {
         for round in 0..64 {
             let ended = take_run_weight(
                 &controller,
-                ComputeWeight::bulk(1),
+                ComputeWeight::batch(1),
                 &cancellation,
                 || None,
                 never(),
@@ -1711,7 +1711,11 @@ mod tests {
             .unwrap_err();
             assert_eq!(ended.state, OperationState::Cancelled, "round {round}");
             assert_eq!(ended.reason, "cancelled", "round {round}");
-            assert_eq!(controller.snapshot().bulk_compute_count, 0, "round {round}");
+            assert_eq!(
+                controller.snapshot().batch_compute_count,
+                0,
+                "round {round}"
+            );
         }
     }
 
@@ -1726,7 +1730,7 @@ mod tests {
             async move {
                 take_run_weight(
                     &controller,
-                    ComputeWeight::bulk(1),
+                    ComputeWeight::batch(1),
                     &OptimizeCancellation::new(),
                     || None,
                     async move {
@@ -1741,7 +1745,7 @@ mod tests {
         let ended = waiting.await.unwrap().unwrap_err();
         assert_eq!(ended.state, OperationState::Cancelled);
         assert_eq!(ended.reason, "the server is shutting down");
-        assert_eq!(controller.snapshot().bulk_waiting, 0);
+        assert_eq!(controller.snapshot().batch_waiting, 0);
     }
 
     #[test]

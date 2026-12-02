@@ -37,9 +37,9 @@ BIN = os.environ.get("OMNIGRAPH_BIN_DIR", "target/release")
 HTTP_CONTRACT = "0.14"
 TOKEN = "op-secret"
 POOL_VARIABLES = (
-    "OMNIGRAPH_CPU_THREADS",
-    "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
-    "OMNIGRAPH_BULK_COMPUTE_MAX",
+    "OMNIGRAPH_CPU_CORES",
+    "OMNIGRAPH_CPU_CLAIM_CORES",
+    "OMNIGRAPH_BATCH_CPU_CLAIM_CORES",
     "TOKIO_WORKER_THREADS",
     "LANCE_CPU_THREADS",
     "LANCE_IO_THREADS",
@@ -240,10 +240,12 @@ def run(args):
     else:
         server.kill()
         sys.exit("server never became ready")
-    budget = (ready or {}).get("cpu_budget") or {}
-    print(f"{args.label}: compute_inflight_max={ready.get('compute_inflight_max')} "
-          f"bulk_compute_max={ready.get('bulk_compute_max')} cpu_threads={budget.get('cpu_threads')} "
-          f"clients={args.clients}")
+    resources = (ready or {}).get("resources") or {}
+    budget = resources.get("cpu_cores") or {}
+    configured = budget.get("capacity") if budget.get("source") == "configured" else None
+    print(f"{args.label}: cpu_claim_cores={(resources.get('cpu_claim_cores') or {}).get('capacity')} "
+          f"batch_cpu_claim_cores={(resources.get('batch_cpu_claim_cores') or {}).get('capacity')} "
+          f"cpu_cores={configured} clients={args.clients}")
     url = base + "/graphs/docs/query"
     call("POST", url, {"query": READ, "name": "one", "params": {"s": "d1"}})  # warm
     # Build the declared indexes once, then append rows that no index covers, so

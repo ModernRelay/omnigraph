@@ -5,28 +5,32 @@ Rayon's pool and the widths of `optimize` and `load`. Each sizes itself to the
 core count, so together they can use more threads than a host should give one
 process, and several graphs on one machine can saturate it.
 
-One setting, [`cpu_threads`](../queries/settings.md) (`OMNIGRAPH_CPU_THREADS`),
-is the process CPU budget. It **sizes the pools**, in one place, before the
-process starts: the Tokio runtime, Lance's compute pool, Rayon, the scan
+One setting, [`cpu_cores`](../queries/settings.md) (`OMNIGRAPH_CPU_CORES`),
+is the process CPU budget, counted in cores. It **sizes the pools**, in one
+place, before the process starts: the Tokio runtime, Lance's compute pool, Rayon, the scan
 partitions and the maintenance and load widths. The server and the CLI do it
 first in `main`.
 
 ```bash
-OMNIGRAPH_CPU_THREADS=4 omnigraph-server --cluster ./company-brain
+OMNIGRAPH_CPU_CORES=4 omnigraph-server --cluster ./company-brain
 ```
 
-`cpu_threads` is read once, when the process starts. A `--set` flag, a `set`
+`cpu_cores` is read once, when the process starts. A `--set` flag, a `set`
 line or a request naming it is refused at every door; set the variable and
-restart.
+restart. It was `cpu_threads` (`OMNIGRAPH_CPU_THREADS`) in the edge builds that
+had it before a release; that name is refused and the error names `cpu_cores`.
 
-**It bounds threads, not cores.** Cores follow how many operations run at once,
-and the pools only set how much each one can use. To bound how many operations
-run at once, set [`compute_inflight_max`](compute-admission.md).
+**It sizes pools, it does not bound the cores in use.** The cores in use follow
+how many operations run at once, and the pools only set how much each one can
+use. To bound how many operations
+run at once, set [`cpu_claim_cores`](compute-admission.md).
 
 ## The default
 
-The default, `0`, sets no budget. Every pool keeps its own default. The CPUs the
-process may use are still reported: the host's online CPUs, or fewer when a
+`cpu_cores` has no value by default, and `0` is not a value. Unset, the budget is
+the cores the process may use and every pool keeps its own default (which equals
+the derivation of that allowance, so nothing is changed or refused). The CPUs the
+process may use are reported: the host's online CPUs, or fewer when a
 container CPU quota or an affinity mask limits them. The report names which. A
 fractional quota is rounded down in this count and up by Lance, so Lance can
 start one thread more than the report implies; the pool sizes the report shows
@@ -37,10 +41,10 @@ variable that was ignored before can refuse startup.
 
 ## See what it chose
 
-- The `cpu_budget` object of `GET /readyz` and of `omnigraph version --json`:
-  the setting, the allowance and who chose it (`configured`, `container` or
-  `host`), and each pool's size and source (`budget`, `environment` or
-  `default`).
+- The `resources.cpu_cores` object of `GET /readyz` and of `omnigraph version
+  --json`: the `capacity` (the cores the process may use), who chose it
+  (`source`: `configured`, `container` or `host`), and each pool's size and
+  source (`budget`, `environment` or `default`).
 - The `process CPU budget` line the server logs at startup.
 
 The derivation of each pool is the table `POOLS` in
@@ -75,8 +79,8 @@ budget below the host's count and is refused.
 
 ## What it does not bound
 
-- **Operations in flight.** That is `compute_inflight_max`, and the part of it
-  that `optimize` and `export` may hold is `bulk_compute_max`.
+- **Operations in flight.** That is `cpu_claim_cores`, and the part of it
+  that `optimize` and `export` may hold is `batch_cpu_claim_cores`.
 - **Each process on its own.** Three servers with a budget of 4 may use 12
   threads. To bound several processes together, limit them with the container's
   or the service's CPU quota; the allowance then follows it.

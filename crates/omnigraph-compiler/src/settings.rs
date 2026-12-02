@@ -66,7 +66,10 @@ impl ReadAt {
 pub struct SettingSpec {
     pub name: &'static str,
     pub kind: SettingKind,
-    /// The default in GQ spelling, the `default` column of `show`.
+    /// The default in GQ spelling, the `default` column of `show`. Empty means
+    /// *unset*: the setting has no value of its own and the process derives
+    /// one (an integer row) or leaves the feature off (a text row). There is no
+    /// sentinel integer: `0` is out of range for a row whose default is unset.
     pub default: &'static str,
     pub scope: SettingScope,
     /// When the value is read; the one place that says so.
@@ -80,6 +83,14 @@ pub struct SettingSpec {
     /// What the setting chooses, the sentence the user docs table and the
     /// OpenAPI schema print.
     pub doc: &'static str,
+}
+
+impl SettingSpec {
+    /// The value the row starts with, or `None` for an unset row (its
+    /// `default` is empty): the process derives the effective value.
+    pub fn default_value(&self) -> Option<SettingValue> {
+        (!self.default.is_empty()).then(|| SettingValue::from_spelling(self.default))
+    }
 }
 
 pub const DEFINITIONS: &[SettingSpec] = &[
@@ -134,43 +145,43 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
     SettingSpec {
-        name: "cpu_threads",
+        name: "cpu_cores",
         kind: SettingKind::Integer {
-            min: 0,
+            min: 1,
             max: Some(1024),
         },
-        default: "0",
+        default: "",
         scope: SettingScope::Process,
         read: ReadAt::Start,
-        env: "OMNIGRAPH_CPU_THREADS",
+        env: "OMNIGRAPH_CPU_CORES",
         limits: &[],
-        doc: "the process CPU budget: the thread count the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from; `0` sets no budget and every pool keeps its own default; read once when the process starts; admission is `compute_inflight_max`",
+        doc: "the process CPU budget, in cores: the Tokio runtime, Lance compute, Rayon, scan partitions and the maintenance and load widths are sized from it; unset, the budget is the cores the process may use (the container CPU limit, else the host) and every pool keeps its own default; read once when the process starts; admission is `cpu_claim_cores`",
     },
     SettingSpec {
-        name: "compute_inflight_max",
+        name: "cpu_claim_cores",
         kind: SettingKind::Integer {
-            min: 0,
+            min: 1,
             max: Some(4096),
         },
-        default: "0",
+        default: "",
         scope: SettingScope::Process,
         read: ReadAt::Start,
-        env: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+        env: "OMNIGRAPH_CPU_CLAIM_CORES",
         limits: &[],
-        doc: "the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for bulk work, after a bounded wait; `0` is unlimited; read once when the server starts; a claim and not a measurement of cores, and not per actor",
+        doc: "the compute weight a server holds at once, in cores claimed: a read query, mutation, load or merge claims one, an `optimize` the cores one heavy step can use, an `export` one; one more is refused with 429 and, for batch work, after a bounded wait; unset is unlimited; read once when the server starts; a claim and not a measurement of cores, and not per actor",
     },
     SettingSpec {
-        name: "bulk_compute_max",
+        name: "batch_cpu_claim_cores",
         kind: SettingKind::Integer {
-            min: 0,
+            min: 1,
             max: Some(4096),
         },
-        default: "0",
+        default: "",
         scope: SettingScope::Process,
         read: ReadAt::Start,
-        env: "OMNIGRAPH_BULK_COMPUTE_MAX",
+        env: "OMNIGRAPH_BATCH_CPU_CLAIM_CORES",
         limits: &[],
-        doc: "the most compute weight, in cores claimed, that bulk operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `compute_inflight_max`; `0` is the derived share: half of `compute_inflight_max` rounded down (so a budget of one admits no bulk operation until this is set), and no limit while `compute_inflight_max` is `0`; read once when the server starts",
+        doc: "the most compute weight, in cores claimed, that batch operations (`optimize` and the index builds it runs, `export`, `changes baseline`) hold at once, so read queries, mutations, loads and merges keep the rest of `cpu_claim_cores`; unset is the derived share: half of `cpu_claim_cores` rounded down (so a budget of one admits no batch operation until this is set), and no limit while `cpu_claim_cores` is unset; read once when the server starts",
     },
     SettingSpec {
         name: "stage_write_concurrency",
@@ -257,6 +268,110 @@ pub const DEFINITIONS: &[SettingSpec] = &[
     },
 ];
 
+/// What kind of name a [`RemovedName`] was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovedKind {
+    /// A setting name, in a `set` line, a `--set` flag, a `set=` query
+    /// parameter or a session.
+    Setting,
+    /// An environment variable read at process start.
+    Env,
+}
+
+impl RemovedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemovedKind::Setting => "setting",
+            RemovedKind::Env => "environment variable",
+        }
+    }
+}
+
+/// One name that no longer exists, and what to use instead. The table
+/// [`REMOVED`] is the one place a removal or a rename is recorded: a door that
+/// reads an old name refuses it with [`SessionSettingsError::Removed`], whose
+/// text is the row, so a stale deployment fails at start naming its
+/// replacement instead of silently running on a default.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemovedName {
+    pub old: &'static str,
+    pub kind: RemovedKind,
+    /// The name that replaces it, in the same kind of place; `None` when the
+    /// capability is gone and `note` says what stands in for it.
+    pub replacement: Option<&'static str>,
+    /// What changed, in one sentence.
+    pub note: &'static str,
+}
+
+impl std::fmt::Display for RemovedName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} `{}` was removed", self.kind.as_str(), self.old)?;
+        match self.replacement {
+            Some(replacement) => write!(f, ": use `{replacement}`; {}", self.note),
+            None => write!(f, ": {}", self.note),
+        }
+    }
+}
+
+/// Every setting name and environment variable that was renamed or removed
+/// before it shipped in a release. Omnigraph is pre-stable, so there are no
+/// aliases: reading one of these is an error. One test iterates the table.
+pub const REMOVED: &[RemovedName] = &[
+    RemovedName {
+        old: "cpu_threads",
+        kind: RemovedKind::Setting,
+        replacement: Some("cpu_cores"),
+        note: "the process CPU budget is counted in cores, and unset (not `0`) derives it",
+    },
+    RemovedName {
+        old: "OMNIGRAPH_CPU_THREADS",
+        kind: RemovedKind::Env,
+        replacement: Some("OMNIGRAPH_CPU_CORES"),
+        note: "the process CPU budget is counted in cores, and unset (not `0`) derives it",
+    },
+    RemovedName {
+        old: "compute_inflight_max",
+        kind: RemovedKind::Setting,
+        replacement: Some("cpu_claim_cores"),
+        note: "the compute weight a server holds at once is counted in cores claimed, and unset (not `0`) is unlimited",
+    },
+    RemovedName {
+        old: "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+        kind: RemovedKind::Env,
+        replacement: Some("OMNIGRAPH_CPU_CLAIM_CORES"),
+        note: "the compute weight a server holds at once is counted in cores claimed, and unset (not `0`) is unlimited",
+    },
+    RemovedName {
+        old: "bulk_compute_max",
+        kind: RemovedKind::Setting,
+        replacement: Some("batch_cpu_claim_cores"),
+        note: "the bulk class is the batch class, and unset (not `0`) is the derived share",
+    },
+    RemovedName {
+        old: "OMNIGRAPH_BULK_COMPUTE_MAX",
+        kind: RemovedKind::Env,
+        replacement: Some("OMNIGRAPH_BATCH_CPU_CLAIM_CORES"),
+        note: "the bulk class is the batch class, and unset (not `0`) is the derived share",
+    },
+];
+
+/// The row that removed `name` as a setting, if any.
+pub fn removed_setting(name: &str) -> Option<&'static RemovedName> {
+    REMOVED
+        .iter()
+        .find(|row| row.kind == RemovedKind::Setting && row.old == name)
+}
+
+/// The first removed environment variable the lookup finds set, if any.
+fn removed_env(
+    lookup: &mut impl FnMut(&'static str) -> Option<String>,
+) -> Option<&'static RemovedName> {
+    REMOVED
+        .iter()
+        .filter(|row| row.kind == RemovedKind::Env)
+        .find(|row| lookup(row.old).is_some())
+}
+
 /// One variant per [`DEFINITIONS`] row, in the table's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
@@ -265,9 +380,9 @@ pub enum SettingId {
     MergeLineage,
     ChangeLineage,
     AnnNprobes,
-    CpuThreads,
-    ComputeInflightMax,
-    BulkComputeMax,
+    CpuCores,
+    CpuClaimCores,
+    BatchCpuClaimCores,
     StageWriteConcurrency,
     TraversalWorkLimit,
     WriteMaxBytes,
@@ -285,9 +400,9 @@ impl SettingId {
         SettingId::MergeLineage,
         SettingId::ChangeLineage,
         SettingId::AnnNprobes,
-        SettingId::CpuThreads,
-        SettingId::ComputeInflightMax,
-        SettingId::BulkComputeMax,
+        SettingId::CpuCores,
+        SettingId::CpuClaimCores,
+        SettingId::BatchCpuClaimCores,
         SettingId::StageWriteConcurrency,
         SettingId::TraversalWorkLimit,
         SettingId::WriteMaxBytes,
@@ -307,8 +422,11 @@ impl SettingId {
         SettingId::ALL
             .into_iter()
             .find(|id| id.name() == name)
-            .ok_or_else(|| SessionSettingsError::UnknownSetting {
-                name: name.to_string(),
+            .ok_or_else(|| match removed_setting(name) {
+                Some(row) => SessionSettingsError::Removed { row },
+                None => SessionSettingsError::UnknownSetting {
+                    name: name.to_string(),
+                },
             })
     }
 
@@ -535,9 +653,9 @@ pub struct SessionSettings {
     merge_lineage: MergeLineage,
     change_lineage: ChangeLineage,
     ann_nprobes: Option<usize>,
-    cpu_threads: Option<std::num::NonZeroUsize>,
-    compute_inflight_max: Option<std::num::NonZeroU32>,
-    bulk_compute_max: Option<std::num::NonZeroU32>,
+    cpu_cores: Option<std::num::NonZeroUsize>,
+    cpu_claim_cores: Option<std::num::NonZeroU32>,
+    batch_cpu_claim_cores: Option<std::num::NonZeroU32>,
     stage_write_concurrency: usize,
     traversal_work_limit: u64,
     write_max_bytes: u64,
@@ -558,9 +676,9 @@ impl Default for SessionSettings {
             merge_lineage: MergeLineage::On,
             change_lineage: ChangeLineage::On,
             ann_nprobes: None,
-            cpu_threads: None,
-            compute_inflight_max: None,
-            bulk_compute_max: None,
+            cpu_cores: None,
+            cpu_claim_cores: None,
+            batch_cpu_claim_cores: None,
             stage_write_concurrency: 1,
             traversal_work_limit: 1,
             write_max_bytes: 1,
@@ -570,9 +688,11 @@ impl Default for SessionSettings {
             explain_dump_dir: String::new(),
         };
         for id in SettingId::ALL {
-            settings
-                .set(id, &SettingValue::from_spelling(id.spec().default))
-                .expect("invariant: every DEFINITIONS default parses under its own row");
+            if let Some(default) = id.spec().default_value() {
+                settings
+                    .set(id, &default)
+                    .expect("invariant: every DEFINITIONS default parses under its own row");
+            }
         }
         if cfg!(debug_assertions) {
             settings.merge_lineage = MergeLineage::Verify;
@@ -628,20 +748,20 @@ impl SessionSettings {
                 let probes = parse_integer(id, value)?;
                 self.ann_nprobes = usize::try_from(probes).ok().filter(|probes| *probes > 0);
             }
-            SettingId::CpuThreads => {
+            SettingId::CpuCores => {
                 let threads = parse_integer(id, value)?;
-                self.cpu_threads = usize::try_from(threads)
+                self.cpu_cores = usize::try_from(threads)
                     .ok()
                     .and_then(std::num::NonZeroUsize::new);
             }
-            SettingId::ComputeInflightMax => {
+            SettingId::CpuClaimCores => {
                 let cap = parse_integer(id, value)?;
-                self.compute_inflight_max =
-                    u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
+                self.cpu_claim_cores = u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
             }
-            SettingId::BulkComputeMax => {
+            SettingId::BatchCpuClaimCores => {
                 let cap = parse_integer(id, value)?;
-                self.bulk_compute_max = u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
+                self.batch_cpu_claim_cores =
+                    u32::try_from(cap).ok().and_then(std::num::NonZeroU32::new);
             }
             SettingId::TraversalWorkLimit => {
                 self.traversal_work_limit = u64::try_from(parse_integer(id, value)?)
@@ -682,9 +802,11 @@ impl SessionSettings {
             SettingId::MergeLineage => self.merge_lineage = from.merge_lineage,
             SettingId::ChangeLineage => self.change_lineage = from.change_lineage,
             SettingId::AnnNprobes => self.ann_nprobes = from.ann_nprobes,
-            SettingId::CpuThreads => self.cpu_threads = from.cpu_threads,
-            SettingId::ComputeInflightMax => self.compute_inflight_max = from.compute_inflight_max,
-            SettingId::BulkComputeMax => self.bulk_compute_max = from.bulk_compute_max,
+            SettingId::CpuCores => self.cpu_cores = from.cpu_cores,
+            SettingId::CpuClaimCores => self.cpu_claim_cores = from.cpu_claim_cores,
+            SettingId::BatchCpuClaimCores => {
+                self.batch_cpu_claim_cores = from.batch_cpu_claim_cores
+            }
             SettingId::TraversalWorkLimit => self.traversal_work_limit = from.traversal_work_limit,
             SettingId::StageWriteConcurrency => {
                 self.stage_write_concurrency = from.stage_write_concurrency;
@@ -713,11 +835,15 @@ impl SessionSettings {
             SettingId::MergeLineage => self.merge_lineage.as_str().to_string(),
             SettingId::ChangeLineage => self.change_lineage.as_str().to_string(),
             SettingId::AnnNprobes => self.ann_nprobes.unwrap_or(0).to_string(),
-            SettingId::CpuThreads => self.cpu_threads.map_or(0, |n| n.get()).to_string(),
-            SettingId::ComputeInflightMax => {
-                self.compute_inflight_max.map_or(0, |n| n.get()).to_string()
-            }
-            SettingId::BulkComputeMax => self.bulk_compute_max.map_or(0, |n| n.get()).to_string(),
+            SettingId::CpuCores => self
+                .cpu_cores
+                .map_or(String::new(), |n| n.get().to_string()),
+            SettingId::CpuClaimCores => self
+                .cpu_claim_cores
+                .map_or(String::new(), |n| n.get().to_string()),
+            SettingId::BatchCpuClaimCores => self
+                .batch_cpu_claim_cores
+                .map_or(String::new(), |n| n.get().to_string()),
             SettingId::StageWriteConcurrency => self.stage_write_concurrency.to_string(),
             SettingId::TraversalWorkLimit => self.traversal_work_limit.to_string(),
             SettingId::WriteMaxBytes => self.write_max_bytes.to_string(),
@@ -775,18 +901,18 @@ impl SessionSettings {
 
     /// Compute operations a server runs at once; `None` is unlimited (spelled
     /// `0`).
-    pub fn compute_inflight_max(&self) -> Option<std::num::NonZeroU32> {
-        self.compute_inflight_max
+    pub fn cpu_claim_cores(&self) -> Option<std::num::NonZeroU32> {
+        self.cpu_claim_cores
     }
 
-    /// The `bulk_compute_max` setting; `None` is the derived share.
-    pub fn bulk_compute_max(&self) -> Option<std::num::NonZeroU32> {
-        self.bulk_compute_max
+    /// The `batch_cpu_claim_cores` setting; `None` is the derived share.
+    pub fn batch_cpu_claim_cores(&self) -> Option<std::num::NonZeroU32> {
+        self.batch_cpu_claim_cores
     }
 
     /// The process CPU budget; `None` is no budget (spelled `0`).
-    pub fn cpu_threads(&self) -> Option<std::num::NonZeroUsize> {
-        self.cpu_threads
+    pub fn cpu_cores(&self) -> Option<std::num::NonZeroUsize> {
+        self.cpu_cores
     }
 
     pub fn traversal_work_limit(&self) -> u64 {
@@ -901,8 +1027,12 @@ impl SettingRow {
 /// The first variable holding a value its row refuses, or one that is not
 /// valid Unicode, named in the message.
 pub fn from_env() -> Result<(SessionSettings, Sources), SessionSettingsError> {
-    for id in SettingId::ALL {
-        let variable = id.spec().env;
+    for variable in SettingId::ALL.into_iter().map(|id| id.spec().env).chain(
+        REMOVED
+            .iter()
+            .filter(|row| row.kind == RemovedKind::Env)
+            .map(|row| row.old),
+    ) {
         if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(variable) {
             return Err(SessionSettingsError::Environment {
                 variable,
@@ -922,6 +1052,9 @@ pub fn from_env() -> Result<(SessionSettings, Sources), SessionSettingsError> {
 pub fn from_env_with(
     mut lookup: impl FnMut(&'static str) -> Option<String>,
 ) -> Result<(SessionSettings, Sources), SessionSettingsError> {
+    if let Some(row) = removed_env(&mut lookup) {
+        return Err(SessionSettingsError::Removed { row });
+    }
     let mut settings = SessionSettings::default();
     let mut sources = [Source::Default; DEFINITIONS.len()];
     for id in SettingId::ALL {
@@ -968,6 +1101,8 @@ pub enum SessionSettingsError {
         setting.name(), setting.spec().env
     )]
     ReadAtStart { setting: SettingId },
+    #[error("{row}")]
+    Removed { row: &'static RemovedName },
     #[error("{variable}: {message}")]
     Environment {
         variable: &'static str,
@@ -1155,27 +1290,93 @@ mod tests {
         assert!(error.to_string().contains("OMNIGRAPH_QUERY_MEMORY_BYTES"));
     }
 
+    /// Every removed name is refused at every door that can read it, with the
+    /// text of its row, and its replacement exists. One table, one test.
+    #[test]
+    fn removed_names_are_refused_at_every_door_with_their_row() {
+        assert!(!REMOVED.is_empty());
+        for row in REMOVED {
+            let text = row.to_string();
+            assert!(
+                text.contains(row.old) && text.contains("was removed"),
+                "{text}"
+            );
+            match row.kind {
+                RemovedKind::Setting => {
+                    assert!(
+                        DEFINITIONS.iter().all(|spec| spec.name != row.old),
+                        "{} is still a setting",
+                        row.old
+                    );
+                    let replacement = row.replacement.expect("a setting row names its successor");
+                    SettingId::parse(replacement).expect("the replacement is a setting");
+                    assert!(text.contains(replacement), "{text}");
+                    let expected = SessionSettingsError::Removed { row };
+                    // The name door (`set` line, session) and the `--set` door.
+                    assert_eq!(SettingId::parse(row.old).unwrap_err(), expected);
+                    assert_eq!(
+                        SettingId::parse_assignment(row.old, "2").unwrap_err(),
+                        expected
+                    );
+                    assert_eq!(expected.to_string(), text);
+                    assert!(
+                        SessionSettings::default().with(row.old, "2").is_err(),
+                        "{}",
+                        row.old
+                    );
+                }
+                RemovedKind::Env => {
+                    assert!(
+                        DEFINITIONS.iter().all(|spec| spec.env != row.old),
+                        "{} is still a setting's variable",
+                        row.old
+                    );
+                    let replacement = row.replacement.expect("a variable row names its successor");
+                    assert!(
+                        DEFINITIONS.iter().any(|spec| spec.env == replacement),
+                        "{replacement} is not a setting's variable"
+                    );
+                    assert!(text.contains(replacement), "{text}");
+                    // Startup refuses it, whatever it is set to, and names the row.
+                    for value in ["4", "0", "many"] {
+                        let error = from_env_with(|variable| {
+                            (variable == row.old).then(|| value.to_string())
+                        })
+                        .unwrap_err();
+                        assert_eq!(error, SessionSettingsError::Removed { row });
+                        assert_eq!(error.to_string(), text);
+                    }
+                }
+            }
+        }
+        // Names that are not removed keep the unknown-setting answer.
+        assert!(matches!(
+            SettingId::parse("not_a_setting").unwrap_err(),
+            SessionSettingsError::UnknownSetting { .. }
+        ));
+    }
+
     /// The start-only rows are read from the environment, never per command:
     /// the environment path sets them, every per-command path refuses them.
     #[test]
     fn start_only_rows_come_from_the_environment_and_are_refused_per_command() {
         for (id, name, env, max) in [
             (
-                SettingId::CpuThreads,
-                "cpu_threads",
-                "OMNIGRAPH_CPU_THREADS",
+                SettingId::CpuCores,
+                "cpu_cores",
+                "OMNIGRAPH_CPU_CORES",
                 1024,
             ),
             (
-                SettingId::ComputeInflightMax,
-                "compute_inflight_max",
-                "OMNIGRAPH_COMPUTE_INFLIGHT_MAX",
+                SettingId::CpuClaimCores,
+                "cpu_claim_cores",
+                "OMNIGRAPH_CPU_CLAIM_CORES",
                 4096,
             ),
             (
-                SettingId::BulkComputeMax,
-                "bulk_compute_max",
-                "OMNIGRAPH_BULK_COMPUTE_MAX",
+                SettingId::BatchCpuClaimCores,
+                "batch_cpu_claim_cores",
+                "OMNIGRAPH_BATCH_CPU_CLAIM_CORES",
                 4096,
             ),
         ] {
@@ -1184,8 +1385,11 @@ mod tests {
             assert_eq!(spec.read, ReadAt::Start);
             assert_eq!(spec.env, env);
             let defaults = SessionSettings::default();
-            assert_eq!(defaults.get(id), "0", "0 is no budget, or unlimited");
-            // The environment is how a value arrives, and `0` clears it.
+            assert_eq!(defaults.get(id), "", "unset: the process derives it");
+            assert!(spec.default_value().is_none());
+            // The environment is how a value arrives. `0` is not a value: there
+            // is no sentinel, unset is how a row is left to its derived default.
+            assert!(from_env_with(|v| (v == env).then(|| "0".to_string())).is_err());
             let (from_env, sources) =
                 from_env_with(|variable| (variable == env).then(|| "4".to_string())).unwrap();
             assert_eq!(from_env.get(id), "4");
@@ -1214,7 +1418,7 @@ mod tests {
         for id in SettingId::ALL {
             if !matches!(
                 id,
-                SettingId::CpuThreads | SettingId::ComputeInflightMax | SettingId::BulkComputeMax
+                SettingId::CpuCores | SettingId::CpuClaimCores | SettingId::BatchCpuClaimCores
             ) {
                 assert_eq!(id.spec().read, ReadAt::Operation, "{}", id.name());
                 id.refuse_per_command().unwrap();
@@ -1303,10 +1507,20 @@ mod tests {
         for (index, id) in SettingId::ALL.into_iter().enumerate() {
             assert_eq!(id as usize, index, "{id:?} sits at its definition row");
             assert_eq!(SettingId::parse(id.name()).unwrap(), id);
-            let spelled = SettingValue::from_spelling(id.spec().default);
-            SessionSettings::default()
-                .set(id, &spelled)
-                .unwrap_or_else(|error| panic!("default of {} parses: {error}", id.name()));
+            if let Some(spelled) = id.spec().default_value() {
+                SessionSettings::default()
+                    .set(id, &spelled)
+                    .unwrap_or_else(|error| panic!("default of {} parses: {error}", id.name()));
+            } else {
+                assert!(
+                    matches!(
+                        id.spec().kind,
+                        SettingKind::Integer { min, .. } if min >= 1
+                    ) || id.spec().kind == SettingKind::Text,
+                    "{}: an unset default needs a row with no `0` sentinel",
+                    id.name()
+                );
+            }
         }
         let mut names = DEFINITIONS.iter().map(|spec| spec.name).collect::<Vec<_>>();
         names.dedup();
@@ -1329,7 +1543,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_threads, compute_inflight_max, bulk_compute_max, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, cpu_cores, cpu_claim_cores, batch_cpu_claim_cores, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(

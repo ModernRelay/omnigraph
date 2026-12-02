@@ -550,7 +550,7 @@ enum ApiErrorDetails {
     WriterFenced(api::WriterFencedOutput),
     KeyConflict(api::KeyConflictOutput),
     ResourceLimit(api::ResourceLimitOutput),
-    ComputeRefusal(api::ComputeRefusalOutput),
+    Refusal(api::RefusalOutput),
     BlobRange(api::BlobRangeOutput),
     ExternalBlobSource(api::ExternalBlobSourceOutput),
     RecoveryRequired(api::RecoveryRequiredOutput),
@@ -590,7 +590,7 @@ impl ApiErrorDetails {
             | Self::WriterFenced(_)
             | Self::KeyConflict(_)
             | Self::ResourceLimit(_)
-            | Self::ComputeRefusal(_)
+            | Self::Refusal(_)
             | Self::ExternalBlobSource(_)
             | Self::PreconditionFailure(_)
             | Self::BlobPreconditionFailure(_)
@@ -1479,16 +1479,26 @@ impl ApiError {
             workload::RejectReason::ComputeExceeded(refusal) => Self::too_many_requests(
                 refusal.to_string(),
             )
-            .with_details(ApiErrorDetails::ComputeRefusal(api::ComputeRefusalOutput {
-                class: match refusal.class {
-                    workload::ComputeClass::Serving => api::ComputeClass::Serving,
-                    workload::ComputeClass::Bulk => api::ComputeClass::Bulk,
+            .with_details(ApiErrorDetails::Refusal(api::RefusalOutput {
+                resource: "cpu_cores".to_string(),
+                scope: "process".to_string(),
+                limit: u64::from(refusal.cap),
+                held: refusal.held,
+                requested: u64::from(refusal.requested),
+                cure: if refusal.retry_after.is_some() {
+                    api::RefusalCure::Retry
+                } else {
+                    api::RefusalCure::RaiseSetting
                 },
-                cap: u64::from(refusal.cap),
-                waited_ms: u64::try_from(refusal.waited.as_millis()).unwrap_or(u64::MAX),
                 retry_after_ms: refusal
                     .retry_after
                     .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX)),
+                setting: refusal.class.setting().to_string(),
+                class: match refusal.class {
+                    workload::ComputeClass::Interactive => api::ComputeClass::Interactive,
+                    workload::ComputeClass::Batch => api::ComputeClass::Batch,
+                },
+                waited_ms: u64::try_from(refusal.waited.as_millis()).unwrap_or(u64::MAX),
             })),
             workload::RejectReason::IngressReservationExceeded { .. } => {
                 Self::internal(reject.to_string())
@@ -2119,7 +2129,7 @@ impl IntoResponse for ApiError {
         let mut headers = axum::http::HeaderMap::new();
         // A compute refusal knows when to come back: its class's own estimate.
         let compute_retry_after = match error.details.as_deref() {
-            Some(ApiErrorDetails::ComputeRefusal(refusal)) => Some(refusal.retry_after_ms),
+            Some(ApiErrorDetails::Refusal(refusal)) => Some(refusal.retry_after_ms),
             _ => None,
         };
         // `Some(None)`: a refusal no retry can cure has no `Retry-After`.
@@ -2202,7 +2212,7 @@ impl ApiError {
                 ApiErrorDetails::WriterFenced(value) => output.writer_fenced = Some(value),
                 ApiErrorDetails::KeyConflict(value) => output.key_conflict = Some(value),
                 ApiErrorDetails::ResourceLimit(value) => output.resource_limit = Some(value),
-                ApiErrorDetails::ComputeRefusal(value) => output.compute_refusal = Some(value),
+                ApiErrorDetails::Refusal(value) => output.refusal = Some(value),
                 ApiErrorDetails::BlobRange(value) => output.blob_range = Some(value),
                 ApiErrorDetails::ExternalBlobSource(value) => {
                     output.external_blob_source = Some(value)
@@ -4307,7 +4317,8 @@ async fn serve_config(
         .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
     if let Some(budget) = omnigraph::cpu_budget::installed() {
         info!(
-            cpu_threads = budget.cpu_threads.unwrap_or(0),
+            cpu_cores = budget.allowance.threads,
+            source = ?budget.allowance.source,
             pools = %serde_json::to_string(&budget.pools).unwrap_or_default(),
             "process CPU budget"
         );

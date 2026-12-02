@@ -2,11 +2,11 @@
 //!
 //! A process has several pools that each size themselves to the core count:
 //! the Tokio runtime, Lance's compute pool, Rayon's global pool, DataFusion's
-//! scan partitions and Omnigraph's own fan-out widths. The `cpu_threads`
+//! scan partitions and Omnigraph's own fan-out widths. The `cpu_cores`
 //! process setting is the single input; [`POOLS`] is the one table that says
 //! what each pool is for a given value, and [`CpuBudget`] resolves, validates,
 //! installs and reports it. It sizes pools and nothing else: how many
-//! operations run at once is a separate setting, `compute_inflight_max`,
+//! operations run at once is a separate setting, `cpu_claim_cores`,
 //! taken by the server's `workload` controller.
 //!
 //! # What it reuses from Lance
@@ -31,7 +31,7 @@
 //!
 //! # The allowance
 //!
-//! With no `cpu_threads`, the allowance is `std::thread::available_parallelism`,
+//! With no `cpu_cores`, the allowance is `std::thread::available_parallelism`,
 //! which honours the cgroup CPU quota and the affinity mask. Std rounds a
 //! fractional quota down and the `num_cpus` Lance uses rounds it up, so on a
 //! fractional quota the two counts differ by one; the sizes [`install`] reports
@@ -45,7 +45,7 @@
 //! Lance parses `LANCE_CPU_THREADS` and `LANCE_IO_CORE_RESERVATION` with a
 //! panic, `LANCE_IO_THREADS` with `unwrap`, and Tokio panics on a bad
 //! `TOKIO_WORKER_THREADS`. [`resolve`] validates every such variable first and
-//! refuses with a typed [`SessionSettingsError::Environment`]. `cpu_threads` is
+//! refuses with a typed [`SessionSettingsError::Environment`]. `cpu_cores` is
 //! a ceiling: a pool variable may lower its pool and never raise it above.
 
 use std::num::NonZeroUsize;
@@ -87,7 +87,7 @@ pub enum Apply {
 /// What the budget makes a pool.
 #[derive(Debug, Clone, Copy)]
 pub enum Derive {
-    /// `f(cpu_threads, reserved_cores)`, with the cores Lance holds back.
+    /// `f(cpu_cores, reserved_cores)`, with the cores Lance holds back.
     FromBudget(fn(usize, usize) -> usize),
     /// The size of another pool, which this one takes by itself.
     Follows(Pool),
@@ -128,7 +128,7 @@ fn load_width_default() -> usize {
         .expect("invariant: the stage_write_concurrency default is an integer")
 }
 
-/// The derivation table: every pool, and what `cpu_threads` makes it.
+/// The derivation table: every pool, and what `cpu_cores` makes it.
 pub const POOLS: &[PoolSpec] = &[
     PoolSpec {
         pool: Pool::TokioWorkers,
@@ -199,7 +199,7 @@ const GUARDED_VARIABLES: &[(&str, usize)] = &[("LANCE_IO_CORE_RESERVATION", 0)];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllowanceSource {
-    /// The `cpu_threads` setting.
+    /// The `cpu_cores` setting.
     Configured,
     /// A container CPU limit or an affinity mask makes fewer CPUs available
     /// than the host has online.
@@ -259,7 +259,7 @@ fn count_cpu_list(text: &str) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolSource {
-    /// Derived from `cpu_threads`.
+    /// Derived from `cpu_cores`.
     Budget,
     /// A pool variable that lowers the derived size, or sets the pool when
     /// there is no budget.
@@ -281,8 +281,8 @@ pub struct EffectivePool {
 /// The resolved budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CpuBudget {
-    /// The `cpu_threads` setting; `None` is no budget.
-    pub cpu_threads: Option<usize>,
+    /// The `cpu_cores` setting; `None` is no budget.
+    pub cpu_cores: Option<usize>,
     pub allowance: Allowance,
     pub pools: Vec<EffectivePool>,
     #[serde(skip)]
@@ -316,16 +316,16 @@ fn read_variable(
     Ok(Some(value))
 }
 
-/// Resolve a budget from `cpu_threads`, a variable lookup and the host,
+/// Resolve a budget from `cpu_cores`, a variable lookup and the host,
 /// without touching the process environment.
 ///
 /// # Errors
 ///
 /// [`SessionSettingsError::Environment`] naming the variable, for a pool
 /// variable that is not an integer in range, or that raises its pool above the
-/// size `cpu_threads` derives.
+/// size `cpu_cores` derives.
 pub fn resolve(
-    cpu_threads: Option<NonZeroUsize>,
+    cpu_cores: Option<NonZeroUsize>,
     lookup: &dyn Fn(&str) -> Option<String>,
     machine: Machine,
 ) -> Result<CpuBudget, SessionSettingsError> {
@@ -338,7 +338,7 @@ pub fn resolve(
         Some(value) => value,
         None => *lance_core::utils::tokio::IO_CORE_RESERVATION,
     };
-    let budget = cpu_threads.map(NonZeroUsize::get);
+    let budget = cpu_cores.map(NonZeroUsize::get);
     let allowance = match budget {
         Some(threads) => Allowance {
             threads,
@@ -391,8 +391,8 @@ pub fn resolve(
                         spec.variable
                             .expect("invariant: a user value has a variable"),
                         format!(
-                            "{meaning}, the size `cpu_threads={}` gives this pool; \
-                             unset it, lower it, or raise `cpu_threads`",
+                            "{meaning}, the size `cpu_cores={}` gives this pool; \
+                             unset it, lower it, or raise `cpu_cores`",
                             allowance.threads
                         ),
                     ));
@@ -415,7 +415,7 @@ pub fn resolve(
         });
     }
     Ok(CpuBudget {
-        cpu_threads: budget,
+        cpu_cores: budget,
         allowance,
         pools,
         set,
@@ -580,11 +580,11 @@ mod tests {
         None
     }
 
-    fn derived(cpu_threads: usize, reserved: usize) -> Vec<(Pool, Option<usize>)> {
+    fn derived(cpu_cores: usize, reserved: usize) -> Vec<(Pool, Option<usize>)> {
         let mut sizes: Vec<(Pool, Option<usize>)> = Vec::new();
         for spec in POOLS {
             let size = match spec.derive {
-                Derive::FromBudget(derive) => Some(derive(cpu_threads, reserved)),
+                Derive::FromBudget(derive) => Some(derive(cpu_cores, reserved)),
                 Derive::Own => None,
                 // A follower has no formula: it is the size of its pool.
                 Derive::Follows(other) => sizes.iter().find(|(pool, _)| *pool == other).unwrap().1,
@@ -599,7 +599,7 @@ mod tests {
     /// partitions (a follower: its pool's size), maintenance width, load
     /// width with two cores reserved for I/O.
     #[test]
-    fn cpu_threads_derives_every_pool() {
+    fn cpu_cores_derives_every_pool() {
         let rows: &[(usize, [Option<usize>; 7])] = &[
             (
                 1,
@@ -645,7 +645,7 @@ mod tests {
         for (n, expected) in rows {
             let got: Vec<Option<usize>> =
                 derived(*n, 2).into_iter().map(|(_, size)| size).collect();
-            assert_eq!(&got, expected, "cpu_threads = {n}");
+            assert_eq!(&got, expected, "cpu_cores = {n}");
         }
     }
 
@@ -709,7 +709,7 @@ mod tests {
     fn no_budget_sets_nothing_and_admits_without_a_limit() {
         let budget = resolve(None, &none, HOST).unwrap();
         assert!(budget.set.is_empty());
-        assert_eq!(budget.cpu_threads, None);
+        assert_eq!(budget.cpu_cores, None);
         assert!(
             budget
                 .pools
@@ -860,7 +860,7 @@ mod tests {
         match resolve(NonZeroUsize::new(4), &lookup, HOST) {
             Err(SessionSettingsError::Environment { variable, message }) => {
                 assert_eq!(variable, "RAYON_NUM_THREADS");
-                assert!(message.contains("cpu_threads=4"), "{message}");
+                assert!(message.contains("cpu_cores=4"), "{message}");
             }
             other => panic!("{other:?}"),
         }

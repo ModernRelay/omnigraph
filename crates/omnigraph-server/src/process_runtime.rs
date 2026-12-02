@@ -1,4 +1,4 @@
-//! The process door's one start-up step: read `cpu_threads`, size every pool
+//! The process door's one start-up step: read `cpu_cores`, size every pool
 //! from it and build the runtime. `omnigraph-server` and the CLI call
 //! [`init`] first in `main`; the derivation table is `omnigraph::cpu_budget`.
 
@@ -17,7 +17,7 @@ pub enum ProcessRuntimeError {
     Runtime(#[from] std::io::Error),
 }
 
-/// Read `cpu_threads` from the environment, validate every pool variable,
+/// Read `cpu_cores` from the environment, validate every pool variable,
 /// install the derived sizes and build the Tokio runtime from them.
 ///
 /// Call it first in `main`, before any thread exists: it writes the
@@ -30,9 +30,9 @@ pub enum ProcessRuntimeError {
 /// start.
 pub fn init() -> Result<tokio::runtime::Runtime, ProcessRuntimeError> {
     let (settings, _) = omnigraph::settings::from_env()?;
-    let cpu_threads: Option<NonZeroUsize> = settings.cpu_threads();
+    let cpu_cores: Option<NonZeroUsize> = settings.cpu_cores();
     let budget = omnigraph::cpu_budget::resolve(
-        cpu_threads,
+        cpu_cores,
         &|name| std::env::var(name).ok(),
         omnigraph::cpu_budget::Machine::detect(),
     )?;

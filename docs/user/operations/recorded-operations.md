@@ -119,17 +119,17 @@ record without a stamp stays in place. Recorded operations refuse with
 
 ## Waiting for compute weight
 
-A run is [bulk compute work](compute-admission.md). When the server limits
-compute weight (`compute_inflight_max`), an accepted run takes its weight
+A run is [batch compute work](compute-admission.md). When the server limits
+compute weight (`cpu_claim_cores`), an accepted run takes its weight
 before it starts, waits for it at most 10 seconds in first-in first-out order,
 and the record says `accepted` while it waits. `timings.queued_ms` includes that
 wait and `timings.compute_ms` does not. A run that does not get its weight in
-time ends `failed`, with a reason that starts `[bulk_compute_unavailable]` and
+time ends `failed`, with a reason that starts `[batch_cpu_unavailable]` and
 ends `the operation did not start`: nothing ran and nothing was published, and
 the same request under a new operation id can be submitted again. A budget of
-one (`compute_inflight_max=1`) derives a bulk capacity of zero and refuses every
-run at once, with the reason code `[bulk_compute_disabled]` instead: no retry
-helps until the operator sets `bulk_compute_max`; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
+one (`cpu_claim_cores=1`) derives a batch capacity of zero and refuses every
+run at once, with the reason code `[batch_cpu_disabled]` instead: no retry
+helps until the operator sets `batch_cpu_claim_cores`; see [compute admission](compute-admission.md). A cancel or a server shutdown during the wait ends the run `cancelled`.
 
 ## From the CLI
 

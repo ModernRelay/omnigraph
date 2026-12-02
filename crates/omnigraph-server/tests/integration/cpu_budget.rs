@@ -1,4 +1,4 @@
-//! The server sizes its pools from the `cpu_threads` process setting
+//! The server sizes its pools from the `cpu_cores` process setting
 //! (`omnigraph::cpu_budget`, the table the CLI uses too) and reports them.
 //! Issue 1608.
 
@@ -7,10 +7,10 @@ use std::num::NonZeroUsize;
 use std::process::Command;
 
 use omnigraph::cpu_budget::{Machine, Pool, resolve};
-use omnigraph_api_types::CpuBudgetOutput;
+use omnigraph_api_types::CpuCoresOutput;
 
 const POOL_VARIABLES: [&str; 8] = [
-    "OMNIGRAPH_CPU_THREADS",
+    "OMNIGRAPH_CPU_CORES",
     "TOKIO_WORKER_THREADS",
     "LANCE_CPU_THREADS",
     "LANCE_IO_THREADS",
@@ -33,7 +33,12 @@ fn server() -> Command {
 #[test]
 fn a_bad_pool_value_refuses_startup_naming_it_issue_1608() {
     for (variable, value) in [
-        ("OMNIGRAPH_CPU_THREADS", "many"),
+        ("OMNIGRAPH_CPU_CORES", "many"),
+        ("OMNIGRAPH_CPU_CORES", "0"),
+        // Names removed before they shipped are refused, not read as defaults.
+        ("OMNIGRAPH_CPU_THREADS", "2"),
+        ("OMNIGRAPH_COMPUTE_INFLIGHT_MAX", "2"),
+        ("OMNIGRAPH_BULK_COMPUTE_MAX", "2"),
         ("LANCE_IO_THREADS", "eight"),
         ("LANCE_CPU_THREADS", "0"),
         ("TOKIO_WORKER_THREADS", "0"),
@@ -50,7 +55,7 @@ fn a_bad_pool_value_refuses_startup_naming_it_issue_1608() {
     }
 }
 
-// `/readyz` carries the engine's report as `CpuBudgetOutput`: the shapes agree,
+// `/readyz` carries the engine's report as `resources.cpu_cores` (`CpuCoresOutput`): the shapes agree,
 // so the conversion in the handler cannot silently drop a field.
 #[test]
 fn the_readiness_report_carries_the_allowance_and_every_pool_issue_1608() {
@@ -60,10 +65,9 @@ fn the_readiness_report_carries_the_allowance_and_every_pool_issue_1608() {
         online: 8,
     };
     let budget = resolve(NonZeroUsize::new(4), &none, machine).unwrap();
-    let output = CpuBudgetOutput::from_report(&budget).expect("the shapes agree");
-    assert_eq!(output.cpu_threads, Some(4));
-    assert_eq!(output.allowance.threads, 4);
-    assert_eq!(output.allowance.source, "configured");
+    let output = CpuCoresOutput::from_report(&budget).expect("the shapes agree");
+    assert_eq!(output.capacity, 4);
+    assert_eq!(output.source, "configured");
     let by_pool: HashMap<_, _> = output
         .pools
         .iter()
@@ -80,7 +84,7 @@ fn the_readiness_report_carries_the_allowance_and_every_pool_issue_1608() {
     assert_eq!(by_pool["lance_io"], None, "the I/O width is Lance's own");
     assert_eq!(output.pools.len(), 7);
 
-    let unbudgeted = CpuBudgetOutput::from_report(&resolve(None, &none, machine).unwrap()).unwrap();
-    assert_eq!(unbudgeted.cpu_threads, None);
-    assert_eq!(unbudgeted.allowance.source, "host");
+    let unbudgeted = CpuCoresOutput::from_report(&resolve(None, &none, machine).unwrap()).unwrap();
+    assert_eq!(unbudgeted.capacity, 8);
+    assert_eq!(unbudgeted.source, "host");
 }

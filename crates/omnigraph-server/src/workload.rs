@@ -23,40 +23,40 @@ pub const DEFAULT_READ_INGRESS_INFLIGHT_MAX: u32 = 64;
 pub const DEFAULT_READ_INGRESS_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BODY_TIMEOUT_SECONDS: u64 = 30;
 /// What kind of work holds compute weight. A class is what the work is, not
-/// who asked: *serving* work is an operation a caller waits on (a read query,
-/// a mutation, a load, a merge); *bulk* work is long, large and not waited on
+/// who asked: *interactive* work is an operation a caller waits on (a read query,
+/// a mutation, a load, a merge); *batch* work is long, large and not waited on
 /// at the speed of an agent step (`optimize` and the index builds it runs,
 /// `export`, a change baseline).
 ///
 /// The classes differ in rows of one table and in nothing else:
-/// [`ComputeClass::admission_wait`] (serving is refused at once, bulk waits a
+/// [`ComputeClass::admission_wait`] (interactive is refused at once, batch waits a
 /// bounded time), [`ComputeClass::reserves_while_queued`] (a class that waits
 /// holds back, against the classes that do not, what its first waiter needs, so
 /// a waiter cannot be starved by a stream of arrivals that never leave a gap)
 /// and the capacity each takes from the settings
-/// ([`WorkloadLimits::class_cap`]). A unit is one core claimed: a serving
-/// operation claims one, a bulk operation the cores it may occupy; the weight is
+/// ([`WorkloadLimits::class_cap`]). A unit is one core claimed: a interactive
+/// operation claims one, a batch operation the cores it may occupy; the weight is
 /// a claim and never a measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComputeClass {
-    Serving,
-    Bulk,
+    Interactive,
+    Batch,
 }
 
-/// How long a bulk operation waits for weight before it is refused. Bounded
+/// How long a batch operation waits for weight before it is refused. Bounded
 /// because an unbounded wait cannot be told from a hang (the research in
 /// `docs/dev/` names tower's `ConcurrencyLimit` as that failure); short
 /// because the waiter is a request whose caller holds a connection.
-pub const BULK_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+pub const BATCH_ADMISSION_WAIT: Duration = Duration::from_secs(10);
 
 impl ComputeClass {
     /// The longest an operation of this class waits for compute weight:
-    /// serving is refused at once (E5: a server over its load refuses and says
-    /// when to try again), bulk waits its turn for the given bound.
-    pub const fn admission_wait(self, bulk_wait: Duration) -> Duration {
+    /// interactive is refused at once (E5: a server over its load refuses and says
+    /// when to try again), batch waits its turn for the given bound.
+    pub const fn admission_wait(self, batch_wait: Duration) -> Duration {
         match self {
-            Self::Serving => Duration::ZERO,
-            Self::Bulk => bulk_wait,
+            Self::Interactive => Duration::ZERO,
+            Self::Batch => batch_wait,
         }
     }
 
@@ -65,21 +65,31 @@ impl ComputeClass {
     /// under sustained load of the others: as running work finishes, its units
     /// are kept for the waiter and not taken by the next arrival.
     pub const fn reserves_while_queued(self) -> bool {
-        matches!(self, Self::Bulk)
+        matches!(self, Self::Batch)
     }
 
     const fn index(self) -> usize {
         match self {
-            Self::Serving => 0,
-            Self::Bulk => 1,
+            Self::Interactive => 0,
+            Self::Batch => 1,
+        }
+    }
+
+    /// The setting that governs this class's capacity: `cpu_claim_cores` for
+    /// the class bounded by the total alone, `batch_cpu_claim_cores` for the
+    /// class with its own share.
+    pub const fn setting(self) -> &'static str {
+        match self {
+            Self::Interactive => "cpu_claim_cores",
+            Self::Batch => "batch_cpu_claim_cores",
         }
     }
 
     /// The wire name of the class in a typed refusal.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Serving => "serving",
-            Self::Bulk => "bulk",
+            Self::Interactive => "interactive",
+            Self::Batch => "batch",
         }
     }
 }
@@ -92,13 +102,17 @@ pub struct ComputeRefusal {
     pub class: ComputeClass,
     /// The class capacity; `0` is a class that admits nothing.
     pub cap: u32,
+    /// What the refusing class held when it refused, in cores claimed.
+    pub held: u64,
+    /// What the operation asked for, in cores claimed.
+    pub requested: u32,
     pub waited: Duration,
     /// When to come back; `None` when no retry can succeed until the operator
-    /// changes the configuration (a bulk class of capacity `0`), so a client
+    /// changes the configuration (a batch class of capacity `0`), so a client
     /// that follows it is never sent in a loop.
     pub retry_after: Option<Duration>,
     /// The total was not full: the units that were free are held for a waiting
-    /// bulk operation.
+    /// batch operation.
     pub held_back: bool,
 }
 
@@ -107,22 +121,22 @@ impl std::fmt::Display for ComputeRefusal {
         if self.held_back {
             return write!(
                 f,
-                "compute operations in flight are at the limit of {} or held for a waiting bulk operation; the operation did not start",
+                "compute operations in flight are at the limit of {} or held for a waiting batch operation; the operation did not start",
                 self.cap
             );
         }
         match (self.class, self.cap) {
-            (ComputeClass::Serving, cap) => write!(
+            (ComputeClass::Interactive, cap) => write!(
                 f,
                 "compute operations in flight are at the limit of {cap}; the operation did not start"
             ),
-            (ComputeClass::Bulk, 0) => write!(
+            (ComputeClass::Batch, 0) => write!(
                 f,
-                "bulk compute operations are not admitted: the bulk limit is 0 (set `bulk_compute_max`); the operation did not start"
+                "batch compute operations are not admitted: the batch limit is 0 (set `batch_cpu_claim_cores`); the operation did not start"
             ),
-            (ComputeClass::Bulk, cap) => write!(
+            (ComputeClass::Batch, cap) => write!(
                 f,
-                "bulk compute operations in flight are at the limit of {cap}; the operation did not start"
+                "batch compute operations in flight are at the limit of {cap}; the operation did not start"
             ),
         }
     }
@@ -130,12 +144,12 @@ impl std::fmt::Display for ComputeRefusal {
 
 /// The prefix of a refused recorded run's reason, stable like the other
 /// bracketed codes of the operation record.
-pub const BULK_COMPUTE_UNAVAILABLE: &str = "[bulk_compute_unavailable]";
+pub const BATCH_CPU_UNAVAILABLE: &str = "[batch_cpu_unavailable]";
 
-/// The prefix of a run refused because the bulk class admits nothing (a budget
-/// of one, `bulk_compute_max` unset): no retry succeeds until the operator
+/// The prefix of a run refused because the batch class admits nothing (a budget
+/// of one, `batch_cpu_claim_cores` unset): no retry succeeds until the operator
 /// sets the limit, so it is a different code from a refusal worth retrying.
-pub const BULK_COMPUTE_DISABLED: &str = "[bulk_compute_disabled]";
+pub const BATCH_CPU_DISABLED: &str = "[batch_cpu_disabled]";
 
 /// The compute weight of one operation: its class and its units. A unit is one
 /// core of the process budget, so a weight is a claim on cores.
@@ -148,29 +162,29 @@ pub struct ComputeWeight {
 impl ComputeWeight {
     /// Cheap work (a branch list, a health check, a blob read): never counted.
     pub const NONE: Self = Self {
-        class: ComputeClass::Serving,
+        class: ComputeClass::Interactive,
         units: 0,
     };
     /// An operation that runs a scan, a decode or a publication: a read query,
     /// a mutation, a load or a merge.
     pub const OPERATION: Self = Self {
-        class: ComputeClass::Serving,
+        class: ComputeClass::Interactive,
         units: 1,
     };
     /// An export or a change baseline: one sequential scan and serialization,
     /// held for as long as the caller reads the stream.
     pub const EXPORT: Self = Self {
-        class: ComputeClass::Bulk,
+        class: ComputeClass::Batch,
         units: 1,
     };
 
-    /// Bulk work that can occupy `cores` cores: at least one. A request above
+    /// Batch work that can occupy `cores` cores: at least one. A request above
     /// the class capacity is granted the capacity and runs alone (the oversize
     /// rule of Lance's partition budget and of designs that run with fewer workers),
     /// never refused for ever.
-    pub const fn bulk(cores: u32) -> Self {
+    pub const fn batch(cores: u32) -> Self {
         Self {
-            class: ComputeClass::Bulk,
+            class: ComputeClass::Batch,
             units: if cores == 0 { 1 } else { cores },
         }
     }
@@ -196,37 +210,37 @@ pub struct WorkloadLimits {
     pub read_ingress_inflight_max: u32,
     pub read_ingress_bytes_max: u64,
     pub body_timeout: Duration,
-    /// The `compute_inflight_max` setting: the compute weight in flight at
+    /// The `cpu_claim_cores` setting: the compute weight in flight at
     /// once, in cores claimed, `None` for unlimited. Each read query, mutation,
-    /// load and merge claims [`COMPUTE_WEIGHT_OPERATION`] (one core); bulk work
+    /// load and merge claims [`COMPUTE_WEIGHT_OPERATION`] (one core); batch work
     /// claims the cores it may occupy; cheap work claims 0 and is never refused
     /// by this row. A claim, not a measurement, and not per actor: one actor can
     /// hold every unit, and a write holds its unit from admission, through the
     /// wait for its branch's turn, to completion.
-    pub compute_inflight_max: Option<u32>,
-    /// The `bulk_compute_max` setting: the most weight bulk operations hold at
-    /// once, `None` for the derived share ([`WorkloadLimits::bulk_cap`]).
-    pub bulk_compute_max: Option<u32>,
-    /// How long a bulk operation waits for compute weight before it is refused
-    /// ([`BULK_ADMISSION_WAIT`]); not a setting, so a test can shorten it.
-    pub bulk_admission_wait: Duration,
+    pub cpu_claim_cores: Option<u32>,
+    /// The `batch_cpu_claim_cores` setting: the most weight batch operations hold at
+    /// once, `None` for the derived share ([`WorkloadLimits::batch_cap`]).
+    pub batch_cpu_claim_cores: Option<u32>,
+    /// How long a batch operation waits for compute weight before it is refused
+    /// ([`BATCH_ADMISSION_WAIT`]); not a setting, so a test can shorten it.
+    pub batch_admission_wait: Duration,
 }
 
 impl WorkloadLimits {
     /// The most compute weight one class holds at once, `None` for no limit.
-    /// Serving is bounded by the total alone, so it keeps `total - bulk` units
-    /// whatever bulk does and may borrow what bulk leaves idle. Bulk takes the
+    /// Interactive is bounded by the total alone, so it keeps `total - batch` units
+    /// whatever batch does and may borrow what batch leaves idle. Batch takes the
     /// explicit setting, else half the total rounded down, and never more than
-    /// the total. A total of one therefore derives a bulk capacity of `0`: bulk
+    /// the total. A total of one therefore derives a batch capacity of `0`: batch
     /// is not admitted and no `optimize` can leave every read refused; an
-    /// operator who wants one to run sets `bulk_compute_max`, and that run then
+    /// operator who wants one to run sets `batch_cpu_claim_cores`, and that run then
     /// takes the whole budget.
     pub fn class_cap(&self, class: ComputeClass) -> Option<u32> {
         match class {
-            ComputeClass::Serving => self.compute_inflight_max,
-            ComputeClass::Bulk => match (self.bulk_compute_max, self.compute_inflight_max) {
-                (Some(bulk), Some(total)) => Some(bulk.min(total)),
-                (Some(bulk), None) => Some(bulk),
+            ComputeClass::Interactive => self.cpu_claim_cores,
+            ComputeClass::Batch => match (self.batch_cpu_claim_cores, self.cpu_claim_cores) {
+                (Some(batch), Some(total)) => Some(batch.min(total)),
+                (Some(batch), None) => Some(batch),
                 (None, Some(total)) => Some(total / 2),
                 (None, None) => None,
             },
@@ -247,9 +261,9 @@ impl Default for WorkloadLimits {
             read_ingress_inflight_max: DEFAULT_READ_INGRESS_INFLIGHT_MAX,
             read_ingress_bytes_max: DEFAULT_READ_INGRESS_BYTES_MAX,
             body_timeout: Duration::from_secs(DEFAULT_BODY_TIMEOUT_SECONDS),
-            compute_inflight_max: None,
-            bulk_compute_max: None,
-            bulk_admission_wait: BULK_ADMISSION_WAIT,
+            cpu_claim_cores: None,
+            batch_cpu_claim_cores: None,
+            batch_admission_wait: BATCH_ADMISSION_WAIT,
         }
     }
 }
@@ -289,7 +303,7 @@ pub enum RejectReason {
         attempted: u64,
     },
     /// The compute weight in flight is at a class capacity, after the bounded
-    /// wait the class allows (none for serving).
+    /// wait the class allows (none for interactive).
     ComputeExceeded(ComputeRefusal),
     /// A caller attempted to grow a precollection lease using `shrink`.
     IngressReservationExceeded {
@@ -356,11 +370,11 @@ struct State {
     operation_count: u64,
     operation_bytes: u64,
     compute_count: u64,
-    /// The part of `compute_count` held by bulk work.
-    bulk_compute_count: u64,
-    /// Bulk operations waiting for weight, oldest first: only the head may
+    /// The part of `compute_count` held by batch work.
+    batch_compute_count: u64,
+    /// Batch operations waiting for weight, oldest first: only the head may
     /// take it, so a heavy waiter is not passed by light ones.
-    bulk_queue: std::collections::VecDeque<(u64, u32)>,
+    batch_queue: std::collections::VecDeque<(u64, u32)>,
     /// How long guards of each class held their weight, for a refusal's retry
     /// estimate.
     holds: [HoldTimes; 2],
@@ -413,7 +427,7 @@ impl State {
 struct Inner {
     limits: WorkloadLimits,
     state: Mutex<State>,
-    /// Woken when compute weight is released or the head of the bulk queue
+    /// Woken when compute weight is released or the head of the batch queue
     /// changes.
     released: tokio::sync::Notify,
 }
@@ -428,10 +442,10 @@ pub struct WorkloadSnapshot {
     pub operation_bytes: u64,
     /// Compute weight held.
     pub compute_count: u64,
-    /// The part of `compute_count` held by bulk work.
-    pub bulk_compute_count: u64,
-    /// Bulk operations waiting for weight.
-    pub bulk_waiting: usize,
+    /// The part of `compute_count` held by batch work.
+    pub batch_compute_count: u64,
+    /// Batch operations waiting for weight.
+    pub batch_waiting: usize,
     pub active_actors: usize,
     /// Retained write inputs.
     pub ingress_count: u64,
@@ -467,16 +481,16 @@ impl WorkloadController {
             );
             limits.body_timeout = Duration::from_secs(DEFAULT_BODY_TIMEOUT_SECONDS);
         }
-        if let Some(total) = limits.compute_inflight_max {
-            match limits.class_cap(ComputeClass::Bulk) {
+        if let Some(total) = limits.cpu_claim_cores {
+            match limits.class_cap(ComputeClass::Batch) {
                 Some(0) => tracing::warn!(
-                    compute_inflight_max = total,
-                    "bulk compute operations (optimize, export, changes baseline) are not admitted: the derived bulk limit is 0; set OMNIGRAPH_BULK_COMPUTE_MAX to admit them"
+                    cpu_claim_cores = total,
+                    "batch compute operations (optimize, export, changes baseline) are not admitted: the derived batch limit is 0; set OMNIGRAPH_BATCH_CPU_CLAIM_CORES to admit them"
                 ),
-                Some(bulk) if bulk >= total => tracing::warn!(
-                    compute_inflight_max = total,
-                    bulk_compute_max = bulk,
-                    "bulk compute operations may take the whole compute budget: reads, mutations, loads and merges keep no reserve"
+                Some(batch) if batch >= total => tracing::warn!(
+                    cpu_claim_cores = total,
+                    batch_cpu_claim_cores = batch,
+                    "batch compute operations may take the whole compute budget: reads, mutations, loads and merges keep no reserve"
                 ),
                 _ => {}
             }
@@ -532,15 +546,15 @@ impl WorkloadController {
             )),
             // An invalid value refuses startup through `ProcessDefaults`; the
             // limit here is the same row, or none.
-            compute_inflight_max: omnigraph::settings::from_env()
+            cpu_claim_cores: omnigraph::settings::from_env()
                 .ok()
-                .and_then(|(settings, _)| settings.compute_inflight_max())
+                .and_then(|(settings, _)| settings.cpu_claim_cores())
                 .map(std::num::NonZeroU32::get),
-            bulk_compute_max: omnigraph::settings::from_env()
+            batch_cpu_claim_cores: omnigraph::settings::from_env()
                 .ok()
-                .and_then(|(settings, _)| settings.bulk_compute_max())
+                .and_then(|(settings, _)| settings.batch_cpu_claim_cores())
                 .map(std::num::NonZeroU32::get),
-            bulk_admission_wait: BULK_ADMISSION_WAIT,
+            batch_admission_wait: BATCH_ADMISSION_WAIT,
         })
     }
 
@@ -558,8 +572,8 @@ impl WorkloadController {
             operation_count: state.operation_count,
             operation_bytes: state.operation_bytes,
             compute_count: state.compute_count,
-            bulk_compute_count: state.bulk_compute_count,
-            bulk_waiting: state.bulk_queue.len(),
+            batch_compute_count: state.batch_compute_count,
+            batch_waiting: state.batch_queue.len(),
             active_actors: state.actors.len(),
             ingress_count: state.write_ingress.count,
             ingress_bytes: state.write_ingress.bytes,
@@ -580,7 +594,7 @@ impl WorkloadController {
     /// [`try_admit`](Self::try_admit) with a compute weight, taken in the same
     /// step as the count and byte reservations, so no operation is half
     /// admitted. A weight of 0 is `try_admit`. It never waits: a write that
-    /// holds a branch for its turn is serving work, refused at once.
+    /// holds a branch for its turn is interactive work, refused at once.
     pub fn try_admit_weighted(
         &self,
         actor_id: &Arc<str>,
@@ -609,7 +623,7 @@ impl WorkloadController {
     }
 
     /// Compute weight under the class's admission policy
-    /// ([`ComputeClass::admission_wait`]): serving is refused at once; bulk
+    /// ([`ComputeClass::admission_wait`]): interactive is refused at once; batch
     /// joins a first-in first-out queue and waits at most that long for its
     /// turn and its weight, then is refused. Dropping the future leaves the
     /// queue. With no limit on the class this is [`try_compute`](Self::try_compute)
@@ -619,7 +633,7 @@ impl WorkloadController {
             weight,
             weight
                 .class
-                .admission_wait(self.limits().bulk_admission_wait),
+                .admission_wait(self.limits().batch_admission_wait),
         )
         .await
     }
@@ -638,7 +652,7 @@ impl WorkloadController {
         if cap == Some(0) {
             // A class that admits nothing refuses at once: no wait can help.
             let state = locked(&self.inner.state);
-            return Err(self.refusal(&state, weight.class, 0, Duration::ZERO));
+            return Err(self.refusal(&state, weight.class, 0, weight.units, Duration::ZERO));
         }
         let units = weight.units.min(cap.unwrap_or(u32::MAX));
         let deadline = tokio::time::Instant::now() + wait;
@@ -647,7 +661,7 @@ impl WorkloadController {
             let mut state = locked(&self.inner.state);
             let ticket = state.next_ticket;
             state.next_ticket += 1;
-            state.bulk_queue.push_back((ticket, units));
+            state.batch_queue.push_back((ticket, units));
             QueueTicket {
                 inner: Arc::clone(&self.inner),
                 ticket,
@@ -661,11 +675,11 @@ impl WorkloadController {
             let refusal = {
                 let mut state = locked(&self.inner.state);
                 let is_head =
-                    state.bulk_queue.front().map(|(queued, _)| *queued) == Some(ticket.ticket);
+                    state.batch_queue.front().map(|(queued, _)| *queued) == Some(ticket.ticket);
                 if is_head {
                     match self.take_compute(&mut state, weight, true) {
                         Ok(granted) => {
-                            state.bulk_queue.pop_front();
+                            state.batch_queue.pop_front();
                             drop(state);
                             // The next waiter is now the head.
                             self.inner.released.notify_waiters();
@@ -676,7 +690,7 @@ impl WorkloadController {
                     }
                 } else {
                     let cap = cap.unwrap_or(u32::MAX);
-                    self.refusal(&state, weight.class, cap, Duration::ZERO)
+                    self.refusal(&state, weight.class, cap, weight.units, Duration::ZERO)
                 }
             };
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -700,13 +714,19 @@ impl WorkloadController {
         state: &State,
         class: ComputeClass,
         cap: u32,
+        requested: u32,
         waited: Duration,
     ) -> RejectReason {
         RejectReason::ComputeExceeded(ComputeRefusal {
             class,
             cap,
+            held: match class {
+                ComputeClass::Interactive => state.compute_count,
+                ComputeClass::Batch => state.batch_compute_count,
+            },
+            requested,
             waited,
-            retry_after: (!(class == ComputeClass::Bulk && cap == 0))
+            retry_after: (!(class == ComputeClass::Batch && cap == 0))
                 .then(|| self.retry_after(state, class)),
             held_back: false,
         })
@@ -715,13 +735,13 @@ impl WorkloadController {
     /// When to come back: the recent typical hold time of the class (an
     /// exponentially weighted mean of how long each guard held its weight),
     /// within one second and ten minutes. Before the class has run anything,
-    /// serving answers one second and bulk answers its own wait.
+    /// interactive answers one second and batch answers its own wait.
     fn retry_after(&self, state: &State, class: ComputeClass) -> Duration {
         let held = &state.holds[class.index()];
         let estimate = if held.samples == 0 {
             match class {
-                ComputeClass::Serving => Duration::from_secs(1),
-                ComputeClass::Bulk => self.limits().bulk_admission_wait,
+                ComputeClass::Interactive => Duration::from_secs(1),
+                ComputeClass::Batch => self.limits().batch_admission_wait,
             }
         } else {
             Duration::from_secs_f64(held.mean_seconds)
@@ -729,26 +749,26 @@ impl WorkloadController {
         estimate.clamp(Duration::from_secs(1), Duration::from_secs(600))
     }
 
-    /// What the first bulk waiter holds back from the classes that do not
+    /// What the first batch waiter holds back from the classes that do not
     /// wait: its units, while the total is what blocks it (when its own class
-    /// capacity does, serving arrivals do not delay it and nothing is held back).
+    /// capacity does, interactive arrivals do not delay it and nothing is held back).
     fn reserved_for_queue(&self, state: &State) -> u64 {
-        let Some(&(_, units)) = state.bulk_queue.front() else {
+        let Some(&(_, units)) = state.batch_queue.front() else {
             return 0;
         };
-        if !ComputeClass::Bulk.reserves_while_queued() {
+        if !ComputeClass::Batch.reserves_while_queued() {
             return 0;
         }
-        match self.limits().class_cap(ComputeClass::Bulk) {
-            Some(cap) if state.bulk_compute_count + u64::from(units) > u64::from(cap) => 0,
+        match self.limits().class_cap(ComputeClass::Batch) {
+            Some(cap) if state.batch_compute_count + u64::from(units) > u64::from(cap) => 0,
             _ => u64::from(units),
         }
     }
 
-    /// Take `weight` if it fits and return what was granted. A bulk weight
+    /// Take `weight` if it fits and return what was granted. A batch weight
     /// above its class capacity is granted the capacity (it runs alone);
-    /// serving weight is never reduced. A weight of 0 takes nothing. Whoever is
-    /// not the first bulk waiter (`as_head`) leaves what that waiter needs.
+    /// interactive weight is never reduced. A weight of 0 takes nothing. Whoever is
+    /// not the first batch waiter (`as_head`) leaves what that waiter needs.
     fn take_compute(
         &self,
         state: &mut State,
@@ -761,15 +781,21 @@ impl WorkloadController {
         let limits = self.limits();
         let mut units = weight.units;
         let class_cap = limits.class_cap(weight.class);
-        if weight.class == ComputeClass::Bulk {
+        if weight.class == ComputeClass::Batch {
             if let Some(cap) = class_cap {
                 units = units.min(cap);
-                if cap == 0 || state.bulk_compute_count + u64::from(units) > u64::from(cap) {
-                    return Err(self.refusal(state, ComputeClass::Bulk, cap, Duration::ZERO));
+                if cap == 0 || state.batch_compute_count + u64::from(units) > u64::from(cap) {
+                    return Err(self.refusal(
+                        state,
+                        ComputeClass::Batch,
+                        cap,
+                        weight.units,
+                        Duration::ZERO,
+                    ));
                 }
             }
         }
-        if let Some(total) = limits.compute_inflight_max {
+        if let Some(total) = limits.cpu_claim_cores {
             let reserved = if as_head {
                 0
             } else {
@@ -777,7 +803,8 @@ impl WorkloadController {
             };
             if state.compute_count + u64::from(units) + reserved > u64::from(total) {
                 let cap = class_cap.unwrap_or(total);
-                let mut refusal = self.refusal(state, weight.class, cap, Duration::ZERO);
+                let mut refusal =
+                    self.refusal(state, weight.class, cap, weight.units, Duration::ZERO);
                 if let RejectReason::ComputeExceeded(detail) = &mut refusal {
                     detail.held_back = state.compute_count + u64::from(units) <= u64::from(total);
                 }
@@ -785,8 +812,8 @@ impl WorkloadController {
             }
         }
         state.compute_count += u64::from(units);
-        if weight.class == ComputeClass::Bulk {
-            state.bulk_compute_count += u64::from(units);
+        if weight.class == ComputeClass::Batch {
+            state.batch_compute_count += u64::from(units);
         }
         Ok(ComputeWeight { units, ..weight })
     }
@@ -913,13 +940,13 @@ pub struct AdmissionGuard {
     inner: Arc<Inner>,
     /// The per-actor and global count and byte reservations; a read holds none.
     charge: Option<ActorCharge>,
-    /// What was granted, which for bulk work can be less than was asked.
+    /// What was granted, which for batch work can be less than was asked.
     compute: ComputeWeight,
     /// When the weight was granted, for the class's hold-time estimate.
     granted_at: std::time::Instant,
 }
 
-/// A bulk operation's place in the queue, removed with it however the wait ends.
+/// A batch operation's place in the queue, removed with it however the wait ends.
 struct QueueTicket {
     inner: Arc<Inner>,
     ticket: u64,
@@ -933,7 +960,7 @@ impl Drop for QueueTicket {
             return;
         }
         locked(&self.inner.state)
-            .bulk_queue
+            .batch_queue
             .retain(|(queued, _)| *queued != self.ticket);
         self.inner.released.notify_waiters();
     }
@@ -949,8 +976,8 @@ impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         let mut state = locked(&self.inner.state);
         state.compute_count -= u64::from(self.compute.units);
-        if self.compute.class == ComputeClass::Bulk {
-            state.bulk_compute_count -= u64::from(self.compute.units);
+        if self.compute.class == ComputeClass::Batch {
+            state.batch_compute_count -= u64::from(self.compute.units);
         }
         if self.compute.units > 0 {
             state.holds[self.compute.class.index()].record(self.granted_at.elapsed());
@@ -1156,16 +1183,16 @@ mod tests {
 
     fn compute_limited(permits: Option<u32>) -> WorkloadController {
         WorkloadController::with_limits(WorkloadLimits {
-            compute_inflight_max: permits,
+            cpu_claim_cores: permits,
             ..WorkloadLimits::default()
         })
     }
 
     const ONE: ComputeWeight = COMPUTE_WEIGHT_OPERATION;
 
-    const fn serving(units: u32) -> ComputeWeight {
+    const fn interactive(units: u32) -> ComputeWeight {
         ComputeWeight {
-            class: ComputeClass::Serving,
+            class: ComputeClass::Interactive,
             units,
         }
     }
@@ -1178,10 +1205,10 @@ mod tests {
         }
     }
 
-    fn classed(total: Option<u32>, bulk: Option<u32>) -> WorkloadController {
+    fn classed(total: Option<u32>, batch: Option<u32>) -> WorkloadController {
         WorkloadController::with_limits(WorkloadLimits {
-            compute_inflight_max: total,
-            bulk_compute_max: bulk,
+            cpu_claim_cores: total,
+            batch_cpu_claim_cores: batch,
             ..WorkloadLimits::default()
         })
     }
@@ -1196,7 +1223,7 @@ mod tests {
         assert_eq!(controller.snapshot().compute_count, 2);
         assert_eq!(
             shape(controller.try_compute(ONE).unwrap_err()),
-            (ComputeClass::Serving, 2)
+            (ComputeClass::Interactive, 2)
         );
         drop(first);
         assert_eq!(controller.snapshot().compute_count, 1);
@@ -1208,13 +1235,13 @@ mod tests {
     #[test]
     fn weight_counts_units_and_zero_is_never_refused() {
         let controller = compute_limited(Some(3));
-        let heavy = controller.try_compute(serving(2)).unwrap();
+        let heavy = controller.try_compute(interactive(2)).unwrap();
         assert_eq!(
-            shape(controller.try_compute(serving(2)).unwrap_err()),
-            (ComputeClass::Serving, 3),
+            shape(controller.try_compute(interactive(2)).unwrap_err()),
+            (ComputeClass::Interactive, 3),
             "two more units do not fit beside two"
         );
-        let light = controller.try_compute(serving(1)).unwrap();
+        let light = controller.try_compute(interactive(1)).unwrap();
         let cheap: Vec<_> = (0..100)
             .map(|_| controller.try_compute(ComputeWeight::NONE).unwrap())
             .collect();
@@ -1222,7 +1249,7 @@ mod tests {
         drop((heavy, light, cheap));
         assert_eq!(controller.snapshot().compute_count, 0);
         // A weight above the limit can never run.
-        assert!(controller.try_compute(serving(4)).is_err());
+        assert!(controller.try_compute(interactive(4)).is_err());
     }
 
     /// With no limit there is no CPU admission: the behaviour of a host that
@@ -1247,7 +1274,7 @@ mod tests {
         let actor: Arc<str> = Arc::from("act-a");
         let held = controller.try_compute(ONE).unwrap();
         let refused = controller.try_admit_weighted(&actor, 10, ONE).unwrap_err();
-        assert_eq!(shape(refused), (ComputeClass::Serving, 1));
+        assert_eq!(shape(refused), (ComputeClass::Interactive, 1));
         let snapshot = controller.snapshot();
         assert_eq!(
             (
@@ -1278,11 +1305,11 @@ mod tests {
         );
     }
 
-    /// The bulk class is capped below the total, so serving keeps the rest and
-    /// can borrow what bulk leaves idle; the cap is the setting, else half.
+    /// The batch class is capped below the total, so interactive keeps the rest and
+    /// can borrow what batch leaves idle; the cap is the setting, else half.
     #[test]
-    fn bulk_weight_is_capped_and_serving_keeps_the_remainder() {
-        for (total, bulk, cap) in [
+    fn batch_weight_is_capped_and_interactive_keeps_the_remainder() {
+        for (total, batch, cap) in [
             (Some(8), None, Some(4)),
             (Some(5), None, Some(2)),
             (Some(2), None, Some(1)),
@@ -1293,73 +1320,73 @@ mod tests {
             (None, None, None),
         ] {
             let limits = WorkloadLimits {
-                compute_inflight_max: total,
-                bulk_compute_max: bulk,
+                cpu_claim_cores: total,
+                batch_cpu_claim_cores: batch,
                 ..WorkloadLimits::default()
             };
             assert_eq!(
-                limits.class_cap(ComputeClass::Bulk),
+                limits.class_cap(ComputeClass::Batch),
                 cap,
-                "{total:?} {bulk:?}"
+                "{total:?} {batch:?}"
             );
-            assert_eq!(limits.class_cap(ComputeClass::Serving), total);
+            assert_eq!(limits.class_cap(ComputeClass::Interactive), total);
         }
         let controller = classed(Some(4), Some(2));
-        let bulk = controller.try_compute(ComputeWeight::bulk(2)).unwrap();
+        let batch = controller.try_compute(ComputeWeight::batch(2)).unwrap();
         assert_eq!(
             shape(controller.try_compute(ComputeWeight::EXPORT).unwrap_err()),
-            (ComputeClass::Bulk, 2),
-            "bulk is at its capacity"
+            (ComputeClass::Batch, 2),
+            "batch is at its capacity"
         );
         let _reads = (0..2)
             .map(|_| controller.try_compute(ONE).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(
             shape(controller.try_compute(ONE).unwrap_err()),
-            (ComputeClass::Serving, 4)
+            (ComputeClass::Interactive, 4)
         );
-        drop(bulk);
-        // Serving borrows what bulk left.
+        drop(batch);
+        // Interactive borrows what batch left.
         let _borrowed = (0..2)
             .map(|_| controller.try_compute(ONE).unwrap())
             .collect::<Vec<_>>();
         let snapshot = controller.snapshot();
         assert_eq!(
-            (snapshot.compute_count, snapshot.bulk_compute_count),
+            (snapshot.compute_count, snapshot.batch_compute_count),
             (4, 0)
         );
     }
 
-    /// A bulk request above its capacity is granted the capacity and runs
-    /// alone, never refused for ever; serving weight is never reduced.
+    /// A batch request above its capacity is granted the capacity and runs
+    /// alone, never refused for ever; interactive weight is never reduced.
     #[test]
-    fn an_oversized_bulk_weight_is_granted_the_class_capacity() {
+    fn an_oversized_batch_weight_is_granted_the_class_capacity() {
         let controller = classed(Some(4), Some(2));
-        let guard = controller.try_compute(ComputeWeight::bulk(32)).unwrap();
-        assert_eq!(controller.snapshot().bulk_compute_count, 2);
+        let guard = controller.try_compute(ComputeWeight::batch(32)).unwrap();
+        assert_eq!(controller.snapshot().batch_compute_count, 2);
         drop(guard);
         let snapshot = controller.snapshot();
         assert_eq!(
-            (snapshot.compute_count, snapshot.bulk_compute_count),
+            (snapshot.compute_count, snapshot.batch_compute_count),
             (0, 0)
         );
-        assert!(controller.try_compute(serving(32)).is_err());
+        assert!(controller.try_compute(interactive(32)).is_err());
     }
 
-    /// Serving is refused at once; bulk waits in order for a bounded time and
+    /// Interactive is refused at once; batch waits in order for a bounded time and
     /// gets the weight when it is released, and leaves the queue when it gives
     /// up or is dropped.
     #[tokio::test]
-    async fn bulk_waits_its_turn_in_order_and_is_refused_after_the_bound() {
+    async fn batch_waits_its_turn_in_order_and_is_refused_after_the_bound() {
         const WAIT: Duration = Duration::from_millis(400);
         let controller = classed(Some(2), Some(1));
         let held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
-        // Serving does not wait.
+        // Interactive does not wait.
         let started = tokio::time::Instant::now();
         let _read = controller.compute(ONE).await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(100));
 
-        // Two bulk waiters: the first is served first when `held` drops.
+        // Two batch waiters: the first is served first when `held` drops.
         let first = tokio::spawn({
             let controller = controller.clone();
             async move {
@@ -1380,30 +1407,36 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(controller.snapshot().bulk_waiting, 2);
+        assert_eq!(controller.snapshot().batch_waiting, 2);
         drop(held);
         let (granted, which) = first.await.unwrap().unwrap();
         assert_eq!(which, 1);
         // The second waits out the bound while the first holds the capacity.
         let refused = second.await.unwrap().unwrap_err();
-        assert_eq!(shape(refused), (ComputeClass::Bulk, 1));
+        assert_eq!(shape(refused), (ComputeClass::Batch, 1));
         assert!(started.elapsed() >= WAIT);
         let snapshot = controller.snapshot();
-        assert_eq!((snapshot.bulk_waiting, snapshot.bulk_compute_count), (0, 1));
+        assert_eq!(
+            (snapshot.batch_waiting, snapshot.batch_compute_count),
+            (0, 1)
+        );
         drop(granted);
-        assert_eq!(controller.snapshot().bulk_compute_count, 0);
+        assert_eq!(controller.snapshot().batch_compute_count, 0);
         assert_eq!(
             WAIT,
-            ComputeClass::Bulk.admission_wait(WAIT),
-            "bulk waits the bound"
+            ComputeClass::Batch.admission_wait(WAIT),
+            "batch waits the bound"
         );
-        assert_eq!(Duration::ZERO, ComputeClass::Serving.admission_wait(WAIT));
+        assert_eq!(
+            Duration::ZERO,
+            ComputeClass::Interactive.admission_wait(WAIT)
+        );
     }
 
-    /// A bulk waiter whose future is dropped leaves the queue, so the next
+    /// A batch waiter whose future is dropped leaves the queue, so the next
     /// waiter is not stuck behind it.
     #[tokio::test]
-    async fn a_dropped_bulk_waiter_leaves_the_queue() {
+    async fn a_dropped_batch_waiter_leaves_the_queue() {
         let controller = classed(Some(2), Some(1));
         let held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
         let abandoned = tokio::spawn({
@@ -1428,14 +1461,14 @@ mod tests {
         let _ = abandoned.await;
         drop(held);
         let _granted = next.await.unwrap().unwrap();
-        assert_eq!(controller.snapshot().bulk_waiting, 0);
+        assert_eq!(controller.snapshot().batch_waiting, 0);
     }
 
     /// A heavy first waiter is not passed by a light one that would fit: only
-    /// the head of the bulk queue may take weight, so heavy work is not starved
+    /// the head of the batch queue may take weight, so heavy work is not starved
     /// by a stream of light work.
     #[tokio::test]
-    async fn a_light_bulk_waiter_does_not_pass_a_heavy_head() {
+    async fn a_light_batch_waiter_does_not_pass_a_heavy_head() {
         const WAIT: Duration = Duration::from_secs(5);
         let controller = classed(Some(4), Some(4));
         let holder = controller.try_compute(ComputeWeight::EXPORT).unwrap();
@@ -1444,7 +1477,7 @@ mod tests {
             let (controller, order) = (controller.clone(), Arc::clone(&order));
             async move {
                 let guard = controller
-                    .compute_within(ComputeWeight::bulk(4), WAIT)
+                    .compute_within(ComputeWeight::batch(4), WAIT)
                     .await
                     .unwrap();
                 order.lock().unwrap().push("heavy");
@@ -1466,25 +1499,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         let snapshot = controller.snapshot();
         assert_eq!(
-            (snapshot.bulk_compute_count, snapshot.bulk_waiting),
+            (snapshot.batch_compute_count, snapshot.batch_waiting),
             (1, 2),
             "three units are free and the light waiter fits, yet it waits behind the head"
         );
         assert!(order.lock().unwrap().is_empty());
         drop(holder);
         let heavy = heavy.await.unwrap();
-        assert_eq!(controller.snapshot().bulk_compute_count, 4);
+        assert_eq!(controller.snapshot().batch_compute_count, 4);
         drop(heavy);
         let _light = light.await.unwrap();
         assert_eq!(*order.lock().unwrap(), ["heavy", "light"]);
     }
 
-    /// Sustained serving load cannot starve a queued bulk operation: while the
-    /// first bulk waiter needs units, the units serving work frees are held back
+    /// Sustained interactive load cannot starve a queued batch operation: while the
+    /// first batch waiter needs units, the units interactive work frees are held back
     /// for it and not taken by the next arrival, so it is admitted as soon as
     /// the work in flight ends, however steady the arrivals.
     #[tokio::test]
-    async fn sustained_serving_load_cannot_starve_the_bulk_queue() {
+    async fn sustained_interactive_load_cannot_starve_the_batch_queue() {
         let controller = classed(Some(4), Some(2));
         let mut reads: Vec<_> = (0..4)
             .map(|_| controller.try_compute(ONE).unwrap())
@@ -1493,12 +1526,12 @@ mod tests {
             let controller = controller.clone();
             async move {
                 controller
-                    .compute_within(ComputeWeight::bulk(2), Duration::from_secs(5))
+                    .compute_within(ComputeWeight::batch(2), Duration::from_secs(5))
                     .await
             }
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(controller.snapshot().bulk_waiting, 1);
+        assert_eq!(controller.snapshot().batch_waiting, 1);
         // A read ends and another arrives at once, the steady load of a
         // saturated server: the arrival is refused while the waiter needs the
         // unit, and nothing is lost for the work already running.
@@ -1508,37 +1541,37 @@ mod tests {
         assert!(
             arrival
                 .to_string()
-                .contains("held for a waiting bulk operation"),
+                .contains("held for a waiting batch operation"),
             "{arrival}"
         );
         assert_eq!(
             shape(arrival),
-            (ComputeClass::Serving, 4),
-            "the freed unit is held for the bulk waiter"
+            (ComputeClass::Interactive, 4),
+            "the freed unit is held for the batch waiter"
         );
         reads.pop();
         let granted = tokio::time::timeout(Duration::from_secs(2), waiting)
             .await
-            .expect("the bulk waiter is admitted once the work in flight ends")
+            .expect("the batch waiter is admitted once the work in flight ends")
             .unwrap()
             .unwrap();
-        assert_eq!(controller.snapshot().bulk_compute_count, 2);
-        // Two reads and two units of bulk fill the budget; the queue is empty
+        assert_eq!(controller.snapshot().batch_compute_count, 2);
+        // Two reads and two units of batch fill the budget; the queue is empty
         // again, so nothing is held back and a freed unit is free.
-        assert_eq!(controller.snapshot().bulk_waiting, 0);
+        assert_eq!(controller.snapshot().batch_waiting, 0);
         assert!(controller.try_compute(ONE).is_err());
         reads.pop();
         controller.try_compute(ONE).unwrap();
         drop(granted);
     }
 
-    /// The hold-back is only for a waiter the total blocks: while the bulk class
-    /// is at its own capacity, serving is not delayed for a waiter that
-    /// serving cannot help.
+    /// The hold-back is only for a waiter the total blocks: while the batch class
+    /// is at its own capacity, interactive is not delayed for a waiter that
+    /// interactive cannot help.
     #[tokio::test]
-    async fn serving_is_not_held_back_for_a_waiter_its_own_class_blocks() {
+    async fn interactive_is_not_held_back_for_a_waiter_its_own_class_blocks() {
         let controller = classed(Some(4), Some(1));
-        let _bulk = controller.try_compute(ComputeWeight::EXPORT).unwrap();
+        let _batch = controller.try_compute(ComputeWeight::EXPORT).unwrap();
         let waiting = tokio::spawn({
             let controller = controller.clone();
             async move {
@@ -1548,46 +1581,46 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(controller.snapshot().bulk_waiting, 1);
+        assert_eq!(controller.snapshot().batch_waiting, 1);
         let _reads: Vec<_> = (0..3)
             .map(|_| controller.try_compute(ONE).unwrap())
             .collect();
         assert!(waiting.await.unwrap().is_err());
     }
 
-    /// With no limit set nothing is queued, held back or refused, and bulk work
+    /// With no limit set nothing is queued, held back or refused, and batch work
     /// takes no new code path: the behaviour of a host that set none.
     #[tokio::test]
-    async fn with_no_limits_bulk_work_is_admitted_at_once_through_no_queue() {
+    async fn with_no_limits_batch_work_is_admitted_at_once_through_no_queue() {
         let controller = classed(None, None);
         let _export = controller.compute(ComputeWeight::EXPORT).await.unwrap();
-        let _optimize = controller.compute(ComputeWeight::bulk(64)).await.unwrap();
+        let _optimize = controller.compute(ComputeWeight::batch(64)).await.unwrap();
         let _reads: Vec<_> = (0..100)
             .map(|_| controller.try_compute(ONE).unwrap())
             .collect();
         let state = locked(&controller.inner.state);
         assert_eq!(state.next_ticket, 0, "no ticket was ever issued");
-        assert!(state.bulk_queue.is_empty());
+        assert!(state.batch_queue.is_empty());
         drop(state);
-        assert_eq!(controller.snapshot().bulk_waiting, 0);
+        assert_eq!(controller.snapshot().batch_waiting, 0);
     }
 
-    /// A budget of one derives a bulk capacity of zero: bulk is refused at once,
+    /// A budget of one derives a batch capacity of zero: batch is refused at once,
     /// with no wait, rather than taking the whole budget and refusing every
-    /// read; the operator who wants one to run sets `bulk_compute_max`.
+    /// read; the operator who wants one to run sets `batch_cpu_claim_cores`.
     #[tokio::test]
-    async fn a_budget_of_one_admits_no_bulk_work_unless_it_is_set() {
+    async fn a_budget_of_one_admits_no_batch_work_unless_it_is_set() {
         let controller = classed(Some(1), None);
         let started = std::time::Instant::now();
         let refused = controller
-            .compute_within(ComputeWeight::bulk(8), Duration::from_secs(5))
+            .compute_within(ComputeWeight::batch(8), Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "no wait can help"
         );
-        assert_eq!(shape(refused.clone()), (ComputeClass::Bulk, 0));
+        assert_eq!(shape(refused.clone()), (ComputeClass::Batch, 0));
         let RejectReason::ComputeExceeded(detail) = &refused else {
             panic!("a compute refusal")
         };
@@ -1596,14 +1629,14 @@ mod tests {
             "no retry succeeds until the operator sets the limit"
         );
         assert!(
-            refused.to_string().contains("`bulk_compute_max`"),
+            refused.to_string().contains("`batch_cpu_claim_cores`"),
             "{refused}"
         );
         // Reads keep the whole budget.
         controller.try_compute(ONE).unwrap();
         // The explicit setting is the operator's choice, and takes it all.
         let explicit = classed(Some(1), Some(1));
-        let guard = explicit.try_compute(ComputeWeight::bulk(8)).unwrap();
+        let guard = explicit.try_compute(ComputeWeight::batch(8)).unwrap();
         assert_eq!(explicit.snapshot().compute_count, 1);
         assert!(explicit.try_compute(ONE).is_err());
         drop(guard);
@@ -1614,35 +1647,38 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_names_its_class_and_estimates_when_to_retry() {
         let controller = WorkloadController::with_limits(WorkloadLimits {
-            compute_inflight_max: Some(2),
-            bulk_compute_max: Some(1),
-            bulk_admission_wait: Duration::from_millis(60),
+            cpu_claim_cores: Some(2),
+            batch_cpu_claim_cores: Some(1),
+            batch_admission_wait: Duration::from_millis(60),
             ..WorkloadLimits::default()
         });
         let _held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
         let _read = controller.try_compute(ONE).unwrap();
-        let RejectReason::ComputeExceeded(serving) = controller.try_compute(ONE).unwrap_err()
+        let RejectReason::ComputeExceeded(interactive) = controller.try_compute(ONE).unwrap_err()
         else {
             panic!("a compute refusal")
         };
-        assert_eq!((serving.class, serving.cap), (ComputeClass::Serving, 2));
-        assert_eq!(serving.waited, Duration::ZERO);
         assert_eq!(
-            serving.retry_after,
+            (interactive.class, interactive.cap),
+            (ComputeClass::Interactive, 2)
+        );
+        assert_eq!(interactive.waited, Duration::ZERO);
+        assert_eq!(
+            interactive.retry_after,
             Some(Duration::from_secs(1)),
             "no history: one second"
         );
-        let RejectReason::ComputeExceeded(bulk) =
+        let RejectReason::ComputeExceeded(batch) =
             controller.compute(ComputeWeight::EXPORT).await.unwrap_err()
         else {
             panic!("a compute refusal")
         };
-        assert_eq!((bulk.class, bulk.cap), (ComputeClass::Bulk, 1));
-        assert!(bulk.waited >= Duration::from_millis(60));
+        assert_eq!((batch.class, batch.cap), (ComputeClass::Batch, 1));
+        assert!(batch.waited >= Duration::from_millis(60));
         assert_eq!(
-            bulk.retry_after,
+            batch.retry_after,
             Some(Duration::from_secs(1)),
-            "no history: the bulk wait, within the one-second floor"
+            "no history: the batch wait, within the one-second floor"
         );
         // The mean follows recent holds and is clamped.
         let mut held = HoldTimes::default();
@@ -1654,7 +1690,7 @@ mod tests {
             ..State::default()
         };
         assert_eq!(
-            controller.retry_after(&state, ComputeClass::Bulk),
+            controller.retry_after(&state, ComputeClass::Batch),
             Duration::from_secs_f64(73.0)
         );
         let huge = State {
@@ -1668,22 +1704,22 @@ mod tests {
             ..State::default()
         };
         assert_eq!(
-            controller.retry_after(&huge, ComputeClass::Bulk),
+            controller.retry_after(&huge, ComputeClass::Batch),
             Duration::from_secs(600)
         );
     }
 
-    /// The limit is the `compute_inflight_max` setting, read from the
+    /// The limit is the `cpu_claim_cores` setting, read from the
     /// environment like the rest, and unlimited when it is `0` or unset.
     #[test]
     fn the_environment_constructor_reads_the_setting() {
         let expected = omnigraph::settings::from_env()
             .unwrap()
             .0
-            .compute_inflight_max()
+            .cpu_claim_cores()
             .map(std::num::NonZeroU32::get);
         assert_eq!(
-            WorkloadController::from_env().limits().compute_inflight_max,
+            WorkloadController::from_env().limits().cpu_claim_cores,
             expected
         );
     }

@@ -801,17 +801,31 @@ fn set_flag_refusals_happen_before_any_open_or_round_trip() {
         // command, even by a direct run, which is the process: the value would
         // show without being in force. Issue 1608.
         (
+            "cpu_cores=2",
+            "setting `cpu_cores` is read once when the process starts; set \
+             `OMNIGRAPH_CPU_CORES` in its environment",
+        ),
+        (
+            "cpu_claim_cores=2",
+            "setting `cpu_claim_cores` is read once when the process starts",
+        ),
+        (
+            "batch_cpu_claim_cores=2",
+            "setting `batch_cpu_claim_cores` is read once when the process starts",
+        ),
+        // A name removed before it shipped is refused with the row that
+        // replaces it (the removed-names table in the settings module).
+        (
             "cpu_threads=2",
-            "setting `cpu_threads` is read once when the process starts; set \
-             `OMNIGRAPH_CPU_THREADS` in its environment",
+            "setting `cpu_threads` was removed: use `cpu_cores`",
         ),
         (
             "compute_inflight_max=2",
-            "setting `compute_inflight_max` is read once when the process starts",
+            "setting `compute_inflight_max` was removed: use `cpu_claim_cores`",
         ),
         (
             "bulk_compute_max=2",
-            "setting `bulk_compute_max` is read once when the process starts",
+            "setting `bulk_compute_max` was removed: use `batch_cpu_claim_cores`",
         ),
     ];
     for (flag, expected) in definition_cases {
@@ -1820,7 +1834,7 @@ fn a_start_only_setting_is_refused_in_a_set_line_and_shown_from_the_environment_
     let schema = temp.path().join("s.pg");
     fs::write(&schema, "node P { name: String @key }\n").unwrap();
     output_success(cli().args(["init", "--schema"]).arg(&schema).arg(&graph));
-    for name in ["cpu_threads", "compute_inflight_max", "bulk_compute_max"] {
+    for name in ["cpu_cores", "cpu_claim_cores", "batch_cpu_claim_cores"] {
         let stderr = stderr_string(&output_failure(
             embedded("query", &graph)
                 .arg("-e")
@@ -1837,9 +1851,9 @@ fn a_start_only_setting_is_refused_in_a_set_line_and_shown_from_the_environment_
     let row = shown_row(&output_success(
         embedded("query", &graph)
             .arg("-e")
-            .arg("show cpu_threads;")
+            .arg("show cpu_cores;")
             .arg("--json")
-            .env("OMNIGRAPH_CPU_THREADS", "3"),
+            .env("OMNIGRAPH_CPU_CORES", "3"),
     ));
     assert_eq!(
         (&row["value"], &row["source"]),
