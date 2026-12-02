@@ -1,0 +1,34 @@
+area = "blob"
+files = ["core-logo.png"]
+prompt = '''
+Teams need an optional logo image. Add that to the graph, then store
+`core-logo.png` as the logo of the Core team (`t-core`). The other teams have
+no logo yet.
+'''
+solution = '''
+omnigraph schema show --target ./graph.omni > next.pg
+python3 - <<'PY'
+s = open("next.pg").read()
+s = s.replace("node Team {\n    slug: String @key\n    name: String\n",
+              "node Team {\n    slug: String @key\n    name: String\n    logo: Blob?\n")
+open("next.pg", "w").write(s)
+PY
+omnigraph schema plan --schema next.pg --target ./graph.omni >/dev/null
+omnigraph schema apply --schema next.pg --target ./graph.omni
+omnigraph blob put node Team t-core logo --file core-logo.png --target ./graph.omni
+'''
+
+[[checks]]
+run = "sh"
+cmd = "omnigraph blob get node Team t-core logo --target ./graph.omni 2>/dev/null | shasum -a 256 | grep -q '^948a8f460610ebbe1bd09c22d3206d245fd5984b649515fd1231b45328d884a1 '"
+
+[[checks]]
+run = "sh"
+cmd = "omnigraph schema show --target ./graph.omni 2>/dev/null | grep -qE '^[[:space:]]*logo: Blob\\?'"
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $t: Team } return { $t.slug, $t.name } }
+'''
+rows = [["t-core", "Core"], ["t-web", "Web"], ["t-data", "Data"]]

@@ -1,8 +1,8 @@
 # Cold-agent evaluation
 
 Can an agent that has never seen Omnigraph write correct schemas, queries,
-mutations, loads, schema changes and branch work from this skill alone? These
-tasks measure it. Each one gives a fresh agent a job on a small graph and checks
+mutations, loads, schema changes, branch and history work, and a served
+deployment from this skill alone? These tasks measure it. Each one gives a fresh agent a job on a small graph and checks
 the result with the real CLI: the rows a query returns, the graph's final state,
 or a command's exit status.
 
@@ -16,9 +16,10 @@ Agents get the skill as they do in the field, from `omnigraph skill show
 | `cli=builtin` | answers from the binary's built-in copy |
 | `new=DIR` | answers from the skill in `DIR`, so a rewrite is measured without rebuilding the CLI |
 
-Only a `builtin` arm runs a binary that still embeds the skill. The other arms
-run a copy with the skill's bytes blanked: control agents did find the real
-binary through the wrapper script and ran `strings` on it.
+Only a `builtin` arm runs binaries that still embed the skill. The other arms
+run copies of `omnigraph` and `omnigraph-server` with the skill's bytes blanked:
+control agents did find the real binary through the wrapper script and ran
+`strings` on it.
 
 To compare two versions of the skill, give each its own arm in one run
 (`--arm old=DIR --arm new=DIR`). Every arm runs each task in the same round, so
@@ -34,14 +35,15 @@ One rule isolates every run: **an agent can read and write its run directory,
 and read the system, and nothing else.** The system is `/usr` (not
 `/usr/local`), `/bin`, `/sbin`, `/lib*`, `/etc`, `/dev` and `/proc`. The run
 directory holds the workspace, an empty `HOME` and Claude config directory, a
-`tmp/`, and the arm's own `bin/`, `lib/` and `skill/`. The unblanked binary and
+`tmp/`, and the arm's own `bin/`, `lib/` and `skill/`. The unblanked binaries and
 every other arm's skill are staged outside it, and the user's home, the
 temporary directory's other entries, `/opt`, `/usr/local` and the user's own
-installed `omnigraph` are hidden. `PATH` is the arm's `bin/`, a link to `node`
+installed `omnigraph` and `omnigraph-server` are hidden. `PATH` is the arm's `bin/`, a link to `node`
 and the system directories. So no user memory, skills, plugins, Omnigraph
 operator config, local checkouts, other run or other arm reaches the agent. Web
 tools are disabled; Bash can still reach the network, so the report lists any
-run that fetched something (`curl`, `git clone`, ...).
+run that fetched something (a URL off this machine, `git clone`, a package
+install).
 
 macOS enforces the rule with `sandbox-exec` and Linux with `bwrap`. `run`
 refuses to start on a host with neither, unless you pass `--no-sandbox`. It
@@ -88,7 +90,11 @@ Haiku separates the arms more than larger models do.
 - **Rules.** `RULES` in `run.py` scores how the agent worked, from the
   transcript, apart from whether the task passed. Examples: a schema plan before
   every apply, lint after writing a `.gq`, no rebuilding or overwriting the
-  fixture graph. A run can pass and still break one. `RULE_CASES` pins down what
+  fixture graph, and doing the selecting, counting and ordering in the query
+  rather than piping results into `grep`, `sort`, `wc` or `jq select`, or
+  exporting the graph and searching the file. A run can pass and still break
+  one. A script written with the Write tool and then run is not read, so a
+  filter inside one goes unseen. `RULE_CASES` pins down what
   each rule should say about given commands, and `validate` checks them.
 - **Pooling runs.** `report runs/a=old runs/b=old runs/c=new` relabels and pools
   runs. Runs made at different times differ in more than the arm, though, so
@@ -105,5 +111,17 @@ and `files` copies inputs from `files/<task>/`. Check kinds:
 - `gq`: run a hidden query against the graph and compare `rows`.
 - `sh`: a shell command that must exit 0.
 
+`setup` runs a shell script in the workspace before the agent starts (with
+`$FIXTURE` naming `fixture/`), for history the agent must find.
+
 `fixture/` holds the graph the other tasks start from. Add a task by writing
 its file, then run `validate`.
+
+The first 24 tasks were written alongside the `SKILL.md` rewrite. The seven
+added after it (`blob-attach`, `commit-blame`, `cross-team-work`,
+`role-to-node`, `serve-stored-query`, `undo-bad-load`, `vector-search`) were
+not used to tune any version, and need a reference to finish: a Blob, a scoped
+vector search, a schema refactor that moves data, a correlated negation,
+undoing one commit, finding who made a change, and a cluster served with a
+stored query and a policy. Keep tasks held out like this when changing the
+skill, or the suite measures what it was tuned on.

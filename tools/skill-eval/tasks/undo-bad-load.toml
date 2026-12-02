@@ -1,0 +1,46 @@
+area = "history"
+setup = '''
+printf '%s\n' \
+  '{"type":"Person","data":{"slug":"alice","name":"Alice","role":"engineer","level":9,"joined":"2021-03-01"}}' \
+  '{"type":"Person","data":{"slug":"zed","name":"Zed","role":"designer","joined":"2026-01-01"}}' \
+  '{"edge":"WorksOn","from":"zed","to":"p-site","data":{"hours":15}}' > ../setup.jsonl
+omnigraph load --data ../setup.jsonl --mode merge --target ./graph.omni --as act-ci
+printf '%s\n' 'query set_level($slug: String, $level: I32) { update Person set { level: $level } where slug = $slug }' > ../setup.gq
+omnigraph mutate set_level --query ../setup.gq --params '{"slug":"carol","level":4}' --target ./graph.omni --as act-omar
+rm ../setup.jsonl ../setup.gq
+'''
+prompt = '''
+The data load that `act-ci` ran on main was a mistake. Undo exactly what it
+changed, keep every change made after it, and keep the graph's history: do not
+rebuild the graph.
+'''
+solution = '''
+cat > undo.gq <<'GQ'
+query restore_alice() {
+    update Person set { level: 4 } where slug = "alice"
+}
+query remove_zed() {
+    delete Person where slug = "zed"
+}
+GQ
+omnigraph mutate restore_alice --query undo.gq --target ./graph.omni
+omnigraph mutate remove_zed --query undo.gq --target ./graph.omni
+'''
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person } return { $p.slug, $p.level } }
+'''
+rows = [["alice", 4], ["bob", 2], ["carol", 4], ["dan", 5], ["erin", 3], ["frank"], ["grace", 3]]
+
+[[checks]]
+run = "gq"
+gq = '''
+query check() { match { $p: Person $p $w:worksOn $j } return { count($w.hours) as n } }
+'''
+rows = [[7]]
+
+[[checks]]
+run = "sh"
+cmd = "omnigraph commit list --target ./graph.omni --json 2>/dev/null | grep -q '\"actor_id\": \"act-ci\"'"

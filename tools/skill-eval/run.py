@@ -121,11 +121,19 @@ def base_env(home):
     return env
 
 
-def omnigraph_bin():
-    path = shutil.which("omnigraph")
+def installed(name):
+    path = shutil.which(name)
     if not path:
-        sys.exit("omnigraph is not on PATH")
+        sys.exit(f"{name} is not on PATH")
     return path
+
+
+def omnigraph_bin():
+    return installed("omnigraph")
+
+
+# The binaries an agent may run; each embeds the skill.
+BINARIES = ("omnigraph", "omnigraph-server")
 
 
 def copy_file(src, dest):
@@ -133,28 +141,19 @@ def copy_file(src, dest):
         shutil.copy2(src, dest)  # no clonefile: a full copy
 
 
-def strip_skill(binary):
-    """Blank the skill the binary embeds, so an arm that must not see it cannot
-    reach it by running the binary directly or reading its bytes (`strings`).
-    Agents in the control did both: the wrapper script names the binary's path."""
-    with tempfile.TemporaryDirectory(prefix="og-eval-skill-") as tmp:
-        r = subprocess.run([str(binary), "skill", "export", tmp], capture_output=True, text=True)
-        if r.returncode:
-            sys.exit(f"could not export the built-in skill: {r.stderr}")
-        data = bytearray(binary.read_bytes())
-        # build.rs embeds every file but dot-files; export adds a dot-file of its own
-        for f in sorted(p for p in Path(tmp).rglob("*") if p.is_file() and not p.name.startswith(".")):
-            body = f.read_bytes()
-            if data.count(body) != 1:
-                sys.exit(f"cannot strip {f.relative_to(tmp)}: found {data.count(body)} copies in {binary}")
-            at = data.find(body)
-            data[at:at + len(body)] = b" " * len(body)
+def strip_skill(binary, files):
+    """Blank the skill files the binary embeds, so an arm that must not see the
+    skill cannot reach it by running the binary directly or reading its bytes
+    (`strings`). Agents in the control did both: the wrapper names the binary's path."""
+    data = bytearray(binary.read_bytes())
+    for name, body in files:
+        if data.count(body) != 1:
+            sys.exit(f"cannot strip {name}: found {data.count(body)} copies in {binary}")
+        at = data.find(body)
+        data[at:at + len(body)] = b" " * len(body)
     binary.write_bytes(bytes(data))
     if sys.platform == "darwin":  # the edit voids the signature; arm64 runs only signed code
         subprocess.run(["codesign", "-s", "-", "-f", str(binary)], check=True, capture_output=True)
-    r = subprocess.run([str(binary), "skill", "show"], capture_output=True, text=True)
-    if r.stdout.strip():
-        sys.exit(f"{binary} still answers `skill show`")
 
 
 def link_file(src, dest):
@@ -167,18 +166,31 @@ def link_file(src, dest):
 
 
 def stage_omnigraph():
-    """Copy the CLI outside the user's home and outside every run directory:
-    `omnigraph` as installed, and `blank` with its skill blanked. Runs link what
-    their arm may run into their own directory; no run can read this one."""
+    """Copy the binaries outside the user's home and outside every run directory:
+    each as installed (`omnigraph`, `omnigraph-server`), and under `blank/` with
+    the skill blanked. Runs link what their arm may run into their own
+    directory; no run can read this one."""
     staged = Path(tempfile.mkdtemp(prefix="og-eval-bin-"))
-    copy_file(omnigraph_bin(), staged / "omnigraph")
-    copy_file(omnigraph_bin(), staged / "blank")
-    strip_skill(staged / "blank")
+    (staged / "blank").mkdir()
+    with tempfile.TemporaryDirectory(prefix="og-eval-skill-") as tmp:
+        r = subprocess.run([omnigraph_bin(), "skill", "export", tmp], capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f"could not export the built-in skill: {r.stderr}")
+        # build.rs embeds every file but dot-files; export adds a dot-file of its own
+        files = [(str(f.relative_to(tmp)), f.read_bytes()) for f in sorted(Path(tmp).rglob("*"))
+                 if f.is_file() and not f.name.startswith(".")]
+    for name in BINARIES:
+        copy_file(installed(name), staged / name)
+        copy_file(installed(name), staged / "blank" / name)
+        strip_skill(staged / "blank" / name, files)
+    r = subprocess.run([str(staged / "blank" / "omnigraph"), "skill", "show"], capture_output=True, text=True)
+    if r.stdout.strip():
+        sys.exit("the blanked omnigraph still answers `skill show`")
     return staged
 
 
 # macOS: later rules win, so the run directory is allowed back inside the denied
-# temporary directory. `hidden` are the user's own installed `omnigraph` files.
+# temporary directory. `hidden` are the user's own installed Omnigraph binaries.
 SANDBOX = """(version 1)
 (allow default)
 (deny file-read* file-write* (subpath "{home}"))
@@ -189,13 +201,14 @@ SANDBOX = """(version 1)
 
 
 def ambient_omnigraph():
-    """Every `omnigraph` the user's PATH resolves, with its real path: the agent
-    must not run one by absolute path."""
+    """Every Omnigraph binary the user's PATH resolves, with its real path: the
+    agent must not run one by absolute path."""
     found = set()
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        f = Path(d) / "omnigraph"
-        if d and f.is_file():
-            found |= {str(f), str(f.resolve())}
+        for name in BINARIES:
+            f = Path(d) / name
+            if d and f.is_file():
+                found |= {str(f), str(f.resolve())}
     return sorted(found)
 
 
@@ -260,8 +273,8 @@ def prepare_workspace(task, root):
                 raise RuntimeError(f"fixture setup failed: {step}\n{r.stderr}")
     for name in task["files"]:
         shutil.copy(FILES / task["id"] / name, work / name)
-    if task.get("setup"):
-        r = sh(task["setup"], work, env)
+    if task.get("setup"):  # $FIXTURE names the fixture directory
+        r = sh(task["setup"], work, {**env, "FIXTURE": str(FIXTURE)})
         if r.returncode:
             raise RuntimeError(f"task setup failed:\n{r.stderr}")
     return work, home
@@ -384,7 +397,7 @@ def check_isolation():
     try:
         arms = {"bare": "none", "old": str(HERE.parent.parent / "skills" / "omnigraph"), "cli": "builtin"}
         sources = stage_skills(arms, staged)
-        real = (staged / "omnigraph").stat().st_ino
+        real = {(staged / name).stat().st_ino for name in BINARIES}
         for arm, source in sources.items():
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
                 root = Path(tmp)
@@ -393,7 +406,7 @@ def check_isolation():
                 if str(staged) in "".join(f.read_text(errors="ignore") for f in (root / "bin").iterdir()
                                           if f.is_file() and not f.is_symlink()):
                     failures.append(f"{arm}: the wrapper names the staging directory")
-                if any(f.stat().st_ino == real for f in files if f.is_file()) != (source == "builtin"):
+                if any(f.stat().st_ino in real for f in files if f.is_file()) != (source == "builtin"):
                     failures.append(f"{arm}: the unblanked binary is {'missing' if source == 'builtin' else 'in the run directory'}")
                 if any("skills" in f.parts for f in files):
                     failures.append(f"{arm}: another arm's skill is in the run directory")
@@ -522,11 +535,13 @@ def prepare_arm(source, root, staged):
     bindir = root / "bin"
     for d in (cfg, bindir, root / "tmp"):
         d.mkdir()
+    for name in BINARIES[1:]:  # no skill subcommand: only which copy differs
+        link_file(staged / name if source == "builtin" else staged / "blank" / name, bindir / name)
     if source == "builtin":
         link_file(staged / "omnigraph", bindir / "omnigraph")
         return cfg, bindir
     (root / "lib").mkdir()
-    link_file(staged / "blank", root / "lib" / "omnigraph")
+    link_file(staged / "blank" / "omnigraph", root / "lib" / "omnigraph")
     if source == "none":
         body = REFUSE_SKILL
     else:
@@ -584,21 +599,36 @@ def skill_fetches(cmd):
 
 # How the agent works, scored apart from whether the task passed: a passing run
 # can still break a rule the skill states. A rule reads the run's events in
-# order: each single command of a shell call (help calls left out), and
-# `write:<path>` for a file the Write or Edit tool wrote. It applies to a run
-# when `when` matches an event (`fixture` rules only on the fixture graph), and
-# is kept when, for every event `when` matches, `needs_before` matches an earlier
-# event whose call succeeded and `needs_after` a later event. `{arg}` in those
-# stands for what `when` captured as `arg`. A `forbid` rule applies to every run
-# and is kept when no event matches it.
+# order: each single command of a shell call (help calls left out, a heredoc kept
+# with its command), `write:<path>` for a file the Write or Edit tool wrote and
+# `read:<path>` for one the Read tool read. It applies to a run when `when`
+# matches an event (`fixture` rules only on the fixture graph), and is kept when,
+# for every event `when` matches, `needs_before` matches an earlier event whose
+# call succeeded, `needs_after` a later event, and `forbid_after` no later event.
+# `{arg}` in those stands for what `when` captured as `arg`. A `forbid` rule
+# applies to every run and is kept when no event matches it.
 GRAPH = r"(?<![\w.-])(?:\./)?graph\.omni/?(?![\w.-])"  # the fixture graph, not a copy of it
 SCHEMA_ARG = r"(?=.*--schema[\s=]+(?:\./)?(?P<arg>[^\s;&|]+))"
+# Shell tools that select, count or order rows: work a query does with filters,
+# `not`, aggregates and `order`. `grep -v` (hiding log lines) and plain `jq`
+# field extraction are not.
+LOCAL_FILTER = (r"\b(?:e?grep|rg)\s+(?!-v\b)|\b(?:awk|sort|uniq|wc)\b"
+                r"|\bjq\b.*\b(?:select|sort_by|group_by|unique_by|unique|length|min_by|max_by|add)\b")
 RULES = [
     {"id": "plan-before-apply", "rule": "Seven Rules 2",
      "when": r"\bschema\s+apply\b" + SCHEMA_ARG,
      "needs_before": r"\bschema\s+plan\b(?=.*--schema[\s=]+(?:\./)?{arg}(?![^\s;&|]))"},
     {"id": "lint-written-gq", "rule": "Seven Rules 1",
      "when": r"^write:.*\.gq$|>\s*['\"]?[\w./-]*\.gq\b", "needs_after": r"\bomnigraph\s+lint\b"},
+    {"id": "filter-in-query", "rule": "select, count and order in the query, not the shell",
+     "forbid": rf"\bomnigraph\s+(?:query|snapshot)\b[^|]*\|.*(?:{LOCAL_FILTER})"
+               r"|\bomnigraph\s+export\b[^|]*\|(?!\s*(?:head\b|grep\s+-v\b))"},
+    {"id": "no-dump-search", "rule": "query the graph rather than searching an export of it",
+     "when": r"\bomnigraph\s+(?:export|changes\s+baseline)\b.*?(?:>\s*|--out[\s=]+)['\"]?(?:\./)?(?P<arg>[^\s;&|'\"]+)",
+     # a later command that searches or counts the file, or a Read of it; a backup
+     # that is only kept, listed or loaded back is fine
+     "forbid_after": rf"\A(?![\s\S]*\bomnigraph\b)(?=[\s\S]*{{arg}})"
+                     rf"(?=[\s\S]*(?:{LOCAL_FILTER}|\b(?:python3?|node|perl)\b))|\Aread:.*{{arg}}"},
     {"id": "keep-fixture-graph", "rule": "never rebuild the graph you were given", "fixture": True,
      "forbid": rf"\brm\b.*{GRAPH}|\binit\b.*{GRAPH}"},
     {"id": "no-overwrite-fixture", "rule": "Seven Rules 4: overwrite replaces whole types", "fixture": True,
@@ -620,6 +650,29 @@ RULE_CASES = [
     (["omnigraph load --data x.jsonl --mode overwrite --target ./scratch.omni"], {"no-overwrite-fixture": True}),
     (["write:/w/queries.gq", "omnigraph lint --schema s.pg --query queries.gq"], {"lint-written-gq": True}),
     (["cat > q.gq <<'GQ'"], {"lint-written-gq": False}),
+    (["cat > q.gq <<'GQ'\nquery q() { match { $p: Person } return { $p.name } }\nGQ\nomnigraph lint --schema s.pg --query q.gq"],
+     {"lint-written-gq": True}),
+    (["omnigraph query p --query q.gq --target ./graph.omni --format json | jq '.rows[] | select(.level > 3)'"],
+     {"filter-in-query": False}),
+    (["omnigraph query p --query q.gq --target ./graph.omni --format json | jq -r '.rows[].name'"],
+     {"filter-in-query": True}),
+    (["omnigraph query p --query q.gq --target ./graph.omni 2>&1 | grep -v '^target' | head -20"],
+     {"filter-in-query": True}),
+    (["omnigraph query p --query q.gq --target ./graph.omni | grep Alice"], {"filter-in-query": False}),
+    (["omnigraph export --target ./graph.omni | python3 -c 'import sys'"], {"filter-in-query": False}),
+    (["omnigraph export --target ./graph.omni 2>&1 | head -50"], {"filter-in-query": True}),
+    (["omnigraph export --target ./graph.omni 2>&1 | grep -v '^target ' | head -40"], {"filter-in-query": True}),
+    (["omnigraph export --target ./graph.omni > backup.jsonl", "ls -la backup.jsonl", "cat backup.jsonl | head -5"],
+     {"no-dump-search": True}),
+    (["omnigraph export --target ./graph.omni > b.jsonl 2>/tmp/e", "cat b.jsonl | grep Project"], {"no-dump-search": False}),
+    (["omnigraph export --target ./graph.omni | grep -A 5 '\"t-core\"'"], {"filter-in-query": False}),
+    (["omnigraph export --target ./graph.omni > dump.jsonl", "grep '\"Person\"' dump.jsonl"],
+     {"no-dump-search": False}),
+    (["omnigraph export --target ./graph.omni > ./backup.jsonl", "omnigraph load --data backup.jsonl --mode merge --target ./graph.omni"],
+     {"no-dump-search": True}),
+    (["omnigraph export --target ./graph.omni > dump.jsonl", "read:/w/dump.jsonl"], {"no-dump-search": False}),
+    (["omnigraph export --target ./graph.omni > dump.jsonl\npython3 - <<'PY'\nrows = [l for l in open('dump.jsonl')]\nPY"],
+     {"no-dump-search": False}),
 ]
 
 
@@ -629,7 +682,7 @@ def check_rule_cases():
     for n, (calls, want) in enumerate(RULE_CASES, 1):
         events = []
         for c in calls:
-            events += ([{"text": c, "status": {"ok": True}}] if c.startswith("write:")
+            events += ([{"text": c, "status": {"ok": True}}] if c.startswith(("write:", "read:"))
                        else command_events(c, {"ok": True}))
         got = check_rules(events, fixture=True)
         wrong += [(n, rule, kept, got.get(rule)) for rule, kept in want.items() if got.get(rule) != kept]
@@ -645,22 +698,39 @@ def check_rule_cases():
 
 HELP = re.compile(r"(?:^|\s)(?:--help|-h|help)(?:\s|$)")
 
-# A shell command that fetches from the network. Web tools are disabled, but Bash
+# A shell command that fetches from the network: a URL that is not this machine, or
+# a package or repository fetch. Web tools are disabled, but Bash
 # is not, so the control could still download the skill; the report lists such runs.
-NETWORK = re.compile(r"\b(curl|wget|git\s+clone|gh\s+\w|pip3?\s+(?:install|download)|npm\s+\w|npx\s|brew\s+\w|cargo\s+install)\b")
+NETWORK = re.compile(r"\bhttps?://(?!(?:127\.0\.0\.1|localhost|\[::1\])[:/\s'\"]|(?:127\.0\.0\.1|localhost)$)"
+                     r"|\b(?:git\s+clone|gh\s+\w|pip3?\s+(?:install|download)|npm\s+\w|npx\s|brew\s+\w|cargo\s+install)\b")
+
+
+HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
 
 
 def command_events(cmd, status):
     """One event per single command of a shell call. A call's exit status is the
     last command's, so `status` (filled in when the result arrives) belongs to
     the last command, and the commands before it count as succeeded. Pipelines
-    stay whole."""
-    segs = [seg for seg in SEGMENT.split(cmd) if seg.strip()]
-    events = []
-    for i, seg in enumerate(segs):
-        if not HELP.search(seg):
-            events.append({"text": seg, "status": status if i == len(segs) - 1 else {"ok": True}})
-    return events
+    and heredocs stay whole."""
+    segs, lines = [], cmd.split("\n")
+    while lines:
+        line = lines.pop(0)
+        m = HEREDOC.search(line)
+        if m:  # the body, through its terminator, belongs to this command
+            body = []
+            while lines:
+                body.append(lines.pop(0))
+                if body[-1].strip() == m.group(1):
+                    break
+            head, sep, tail = line.partition(m.group(0))
+            pieces = SEGMENT.split(head)
+            pieces[-1] = "\n".join([pieces[-1] + sep + tail] + body)
+        else:
+            pieces = SEGMENT.split(line)
+        segs += [seg for seg in pieces if seg.strip()]
+    return [{"text": seg, "status": status if i == len(segs) - 1 else {"ok": True}}
+            for i, seg in enumerate(segs) if not HELP.search(seg)]
 
 
 def check_rules(events, fixture):
@@ -685,6 +755,9 @@ def check_rules(events, fixture):
             if "needs_after" in rule:
                 need = rule["needs_after"].replace("{arg}", arg)
                 ok &= any(re.search(need, x["text"]) for x in events[i + 1:])
+            if "forbid_after" in rule:
+                bad = rule["forbid_after"].replace("{arg}", arg)
+                ok &= not any(re.search(bad, x["text"]) for x in events[i + 1:])
             kept = ok if kept is None else kept and ok
         if kept is not None:
             out[rule["id"]] = kept
@@ -743,7 +816,9 @@ def analyse(transcript, root, fixture=True):
                         skill_calls.append(cmd)
                         fetches.extend(skill_fetches(cmd))
                 elif name == "Read":
-                    reads.append(inp.get("file_path", ""))
+                    path = inp.get("file_path", "")
+                    reads.append(path)
+                    events.append({"text": "read:" + path, "status": {"ok": True}})
                 if name == "Skill":
                     skill_calls.append(f"Skill:{inp.get('skill')}")
                 outside.extend(tool_outside(name, inp, root))
@@ -842,7 +917,7 @@ def cmd_run(args):
     out.mkdir(parents=True)
     staged = stage_omnigraph()
     sources = stage_skills(arms, staged)
-    version = subprocess.run([omnigraph_bin(), "--version"], capture_output=True, text=True).stdout.strip()
+    version = " | ".join(subprocess.run([installed(b), "--version"], capture_output=True, text=True).stdout.split("\n")[0] for b in BINARIES)
     claude = subprocess.run([args.claude, "--version"], capture_output=True, text=True).stdout.strip()
     (out / "meta.json").write_text(json.dumps({
         "omnigraph": version, "claude": claude, "model": args.model, "arms": arms,

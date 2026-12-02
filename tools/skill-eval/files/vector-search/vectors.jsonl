@@ -1,0 +1,4 @@
+{"slug": "p-engine", "embedding": [0.9, 0.1, 0.0, 0.1]}
+{"slug": "p-site", "embedding": [0.0, 0.9, 0.3, 0.0]}
+{"slug": "p-ingest", "embedding": [0.6, 0.0, 0.1, 0.7]}
+{"slug": "p-viz", "embedding": [0.7, 0.2, 0.6, 0.0]}
