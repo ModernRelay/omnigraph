@@ -91,6 +91,8 @@ does not require the HTTP contract header. See the
 [client migration](../../changelog.d/http-contract-014.breaking.md) and
 [MCP guide](../user/operations/mcp.md).
 
+On fresh v20 graphs, a fork or merge that needs a released historical snapshot returns HTTP 410 with `code: snapshot_released` and `action: fix`. Other commit-specific branch-start refusals return HTTP 409 with their structured reason. A missing pin alone cannot prove a release.
+
 The specification includes graph, graph-management, deployment, probe and
 OAuth metadata operations. `/openapi.json` does not list itself. `/mcp` is
 described through `tools/list` and the [MCP guide](../user/operations/mcp.md).

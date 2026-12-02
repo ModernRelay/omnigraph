@@ -3358,7 +3358,8 @@ rules:
         None,
     );
     let graph = applied_graph_path(temp.path(), "knowledge");
-    let before = manifest_dataset_version(&graph);
+    let initial = main_snapshot(&graph);
+    let before = initial.graph_manifest_version();
     // Maintenance permission alone grants neither operation a claim.
     let denied = output_failure(
         cli()
@@ -3402,26 +3403,57 @@ rules:
     assert_eq!(manifest_dataset_version(&graph), before + 1);
     unlock_cluster_fixture(temp.path());
 
-    let success = output_success(cleanup("act-cluster-test").args(["--claim", "--json"]));
-    let result = parse_stdout_json(&success);
-    let datasets = result["datasets"].as_array().unwrap();
-    assert!(
-        !datasets.is_empty() && datasets.iter().all(|row| row["error"].is_null()),
-        "{result}"
-    );
-    assert_eq!(manifest_dataset_version(&graph), before + 2);
-    unlock_cluster_fixture(temp.path());
+    // The first authorized cleanup publishes the second claim, then prepares
+    // and completes the release. Repeating the same policy adds only a claim.
+    let first_release = before + 4;
+    for (epoch, version) in [(2, first_release), (3, first_release + 1)] {
+        let success = output_success(cleanup("act-cluster-test").args(["--claim", "--json"]));
+        let result = parse_stdout_json(&success);
+        let datasets = result["datasets"].as_array().unwrap();
+        assert!(
+            !datasets.is_empty() && datasets.iter().all(|row| row["error"].is_null()),
+            "{result}"
+        );
+        if epoch == 3 {
+            assert!(
+                datasets
+                    .iter()
+                    .all(|row| row["old_versions_removed"] == 0 && row["bytes_removed"] == 0),
+                "{result}"
+            );
+        }
+        assert_eq!(manifest_dataset_version(&graph), version);
+        unlock_cluster_fixture(temp.path());
 
-    let stale = output_failure(cleanup("act-cluster-test").arg("--json"));
-    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
-    let refusal = parse_stdout_json(&stale);
-    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
-    assert_eq!(refusal["writer_fenced"], serde_json::json!({"current": 2}));
+        let stale = output_failure(cleanup("act-cluster-test").arg("--json"));
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        let refusal = parse_stdout_json(&stale);
+        assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+        assert_eq!(
+            refusal["writer_fenced"],
+            serde_json::json!({"current": epoch})
+        );
+        assert_eq!(
+            refusal["disposition"],
+            serde_json::json!({"effects": "none", "action": "refresh"})
+        );
+        assert_eq!(manifest_dataset_version(&graph), version);
+        unlock_cluster_fixture(temp.path());
+    }
+
+    let final_snapshot = main_snapshot(&graph);
+    assert_eq!(final_snapshot.graph_head(None), initial.graph_head(None));
     assert_eq!(
-        refusal["disposition"],
-        serde_json::json!({"effects": "none", "action": "refresh"})
+        final_snapshot.datasets().count(),
+        initial.datasets().count()
     );
-    assert_eq!(manifest_dataset_version(&graph), before + 2);
+    for entry in initial.datasets() {
+        assert!(
+            entry.same_registration(final_snapshot.dataset(&entry.type_key).unwrap()),
+            "{}",
+            entry.type_key
+        );
+    }
 }
 
 /// On a cluster graph `--claim` is a claim of `main`. A direct load that

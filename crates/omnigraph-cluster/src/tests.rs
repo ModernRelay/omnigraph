@@ -3021,6 +3021,7 @@ fn offline_deployment_graph_completion_reserve_covers_maximum_serialized_engine_
     let commit = GraphCommit {
         graph_commit_id: published,
         graph_branch: None,
+        native_branch: None,
         graph_manifest_version: u64::MAX,
         generation: u64::MAX,
         parent_commit_id: Some(parent.clone()),

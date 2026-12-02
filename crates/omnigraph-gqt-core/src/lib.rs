@@ -4738,6 +4738,7 @@ async fn run_query_step(
                         .profile()
                         .map_err(|error| format!("profile failed: {error}"))?;
                     report.validate_ann(&explain, &profile)?;
+                    plan::validate_decisions(&explain, &report)?;
                     Ok(report)
                 });
                 let inspection = Inspection {

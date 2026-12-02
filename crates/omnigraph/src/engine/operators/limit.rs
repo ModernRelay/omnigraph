@@ -59,6 +59,8 @@ impl DisplayAs for LimitExec {
 }
 
 impl ExecutionPlan for LimitExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "LimitExec"
     }

@@ -182,6 +182,8 @@ impl DisplayAs for FuseExec {
 }
 
 impl ExecutionPlan for FuseExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "FuseExec"
     }

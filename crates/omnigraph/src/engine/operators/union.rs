@@ -100,6 +100,8 @@ impl DisplayAs for UnionExec {
 }
 
 impl ExecutionPlan for UnionExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "UnionExec"
     }

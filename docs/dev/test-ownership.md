@@ -60,6 +60,7 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Plan acceptance: every read plan checked against its checked query | In-source `crates/omnigraph-planner/src/validate/tests.rs` owns one broken plan per check (binding, traversal and search identity, a fusion's arms checked scope by scope, predicate retention and origin, block strategy, row cut, order and tie-break including fused and grouped searches, projection and score origin, hydration, declared policies, an exact `bm25`'s scoring corpus), the key-narrowing conjunct admitted only with its re-derived id, exact-fragment membership over admitted and excluded forms, the derivation's rules and rejections (hydrated members included), entry parity under an exhausted limit, and the `instrument:` derivation cost curve; `engine/plan_source/key_tests.rs` owns the narrowed key on a real snapshot and its refusal when edited; `integration/plan_replay.rs` owns that a saved plan failing well-formedness or a requirement is a bad request at the replay door; `validate/replay.rs` and `validate/budget.rs` tests own decoding limits, version refusals and budget charges; `integration/execution.rs::every_read_door_shares_one_acceptance` owns that the run, both explain doors and the inspected run accept one plan and refuse alike; GQT cases claim the scope with `validation scope <scope>` in `--- expect plan`; `validate/tests.rs` also owns the placement check's broken plans, derived from the core read (a conjunct written at or after the first one that can fail moved into a scan or tested before an earlier one), and in-source `placement::tests` the law itself, a stand-in selecting node included |
 | Scrubbed replay: no input beside the bound plan and the snapshot reaches execution | `scrubbed_replay.rs` owns the mechanism (the `std::env` grep over `crates/omnigraph/src/engine/`, the replay under an ambient memory limit and an ambient `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` the plan did not capture, `ann_nprobes` as a plan field, the `profile` rows); `integration/plan_replay.rs` owns the snapshot pins (an edge write or an insert after planning refuses the replay); the inventory cases `cases/planner/input_*.gqt` own one input class each (`ann_nprobes`, index build state), and the clock class is owned by `integration/plan_replay.rs`; `integration/execution_memory.rs` owns `ran id_lookup` under a refused build |
 | Declared switches: the report names the side a run took | `cases/planner/switch_ran_on_the_report.gqt` (the `ran` line of `--- expect plan`); in-source `engine/report/tests.rs` owns the switch's row and a scan whose plan declares no fallback |
+| Cost decisions: the explain document records each | `cases/planner/cost_decisions_in_the_explain_document.gqt` (the `decision` lines of `--- expect plan`): each recording pass on both of its choices; the runner's `validate_decisions` holds every inspected query's records to the document's own physical plan; `integration/execution.rs::explain_records_frontier_estimates_and_honors_the_traversal_pin` owns the row form's `decisions` row and a pinned mode's absence |
 | Search and physical indexes | `search.rs`, `integration/scalar_indexes.rs`, `lance_surface_guards.rs`, `cases/rrf_*.gqt` (fusion rows against the reference interpreter, every population shape included), in-source `engine/operators/fuse.rs` tests (ranks counted once per target per arm), `integration/repro_issue_563.rs` (`#[ignore]`d overflow-scale symptom tier) |
 | Writes, validation, schema, and policy | `writes.rs`, `integration/validators.rs`, `schema_apply.rs`, `policy_engine_chassis.rs` |
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
@@ -469,17 +470,19 @@ supported rollback, and reads it with both binaries. This qualifies those
 exercised shapes, not arbitrary external Lance datasets or every possible
 downgrade.
 
-The stamp-13 journey needs the `stamp-13` row, the last main commit that wrote
-stamp 13, built from source. It proves its predecessor by behavior (that
-binary's `snapshot --json` reports `internal_schema_version` 13 and the current `upgrade --check` observes 13),
-builds branches, a merge, a deleted branch, a recreated one and a fork of a
-deleted branch with the old binary, upgrades, and compares commit history,
-rows, `cleanup` and a backup restore after it.
+The `stamp-13` row is built from the last main commit that wrote format 13.
+Its `snapshot --json` and the current `upgrade --check` must both report 13.
+The journey converts native-addressable branches with a merge and a fork,
+and compares their rows and history through cleanup and an offline backup
+restore. The original writer then retires the restored fork's parent. Its
+archive remains without a native ref, and both checking and executing the
+upgrade must refuse without changing any source object.
 
 The 0.11.x journeys need the released CLIs, rows `release-0.11.0` (writes
 stamp 9) and `release-0.10.0`.
-`genuine_v0_11_0_storage_upgrade_preserves_history` runs the same script as
-the stamp-13 journey plus a schema apply (a new type and a nullable property
+`genuine_v0_11_0_storage_upgrade_preserves_history` also deletes and recreates
+a branch, reads a deleted parent's commit through its child and applies a schema
+change (a new type and a nullable property
 on the existing `Doc`, with a commit before and one after it) and an
 `optimize` with the old binary, asserts that the three root schema objects
 are byte-identical after `completed`, and compares what the two commits
@@ -932,7 +935,10 @@ runs one repetition with the same two binaries over a prefix of a bucket:
 the apply onto the prefix, the lock read from `cluster status`, the server
 started on the prefix, and the root's deletion. It returns early without
 `OMNIGRAPH_S3_TEST_BUCKET`, and the RustFS job of `ci.yml` enrolls it after
-the call that leaves the binaries in `target/debug`. The release tests of
+the call that leaves the binaries in `target/debug`. In CI the benchmark
+reads the RustFS version and digest from `OMNIGRAPH_S3_TEST_RUSTFS_IMAGE`,
+the exact image the job starts. Local tests without that variable use a
+synthetic benchmark identity. The release tests of
 `tests/integration/cli.rs` named `the_rebuild_route_…` own the owner loop end
 to end. Each returns early unless the build is release and
 `OMNIGRAPH_BENCH_PRODUCT` and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the

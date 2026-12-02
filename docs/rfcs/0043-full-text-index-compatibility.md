@@ -237,3 +237,10 @@ None for this slice. Incremental full-text proof propagation is out of scope.
   replaces the column's segments in the schema apply's publication by an
   untrained segment of the new analysis; the explicit rebuild and the
   reconciler build postings with the declared profile.
+- 2026-12-02: Lance 15.0.0 replaces its default English stop-word list with
+  one that keeps negation (`not`, `no`, `nor`). No analyzer profile takes
+  Lance's default list: `english_v1` passes its own list explicitly, so it
+  still removes those words, and the measured fingerprints of every profile
+  are unchanged under Lance 15, so existing format-2 certificates still
+  qualify and no rebuild is required. Edition 2's format-1 generation is not
+  bumped: those certificates already never qualify an index for a profile.

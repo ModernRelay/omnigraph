@@ -129,6 +129,8 @@ impl DisplayAs for ContainsJoinExec {
 }
 
 impl ExecutionPlan for ContainsJoinExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ContainsJoinExec"
     }

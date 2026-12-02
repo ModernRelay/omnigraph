@@ -35,48 +35,15 @@ fn total(costs: &Costs) -> Cost {
         total
     })
 }
-fn planning_budget(kind: &str) -> Costs {
-    match kind {
-        "modern" => BTreeMap::from([(
-            "manifest",
-            Cost {
-                requests: 2,
-                bytes: 855,
-            },
-        )]),
-        "overlay" => BTreeMap::from([
-            (
-                "manifest",
-                Cost {
-                    requests: 2,
-                    bytes: 894,
-                },
-            ),
-            (
-                "deletions",
-                Cost {
-                    requests: 1,
-                    bytes: 698,
-                },
-            ),
-        ]),
-        "legacy" => BTreeMap::from([
-            (
-                "manifest",
-                Cost {
-                    requests: 2,
-                    bytes: 920,
-                },
-            ),
-            (
-                "index",
-                Cost {
-                    requests: 3,
-                    bytes: 0,
-                },
-            ),
-        ]),
-        _ => panic!("unknown fixture"),
+fn manifest_budget(kind: &str) -> Cost {
+    Cost {
+        requests: 2,
+        bytes: match kind {
+            "modern" => 855,
+            "overlay" => 894,
+            "legacy" => 920,
+            _ => panic!("unknown fixture"),
+        },
     }
 }
 type Costs = BTreeMap<&'static str, Cost>;
@@ -279,7 +246,7 @@ async fn overlay(mut ds: Dataset, uri: &str) -> Dataset {
     .unwrap();
     // Keep the native inline row IDs. Lance 13 retired the external-range
     // representation that this fixture used to construct by hand; no Lance
-    // writer emitted it. Overlay and deletion planning remain real I/O here.
+    // writer emitted it. Overlay execution reads the deletion vector from storage.
     let fragment_id = ds.manifest().fragments[0].id;
     let field_id = ds.schema().field("age").unwrap().id;
     let filename = "age-overlay.lance";
@@ -469,14 +436,15 @@ async fn planning_cost_matches_one_cold_builder_for_modern_overlay_and_legacy() 
                 "planning_cost {kind} value={value} baseline={:?} finalized={:?} first_execution={:?} total={combined:?}",
                 baseline.0, finalized.0, finalized.1
             );
-            let budget = planning_budget(kind);
-            for (class, cost) in &finalized.0 {
-                let ceiling = budget.get(class).expect("unexpected planning object class");
-                assert!(
-                    cost.requests <= ceiling.requests && cost.bytes <= ceiling.bytes,
-                    "{kind}/{class}: {cost:?} exceeds {ceiling:?}"
-                );
-            }
+            let budget = manifest_budget(kind);
+            assert_eq!(
+                finalized.0.keys().copied().collect::<Vec<_>>(),
+                ["manifest"]
+            );
+            assert!(
+                planning_total.requests <= budget.requests && planning_total.bytes <= budget.bytes,
+                "{kind}: {planning_total:?} exceeds {budget:?}"
+            );
             assert_eq!(
                 finalized.0, baseline.0,
                 "{kind}: finalization exceeded one ordinary builder"
@@ -490,32 +458,15 @@ async fn planning_cost_matches_one_cold_builder_for_modern_overlay_and_legacy() 
                     vec!["p1".into()]
                 }
             );
-            assert!(
-                !finalized.0.contains_key("other"),
-                "unexpected planning object class"
-            );
-            assert!(
-                !finalized.0.contains_key("data"),
-                "planning must not read row data"
-            );
-            if kind == "modern" {
-                assert!(!finalized.0.contains_key("index"));
-            }
+            assert!(finalized.1.get("index").is_some_and(|cost| cost.bytes > 0));
             if kind == "overlay" {
-                assert!(!finalized.0.contains_key("row_ids"));
                 assert!(
                     finalized
-                        .0
+                        .1
                         .get("deletions")
-                        .is_some_and(|cost| cost.bytes > 0)
-                );
-            }
-            if kind == "legacy" {
-                assert!(
-                    finalized
-                        .0
-                        .get("index")
-                        .is_some_and(|cost| cost.requests > 0 && cost.bytes == 0)
+                        .is_some_and(|cost| cost.requests == 1
+                            && cost.bytes > 0
+                            && cost.bytes <= 698)
                 );
             }
         }

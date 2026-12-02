@@ -171,6 +171,7 @@ pub async fn write_certificate(
         .push(IndexFile {
             path: CERTIFICATE_FILE.to_owned(),
             size_bytes: written.size as u64,
+            file_metadata_size_bytes: None,
         });
     Ok(())
 }
@@ -335,10 +336,10 @@ fn verification_key(
 }
 
 pub fn certificate_path(dataset: &Dataset, index: &IndexMetadata) -> Result<Path> {
-    // Mirror Lance 13 Dataset::indice_files_dir (private): an additional base
+    // Dataset's private table_view delegates to TableView::indice_files_dir. A base
     // is either a dataset root or already its index directory. URI parsing,
     // credentials, wrappers, and cross-store resolution remain Lance-owned.
-    // https://github.com/lance-format/lance/blob/v13.0.0/rust/lance/src/dataset.rs#L2569
+    // https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/base.rs#L246
     let indices_dir = match index.base_id {
         None => dataset.indices_dir(),
         Some(base_id) => {
@@ -502,9 +503,9 @@ mod tests {
     #[test]
     fn analyzer_dependencies_are_the_audited_resolved_set() {
         const AUDITED_VERSIONS: &[(&str, &str)] = &[
-            ("lance", "13.0.0"),
-            ("lance-index", "13.0.0"),
-            ("lance-tokenizer", "13.0.0"),
+            ("lance", "15.0.0"),
+            ("lance-index", "15.0.0"),
+            ("lance-tokenizer", "15.0.0"),
             ("frostem", "1.20260821.3"),
             ("stop-words", "0.10.0"),
             ("unicode-normalization", "0.1.25"),
@@ -554,14 +555,18 @@ mod tests {
             index_version: 2,
             created_at: None,
             base_id: None,
+            clustering_id: None,
+            metadata: Default::default(),
             files: Some(vec![
                 IndexFile {
                     path: "part_0_tokens.lance".into(),
                     size_bytes: 256,
+                    file_metadata_size_bytes: None,
                 },
                 IndexFile {
                     path: "metadata.lance".into(),
                     size_bytes: 128,
+                    file_metadata_size_bytes: None,
                 },
             ]),
         };
@@ -698,6 +703,7 @@ mod tests {
         changed.files.as_mut().unwrap().push(IndexFile {
             path: CERTIFICATE_FILE.into(),
             size_bytes: 512,
+            file_metadata_size_bytes: None,
         });
         assert_eq!(digest(&changed), expected);
 
@@ -889,10 +895,12 @@ mod tests {
             Some(vec![IndexFile {
                 path: CERTIFICATE_FILE.into(),
                 size_bytes: 512,
+                file_metadata_size_bytes: None,
             }]),
             Some(vec![IndexFile {
                 path: "metadata.lance".into(),
                 size_bytes: 0,
+                file_metadata_size_bytes: None,
             }]),
             Some(vec![original.files.as_ref().unwrap()[0].clone(); 2]),
         ] {

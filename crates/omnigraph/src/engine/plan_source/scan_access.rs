@@ -12,7 +12,7 @@ use lance::io::exec::filtered_read::FilteredReadExec;
 use lance::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use lance_core::datatypes::Projection;
 use lance_datafusion::planner::Planner;
-use lance_index::scalar::expression::{PlannerIndexExt, ScalarIndexExpr};
+use lance_index::scalar::expression::{ScalarIndexExpr, create_filter_plan};
 use omnigraph_planner::{IndexQuery, Predicate, RuntimeInput, ScanAccess, ScanSpec};
 
 use super::QuerySource;
@@ -116,8 +116,10 @@ async fn legacy_query(dataset: &Dataset, filter: Expr) -> Result<ScalarIndexExpr
         .scalar_index_info()
         .await
         .map_err(OmniError::storage)?;
-    Planner::new(Arc::new((&schema).into()))
-        .create_filter_plan(filter, &info, true)
+    let filter = Planner::new(Arc::new((&schema).into()))
+        .optimize_expr(filter)
+        .map_err(OmniError::storage)?;
+    create_filter_plan(filter, &info, true)
         .map_err(OmniError::storage)?
         .index_query
         .ok_or_else(|| OmniError::manifest_internal("legacy index node has no scalar index query"))

@@ -1,7 +1,7 @@
 # Lance compatibility fences
 
 **Audience:** engine and storage contributors changing a Lance-shaped behavior
-**Authority:** Omnigraph's current deltas over stock Lance 13.0.0; the required
+**Authority:** Omnigraph's current deltas over stock Lance 15.0.0; the required
 upstream reading is in [lance.md](lance.md)
 
 Each fence names a Lance behavior that Omnigraph depends on, works around or
@@ -78,8 +78,8 @@ restriction at the bump whose stamp is the commit's own version.
 
 ### KNN result order
 
-Lance 13 V2 row-stream payload hydration preserves ordering metadata, which
-`WorkMemory` uses to merge parallel results in rank order. Supported graph
+Lance 15 preserves rank through parallel V2 row-stream payload hydration.
+Its scanner merges those streams in distance order before returning them. Supported graph
 writers, including the supported upgrade sources, select V2_2. Lance's top-k
 keeps whichever rows it meets first at the `k`-th distance, so a tie at a
 window's last place would follow fragment order: a `nearest` scan asks Lance for
@@ -97,9 +97,11 @@ omnigraph-gqt
 
 A `nearest` scan sets `maximum_nprobes` per index delta and widens it from
 Lance's execution summary (`partitions_searched` / `partitions_ranked`, read
-through `scan_stats_callback`); a prefilter admitting fewer rows than `k` makes
-Lance emit the unreached rows at `_distance = +inf`, which the engine resolves
-with a flat exact rescan (`use_index(false)`); `count_rows(None)` is the live
+through `scan_stats_callback`). Lance 15 can cover a small IVF index in its
+initial probe. If a later probe would be needed and the prefilter admits fewer
+than `k` rows, Lance can return the remaining admitted rows at
+`_distance = +inf`. The engine detects that marker and reruns the scan as flat
+exact kNN (`use_index(false)`). `count_rows(None)` is the live
 row count (deletions excluded), read for the ladder's exhaustion stop and as the
 overfetch loop's exact-pass `k`. A renamed counter or marker turns the ladder
 fail-closed. The factor and both fallbacks are the plan's declared
@@ -121,7 +123,8 @@ carries neither counter (Lance's flat kNN), ranked exactly; one counter alone
 does not.
 
 **Owners:** `lance_surface_guards.rs`, `search.rs`
-(`nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
+(`issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order`,
+`nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
 `nearest_stays_exact_over_a_quantized_index_issue_1297`),
 `integration/maintenance.rs::index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
 `omnigraph-dst` storage-cost rows `VectorIndexRefreshEmptied` beside
@@ -131,7 +134,7 @@ does not.
 
 A field's declared distance (`Vector(n, distance = ...)`, absent meaning `l2`)
 is the metric of every index the engine builds on it (`IndexBuildSpec::Vector`,
-`table_store::metric_type`) and of every kNN over it. Lance 13's metrics are the
+`table_store::metric_type`) and of every kNN over it. Lance 15's metrics are the
 RFC's values: `l2` the sum of squared differences, `cosine`
 `1 - dot / (norm · norm)`, `dot` `1 - dot` (`lance_linalg::distance`). A cosine
 IVF_FLAT index stores normalized vectors and normalizes the query, so its
@@ -148,7 +151,7 @@ another distance is never used. `has_vector_index_for` counts only an index
 built for the declared distance, so a changed distance makes the reconciler
 build a replacement, which removes every vector index on the column; the fold
 keeps an index's own metric and skips a column a replacement builds. The exact
-`distance` operator scores through `DistanceType::arrow_batch_func`, the kernel
+`distance` operator scores through `DistanceType::batch`, the kernel
 Lance's flat kNN uses (`lance-index` `vector/flat.rs`), so `distance` and an
 exhaustive `nearest` give one `F32` value per row.
 
@@ -223,7 +226,11 @@ only off NFC probes) and `fts_compat::tests` (each refusal), staged-table tests,
 No query reads a full-text index; the exact lexical scan answers every lexical
 call. A full-text index qualifies for a field only through a certificate whose
 measured analyzer fingerprint this binary reproduces, so a Lance or analyzer
-dependency change shows as a refusal, never as different terms.
+dependency change shows as a refusal, never as different terms. Lance 15 changed
+its default English stop list to keep negation (`not`, `no`, `nor`); no
+profile takes Lance's default list, so `english_v1` still removes those words
+and every measured fingerprint is unchanged from Lance 13
+(`fts_analysis::tests::measured_fingerprints_are_the_golden`).
 
 Lance 11's stemmer is not query-compatible with existing Lance 10 postings,
 and no version string proves what a stemmer or tokenizer emits. Every
@@ -551,10 +558,9 @@ Schema apply changes an existing table's columns without writing a data file
 `Operation::Project` over the same field ids (Lance's own `alter_columns` rename
 and `drop_columns`); additions commit as `Operation::Merge` over the unchanged
 fragments with nullable fields whose ids exceed `Manifest::max_field_id`
-(Lance's own all-null `add_columns`). Lance 13 validates detached commits too,
-and its `merge_schema_valid` refuses a Merge that moves a field id to another
-path, so a table with renames or drops and additions chains the Merge on the
-Project. Lance 13 reads a field that no data file of a fragment holds as null
+(Lance's own all-null `add_columns`). Lance 15 permits a Merge rename to a
+free sibling name and rejects an exchange of existing field IDs. Tables with
+both renames or drops and additions chain the Merge on the Project. Lance 13 reads a field that no data file of a fragment holds as null
 (`NullReader`) and skips a data file holding no projected field; Project drops a
 data file whose every field is dropped; `retain_relevant_indices` keeps each
 index whose fields survive, with its fragment bitmap, and removes an index on a
@@ -665,40 +671,32 @@ instrument (not an active test)
 
 Indexes are derived. Appends leave an uncovered tail, and reads must combine
 indexed and scan paths until explicit reconciliation. A stable-row-id rewrite
-carries every row-id-domain index's coverage to the new fragments
-(`manifest_build.rs`, `recalculate_fragment_bitmap`); only an index whose
-`results_are_row_addrs` (zone map, Bloom filter, FM), which the engine never
-builds, loses the rewritten fragments, and an index older than a fragment's data
-overlay loses that fragment too (`prune_overlay_stale_fields_from_indices`),
-which no engine writer creates (`forbidden_apis.rs` refuses an
-`Operation::DataOverlay` literal in engine sources; recheck at each bump that no
-public Lance write API commits one), so optimize's compaction causes no fold
-after it and its index-rows ceiling measures the lag the plan shows.
+carries row-ID-domain coverage to the new fragments. An address-domain index
+such as a newly built BTREE requires an address remap. Staged compaction feeds
+Lance’s compact old-to-new address map to its native index remapper and
+publishes the returned replacement index files in the same detached Rewrite.
+A raw Rewrite without the replacement drops address-domain coverage.
+
 
 **Owners:** `integration/scalar_indexes.rs`, `search.rs`,
 `integration/maintenance.rs`
 
 ### Index segments
 
-Lance masks a logical index's results by the union of its segments' fragment
-coverage. On a stable-row-ID table an update keeps the row ID and moves the row
-to a new fragment; once a delta segment covers that fragment, the older
-segment's entry for the row passes the mask, so full-text search returns the row
-for a term it no longer holds (twice for a term both versions hold) and a BTREE
-equality returns it for its old value. Lance applies per-segment ownership to
-vector search only (lance#7371, lance#8351); the full-text and scalar paths are
-reported as lance#9817. Omnigraph never adds a delta segment: `stage_index_fold`
-rebuilds a lagging index whole in its own family (BTREE, BITMAP, LABEL_LIST or
-NGRAM) and the full-text rebuild replaces every segment.
-An untrained full-text segment (an empty fragment bitmap) carries its analyzer
-to every row it does not cover, with rows and scores equal to a full build; with
-no segment, Lance's flat path tokenizes with a bare `SimpleTokenizer`. Drop the
-whole-rebuild rule at the bump whose scalar and full-text search apply segment
-ownership.
+Lance 15 uses segment ownership for full-text and B-tree queries on stable
+row IDs. After an update moves a row to a new fragment, an appended index
+segment supplies its new values. Queries for the old value miss the row, and a
+term present in both versions yields it once. Omnigraph continues to rebuild
+a lagging index whole from rows, in its own family (BTREE, BITMAP, LABEL_LIST
+or NGRAM). Full-text rebuilds replace every segment with a
+certified one.
+
+An untrained full-text segment carries its analyzer to uncovered rows. With
+the default analyzer, the tested rows and scores match a full build. Without
+an index declaration Lance's flat path uses a bare `SimpleTokenizer`.
 
 **Owners:**
-`lance_surface_guards.rs::index_delta_segment_serves_stale_entries_of_an_updated_row`
-(goes red at that bump),
+`lance_surface_guards.rs::index_delta_segments_mask_obsolete_entries_of_an_updated_row`,
 `lance_surface_guards.rs::fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover`
 
 ### Untrainable vector columns
@@ -725,23 +723,13 @@ variant or the training rule.
 
 An `update` may stage `MergeInsertWriteMode::RewriteColumns`
 (`KeyedWriteSemantics::KnownPresentColumnPatch`,
-[writes](writes.md#column-patch-updates)). Lance 13 accepts it only for a
-matched-rows update whose source omits a column, carries a column besides the
-key and carries no Blob (`select_write_sink`); it attaches one data file per
-touched fragment holding every source column for all of that fragment's rows,
-tombstones (`-2`) their older copies, keeps every other data file, Blob sidecar,
-row id and fragment id, and restamps exactly the patched offsets with the read
-version plus one (`updated_fragment_offsets`, re-stamped by `build_manifest`
-against the manifest the commit reads, so a detached commit stamps its read
-version plus one). Lance writes the join key into the patch and lists it in
-`fields_modified`, which withdraws each touched fragment from every index over
-the key; the engine removes the key from `fields_modified` (the values and row
-ids the index holds are unchanged), so only indexes over patched columns lose
-coverage. The patch file takes the dataset's storage format (V2_2). Lance's
-planner does not select a fragment for tombstoned bytes alone, so the old copies
-stay until the fragment is otherwise compacted; a column patch carries no
-inserted-row filter. Drop `keep_key_index_coverage` at the bump whose patch
-omits the key or no longer lists it (requested upstream as lance#10781).
+[writes](writes.md#column-patch-updates)). Lance 15 accepts it for a matched-rows
+update whose source omits a column, carries an assignment besides the key and
+carries no Blob. It attaches one data file per touched fragment containing the
+assigned columns, tombstones their older copies and keeps the other data files,
+Blob sidecars, row IDs and fragment IDs. It restamps only the patched offsets.
+Both the file and `fields_modified` omit the join key, so the key index keeps
+its coverage. The patch uses V2_2 and carries no inserted-row filter.
 
 **Owners:**
 `lance_surface_guards.rs::column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264`,
@@ -782,9 +770,9 @@ semantics);
 Each graph-branch lifetime is `{logical}.{ULID}`; bare names identify legacy
 lifetimes. Below storage format 18, unretired native
 `__manifest/_refs/branches/` entries define logical branches. Deletion writes identity-bound retirement metadata, archives the exact
-`BranchContents` inside its native tree, then unlinks the active ref. Needed
+`BranchContents` inside its native tree, and keeps the marked native ref for historical reads. Needed
 native ancestry and historical merge-base providers remain readable through the
-archive. User `__manifest` tags block logical deletion; valid engine merge-input
+retained ref. User `__manifest` tags block logical deletion; valid engine merge-input
 tags instead protect their exact snapshots until the target publication witness
 expires.
 
@@ -793,7 +781,7 @@ Omnigraph's logical manifest helpers validate and filter `omnigraph.retired_mani
 version-1 JSON value binding the exact native name and identifier. An absent
 marker means live; malformed, unsupported, or mismatched metadata fails closed.
 The metadata update publishes retirement and preserves unrelated metadata.
-Before unlinking the active ref, retirement archives the exact `BranchContents`
+Retirement keeps the marked native ref and archives the exact `BranchContents`
 inside its native tree; retries validate the same identity in the ref or
 archive. Native branch controls retain Omnigraph's existing process-local
 serialization. Cold logical enumeration reads active refs; cached named-write
@@ -807,33 +795,40 @@ At or above format 18 the branch set is `main`'s catalog: one config entry of
 `main`'s `__manifest` per branch, keyed `omnigraph.branch.<native name>` and
 decoded by `BranchRows`; a retired branch keeps its key with the value `-`.
 Logical enumeration (`live_named_branches`) reads `main`'s live entries with no
-ref listing. Deletion publishes an `omnigraph.tombstone` entry on the branch's
+ref listing. Creation projects the accepted row's exact identifier and fork
+point into an immutable Lance ref at its native name, then commits the
+shallow clone. Lance 15 checks that ref on checkout and publication.
+Deletion publishes an `omnigraph.tombstone` entry on the branch's
 own `__manifest`, whose readers `refuse_tombstoned` then refuses with
 `branch_deleted`, then rewrites the branch's entry on `main` as retired;
 nothing is archived and no ref is unlinked. Cleanup removes the tree of a
 retired branch that no live entry names, no tag names and no kept tree's
 `base_paths` reach, then removes the retired entry from `main`'s config,
-deferring it to a later run when that publication fails, and unlinks any ref
-file the upgrade left under `_refs/branches/`. Lance tags still pin a branch's
-tree: cleanup keeps a tagged tree and its retired entry.
+deferring it to a later run when that publication fails. Cleanup unlinks each
+reclaimed tree's ref and keeps the ref of every retained tree, including a
+retired branch that holds a protected merge base.
 
 **Owners:** `integration/branching.rs`, `branch_control.rs` tests,
 `integration/merge_cleanup.rs`
 
 ### Branch ref reads
 
-Stock Lance 13 reads a ref as `head` then `get_range(0..size)`, so a
+Lance 15 reads a ref as `head` then `get_range(0..size)`, so a
 `replace_metadata` landing between the two calls serves a prefix of the
 rewritten object and the read fails to parse instead of returning either
 version. The engine reads an exact ref (`branch_control::get_branch_contents`,
 `get_branch_identifier`, `dataset_branch_identifier` and each candidate of
 `resolve_live_native_branch`) with one whole-object `get` (`read_ref_contents`)
-instead of Lance's `exists`, `head` and `get_range`, so that read cannot be torn
-and costs one request instead of three; a ref written before identifiers existed
-still goes through Lance's reader, which derives its synthetic identifier.
-`branch_control::read_branch_refs` rereads a torn read (`Arrow`, `CorruptFile`)
-or a raced delete (`NotFound`), at most three reads in all, around the listed
-reads that still go through Lance (`list_branches`) and the exact reads above.
+to obtain one complete object version in one request. Lance 15's
+`Branches::get` no longer probes existence first. A ref written before
+identifiers existed still goes through Lance's reader, which derives its
+synthetic identifier.
+A complete graph inventory lists the ref paths recursively, then reads each
+listed object. If a read returns `NotFound` or the contents fail to parse, it
+retries the whole inventory up to three total attempts. A disappeared ref
+drops out of the next listing. An object still listed but unreadable at the
+bound produces an error. Lance 15's native `list_branches` silently omits an
+entry that returned `NotFound`.
 Resolving a logical branch name (`branch_control::resolve_live_native_branch`)
 lists `_refs/branches/` once and reads only that branch's own incarnations, so
 another branch's retirement rewrite, or its malformed retirement record, no
@@ -841,29 +836,22 @@ longer fails a branch open or a held-ref re-resolve; fresh creation narrows cont
 ancestor and descendant names.
 Below format 18, operations that require a complete inventory, including
 logical enumeration and cleanup, still read every active ref; maintenance and
-historical resolution also read retirement archives. At or above format 18 no
-branch resolution or enumeration reads a ref: a branch opens by its entry's
-native name on `main`, and cleanup's only ref operation unlinks the ref files
-the upgrade left. Delete the retry arm and un-ignore the guard at the
-bump whose `from_path` reads a ref in one `get`.
+historical resolution also read retirement archives. At or above format 18,
+logical resolution and enumeration read the entries on `main`. Lance uses
+the corresponding immutable ref to check out the resolved native name. Recheck the native read guard when `from_path` reads a ref in one `get`.
 
-**Owners:** `branch_control.rs` stale-head tests (they go red at that bump),
+**Owners:** `branch_control.rs` exact-read and inventory-retry tests,
 `lance_surface_guards.rs::branch_ref_read_survives_concurrent_metadata_rewrite`
 (run with `--ignored`)
 
 ### Cleanup
 
-Stock `cleanup_old_versions` is never called on a graph table. Lance 13 does not
-trace detached manifests, and since lance#8944 it lists `data/` through
-`max(retained-manifest floor, now − 7 days)`, making old files referenced only
-by detached versions eligible for deletion while their manifests remain. The
-native guard puts the attached v1 manifest before the detached file, and the
-file before the seven-day cutoff, so only the seven-day rule can sweep the file.
-Files shared with retained attached versions stay protected; a recent detached
-snapshot can still lose an old file it inherits. An external Lance cleanup of
-graph tables or `__manifest`, whose proposals and unattached snapshots are
-detached versions, can therefore make retained snapshots, including the current
-graph, unreadable. The engine collector discovers canonical registrations,
+Lance 15's `cleanup_old_versions` retains every detached manifest and the
+files it references, including an old file inherited by a later detached
+version. It can sweep aged files left by uncommitted writes. Lance applies
+retention within a dataset. The graph decides which published and staged
+table versions can be reclaimed across datasets.
+The engine collector discovers canonical registrations,
 including tombstoned table lifetimes. Roots include retained graph snapshots,
 selected merge bases, exact tagged graph snapshots and exact tagged table
 versions. It marks base and overlay data files, deletion files, index
@@ -914,15 +902,15 @@ listings for this age check occur only during cleanup with an explicit age
 policy.
 
 **Owners:**
-`lance_surface_guards.rs::stock_cleanup_sweeps_a_week_old_detached_data_file_lance_13`
-(the stock sweep; goes red at the bump that traces detached manifests),
+`lance_surface_guards.rs::stock_cleanup_retains_detached_versions_and_their_aged_files`
+(detached reader protection and the aged orphan sweep),
 `forbidden_apis.rs` (`cleanup_old_versions(` is deny-listed in engine sources),
 `integration/maintenance.rs`, `collector.rs` tests, the DST collector oracle,
 `integration/merge_cleanup.rs`, `integration/branching.rs`
 
 ### Bound branch create
 
-A Lance 13 `CommitBuilder` handed no session runs on `Session::default()`, a
+A Lance 15 `CommitBuilder` handed no session runs on `Session::default()`, a
 fresh registry of Lance's own providers: for a URI destination, the existence
 probe of the new location (`DatasetBuilder::load`, a `_versions/` listing) and
 the dataset the commit returns build their clients there. That registry knows
@@ -933,22 +921,27 @@ DST build, a simulated S3 bucket, whose name it would build a real client for
 an opened dataset's own, or one named beside a URI. A branch's tree at or above
 format 18 (`lance_clone::create_branch_tree`) commits on its source's session.
 
-Lance 13 `Dataset::create_branch`, which the ref protocol below format 18 still
-calls (`lance_clone::create_branch`), hands its `CommitBuilder` the dataset's
-object store and store parameters but not its session, and the ref it writes
-next (`Branches::create`) is not public. Its commit writes through the
-dataset's store, but its probe opens on the default session. A bound handle's
-datasets carry no provider options (its registry supplies them), so
-`lance_clone::create_branch` passes the captured binding's options as those
-parameters; without them the probe reaches the ambient provider configuration.
-The probe still runs outside the storage IO scope, and a graph below format 18
-on a simulated bucket cannot create a branch. Drop the parameters, and close
-both gaps, at the bump whose `create_branch` passes the dataset's session.
+Lance 15's `Dataset::create_branch` reserves the native ref before cloning.
+Its clone builder receives the source object store and store parameters, but
+uses the default session. The ref protocol below format 18 calls this method
+with the captured binding's provider options. Its existence probe still runs
+outside the graph's storage I/O scope, so a graph below format 18 on a
+simulated bucket cannot create a branch. At or above format 18 the accepted
+catalog registration owns the choice of source, and the engine installs the
+matching ref and clones with the source dataset’s session, store and installed
+commit handler. Revisit the bound clone when Lance’s native clone preserves
+that binding.
+
+The DST shared-memory provider decodes a URI path once, as the S3 and GCS
+providers do. Lance 15's `SharedMemoryStoreProvider::extract_path` escapes
+the percent signs in the URL, so its tree for `é/ü` cannot resolve back to
+that branch. Drop the override when Lance decodes shared-memory paths once.
 
 **Owners:**
-`lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session_lance_13`
+`lance_surface_guards.rs::create_branch_commits_its_tree_on_a_default_session`
 (goes red at that bump), `bound_storage.rs` (S3-configured decoy),
-`issue_1541_branch_operations_on_a_simulated_bucket.gqt`
+`issue_1541_branch_operations_on_a_simulated_bucket.gqt`,
+`branch_create_refuses_a_name_no_native_ref_can_carry.gqt`
 
 ### Table forks
 
@@ -994,7 +987,7 @@ triggers Lance auto-cleanup: `auto_cleanup_hook` runs only from
 ### Catalog publication
 
 Every `__manifest` publish is an `Operation::Overwrite` committed through
-`CommitBuilder::with_max_retries(0)`. Lance 13 treats that as a strict
+`CommitBuilder::with_max_retries(0)`. Lance 15 treats that as a strict
 overwrite: it skips conflict resolution and writes
 `_versions/{read_version + 1}.manifest` only if absent, so a concurrent commit
 fails the publish with `CommitConflict` instead of being rebased over; the
@@ -1009,7 +1002,7 @@ mapping)
 
 ### Manifest request resolution
 
-Lance 13 writes a version's manifest with one put-if-absent through the
+Lance 15 writes a version's manifest with one put-if-absent through the
 dataset's `CommitHandler` (`ConditionalPutCommitHandler` on local Unix, S3,
 Azure and Google Cloud Storage roots; on GCS the put-if-absent is
 `x-goog-if-generation-match: 0`, whose 412 `object_store` reports as "already
@@ -1030,21 +1023,23 @@ recorded unresolved, not held: S3 answers 409, which `object_store` reports as
 "already exists", while the earlier copy is still in flight, so a missing
 version on read-back proves nothing. The first copy's conflict stays held; a
 direct writer's retrying Lance client can repeat that copy itself, which this
-handler cannot see. Lance deletes the attempt's transaction file only when the
-handler calls a missing version definitive (`is_version_not_found_definitive`,
-read nowhere else), so only the commit's own request record answers it: the
-catalog's per-commit handler answers from its probe and keeps the inner answer
-unless the request may still land, and a dataset's shared handler, which holds
-no record of the attempt Lance reads back, never calls a missing version
-definitive. Lance then returns `CommitStatusUnknown` and keeps the file a late
-manifest would name; a table's orphaned transaction file goes to the collector's
-orphan sweep. The catalog publisher reads the record: no request sent, or one
+handler cannot see. A conflict followed by a missing version therefore keeps
+the transaction available for the earlier copy. When the attempted version
+is missing, Lance consults
+`is_version_not_found_definitive` before deleting the transaction file.
+The catalog observes the dataset’s installed handler for the duration of
+that commit. Without evidence that this attempt could not have published,
+the transaction file must survive verification so a late manifest can read
+it. The collector reclaims orphaned table transaction files. The catalog
+publisher reads the record: no request sent, or one
 the store refused outright, is `Unpublished`; a request that may have applied is
-read back. A generic local-filesystem error is ambiguous too: the Windows rename
-handler can create the destination before temporary-file cleanup fails. Drop the
-re-issue at the bump whose commit path settles an ambiguous manifest put itself,
-and keep the record while Lance's errors do not say whether the manifest was
-sent.
+read back. On Windows local storage, the rename handler publishes before it
+reads the destination's ETag. That read can return `NotFound` after the
+rename succeeded. A failed read there or a failure cleaning up the temporary
+file can leave a durable manifest. An exact-version readback can confirm the
+transaction. If verification stays unavailable, the outcome remains unknown.
+Revisit re-issuing when Lance can settle an ambiguous manifest put itself.
+Keep the record while its errors leave the manifest request’s outcome open.
 
 **Owners:** in-source
 `lance_clone::tests::manifest_request_is_re_issued_until_the_store_answers_issue_1067`,
@@ -1053,6 +1048,8 @@ sent.
 `transaction_file_failure_before_the_manifest_is_unpublished_issue_1067`,
 `unresolved_manifest_create_keeps_its_transaction_file_issue_1067`,
 `lost_manifest_acknowledgement_resolves_by_re_issue_issue_1067`,
+`manifest_create_by_rename_survives_a_missing_final_head_issue_1067`,
+`first_manifest_create_conflict_preserves_the_pending_transaction_issue_1067`,
 `abandoned_manifest_create_that_lands_late_publishes_once_issue_1067`,
 `manifest_create_without_a_definite_answer_stays_in_doubt_issue_1067`
 
@@ -1133,9 +1130,10 @@ serves, are in [versioning](versioning.md#current-storage-contract).
 
 ### Ordered walks
 
-Lance 13's `HardCapBatchSizeExec` deep-copies a one-row slice before measuring
-it, fixing the false rejection caused by its parent buffer's capacity
-(lance#9048). `FilteredReadExec` still re-slices tails without copying in
+Lance 15's `HardCapBatchSizeExec` deep-copies a one-row slice and passes it
+through even when it exceeds the configured batch target. Omnigraph's
+`SortInputExec` checks that row's own allocation and reports its measured
+bytes before the sort can reserve it. `FilteredReadExec` still re-slices tails without copying in
 `rechunk_stream_by_size` (lance#9692), and a truly wide row still exceeds the
 37.5 MiB sorter cap. Every `id`-ordered walk (branch merge, change feed, export)
 therefore sorts only `id`, `_rowid` and `_rowaddr` and hydrates rows in bounded

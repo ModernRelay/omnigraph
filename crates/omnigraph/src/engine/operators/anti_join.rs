@@ -99,6 +99,8 @@ impl DisplayAs for OuterReferenceExec {
 }
 
 impl ExecutionPlan for OuterReferenceExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "OuterReferenceExec"
     }
@@ -254,6 +256,8 @@ impl DisplayAs for AntiJoinMaskExec {
 }
 
 impl ExecutionPlan for AntiJoinMaskExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "AntiJoinMaskExec"
     }

@@ -422,6 +422,11 @@ eight-fragment uncovered tail, and reconciliation after that tail. Each state
 is measured as a cold tracked open and a warm repeat over the same `Dataset` and
 shared `Session`, on local FS and bucket-gated S3/RustFS.
 
+On Lance 15, the reconciled uncompacted RustFS lookup made 23 cold reads at
+both 20 and 80 publishes. The bytes rose from 53,602 to 71,635, while the
+lookup returned the same ten rows from one index page. Compacted warm reads
+rose from 22,091 to 45,639 bytes. The byte cost still fails Gate A.
+
 Historical beta.21 reconciled RustFS curves from 20 to 80 publishes were:
 
 | Shape | 20 publishes | 80 publishes | Disposition |

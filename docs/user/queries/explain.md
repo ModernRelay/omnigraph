@@ -141,7 +141,8 @@ states. Then one
 `plan` row per optimizer pass that fired (`node` `pass`), and one per
 remaining field of the explain document: `route` (the engine route the plan
 describes), `logical_hash` (the structural hash of the logical plan),
-`explain_version`, `operation`, and the statistics used by planning; then
+`explain_version`, `operation`, the statistics used by planning and
+`decisions`, its [cost decisions](cost-decisions.md) when it made any; then
 `validation`, what plan acceptance checked: `{"scope": "exact_subset"}` when
 the query is a member of the exact fragment (one binding, Boolean, integer and
 String filters, an optional `bm25` ranking, property sort keys, a limit and a

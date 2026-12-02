@@ -4516,7 +4516,7 @@
             }
           },
           "410": {
-            "description": "The commit `from_commit` names is no longer retained; see branch_start_refusal",
+            "description": "Cleanup released the commit named by `from_commit` (snapshot_released)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -5294,6 +5294,27 @@
           },
           "409": {
             "description": "Merge conflict, or a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10274,6 +10295,27 @@
               }
             }
           },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
           "412": {
             "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
@@ -13134,6 +13176,27 @@
               }
             }
           },
+          "410": {
+            "description": "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.14"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
           "412": {
             "description": "actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
@@ -14605,13 +14668,6 @@
           },
           "reason": {
             "$ref": "#/components/schemas/BranchStartRefusalReason"
-          },
-          "type_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "For `not_retained`, the graph type whose stored version cleanup reclaimed."
           }
         }
       },
@@ -14619,7 +14675,6 @@
         "type": "string",
         "description": "Why a branch could not start at the graph commit `from_commit` named.",
         "enum": [
-          "not_retained",
           "schema_changed",
           "earlier_storage_format",
           "branch_deleted",
@@ -15604,6 +15659,7 @@
           "recovery_required",
           "external_blob_source",
           "change_feed_gap",
+          "snapshot_released",
           "not_found",
           "method_not_allowed",
           "request_timeout",
@@ -15665,7 +15721,7 @@
               },
               {
                 "$ref": "#/components/schemas/BranchStartRefusalOutput",
-                "description": "Set with HTTP 409, or 410 for `not_retained`, when `branch create`\ncannot start a branch at the commit `from_commit` named."
+                "description": "Set with HTTP 409 when `branch create`\ncannot start a branch at the commit `from_commit` named."
               }
             ]
           },

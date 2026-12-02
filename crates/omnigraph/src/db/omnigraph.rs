@@ -157,16 +157,12 @@ enum CreateStart {
 /// once, to prove the commit is retained.
 const BRANCH_START_RETENTION_PROBES: usize = 8;
 
-/// A start at `commit_id` refused because cleanup reclaimed the version of
-/// `entry` the commit pins.
-fn branch_start_not_retained(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
-    OmniError::branch_start_refused(
-        commit_id,
-        BranchStartRefusal::NotRetained {
-            table_key: entry.type_key.clone(),
-            published_dataset_version: entry.published_dataset_version,
-        },
-    )
+/// A retained snapshot is missing the table data it promised its readers.
+fn missing_branch_start_pin(commit_id: &str, entry: &crate::db::DatasetEntry) -> OmniError {
+    OmniError::manifest_internal(format!(
+        "retained commit '{commit_id}' is missing data for {} at version {}",
+        entry.type_key, entry.published_dataset_version
+    ))
 }
 
 /// A merge's disposition and the graph commit published by that invocation.
@@ -4539,9 +4535,23 @@ impl Omnigraph {
                 from,
             },
             (CreateStart::Commit(commit), Some(record)) => {
-                self.prove_commit_start(&source_coord, &record)
-                    .await
-                    .map_err(OmniError::before_effect)?;
+                let point =
+                    super::manifest::cleanup_release::ReleaseSnapshot::from_lineage(&record.commit)
+                        .map_err(OmniError::before_effect)?;
+                if let Err(error) = self.prove_commit_start(&source_coord, &record).await {
+                    // A failed physical probe needs the latest completed decision
+                    // to distinguish reclaimed data from a damaged retained pin.
+                    // A successful probe goes straight to the registration CAS,
+                    // which checks the release against every attempted main head.
+                    source_coord
+                        .captured_manifest_probe()
+                        .current_cleanup_release()
+                        .await
+                        .map_err(OmniError::before_effect)?
+                        .check_completed_snapshot(&point, None)
+                        .map_err(OmniError::before_effect)?;
+                    return Err(error.before_effect());
+                }
                 source_coord
                     .branch_create_at(&target_branch, &record)
                     .await?;
@@ -4660,7 +4670,7 @@ impl Omnigraph {
                 let dataset = match self.table_store.open_at_entry(&entry).await {
                     Ok(dataset) => dataset,
                     Err(OmniError::HistoricalVersionReclaimed { .. }) => {
-                        return Err(branch_start_not_retained(commit_id, &entry));
+                        return Err(missing_branch_start_pin(commit_id, &entry));
                     }
                     Err(error) => return Err(error),
                 };
@@ -4678,7 +4688,7 @@ impl Omnigraph {
             .await?
         {
             None => Ok(()),
-            Some(type_key) => Err(branch_start_not_retained(
+            Some(type_key) => Err(missing_branch_start_pin(
                 commit_id,
                 entries.get(&type_key).ok_or_else(|| {
                     OmniError::manifest_internal(format!(

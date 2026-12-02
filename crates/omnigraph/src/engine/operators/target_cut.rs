@@ -102,6 +102,8 @@ fn boundary(
 }
 
 impl ExecutionPlan for TargetCutExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "TargetCutExec"
     }

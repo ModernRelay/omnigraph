@@ -1054,9 +1054,9 @@ indexes and storage/runtime caches have separate lifetimes.
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
 them with the query's `TaskContext`. `WorkMemory::stream` preserves a declared
-ordering when combining partitions and wraps each scan-plan `SortExec` input in
-`HardCapBatchSizeExec`, capped at one quarter of the query memory budget and at
-most 37.5 MiB.
+ordering when combining partitions and caps each scan-plan `SortExec` input at one quarter of the
+query memory budget and at most 37.5 MiB. Lance splits and deep-copies oversized
+batches. If a single copied row exceeds the cap, the scan reports its measured bytes.
 The outer plan's `SortExec` is omnigraph's and holds its whole input under the
 pool instead. Retained scan batches are admitted through the shared Arrow
 accounting.
@@ -1469,6 +1469,31 @@ integration tests, are other crates, and it refuses an `explain` statement. `Ses
 report. Every node of the physical explain JSON carries its `id`, the key the
 report rows use, and the key the `ran` lines of a case's `--- expect plan`
 read ([test ownership](test-ownership.md#plan-replay)).
+
+
+### Cost decision records
+
+A query's cost pass decides through a function of named inputs in
+`omnigraph_planner::cost` (`choose_access_path`, `choose_expand_mode`,
+`choose_materialization`, `choose_anti_join_strategy`) and pushes a
+`CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
+inputs, and `rows_of`, the physical node whose output rows its row estimate
+stands for. A rule that was not asked, or that did not decide, leaves none.
+The records are `Optimized::decisions` and the explain document's
+`decisions`; the bound plan does not carry them, so a replay has none. The
+join rule of a diff or merge plan (`late_materialization_wins`) and a load's
+`choose_validate_access` record nothing. The GQT runner holds the records of
+every inspected query to the document's own physical plan
+(`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
+`Expand`, a `HydrateColumns` binding or a `key_set` block without its record
+fails every case that reaches it. A new cost pass takes the same steps: a
+`choose_*` function with no input beside its arguments, a record at the
+decision, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md), and its node in
+that check.
+
+
+
 
 ## Plan acceptance
 

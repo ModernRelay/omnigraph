@@ -977,6 +977,9 @@ impl LogicalView {
             physical_plan: optimized.map(|optimized| optimized.physical.to_json()),
             pipelines: optimized.map(|optimized| optimized.physical.pipelines_json()),
             statistics: optimized.map(|optimized| optimized.statistics.clone()),
+            decisions: optimized
+                .map(|optimized| optimized.decisions.clone())
+                .unwrap_or_default(),
             passes: optimized
                 .map(|optimized| optimized.fired.clone())
                 .unwrap_or_else(|| rewritten.to_vec()),

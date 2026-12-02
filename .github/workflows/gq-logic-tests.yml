@@ -162,9 +162,7 @@ jobs:
 
       - name: Install system dependencies
         if: needs.classify_changes.outputs.run_gqt == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       # The `rust-toolchain.toml` pin, not a floating `stable` action (see
       # the `fmt` job in ci.yml): rustc is part of the cache key.

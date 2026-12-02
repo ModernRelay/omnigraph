@@ -104,6 +104,8 @@ impl DisplayAs for FilterExec {
 }
 
 impl ExecutionPlan for FilterExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "FilterExec"
     }

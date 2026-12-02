@@ -185,6 +185,8 @@ impl DisplayAs for CorrelateExec {
 }
 
 impl ExecutionPlan for CorrelateExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "CorrelateExec"
     }

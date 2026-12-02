@@ -448,13 +448,13 @@ async fn init_creates_graph() {
         db.internal_schema_version_of(ReadTarget::branch("main"))
             .await
             .unwrap(),
-        19,
-        "fresh graphs are stamped v19: current state in `__manifest`, settled commits in `__history`"
+        omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
+        "init writes the current format on main"
     );
     assert_eq!(
         omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
-        19,
-        "the writer's stamp constant is the released format number"
+        20,
+        "fresh graphs use the durable cleanup release format"
     );
     assert_eq!(contract_row.source, TEST_SCHEMA);
     assert!(snap.dataset("node:Person").is_some());

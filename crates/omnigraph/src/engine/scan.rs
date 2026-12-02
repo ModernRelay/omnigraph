@@ -330,8 +330,13 @@ fn with_recheck(
     let schema = plan.schema();
     let df_schema = DFSchema::try_from(schema.as_ref().clone())
         .map_err(|error| OmniError::manifest_internal(format!("recheck schema: {error}")))?;
-    let predicate = create_physical_expr(recheck, &df_schema, &ExecutionProps::new())
-        .map_err(|error| OmniError::manifest_internal(format!("recheck predicate: {error}")))?;
+    let predicate = create_physical_expr(
+        recheck,
+        &df_schema,
+        &ExecutionProps::new(),
+        &Default::default(),
+    )
+    .map_err(|error| OmniError::manifest_internal(format!("recheck predicate: {error}")))?;
     let filtered: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(
         FilterExec::try_new(predicate, plan)
             .map_err(|error| OmniError::manifest_internal(format!("recheck filter: {error}")))?,
@@ -1184,6 +1189,7 @@ fn constant_truth(expr: &datafusion::prelude::Expr) -> Option<Option<bool>> {
     let physical = datafusion::physical_expr::create_physical_expr(
         expr,
         &DFSchema::empty(),
+        &Default::default(),
         &Default::default(),
     )
     .ok()?;

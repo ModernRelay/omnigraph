@@ -553,14 +553,21 @@ fn with_reset(
     changed.planned_sha256 = changed.planned_hash().unwrap();
     changed
 }
+/// CI declares the image it starts. Other fixture runs use a synthetic identity.
 fn s3_backend() -> crate::case::Backend {
+    let image = std::env::var("OMNIGRAPH_S3_TEST_RUSTFS_IMAGE")
+        .unwrap_or_else(|_| format!("rustfs/rustfs:fixture@sha256:{}", "e".repeat(64)));
+    let (version, digest) = image
+        .strip_prefix("rustfs/rustfs:")
+        .and_then(|reference| reference.split_once('@'))
+        .expect("OMNIGRAPH_S3_TEST_RUSTFS_IMAGE must name rustfs/rustfs:<version>@<digest>");
     crate::case::Backend::S3 {
         implementation: crate::case::S3Implementation::Rustfs,
-        implementation_version: "1.0.0-beta.12".into(),
+        implementation_version: version.into(),
         region: "us-east-1".into(),
         storage_class: "STANDARD".into(),
         versioning: crate::case::S3Versioning::Disabled,
-        image_digest: Some(format!("sha256:{}", "e".repeat(64))),
+        image_digest: Some(digest.into()),
     }
 }
 fn point_id(p: &PlannedGqt) -> String {

@@ -84,6 +84,8 @@ impl DisplayAs for LetExec {
 }
 
 impl ExecutionPlan for LetExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "LetExec"
     }

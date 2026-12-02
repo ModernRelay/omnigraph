@@ -36,7 +36,7 @@ Tools that support `@` imports include these automatically:
 ## Repository snapshot
 
 - Rust stable, edition 2024; toolchain pinned in `rust-toolchain.toml`
-- Storage substrate: Lance 13.0.0
+- Storage substrate: Lance 15.0.0
 - License: MIT
 
 Omnigraph is a typed property-graph engine coordinating many versioned Lance

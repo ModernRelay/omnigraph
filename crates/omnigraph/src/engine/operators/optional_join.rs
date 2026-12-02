@@ -100,6 +100,8 @@ impl DisplayAs for OptionalJoinExec {
 }
 
 impl ExecutionPlan for OptionalJoinExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "OptionalJoinExec"
     }

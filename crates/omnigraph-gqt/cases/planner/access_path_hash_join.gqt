@@ -5,6 +5,8 @@
 # notes: and the lexical predicates are a `Filter` the exact lexical scan answers.
 # notes: Rows and multiplicity are the per-batch id lookup's. The last step is the
 # notes: same two predicates over a root scan.
+# notes: The final root scan intersects an identity filter, a scalar predicate and two
+# notes: lexical predicates after an append: both earlier hits and the appended row survive.
 
 --- runner
 timeout_ms: 10000
@@ -148,3 +150,25 @@ query root_scan_two_searches() {
 d.slug: String
 --- expect plan
 scan Doc as $d: filter reads [d.state]
+
+--- mutate
+query append_match() {
+    insert Doc { slug: "tail", body: "needle", summary: "beacon", state: "open" }
+}
+--- expect ok
+
+--- query
+query restrict_two_searches() {
+    match { $d: Doc }
+    where $d.state = "open"
+      and $d.@id in ["a", "b", "c", "d", "f", "tail"]
+      and match_terms($d.body, terms("needle", mode: any))
+      and match_terms($d.summary, terms("beacon", mode: any))
+    return { $d.slug }
+}
+--- expect unordered
+{"d.slug":"a"}
+{"d.slug":"f"}
+{"d.slug":"tail"}
+--- expect shape
+d.slug: String

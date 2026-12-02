@@ -143,14 +143,8 @@ impl GroupsAccumulator for ExactGroupsAccumulator {
         self.inner.state(emit_to)
     }
 
-    fn merge_batch(
-        &mut self,
-        values: &[ArrayRef],
-        groups: &[usize],
-        filter: Option<&BooleanArray>,
-        total: usize,
-    ) -> Result<()> {
-        self.inner.merge_batch(values, groups, filter, total)
+    fn merge_batch(&mut self, values: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
+        self.inner.merge_batch(values, groups, total)
     }
 
     fn convert_to_state(
@@ -159,10 +153,6 @@ impl GroupsAccumulator for ExactGroupsAccumulator {
         filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
         self.inner.convert_to_state(values, filter)
-    }
-
-    fn supports_convert_to_state(&self) -> bool {
-        self.inner.supports_convert_to_state()
     }
 
     fn size(&self) -> usize {
@@ -476,7 +466,6 @@ impl GroupsAccumulator for ExactFloatGroups {
         &mut self,
         values: &[ArrayRef],
         group_indices: &[usize],
-        filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
         let states = values[0]
@@ -489,7 +478,7 @@ impl GroupsAccumulator for ExactFloatGroups {
             })?;
         self.grow(total_num_groups);
         for (row, &group) in group_indices.iter().enumerate() {
-            if states.is_valid(row) && Self::kept(filter, row) {
+            if states.is_valid(row) {
                 let partial = ExactSum::from_bytes(states.value(row)).ok_or_else(|| {
                     datafusion::error::DataFusionError::Internal(
                         "a float total's state is not an exact total".into(),
@@ -499,6 +488,34 @@ impl GroupsAccumulator for ExactFloatGroups {
             }
         }
         Ok(())
+    }
+
+    /// Each row as its own group's partial state: the exact total of its
+    /// one value, or a null state where the row is null or filtered out,
+    /// which `merge_batch` skips as `update_batch` skips that row.
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let values = values[0]
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Internal(
+                    "a float `sum` or `avg` reads `F64`".into(),
+                )
+            })?;
+        let states: arrow_array::BinaryArray = (0..values.len())
+            .map(|row| {
+                (values.is_valid(row) && Self::kept(filter, row)).then(|| {
+                    let mut total = ExactSum::new();
+                    total.add(values.value(row));
+                    total.to_bytes()
+                })
+            })
+            .collect();
+        Ok(vec![Arc::new(states)])
     }
 
     /// Every group's total is inline in the vector while it is a window,
@@ -655,7 +672,7 @@ mod tests {
         let state = partial.state(EmitTo::All).unwrap();
         assert_eq!(state[0].data_type(), &EXACT_CARRIER);
         let mut merged = udaf.create_groups_accumulator(args()).unwrap();
-        merged.merge_batch(&state, &[0, 1], None, 2).unwrap();
+        merged.merge_batch(&state, &[0, 1], 2).unwrap();
         merged
             .update_batch(&[values(vec![Some(-9007199254740992)])], &[0], None, 2)
             .unwrap();
@@ -750,7 +767,7 @@ mod tests {
                     .unwrap();
                 let state = partial.state(EmitTo::All).unwrap();
                 merged
-                    .merge_batch(&state, &[0, 1, 2][..state[0].len()], None, 3)
+                    .merge_batch(&state, &[0, 1, 2][..state[0].len()], 3)
                     .unwrap();
             }
             let first = merged.evaluate(EmitTo::First(1)).unwrap();
@@ -760,6 +777,26 @@ mod tests {
             let rest = rest.as_any().downcast_ref::<Float64Array>().unwrap();
             assert_eq!(rest.value(0), exact[1], "mean={mean}");
             assert!(rest.is_null(1), "mean={mean}");
+
+            // Skipped partial aggregation: each row converted to its own
+            // state and merged gives the same totals, a filtered-out row and
+            // a null adding nothing.
+            let mut converted = udaf.create_groups_accumulator(args()).unwrap();
+            let mut groups: Vec<usize> = rows.iter().map(|(g, _)| *g).collect();
+            let mut values: Vec<Option<f64>> = rows.iter().map(|(_, v)| *v).collect();
+            groups.push(1);
+            values.push(Some(1e300));
+            let mut keep = vec![true; rows.len()];
+            keep.push(false);
+            let state = converted
+                .convert_to_state(&[floats(&values)], Some(&BooleanArray::from(keep)))
+                .unwrap();
+            converted.merge_batch(&state, &groups, 3).unwrap();
+            let all = converted.evaluate(EmitTo::All).unwrap();
+            let all = all.as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(all.value(0), exact[0], "mean={mean}");
+            assert_eq!(all.value(1), exact[1], "mean={mean}");
+            assert!(all.is_null(2), "mean={mean}");
         }
 
         // A group's total is inline while it is a window; one that promotes

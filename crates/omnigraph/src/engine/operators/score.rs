@@ -237,7 +237,7 @@ fn non_finite(message: String) -> OmniError {
 /// The `distance` of each row's vector to `query`, and the mask of the rows
 /// whose vector is not null and inside the distance's domain (a `cosine`
 /// zero vector is not). The values come from Lance's own batch kernel for
-/// the distance (`DistanceType::arrow_batch_func`), the one its flat kNN
+/// the distance (`DistanceType::batch`), the one its flat kNN
 /// scores with, so `distance` and an exhaustive `nearest` agree bit for bit
 /// and order near ties alike.
 fn distances(
@@ -264,11 +264,9 @@ fn distances(
             }
         }
     }
-    let scored = crate::table_store::metric_type(distance).arrow_batch_func()(
-        &Float32Array::from(query.to_vec()),
-        vectors,
-    )
-    .map_err(|error| OmniError::manifest_internal(format!("`distance` kernel: {error}")))?;
+    let scored = crate::table_store::metric_type(distance)
+        .batch(&Float32Array::from(query.to_vec()), vectors)
+        .map_err(|error| OmniError::manifest_internal(format!("`distance` kernel: {error}")))?;
     let zero_query = omnigraph_compiler::schema::vector::is_zero_vector(query);
     let mut out = Vec::with_capacity(vectors.len());
     let mut keep = Vec::with_capacity(vectors.len());
@@ -357,6 +355,8 @@ impl DisplayAs for ScoreExec {
 }
 
 impl ExecutionPlan for ScoreExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ScoreExec"
     }

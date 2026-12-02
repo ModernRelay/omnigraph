@@ -1,10 +1,16 @@
 # Upgrading Omnigraph
 
-Normal open accepts storage formats v14 to v19 and never migrates a graph: a v14 or v15 branch
+Normal open accepts storage formats v14 to v20 and never migrates a graph: a v14 or v15 branch
 is stamped v16 at its first publish, and only the offline [storage upgrade](#storage-upgrade)
 stamps an existing graph v17, v18 or v19, or converts a standalone graph at v8 or v9 (release
 0.11.x) or at v13 in place. A graph at any other format, and every cluster-managed graph below
 v14, is refused and takes the [export/import rebuild](#rebuild) with the binary that wrote the graph.
+
+Lance 15 needs a native ref to open a named tree. Use the originating binary to
+[export](#rebuild) branches created or adopted without refs by 0.17.x. An older
+source with a retired tree that has only an archive also refuses offline upgrade
+before writing. Run cleanup with the source binary and check again, or export
+if a branch, merge base or tag still needs the tree.
 
 When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
 Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
@@ -21,7 +27,7 @@ A schema apply that stores a [one-way construct](../queries/upgrading-to-gq3.md#
 
 ## Storage upgrade
 
-`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v19 in place, and stamps a v14 to v18 graph to v19 in place by the route `stamp-v14-to-v19`: one metadata-only commit per live branch still below v19, main first, then the branch ref files removed, and nothing else (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds, with one retired row for each retired ref (a deleted branch whose commits are kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade retired), so `work.rows_written` counts both and can be larger than the branch count, and the ref files under `_refs/branches/` are gone once the run completes (`work.refs_unlinked`); see [branching](../branching/index.md).
+`omnigraph upgrade` converts a standalone v8, v9 or v13 graph to v19 in place, and stamps a v14 to v18 graph to v19 in place by the route `stamp-v14-to-v19`: one metadata-only commit per live branch still below v19, main first (no pending marker, nothing under `__history/legacy/`, no table row rewritten); stop every reader and writer and take the backup as for any upgrade, and a run that stops part-way is finished by running it again. From v18 a branch exists as an entry of `main`'s catalog, which `main`'s commit records for every branch the graph holds, with one retired row for each retired ref (a deleted branch whose commits are kept, or a 0.11.x schema-apply lock that a finished apply or the upgrade retired), so `work.rows_written` counts both and can be larger than the branch count, and Lance retains the original ref files to open the same physical branch trees; see [branching](../branching/index.md).
 Branches, commit ids, commit history and table data are kept; no table row is
 rewritten. Only main builds from 2026-10-01 to 2026-10-04 wrote v13.
 
@@ -36,9 +42,11 @@ offline command before using those features. Cluster graphs must first have an o
 A v16 graph, written by 0.14.x or 0.15.0, and a v17 graph, written by 0.16.0, open as they are and
 their branches stay at their format: no publication stamps a branch v17, v18 or v19. Only `omnigraph
 upgrade` does, with every process on the graph stopped. A binary that serves up to v18 then refuses
-the graph, so upgrade every binary first. A graph this binary creates is born at v19, and cluster
-serving requires a v19 main branch. A cluster graph created by an earlier binary stays at its
-format, since `upgrade` cannot stamp cluster graphs.
+the graph, so upgrade every binary first. A graph this binary creates is born at v20 and can publish
+durable cleanup releases; the in-place upgrade stops at v19, so to use the release protocol with
+existing data, export it to a fresh graph. Cluster serving requires a main branch at v19 or later. A
+cluster graph created by an earlier binary stays at its format, since `upgrade` cannot stamp cluster
+graphs.
 
 The explicit `omnigraph upgrade` command is offline, and it cannot verify that itself:
 
@@ -66,8 +74,8 @@ anything under `__history/`.
 | `outcome` | Meaning | Exit |
 |---|---|---|
 | `check_passed` | v8, v9, v13 or v14 to v18 graph, every check passed, nothing written | 0 |
-| `already_current` | v19 graph, no live branch below v19, no branch ref file left, nothing to do | 0 |
-| `completed` | converted, validated and served as v19, or every live branch stamped v19 and every branch ref file removed | 0 |
+| `already_current` | fresh v20 graph, or v19 graph with every live branch stamped v19 | 0 |
+| `completed` | converted, validated and served as v19, or every live branch stamped v19 | 0 |
 | `check_failed` | a finding below; nothing was written | 1 |
 | `recovery_required` | the graph is pending or holds leftover recovery files; follow `recovery.action` | 1 |
 
@@ -84,7 +92,7 @@ objects complete reads no history again and reports `retired_refs`,
 
 | Finding | Names | What to do |
 |---|---|---|
-| `unsupported_target` | the target | `--to-format` accepts 19 only |
+| `unsupported_target` | the target | In-place conversion accepts 19. A fresh v20 graph accepts only its current format |
 | `newer_than_binary` | the format | upgrade the binary |
 | `unsupported_source` | the format, layout, over-budget branch, or the unreadable, over-bound or table-mismatched root schema objects of a v8 or v9 graph | [rebuild](#rebuild) with the build that wrote the graph. For a retired branch, instead of rebuilding run `cleanup --keep <N> --confirm` with that build, then `upgrade --check` again; rebuild only when the retired branch stays. For root schema objects, restore the whole root from one backup, objects and tables together, then check again; the objects alone, from an older backup, no longer match the tables and are refused. An unreadable contract refuses the 0.11.x open too, so export with 0.11.x is no way out of it |
 | `source_recovery_required` | leftover recovery files, or a `.staging` root schema object of a v8 or v9 graph, each with or without a live `__schema_apply_lock__` branch | stop every writer, then open the graph read-write with 0.11.x: `omnigraph snapshot <graph>` is such an open (`upgrade --check` is not). The open removes the recovery files and finishes or rolls back a schema apply that changed the table set; a property-only `.staging` it refuses and names the manual choice between the live and the staging schema. The lock stays live after the open; the upgrade handles it (next row). Then check again |
@@ -158,16 +166,14 @@ To roll back, restore the backup taken before the upgrade, or rebuild the indexe
 
 ## Full-text index upgrade
 
-The v0.9-to-v0.10 transition changed the English stemmer while keeping graph
-storage format v6. That historical procedure requires the matching old binaries;
-see the [v0.10 upgrade guide](https://github.com/ModernRelay/omnigraph/blob/v0.10.0/docs/user/operations/upgrade.md#full-text-index-upgrade)
-for its branch inventory, rebuild and rollback steps. The current CLI cannot open
-v6, so a graph still on that format needs an [export/import rebuild](#rebuild).
+v0.10 changed the English stemmer on format v6. The [v0.10 upgrade guide](https://github.com/ModernRelay/omnigraph/blob/v0.10.0/docs/user/operations/upgrade.md#full-text-index-upgrade)
+covers inventory, rebuild and rollback with the matching binaries. Moving a v6
+graph to the current CLI requires an [export/import rebuild](#rebuild).
 
 No query reads a full-text index, so an earlier release's index changes no rows. An index
 qualifies only where its certificate's [analyzer profile](../search/analyzers.md) and terms
 over fixed probe texts match this binary's, never for an earlier release's index. For a graph
-that normal open accepts (formats 14–19), rebuild on each branch that needs new indexes:
+that normal open accepts (formats 14–20), rebuild on each branch that needs new indexes:
 
 ```bash
 omnigraph index rebuild --kind full-text --target ./graph.omni --branch main --as operator --json
@@ -236,7 +242,7 @@ mapping is:
 | v7 | the exact unreleased development build that wrote it |
 | v8, v9 | latest 0.11.x (v8: legacy system column spellings). A standalone graph takes the [storage upgrade](#storage-upgrade) instead |
 | v10 to v13 | the main development build that wrote it; the refusal names its build dates. A standalone v13 graph takes the [storage upgrade](#storage-upgrade) instead |
-| v14 to v19 | current binary; entity export/import is not required within this storage generation |
+| v14 to v20 | Current binary. To use v20 cleanup releases for an older graph, export the data and load it into a fresh root. |
 
 If the graph's generation is newer than the binary, upgrade the binary instead.
 
