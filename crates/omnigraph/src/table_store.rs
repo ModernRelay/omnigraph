@@ -3270,6 +3270,7 @@ impl TableStore {
         let dataset = ds.clone();
         Box::pin(async move {
             let scanner = prepared?.validated(&dataset).await?;
+            crate::instrumentation::record_scan_plan_built();
             scanner.create_plan().await.map_err(OmniError::storage)
         })
     }
@@ -3286,6 +3287,7 @@ impl TableStore {
         let dataset = ds.clone();
         Box::pin(async move {
             let scanner = prepared?.validated(&dataset).await?;
+            crate::instrumentation::record_scan_plan_built();
             let plan = scanner.create_plan().await.map_err(OmniError::storage)?;
             let filter = scanner.get_expr_filter().map_err(OmniError::storage)?;
             Ok((plan, filter))

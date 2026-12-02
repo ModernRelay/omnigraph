@@ -307,6 +307,10 @@ pub struct QueryIoProbes {
     /// count, stored bytes, per-column sizes): the misses of
     /// `TableHandleCache::derived`, counted where the facts are computed.
     pub table_fact_derivations: Arc<AtomicU64>,
+    /// Lance scan plans built (`Scanner::create_plan`) for a graph-table read:
+    /// one per scan the engine plans or executes without reusing a plan built
+    /// earlier in the same query.
+    pub scan_plans_built: Arc<AtomicU64>,
     /// Full-text validations entered (`TableStore::validate_full_text_demand`):
     /// scans with a full-text query, a SQL-string filter, or a `contains_tokens`
     /// demand in a typed filter; other scans record nothing.
@@ -1359,6 +1363,11 @@ pub fn record_query_compile() {
 /// Probe-only: one derivation of a pinned table's planning facts.
 pub fn record_table_fact_derivation() {
     let _ = current(|p| p.table_fact_derivations.fetch_add(1, Ordering::Relaxed));
+}
+
+/// Probe-only: one Lance scan plan built.
+pub fn record_scan_plan_built() {
+    let _ = current(|p| p.scan_plans_built.fetch_add(1, Ordering::Relaxed));
 }
 
 /// Probe-only: one full-text validation entered by a scan.
