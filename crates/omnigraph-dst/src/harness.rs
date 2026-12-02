@@ -7238,6 +7238,7 @@ mod retry_tests {
             SessionSettings::default(),
         );
         let faults = FailingStorage::quiet(Arc::new(ObjectStorageAdapter::local()), root.into());
+        let mut world = WorldModel::default();
         for (name, window, ready) in [
             ("registered", &BRANCH_CREATE_POST_ROW, false),
             ("ready", &BRANCH_CREATE_POST_TREE, true),
@@ -7255,12 +7256,7 @@ mod retry_tests {
                 .await
                 .unwrap();
             let retry = Box::pin(retry_after_ack_loss(
-                &db,
-                &create,
-                &WorldModel::default(),
-                false,
-                &faults,
-                0,
+                &db, &create, &world, false, &faults, 0,
             ))
             .await;
             assert!(
@@ -7287,8 +7283,10 @@ mod retry_tests {
             if ready {
                 assert!(read.is_ok(), "{read:?}");
                 assert_eq!(fresh.resolve_snapshot(name).await.unwrap(), source);
+                apply_world(&mut world, &create);
             } else {
                 assert!(matches!(read, Err(OmniError::BranchNotReady { .. })));
+                apply_registered(&mut world, &create);
             }
         }
 
@@ -7297,7 +7295,6 @@ mod retry_tests {
         let child = WorldOp::BranchCreate {
             name: "ready/child".into(),
         };
-        let world = WorldModel::default();
         let refused = std::panic::AssertUnwindSafe(retry_after_ack_loss(
             &db, &child, &world, false, &faults, 0,
         ))
