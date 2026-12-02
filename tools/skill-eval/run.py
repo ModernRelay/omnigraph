@@ -90,7 +90,9 @@ def load_tasks(names=None):
 # a package manager puts a full `omnigraph` there.
 SYSTEM_READ = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/proc")
 SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-ABSOLUTE = re.compile(r"(?<![\w.$~-])/[^\s\"'`;&|<>()$=,]+")
+ABSOLUTE = re.compile(r"(?<![\w.$~}-])/[^\s\"'`;&|<>()$=,]+")
+# A network URL's path is a route on a server, not a file; a `file://` URL's is a file.
+NETWORK_URL = re.compile(r"\b(?!file:)[a-z][a-z0-9+.-]*://[^\s\"'`]*")
 RELATIVE_UP = re.compile(r"(?<![\w.$~/-])\.\.(?:/[^\s\"'`;&|<>()$=,]*)?")
 
 
@@ -190,13 +192,17 @@ def stage_omnigraph():
 
 
 # macOS: later rules win, so the run directory is allowed back inside the denied
-# temporary directory. `hidden` are the user's own installed Omnigraph binaries.
+# temporary directory. `/tmp` is shared by parallel runs, so it is denied too,
+# apart from Claude Code's own `claude-*` files there (its Bash tool records the
+# working directory in one after every command, and fails the call without it). `hidden` are the user's own installed Omnigraph binaries.
 SANDBOX = """(version 1)
 (allow default)
 (deny file-read* file-write* (subpath "{home}"))
 (deny file-read* file-write* (subpath "{tmp}"))
+(deny file-read* file-write* (subpath "/private/tmp"))
+(allow file-read* file-write* (regex #"^/private/tmp/claude-"))
 (allow file-read* file-write* (subpath "{root}"))
-(allow file-read-metadata (literal "/Users") (literal "{home}") (literal "{tmp}"))
+(allow file-read-metadata (literal "/Users") (literal "{home}") (literal "{tmp}") (literal "/private/tmp"))
 {hidden}"""
 
 
@@ -240,7 +246,7 @@ def jail(kind, root, claude, cmd):
     if node:
         claude_dirs.add(str(Path(node).resolve().parent))
     args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", str(tmp), "--tmpfs", str(home), "--tmpfs", "/opt", "--tmpfs", "/usr/local"]
+            "--tmpfs", str(tmp), "--tmpfs", "/tmp", "--tmpfs", str(home), "--tmpfs", "/opt", "--tmpfs", "/usr/local"]
     for d in sorted(claude_dirs):
         args += ["--ro-bind-try", d, d]
     for h in hidden:
@@ -380,6 +386,9 @@ ESCAPE_CASES = [
     (("Read", {"file_path": str(ISOLATION_ROOT / "work" / "q.gq")}), False),
     (("Glob", {"pattern": "**/*.gq"}), False),
     (("Grep", {"pattern": "skill", "path": "references"}), False),
+    (("Bash", {"command": "curl -s -H 'Omnigraph-Http-Api: 0.14' http://127.0.0.1:8080/graphs/company/mutate"}), False),
+    (("Bash", {"command": 'curl -s "${BASE}/graphs/company/queries/team_members"'}), False),
+    (("Bash", {"command": "omnigraph-server --cluster file:///Users/x/data --bind 127.0.0.1:8080"}), True),
 ]
 
 
@@ -421,7 +430,10 @@ def check_isolation():
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
                 root = Path(tmp)
                 prepare_arm("none", root, staged)
-                probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"']
+                shared = Path("/tmp") / f"og-eval-probe-{os.getpid()}"
+                shared.write_text("another run's file\n")
+                probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"',
+                          f'cat "{shared}"']
                 probes += [f'"{h}" --version' for h in ambient_omnigraph()]
                 for probe in probes:
                     cmd = jail(kind, root, sys.executable, ["/bin/sh", "-c", probe])
@@ -432,6 +444,7 @@ def check_isolation():
                                      cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if own.returncode:
                     failures.append(f"{kind}: the run directory is not usable inside the jail: {own.stderr.strip()[-200:]}")
+                shared.unlink()
         else:
             print("skip isolation inside the jail: this host has neither sandbox-exec nor bwrap")
     finally:
@@ -772,7 +785,7 @@ def tool_outside(name, inp, root):
     system: the words of a Bash command, and the path inputs of the file tools
     (Read, Write, Edit, Grep, Glob)."""
     if name == "Bash":
-        cmd = inp.get("command", "")
+        cmd = NETWORK_URL.sub(" ", inp.get("command", "")).replace("file://", "")
         words = ABSOLUTE.findall(cmd) + RELATIVE_UP.findall(cmd)
     else:
         words = [v for k, v in inp.items() if k in PATH_INPUTS and isinstance(v, str) and v]
