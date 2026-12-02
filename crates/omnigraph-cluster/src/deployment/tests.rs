@@ -181,7 +181,7 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
     let source = crate::tests::identity_fixture();
     let selected = tempfile::tempdir().unwrap();
     let root = selected.path().to_str().unwrap();
-    let source_base = format!("file://{}/", source.path().display());
+    let source_base = crate::tests::file_dir_uri(source.path());
     edit_config(source.path(), |config| {
         config["graphs"]["knowledge"]["external_blobs"] = yaml_serde::from_str(&format!(
             "allow:\n  - base: {source_base}\n    scope: embedded_only\n"
@@ -239,7 +239,7 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
     let config = fs::read_to_string(&config_path).unwrap();
     edit_config(source.path(), |config| {
         config["graphs"]["knowledge"]["external_blobs"]["allow"][0]["base"] =
-            yaml_serde::Value::String(format!("file://{root}/"));
+            yaml_serde::Value::String(crate::tests::file_dir_uri(selected.path()));
     });
     // Offline source validation has no destination. Plan and apply must still
     // refuse a policy that overlaps the selected root before ledger effects.
@@ -499,7 +499,14 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
         .unwrap();
     assert_eq!(deletion.operation, PlanOperation::Delete);
     let retired_root = applied_graph_path(dir.path(), "second");
-    assert_eq!(deletion.delete_root.as_deref(), retired_root.to_str());
+    assert_eq!(
+        deletion.delete_root.as_deref(),
+        Some(
+            omnigraph_storage::LocalRoot::from_path(&retired_root)
+                .unwrap()
+                .as_storage_str()
+        )
+    );
     assert!(retired_root.exists());
     let deleted = apply_captured_deployment(
         &bundle,
@@ -643,7 +650,7 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
 
     let dir = crate::tests::identity_fixture();
     bootstrap(dir.path()).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
 
     // A populated id-only path has no ledger binding. Adding the same logical
     // graph creates its own physical lifetime and preserves the unrelated files.
@@ -799,7 +806,13 @@ async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     let moved = home.path().join("moved");
     fs::rename(dir.path(), &moved).unwrap();
     let root = moved.to_str().unwrap();
-    let knowledge = moved.canonicalize().unwrap().join("graphs").join(&name);
+    let knowledge = std::path::PathBuf::from(
+        omnigraph_storage::LocalRoot::from_path(&moved)
+            .unwrap()
+            .join(&format!("graphs/{}", name.to_string_lossy()))
+            .unwrap()
+            .as_storage_str(),
+    );
     assert_eq!(
         crate::resolve_graph_storage_uri(root, "knowledge")
             .await
@@ -830,7 +843,13 @@ async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     bootstrap(&moved).await;
     assert_eq!(applied_graph_path(&moved, "knowledge"), knowledge);
     assert_eq!(graph_state(&moved, "knowledge").await.0, applied.0);
-    assert!(applied_graph_path(&moved, "second").starts_with(moved.canonicalize().unwrap()));
+    assert!(
+        applied_graph_path(&moved, "second").starts_with(
+            omnigraph_storage::LocalRoot::from_path(&moved)
+                .unwrap()
+                .as_path()
+        )
+    );
     graph_state(&moved, "second").await;
 }
 
@@ -1036,7 +1055,7 @@ async fn authenticated_deployment_records_the_authenticated_actor() {
             .code,
         "policy_denied"
     );
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (mut state, cas) = execution::read_existing(&store).await.unwrap();
     let attributed = &state.deployment_results.as_ref().unwrap()[0];
     assert_eq!(attributed.authority.kind, AuthorityKind::StorageOwner);
@@ -1105,7 +1124,7 @@ async fn authenticated_bootstrap_is_explicit_exact_and_single_use() {
     fs::write(dir.path().join("people.pg"), schema).unwrap();
     // A pristine stamped ledger may already exist after initialization lost its
     // caller before acceptance. Repeated observed plans consume no authority.
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let pristine = execution::bootstrap_state(crate::types::AdmissionStamp::first(
         &Ulid::new().to_string(),
     ));
@@ -1226,7 +1245,7 @@ fn remote_capture_does_not_open_server_storage() {
     let config_path = dir.path().join(CLUSTER_CONFIG_FILE);
     let config = fs::read_to_string(&config_path).unwrap();
     let missing = dir.path().join("server-only-storage");
-    let advertised = format!("file://{}", missing.display());
+    let advertised = crate::tests::file_uri(&missing);
     fs::write(&config_path, format!("storage: {advertised}\n{config}")).unwrap();
     assert!(!missing.exists());
     let captured = capture_deployment_for_server(dir.path(), &advertised)
@@ -1240,9 +1259,12 @@ fn remote_capture_does_not_open_server_storage() {
         "storage_root_invalid"
     );
     assert_eq!(
-        capture_deployment_for_server(dir.path(), "file:///different-server-root")
-            .unwrap_err()
-            .code,
+        capture_deployment_for_server(
+            dir.path(),
+            &crate::tests::file_uri(&dir.path().join("different-server-root")),
+        )
+        .unwrap_err()
+        .code,
         "deployment_input_invalid"
     );
 
@@ -1277,19 +1299,19 @@ fn remote_capture_does_not_open_server_storage() {
     // destination matters, and its path still need not exist on this client.
     let remote_parent = tempfile::tempdir().unwrap();
     let remote_path = remote_parent.path().join("server-only-storage");
-    let remote_root = format!("file://{}", remote_path.display());
+    let remote_root = crate::tests::file_uri(&remote_path);
     fs::write(&config_path, &config).unwrap();
     edit_config(dir.path(), |config| {
         config["graphs"]["knowledge"]["external_blobs"] = yaml_serde::from_str(&format!(
-            "allow:\n  - base: file://{}/\n    scope: embedded_only\n",
-            dir.path().display()
+            "allow:\n  - base: {}\n    scope: embedded_only\n",
+            crate::tests::file_dir_uri(dir.path())
         ))
         .unwrap();
     });
     let captured = capture_deployment_for_server(dir.path(), &remote_root).unwrap();
     assert_eq!(captured.canonical_root(), remote_root);
     assert!(!remote_path.exists());
-    let colocated_root = format!("file://{}", fs::canonicalize(dir.path()).unwrap().display());
+    let colocated_root = crate::tests::file_uri(dir.path());
     assert_eq!(
         capture_deployment_for_server(dir.path(), &colocated_root)
             .unwrap_err()
@@ -1302,10 +1324,7 @@ fn remote_capture_does_not_open_server_storage() {
     fs::write(&config_path, &config).unwrap();
     let selected = tempfile::tempdir().unwrap();
     let selected_root = selected.path().to_str().unwrap();
-    let selected_identity = format!(
-        "file://{}",
-        fs::canonicalize(selected.path()).unwrap().display()
-    );
+    let selected_identity = crate::tests::file_uri(selected.path());
     let direct = capture_deployment_at_root(dir.path(), selected_root).unwrap();
     assert_eq!(direct.canonical_root(), selected_identity);
     for assertion in [selected_root, selected_identity.as_str()] {
@@ -1333,7 +1352,7 @@ fn remote_capture_does_not_open_server_storage() {
     let colocated = capture_deployment_at_root(dir.path(), dir.path().to_str().unwrap()).unwrap();
     assert_eq!(
         colocated.canonical_root(),
-        format!("file://{}", fs::canonicalize(dir.path()).unwrap().display())
+        crate::tests::file_uri(dir.path())
     );
     #[cfg(unix)]
     {
@@ -1346,7 +1365,7 @@ fn remote_capture_does_not_open_server_storage() {
     }
 
     // Existing local roots produce identical frozen input across executors.
-    let local_root = format!("file://{}", fs::canonicalize(dir.path()).unwrap().display());
+    let local_root = crate::tests::file_uri(dir.path());
     fs::write(&config_path, format!("storage: {local_root}\n{config}")).unwrap();
     let direct = capture_deployment(dir.path()).unwrap();
     let remote = capture_deployment_for_server(dir.path(), &local_root).unwrap();
@@ -1410,7 +1429,7 @@ async fn current_policy_authorizes_policy_edits_rebinding_and_removal() {
         .await
         .unwrap();
     assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     let policies = crate::authorization::AppliedPolicies::load(&store, &state)
         .await
@@ -1511,7 +1530,7 @@ async fn provider_crud_binding_and_blob_updates_preserve_graph_identity() {
         graph.remove(yaml_serde::Value::from("external_blobs"));
     });
     bootstrap(dir.path()).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     assert!(
         !state
@@ -1898,7 +1917,7 @@ async fn corrupt_catalog_payloads_refuse_without_repair_or_candidate_authority()
     unlock(root).await;
     let original = graph_state(dir.path(), "knowledge").await;
     let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     let address = "policy.management";
     let digest = &state.applied_revision.resources[address].digest;
@@ -2013,7 +2032,7 @@ async fn configuration_management_does_not_require_unrelated_graph_data_read() {
     });
     bootstrap(dir.path()).await;
     unlock(root).await;
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let (state, _) = execution::read_existing(&store).await.unwrap();
     assert!(
         crate::authorization::AppliedPolicies::load(&store, &state)

@@ -877,6 +877,72 @@ async fn assert_admission_open(
     );
 }
 
+/// With `compute_inflight_max` spent, a read, a mutation and a load are each
+/// refused at once with 429 and a message saying the operation did not start,
+/// nothing is charged, and a cheap statement is still served; when the weight
+/// frees, the same requests run. Issue 1608.
+#[tokio::test(flavor = "multi_thread")]
+async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            compute_inflight_max: Some(1),
+            ..Default::default()
+        },
+    );
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    );
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let read =
+        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
+    let write = json!({
+        "query": MUTATION_QUERIES, "name": "insert_person",
+        "params": {"name": "Cpu", "age": 3}
+    });
+    let load = json!({
+        "branch": "main", "mode": "append",
+        "data": r#"{"type":"Person","data":{"name":"CpuLoad","age":4}}"#
+    });
+
+    let held = workload
+        .try_compute(omnigraph_server::workload::COMPUTE_WEIGHT_OPERATION)
+        .unwrap();
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, refused) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
+        let message = refused["error"].as_str().unwrap();
+        assert!(
+            message.contains("compute operations in flight") && message.contains("did not start"),
+            "{route}: {refused}"
+        );
+    }
+    let (status, _) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a cheap statement needs no compute weight"
+    );
+    assert_eq!(
+        workload.snapshot().compute_count,
+        1,
+        "refusals charged nothing"
+    );
+
+    drop(held);
+    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
+        let (status, answered) = json_response(&app, json_post(route, body)).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {answered}");
+    }
+    assert_admission_open(&operations, &workload, "weight released").await;
+}
+
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every
@@ -4575,6 +4641,8 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
+            show_row("cpu_threads", "0", "0", "default", "process"),
+            show_row("compute_inflight_max", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",

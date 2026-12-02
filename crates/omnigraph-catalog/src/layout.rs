@@ -451,12 +451,12 @@ pub(crate) fn table_uri_for_path(
             dataset_location = join_uri(&dataset_location, segment);
         }
     }
-    if storage_kind_for_uri(root_uri)?.is_object_store() {
+    if storage_kind_for_uri(root_uri)?.is_object_store()
+        || !omnigraph_storage::names_local_path(&dataset_location)
+    {
         return Ok(dataset_location);
     }
-    Ok(url::Url::from_file_path(&dataset_location)
-        .map(|uri| uri.to_string())
-        .unwrap_or(dataset_location))
+    Ok(omnigraph_storage::LocalRoot::parse_as_written(&dataset_location)?.to_file_uri())
 }
 
 #[cfg(any(test, feature = "test-util"))]

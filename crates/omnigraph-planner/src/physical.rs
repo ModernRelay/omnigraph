@@ -189,11 +189,15 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// One required first hop from a ranked binding: a top-level `Expand` that
-/// leaves it with `min_hops > 0`.
+/// leaves it with `min_hops > 0`. `far`, declared on an exact single hop
+/// only, is the filtered `Scan` a `HashJoin` builds the hop's destination
+/// from: the pre-pass then admits only the ranked rows with a neighbor that
+/// scan keeps, instead of any row with a neighbor at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hop {
     pub edge_type: String,
     pub direction: Direction,
+    pub far: Option<NodeId>,
 }
 
 /// A pre-pass the plan declares: before the tree runs, the run computes the

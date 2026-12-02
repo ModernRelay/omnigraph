@@ -18,6 +18,9 @@ use url::Url;
 
 use thiserror::Error;
 
+mod local_root;
+pub use local_root::LocalRoot;
+
 mod binding;
 pub use binding::{CapturedStorageBinding, StorageDestination, storage_handle_for_binding};
 
@@ -1844,6 +1847,31 @@ impl ObjectStorageAdapter {
         decode(bytes.as_ref()).map(Some)
     }
 
+    /// Whether a failed `head` of `uri` means no object lives there. A
+    /// directory is never an object, but the local store answers one
+    /// differently by platform: Unix opens it and reports a directory
+    /// (`NotFound`), while Windows cannot open a directory as a file and
+    /// answers "access denied" (`UnableToOpenFile`, under `Generic`).
+    fn head_found_no_object(&self, uri: &str, err: &object_store::Error) -> bool {
+        match err {
+            object_store::Error::NotFound { .. } => true,
+            object_store::Error::Generic { store, source }
+                if *store == "LocalFileSystem" && matches!(self.codec, UriCodec::Local) =>
+            {
+                let mut denied = false;
+                let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**source);
+                while let Some(error) = cause {
+                    denied |= error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+                    cause = error.source();
+                }
+                denied && LocalRoot::parse_as_written(uri).is_ok_and(|root| root.as_path().is_dir())
+            }
+            _ => false,
+        }
+    }
+
     fn object_path(&self, uri: &str) -> Result<ObjectPath> {
         match &self.codec {
             UriCodec::Local => {
@@ -2431,7 +2459,7 @@ impl StorageAdapter for ObjectStorageAdapter {
         let location = self.object_path(uri)?;
         match self.store.head(&location).await {
             Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => {
+            Err(err) if self.head_found_no_object(uri, &err) => {
                 let mut entries = self.store.list(Some(&location));
                 let has_prefix_entries = entries
                     .try_next()
@@ -2934,6 +2962,17 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 }
 
+/// Whether `uri` names a directory of the local filesystem: a path, a `file://`
+/// URI or a Windows drive path. A scheme the build classifies as local but
+/// serves from elsewhere (DST's `shared-memory://`) is opaque, so no
+/// [`LocalRoot`] reads it.
+pub fn names_local_path(uri: &str) -> bool {
+    matches!(storage_kind_for_uri(uri), Ok(StorageKind::Local))
+        && (uri.starts_with(FILE_SCHEME_PREFIX)
+            || !has_uri_scheme(uri)
+            || is_windows_drive_path(uri))
+}
+
 pub fn storage_kind_for_uri(uri: &str) -> Result<StorageKind> {
     // `shared-memory://` is the DST harness's in-memory scheme (Lance's
     // shared-memory provider). Classified Local: universes need Local
@@ -3061,8 +3100,21 @@ pub fn normalize_root_uri(uri: &str) -> Result<String> {
     }
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            let path = local_path_from_uri(uri)?;
-            Ok(normalize_local_path(&path))
+            // As written: the requested spelling, never an alias's resolved
+            // identity (that is `write_queue_root_identity`'s). A relative path
+            // is validated as the root it names from this directory and stays
+            // relative: its caller anchors it (a config directory, the working
+            // directory).
+            let root = LocalRoot::parse_as_written(uri)?;
+            if !uri.starts_with(FILE_SCHEME_PREFIX) && Path::new(uri).is_relative() {
+                return local_root::spell(Path::new(uri)).ok_or_else(|| {
+                    StorageError::backend(
+                        StorageFailureKind::Configuration,
+                        format!("local storage root '{uri}' is not valid UTF-8"),
+                    )
+                });
+            }
+            Ok(root.as_storage_str().to_owned())
         }
         StorageKind::S3 => {
             s3_root_key(uri)?;
@@ -3085,41 +3137,15 @@ pub fn normalize_root_uri(uri: &str) -> Result<String> {
 /// and retain their normalized spelling.
 #[doc(hidden)]
 pub fn write_queue_root_identity(normalized_root: &str) -> Result<String> {
-    let local_path = if normalized_root.starts_with(FILE_SCHEME_PREFIX) {
-        local_path_from_file_uri(normalized_root)?
-    } else if Path::new(normalized_root).is_absolute() {
-        PathBuf::from(normalized_root)
-    } else if has_uri_scheme(normalized_root) {
+    if !normalized_root.starts_with(FILE_SCHEME_PREFIX)
+        && !Path::new(normalized_root).is_absolute()
+        && has_uri_scheme(normalized_root)
+    {
         return Ok(normalized_root.to_string());
-    } else {
-        PathBuf::from(normalized_root)
-    };
-
-    let absolute = absolutize_lexically(local_path)?;
-    let mut ancestor = absolute.as_path();
-    let mut suffix = Vec::new();
-
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-            let mut identity = canonical;
-            for component in suffix.iter().rev() {
-                identity.push(component);
-            }
-            return Ok(normalize_local_path(&identity));
-        }
-
-        let Some(name) = ancestor.file_name() else {
-            // Filesystem roots should always canonicalize. Falling back to the
-            // lexical absolute path preserves queue availability on unusual
-            // platforms/filesystems without changing the storage root.
-            return Ok(normalize_local_path(&absolute));
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = ancestor.parent() else {
-            return Ok(normalize_local_path(&absolute));
-        };
-        ancestor = parent;
     }
+    Ok(LocalRoot::parse(normalized_root)?
+        .as_storage_str()
+        .to_owned())
 }
 
 pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
@@ -3133,17 +3159,16 @@ pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
                 format!("{}/{}", root, relative_path)
             }
         }
-        Ok(_) => {
-            let root = if root_uri.starts_with(FILE_SCHEME_PREFIX) {
-                local_path_from_file_uri(root_uri)
-                    .map(|path| normalize_local_path(&path))
-                    .unwrap_or_else(|_| trim_trailing_slashes(root_uri))
-            } else {
-                normalize_local_path(Path::new(root_uri))
-            };
-            let joined = Path::new(&root).join(relative_path);
-            normalize_local_path(&joined)
+        Ok(_) if !names_local_path(root_uri) => {
+            format!("{}/{}", trim_trailing_slashes(root_uri), relative_path)
         }
+        Ok(_) => LocalRoot::parse_as_written(root_uri)
+            .and_then(|root| root.join(relative_path))
+            .map(|joined| joined.as_storage_str().to_owned())
+            // A root already refused by `normalize_root_uri` never reaches
+            // here; an unparsable one keeps its text so the caller's own
+            // open fails loudly on it.
+            .unwrap_or_else(|_| format!("{}/{}", trim_trailing_slashes(root_uri), relative_path)),
         Err(_) => {
             // Joining is intentionally infallible for legacy internal callers,
             // but an unknown URI is never reinterpreted as a filesystem path.
@@ -3236,18 +3261,7 @@ pub fn absolutize_lexically(path: PathBuf) -> Result<PathBuf> {
 }
 
 fn local_path_from_file_uri(uri: &str) -> Result<PathBuf> {
-    let url = Url::parse(uri).map_err(|err| {
-        StorageError::backend(
-            StorageFailureKind::Configuration,
-            format!("invalid file uri '{}': {}", uri, err),
-        )
-    })?;
-    url.to_file_path().map_err(|_| {
-        StorageError::backend(
-            StorageFailureKind::Configuration,
-            format!("invalid file uri '{}'", uri),
-        )
-    })
+    Ok(LocalRoot::parse_as_written(uri)?.as_path().to_path_buf())
 }
 
 /// An S3 client builder for `bucket` from the standard `AWS_*` environment:
@@ -4233,14 +4247,6 @@ fn required_remote_token(
             ),
         )
     })
-}
-
-fn normalize_local_path(path: &Path) -> String {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw == "/" {
-        return raw.to_string();
-    }
-    trim_trailing_slashes(&raw)
 }
 
 fn trim_trailing_slashes(value: &str) -> String {
@@ -6523,6 +6529,31 @@ mod tests {
         );
     }
 
+    /// Windows cannot open a directory as a file: the local store answers
+    /// "access denied" where Unix answers `NotFound`. A directory is not an
+    /// object on either, and a denial on anything else stays an error.
+    #[test]
+    fn a_denied_open_of_a_directory_is_no_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("object");
+        std::fs::write(&file, "x").unwrap();
+        let adapter = ObjectStorageAdapter::local();
+        let denied = || object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        assert!(adapter.head_found_no_object(dir.path().to_str().unwrap(), &denied()));
+        assert!(!adapter.head_found_no_object(file.to_str().unwrap(), &denied()));
+        assert!(
+            !adapter.head_found_no_object(dir.path().join("missing").to_str().unwrap(), &denied())
+        );
+        let other = object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        };
+        assert!(!adapter.head_found_no_object(dir.path().to_str().unwrap(), &other));
+    }
+
     /// list_dir output is anchored on the INPUT dir_uri, so `file://`
     /// anchors and paths with spaces round-trip byte-identically into
     /// read_text — the cluster store passes file://-schemed roots.
@@ -6770,14 +6801,22 @@ mod tests {
 
     #[test]
     fn normalize_root_uri_preserves_local_s3_and_azure_shapes() {
-        assert_eq!(
-            normalize_root_uri("/tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
-        assert_eq!(
-            normalize_root_uri("file:///tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
+        // A rooted path is absolute with its drive on Windows.
+        let (path, uri, spelled) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph/",
+                "file:///C:/tmp/omnigraph/",
+                "C:/tmp/omnigraph",
+            )
+        } else {
+            (
+                "/tmp/omnigraph/",
+                "file:///tmp/omnigraph/",
+                "/tmp/omnigraph",
+            )
+        };
+        assert_eq!(normalize_root_uri(path).unwrap(), spelled);
+        assert_eq!(normalize_root_uri(uri).unwrap(), spelled);
         assert_eq!(
             normalize_root_uri("s3://bucket/prefix/").unwrap(),
             "s3://bucket/prefix"
@@ -6802,14 +6841,21 @@ mod tests {
 
     #[test]
     fn join_uri_handles_local_file_s3_and_azure_roots() {
-        assert_eq!(
-            join_uri("/tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
-        assert_eq!(
-            join_uri("file:///tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
+        let (path, uri, joined) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph",
+                "file:///C:/tmp/omnigraph",
+                "C:/tmp/omnigraph/_schema.pg",
+            )
+        } else {
+            (
+                "/tmp/omnigraph",
+                "file:///tmp/omnigraph",
+                "/tmp/omnigraph/_schema.pg",
+            )
+        };
+        assert_eq!(join_uri(path, "_schema.pg"), joined);
+        assert_eq!(join_uri(uri, "_schema.pg"), joined);
         assert_eq!(
             join_uri("s3://bucket/prefix", "_schema.pg"),
             "s3://bucket/prefix/_schema.pg"
@@ -8513,6 +8559,7 @@ mod tests {
         let inner = outer.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("a"), b"base a").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut pairs = vec![
             (outer.clone(), outer.clone()),
             (outer.clone(), inner.join("new")),

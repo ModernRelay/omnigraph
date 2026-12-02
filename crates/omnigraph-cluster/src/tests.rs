@@ -71,6 +71,19 @@ pub(crate) fn identity_fixture() -> tempfile::TempDir {
     dir
 }
 
+/// A directory's `file://` URI, through the one conversion the product uses:
+/// `format!("file://{}", path.display())` is not a URI on Windows.
+pub(crate) fn file_uri(path: &Path) -> String {
+    omnigraph_storage::LocalRoot::from_path(path)
+        .unwrap()
+        .to_file_uri()
+}
+
+/// [`file_uri`] with the trailing `/` an external Blob base carries.
+pub(crate) fn file_dir_uri(path: &Path) -> String {
+    format!("{}/", file_uri(path))
+}
+
 async fn apply_identity_fixture(dir: &Path) -> DeploymentResult {
     let caller = DeploymentCaller::storage_owner(None);
     let applied = apply_deployment(dir, None, &caller, |_, _, _| {})
@@ -683,10 +696,10 @@ graphs:
       allow:
         - base: S3://Assets-Bucket/knowledge
           scope: server_safe
-        - base: file://{}
+        - base: {}
           scope: embedded_only
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -750,7 +763,7 @@ graphs:
         - base: s3://assets/knowledge/images/
           scope: server_safe
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -796,7 +809,7 @@ fn external_blob_config_rejects_bases_overlapping_storage_root() {
     let dir = fixture();
     let other_graph = dir.path().join(CLUSTER_GRAPHS_DIR).join("other.omni");
     fs::create_dir_all(&other_graph).unwrap();
-    let file_base = |path: &Path| format!("file://{}/", path.display());
+    let file_base = |path: &Path| file_dir_uri(path);
     let local_config = |root_base: &str, graph_base: &str| {
         format!(
             r#"
@@ -1122,6 +1135,7 @@ async fn serving_snapshot_quarantines_graph_whose_applied_base_overlaps_storage_
 
     let refused = serve::read_snapshot_with_store(
         &store::ClusterStore::for_config_dir(dir.path())
+            .unwrap()
             .with_display_root("s3://assets/a//cluster"),
     )
     .await
@@ -1192,7 +1206,9 @@ async fn serving_snapshot_refuses_overlapping_policy_its_digest_does_not_bind() 
     let ledger = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
 
     let refused = serve::read_snapshot_with_store(
-        &store::ClusterStore::for_config_dir(dir.path()).with_display_root("s3://assets/cluster"),
+        &store::ClusterStore::for_config_dir(dir.path())
+            .unwrap()
+            .with_display_root("s3://assets/cluster"),
     )
     .await
     .unwrap_err();
@@ -1846,7 +1862,7 @@ async fn external_state_backend_plan_rejected() {
 #[tokio::test]
 async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let desired = config::load_desired(dir.path()).desired.unwrap();
     let mut state = config::initial_import_state(&desired);
     let mut observations = store.observations();
@@ -1864,7 +1880,7 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
         format!("{}\n", serde_json::to_string_pretty(&state).unwrap())
     );
     let stamped_dir = fixture();
-    let store = ClusterStore::for_config_dir(stamped_dir.path());
+    let store = ClusterStore::for_config_dir(stamped_dir.path()).unwrap();
     let path = stamped_dir.path().join(CLUSTER_STATE_FILE);
     let mut observations = store.observations();
     state.version = types::STAMPED_LEDGER_VERSION;
@@ -1967,7 +1983,7 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
 #[tokio::test]
 async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let source_digest = sha256_hex(SCHEMA.as_bytes());
     let mut bundle = deployment::DeploymentBundle {
         version: 2,
@@ -3081,6 +3097,10 @@ fn offline_deployment_graph_completion_reserve_covers_maximum_serialized_engine_
     }
 }
 
+// A regular file in place of a directory answers ENOTDIR on Unix; Windows answers
+// NotFound, which is authoritative absence, so the unknown-state probe has no
+// Windows form.
+#[cfg(unix)]
 #[tokio::test]
 async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
     let dir = fixture();
@@ -3105,7 +3125,7 @@ async fn graph_existence_probe_error_preserves_prior_state_and_observation() {
     // return ENOTDIR. That is unknown storage state, not authoritative
     // absence.
     fs::write(dir.path().join(CLUSTER_GRAPHS_DIR), "not a directory").unwrap();
-    let backend = ClusterStore::for_config_dir(dir.path());
+    let backend = ClusterStore::for_config_dir(dir.path()).unwrap();
     let errors = observe_declared_graphs(&desired, &backend, &mut state).await;
 
     assert_eq!(errors, 1);
@@ -3221,7 +3241,7 @@ fn query_payload_path(config_dir: &Path, digest: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn durable_store_payload_writes_verify_existing_bytes_without_overwrite() {
     let dir = fixture();
-    let store = ClusterStore::for_config_dir(dir.path());
+    let store = ClusterStore::for_config_dir(dir.path()).unwrap();
     let kind = ResourceKind::Query {
         graph: "knowledge".to_string(),
         name: "find_person".to_string(),
@@ -4402,10 +4422,13 @@ async fn storage_root_defaults_to_config_dir_layout() {
 }
 
 #[tokio::test]
-async fn storage_root_file_uri_relocates_the_cluster() {
+async fn storage_root_file_uri_relocates_the_cluster_issue_907() {
     let dir = fixture();
     let storage = tempfile::tempdir().unwrap();
-    let storage_path = storage.path().to_string_lossy().to_string();
+    // A space, as in a Windows profile directory such as `C:\Users\Jane Doe`.
+    let storage_root = storage.path().join("cluster storage");
+    fs::create_dir(&storage_root).unwrap();
+    let storage_path = storage_root.to_string_lossy().to_string();
     let mut config = fs::read_to_string(dir.path().join("cluster.yaml")).unwrap();
     config = config.replace(
         "version: 1\n",
@@ -4417,31 +4440,95 @@ async fn storage_root_file_uri_relocates_the_cluster() {
     assert!(out.converged, "{out:?}");
 
     // Everything lives under the declared root; nothing under config dir.
-    assert!(storage.path().join("__cluster/state.json").exists());
-    assert!(applied_graph_path(storage.path(), "knowledge").exists());
-    assert!(storage.path().join(CLUSTER_RESOURCES_DIR).exists());
+    assert!(storage_root.join("__cluster/state.json").exists());
+    assert!(applied_graph_path(&storage_root, "knowledge").exists());
+    assert!(storage_root.join(CLUSTER_RESOURCES_DIR).exists());
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
     assert!(!dir.path().join("graphs").exists());
 
     // Both readers follow the declared root, never the config directory.
     let snapshot = read_serving_snapshot(dir.path()).await.unwrap();
     let bound = read_root_bound_serving_snapshot(dir.path()).await.unwrap();
-    assert_eq!(
-        bound.canonical_root(),
-        format!(
-            "file://{}",
-            fs::canonicalize(storage.path()).unwrap().display()
-        )
-    );
+    let canonical = fs::canonicalize(&storage_root).unwrap();
+    let expected = omnigraph_storage::LocalRoot::from_path(&canonical).unwrap();
+    assert_eq!(bound.canonical_root(), expected.to_file_uri());
+    // The root reads back as the declared directory, through its URI.
+    let local = omnigraph_storage::LocalRoot::parse(bound.canonical_root()).unwrap();
+    assert_eq!(local, expected);
+    assert_eq!(fs::canonicalize(local.as_path()).unwrap(), canonical);
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
 
     assert!(
-        snapshot.graphs[0]
-            .root
-            .starts_with(fs::canonicalize(storage.path()).unwrap()),
+        snapshot.graphs[0].root.starts_with(local.as_path()),
         "{:?}",
         snapshot.graphs[0].root
     );
+}
+
+/// A config directory is one `LocalRoot`: a name holding `#`, `%`, a space or
+/// non-ASCII applies and reads back through its `file://` URI, and a `?` is
+/// refused before any read or write with the raw root in the report.
+#[tokio::test]
+async fn plan_and_apply_follow_a_config_dir_path_with_uri_delimiters_issue_907() {
+    for name in ["og#13", "og%2513", "og 13", "og\u{e9}13"] {
+        let parent = tempdir().unwrap();
+        let dir = parent.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        copy_fixture_files(&dir);
+        let out = apply_identity_fixture(&dir).await;
+        assert!(out.converged, "{name}: {out:?}");
+        assert!(dir.join(CLUSTER_STATE_FILE).exists(), "{name}");
+        let siblings: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            siblings,
+            [std::ffi::OsString::from(name)],
+            "{name}: wrote outside its root"
+        );
+        let bound = read_root_bound_serving_snapshot(&dir).await.unwrap();
+        let local = omnigraph_storage::LocalRoot::parse(bound.canonical_root()).unwrap();
+        assert_eq!(
+            fs::canonicalize(local.as_path()).unwrap(),
+            fs::canonicalize(&dir).unwrap()
+        );
+    }
+    // Windows refuses `?` in a name.
+    if cfg!(unix) {
+        let parent = tempdir().unwrap();
+        let dir = parent.path().join("og?13");
+        fs::create_dir(&dir).unwrap();
+        copy_fixture_files(&dir);
+        let out = plan_config_dir(&dir).await;
+        assert!(!out.ok, "planned a root Lance cannot address");
+        let error = out
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(error.code, "storage_root_invalid", "{error:?}");
+        assert!(error.message.contains("holds '?'"), "{error:?}");
+        assert!(
+            out.state_observations.state_path.contains("og?13"),
+            "a refused root is reported as written: {:?}",
+            out.state_observations.state_path
+        );
+        assert!(store::ClusterStore::for_config_dir(&dir).is_err());
+        assert!(!dir.join("__cluster").exists(), "nothing written");
+    }
+}
+
+fn copy_fixture_files(dir: &Path) {
+    let source = fixture();
+    for file in [
+        "people.pg",
+        "people.gq",
+        "base.policy.yaml",
+        CLUSTER_CONFIG_FILE,
+    ] {
+        fs::copy(source.path().join(file), dir.join(file)).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4454,10 +4541,7 @@ async fn serving_snapshot_reads_converged_cluster() {
         .await
         .expect("converged cluster must serve");
     let bound = read_root_bound_serving_snapshot(dir.path()).await.unwrap();
-    assert_eq!(
-        bound.canonical_root(),
-        format!("file://{}", fs::canonicalize(dir.path()).unwrap().display())
-    );
+    assert_eq!(bound.canonical_root(), file_uri(dir.path()));
     assert_eq!(bound.snapshot().state_cas, snapshot.state_cas);
     let direct = read_serving_snapshot_from_storage(bound.canonical_root())
         .await
@@ -4516,10 +4600,10 @@ graphs:
       allow:
         - base: s3://assets-bucket/knowledge
           scope: server_safe
-        - base: file://{}
+        - base: {}
           scope: embedded_only
 "#,
-            embedded.display()
+            file_uri(&embedded)
         ),
     )
     .unwrap();
@@ -4793,7 +4877,7 @@ async fn serving_snapshot_reads_applied_empty_cluster() {
     let digest = applied.config_digest.clone().unwrap();
     let bytes = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let canonical_root = format!("file://{}", fs::canonicalize(dir.path()).unwrap().display());
+    let canonical_root = file_uri(dir.path());
     // Only the root locator comes from desired config at boot. An unapplied
     // graph addition must not change this valid empty applied revision.
     fs::write(
