@@ -119,11 +119,9 @@ impl BranchAuthorityCache {
     }
 
     /// Install `next` as the entry of its branch, unless the entry held now
-    /// is newer: `next` replaces an entry it was derived from (`derived_from`,
-    /// the entry a refresh or publication copied), an entry it supersedes
-    /// within one lifetime (`ManifestIncarnation::supersedes`), or no entry;
-    /// it never replaces a newer version of its lifetime, nor a lifetime
-    /// another install has already left. Returns the installed view, or
+    /// is newer: `next` replaces no entry, or an entry
+    /// [`GraphCoordinator::may_replace`] allows (`derived_from` is the entry a
+    /// refresh or publication copied). Returns the installed view, or
     /// `next` itself when the newer entry stays.
     pub(crate) fn install(
         &self,
@@ -136,12 +134,7 @@ impl BranchAuthorityCache {
             let mut entries = self.lock();
             let replaces = match entries.get(&branch) {
                 None => true,
-                Some(held) => {
-                    derived_from.is_some_and(|derived| Arc::ptr_eq(held, derived))
-                        || next
-                            .manifest_incarnation()
-                            .supersedes(&held.manifest_incarnation())
-                }
+                Some(held) => next.may_replace(held, derived_from),
             };
             if !replaces {
                 return next;

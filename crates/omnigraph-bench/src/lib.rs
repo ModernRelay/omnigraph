@@ -5,18 +5,30 @@
 //! experiment identity. Legacy case/suite readers are retained. The local runner consumes those resolved plans, canonical JSON is
 //! the durable telemetry authority, and OmniGraph provides a disposable query
 //! projection over that archive. Cloud orchestration is a later harness slice.
+//!
+//! Three levels, each inside the one before. The harness is this crate: it
+//! plans the points, prepares and resets the fixture, runs each repetition in
+//! a fresh process, verifies, and writes the record. The host (`BenchHost` in
+//! [`gqt_runner`]) runs one frozen GQT program inside that process and times
+//! the selected step. The driver ([`driver`]) issues the statements of a
+//! measured block, and runs only when the selected step is one.
+#![recursion_limit = "512"]
 
 pub mod archive;
 pub mod branch_merge;
 pub mod case;
 pub mod catalog;
+pub mod check;
 pub mod counting;
 pub mod dataset_cache;
 pub mod dataset_identity;
 #[doc(hidden)]
 pub mod dataset_worker;
 pub mod discovery;
+pub mod driver;
 pub mod environment;
+mod executable;
+pub mod export;
 pub mod fixture_reference;
 #[doc(hidden)]
 #[cfg(test)]
@@ -24,17 +36,22 @@ pub mod fixture_worker;
 pub mod gqt_case;
 #[doc(hidden)]
 pub mod gqt_evidence;
+#[cfg(unix)]
+mod gqt_owned_server;
 #[doc(hidden)]
 pub mod gqt_protocol;
 pub mod gqt_record;
 pub mod gqt_runner;
 pub mod gqt_served;
+#[cfg(unix)]
+mod gqt_server_process;
 mod gqt_supervisor;
 #[doc(hidden)]
 pub mod gqt_worker;
 pub mod legacy;
 pub mod machine;
 pub mod model;
+pub mod not_finished;
 mod preparation;
 pub mod projection;
 pub mod real_graph;
@@ -46,6 +63,7 @@ pub mod reset;
 pub mod runner;
 #[doc(hidden)]
 pub mod source_provenance;
+pub mod store;
 pub mod suite;
 #[cfg(test)]
 mod supervisor;
@@ -62,6 +80,7 @@ pub use fixture_reference::{
     normalize_fixture_reference, parse_fixture_reference,
 };
 pub use model::{Diagnostic, DiagnosticSeverity, ValidationOutcome};
+pub use not_finished::{NotFinishedBudget, NotFinishedRun};
 pub use runner::{BuildEvidence, RUNNER_OUTPUT_VERSION, RunnerError};
 pub use suite::{
     ResolvedRun, ResolvedSuite, SuiteRunV1, SuiteV1, load_suite, parse_suite, validate_suite,

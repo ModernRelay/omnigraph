@@ -69,6 +69,35 @@ pub struct LoadReceipt {
     /// A JSONL load's planner document per table it validated, in table
     /// order; a `load csv` statement's one document is `plan`.
     pub validated: Vec<omnigraph_planner::explain::Explain>,
+    /// What the index check after the load found; see [`LoadIndexStatus`].
+    pub index_status: LoadIndexStatus,
+}
+
+/// The declared indexes of the types a load touched, read from the branch
+/// after the load published: a load builds no index, so a loaded type reports
+/// `missing` until `index build`. The check is a read of a load that already
+/// succeeded, so its failure is a value here, never a failed load, and a
+/// failed check is distinguishable from a clean one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LoadIndexStatus {
+    /// The check did not run (a receipt not yet assembled).
+    #[default]
+    NotChecked,
+    /// The check ran: the indexes whose state asks for action
+    /// ([`crate::db::IndexState::needs_attention`]); empty when none does.
+    Checked(Vec<crate::db::IndexStatus>),
+    /// The check failed; the message says why. The load itself succeeded.
+    Failed(String),
+}
+
+impl LoadIndexStatus {
+    /// The indexes asking for action, when the check ran.
+    pub fn checked(&self) -> Option<&[crate::db::IndexStatus]> {
+        match self {
+            Self::Checked(indexes) => Some(indexes),
+            Self::NotChecked | Self::Failed(_) => None,
+        }
+    }
 }
 
 impl LoadReceipt {
@@ -264,6 +293,40 @@ decide_seam! {
 }
 
 impl Omnigraph {
+    fn enforce_load_change(&self, branch: &str, actor: Option<&str>) -> Result<()> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::Change,
+            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
+            actor,
+        )
+    }
+
+    async fn load_destination_missing(&self, branch: &str) -> Result<bool> {
+        let branches = self.branch_list().await.map_err(OmniError::before_effect)?;
+        Ok(!branches.iter().any(|name| name == branch))
+    }
+
+    /// Authorize a direct load before its explicit writer claim can displace
+    /// another writer. A load that creates its destination needs both change
+    /// on that branch and branch creation from its base, and claims `main`
+    /// for the new branch row. An existing destination needs only change.
+    pub async fn load_claim_branch<'a>(
+        &self,
+        branch: &'a str,
+        base: Option<&str>,
+        actor: Option<&str>,
+    ) -> Result<&'a str> {
+        self.enforce_load_change(branch, actor)?;
+        if let Some(base) = base
+            && branch != "main"
+            && self.load_destination_missing(branch).await?
+        {
+            self.enforce_branch_create_from(base, branch, actor)?;
+            return Ok("main");
+        }
+        Ok(branch)
+    }
+
     fn normalize_load_scope(
         branch: &str,
         base: Option<&str>,
@@ -391,6 +454,10 @@ impl Session {
         mode: LoadMode,
         actor_id: Option<&str>,
     ) -> Result<LoadReceipt> {
+        // The embedded API applies no source bound of its own: the lenient
+        // loader keeps its bulk-replacement contract (an `overwrite` may exceed
+        // the keyed envelope) and the strict batch keeps its parse and Arrow
+        // accounting. The doors that carry a source (CLI, HTTP, MCP) bound it.
         self.load_input_as(
             branch,
             base,
@@ -513,11 +580,7 @@ impl Omnigraph {
         // checks `BranchCreate` — both authorities are genuinely needed
         // for "load into a fresh branch", so the layered check is
         // correct, not redundant.
-        self.enforce(
-            omnigraph_policy::PolicyAction::Change,
-            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
-            actor_id,
-        )?;
+        self.enforce_load_change(branch, actor_id)?;
         let (requested, base_branch) = Self::normalize_load_scope(branch, base)?;
         // Keep the full load state machine off the stack of every public
         // wrapper and its callers; policy and scope checks precede allocation.
@@ -557,32 +620,15 @@ impl Omnigraph {
         // Fork-if-missing only when a base branch was explicitly given.
         // `requested == None` is `main`, which always exists.
         let mut branch_created = false;
-        if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref()) {
-            let exists = self
-                .branch_list()
-                .await
-                .map_err(OmniError::before_effect)?
-                .iter()
-                .any(|name| name == target);
-            if !exists {
-                // Thread the actor through to the implicit BranchCreate so
-                // policy decisions match what an explicit `branch_create_from_as`
-                // call would see. Calling the no-actor variant here would
-                // bypass BranchCreate enforcement when policy is installed —
-                // the footgun guard catches that case too, but threading is
-                // the correct fix.
-                self.branch_create_from_as(
-                    crate::db::ReadTarget::branch(base_name),
-                    target,
-                    actor_id,
-                )
+        if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref())
+            && self.load_destination_missing(target).await?
+        {
+            self.branch_create_from_as(crate::db::ReadTarget::branch(base_name), target, actor_id)
                 .await?;
-                branch_created = true;
-                // DST window (loader walk D1 → D2): the implicit fork is
-                // durable, the load has not begun.
-                fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
-                    .map_err(OmniError::after_earlier_publication)?;
-            }
+            branch_created = true;
+            // The implicit fork is durable before the load stages its rows.
+            fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
+                .map_err(OmniError::after_earlier_publication)?;
         }
         // Direct-to-target writes: no Run state machine, no `__run__` staging
         // branch. Cross-table OCC is enforced by the publisher's
@@ -612,7 +658,47 @@ impl Omnigraph {
         receipt.result.branch = requested.unwrap_or_else(|| "main".to_string());
         receipt.result.base_branch = base_branch;
         receipt.result.branch_created = branch_created;
+        receipt.index_status = self
+            .load_index_status(&receipt.result, &receipt.commit.graph_commit_id)
+            .await;
         Ok(receipt)
+    }
+}
+
+impl Omnigraph {
+    /// The declared indexes of the types `loaded` touched whose state asks for
+    /// action, on the branch it landed on. The load is already published, so a
+    /// failed check is logged and reported as [`LoadIndexStatus::Failed`],
+    /// never as a failed load.
+    async fn load_index_status(&self, loaded: &LoadResult, commit_id: &str) -> LoadIndexStatus {
+        let touched: std::collections::BTreeSet<String> = loaded
+            .nodes_loaded
+            .keys()
+            .map(|name| format!("node:{name}"))
+            .chain(
+                loaded
+                    .edges_loaded
+                    .keys()
+                    .map(|name| format!("edge:{name}")),
+            )
+            .collect();
+        // Unprobed: this runs after every load, so it stays a metadata read.
+        // At the load's own commit: a commit that lands afterwards (an index
+        // build, another load) is not this load's state.
+        match self
+            .index_status_unprobed_at_commit(&loaded.branch, commit_id, Some(&touched))
+            .await
+        {
+            Ok(report) => LoadIndexStatus::Checked(report.needing_attention().cloned().collect()),
+            Err(error) => {
+                tracing::warn!(
+                    branch = %loaded.branch,
+                    error = %error,
+                    "load: the index status check after the load failed"
+                );
+                LoadIndexStatus::Failed(error.to_string())
+            }
+        }
     }
 }
 
@@ -648,6 +734,45 @@ impl Session {
         self.load_as_with_receipt(branch, base, &data, mode, actor_id)
             .await
     }
+
+    /// [`read_load_source_file`] under this session's `load_source_max_bytes`.
+    pub fn read_load_source_file(&self, path: &str) -> Result<String> {
+        read_load_source_file(path, self.settings().load_source_max_bytes())
+    }
+}
+
+/// Read a JSONL source file for a load under the one source rule: its length,
+/// from file metadata, is checked against `limit` (`load_source_max_bytes`)
+/// before a byte is read, and the read itself stops one byte past the limit,
+/// so a file that grows between the check and the read is still refused
+/// without being held whole. Needs no open graph, so a caller can refuse
+/// before it opens storage.
+pub fn read_load_source_file(path: &str, limit: u64) -> Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(OmniError::Io)?;
+    check_load_source_len(file.metadata().map_err(OmniError::Io)?.len(), limit)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(OmniError::Io)?;
+    check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|error| {
+        OmniError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.utf8_error(),
+        ))
+    })
+}
+
+/// Refuse a load source of `len` bytes over `limit`, the session's
+/// `load_source_max_bytes`. Every door that reads a JSONL source calls this
+/// before it parses; the refusal is `resource_limit` with the resource
+/// `load_source_bytes`, whose text names the setting and the CSV bulk path.
+pub fn check_load_source_len(len: u64, limit: u64) -> Result<()> {
+    if len > limit {
+        return Err(OmniError::load_source_over_budget(limit, len));
+    }
+    Ok(())
 }
 
 impl Omnigraph {
@@ -1366,6 +1491,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         plan: load_plan,
         executed,
         validated,
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 
@@ -1496,6 +1622,7 @@ async fn load_csv_overwrite_plan(
         plan: Some(explain),
         executed,
         validated: Vec::new(),
+        index_status: LoadIndexStatus::NotChecked,
     })
 }
 
@@ -2909,17 +3036,6 @@ fn validate_required_row_string<'a>(
             "input entity of type '{type_name}' requires explicit field '{field}'"
         ))),
     }
-}
-
-// Single-row test shim over `preflight_strict_row_arrow_bytes_with_limit`,
-// kept next to the strict-row staged-write preflight helpers.
-#[cfg(test)]
-#[allow(dead_code)]
-fn preflight_strict_row_arrow_bytes(
-    schema: &arrow_schema::Schema,
-    object: &serde_json::Map<String, JsonValue>,
-) -> Result<()> {
-    preflight_strict_row_arrow_bytes_with_limit(schema, object, KEYED_WRITE_MAX_BYTES)
 }
 
 #[cfg(test)]

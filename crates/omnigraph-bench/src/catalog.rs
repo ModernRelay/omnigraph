@@ -2,15 +2,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::case::{
-    Attribution, Backend, LocalFilesystem, LocalStorageClass, Protocol, ResetMode, Schedule, Timer,
-    ValidatedCase,
+    Attribution, Backend, LocalFilesystem, LocalStorageClass, NetworkPosition, Protocol, ResetMode,
+    Schedule, Timer, ValidatedCase,
 };
-use crate::gqt_case::{
-    self, GqtCaseV1, GqtEnvironment, GqtFixture, GqtScenario, GqtWorkload, MeasuredStep, PlannedGqt,
-};
+use crate::gqt_case::{self, GqtEnvironment, GqtFixture, MeasuredStep, PlannedGqt, ScenarioCase};
 use crate::model::{Diagnostic, declared_version, read_yaml_file, strict_yaml, valid_kebab_id};
 use crate::suite::{
     MAX_REPETITIONS_PER_CASE, MAX_SUITE_RUNS, MAX_TOTAL_REPETITIONS, ResolvedRun, ResolvedSuite,
@@ -27,7 +25,7 @@ pub struct ConfigV2 {
     pub defaults: Defaults,
     pub scenarios: Vec<Scenario>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub groups: BTreeMap<String, Vec<String>>,
+    pub suites: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub run: Vec<String>,
 }
@@ -37,14 +35,6 @@ pub struct ConfigV2 {
 pub struct Defaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetitions: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "deadline",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deadline_seconds: Option<Option<u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<GqtEnvironment>,
     #[serde(default, skip_serializing_if = "ProtocolOverrides::is_empty")]
     pub protocol: ProtocolOverrides,
 }
@@ -58,10 +48,6 @@ impl ProtocolOverrides {
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
-}
-
-fn deadline<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u64>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,29 +84,43 @@ pub struct Scenario {
     pub id: String,
     pub fixture: FixtureInput,
     pub workload: PathBuf,
-    pub measured_step: MeasuredStep,
+    /// Absent when the workload's `--- concurrent measured` block is the
+    /// measured step: the loader reads the ordinal and the text off the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_step: Option<MeasuredStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetitions: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "deadline",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deadline_seconds: Option<Option<u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<GqtEnvironment>,
     #[serde(default, skip_serializing_if = "ProtocolOverrides::is_empty")]
     pub protocol: ProtocolOverrides,
 }
 impl Scenario {
-    pub fn expand(&self, defaults: &Defaults) -> (GqtCaseV1, u32) {
-        let environment = self
-            .environment
-            .clone()
-            .or_else(|| defaults.environment.clone())
-            .unwrap_or_else(local_environment);
+    /// The repetitions this scenario asks for, its own or the defaults'.
+    pub fn repetitions(&self, defaults: &Defaults) -> u32 {
+        self.repetitions.or(defaults.repetitions).unwrap_or(5)
+    }
+
+    /// The case as one experiment: the scenario names what is measured, the
+    /// run's `environment` names where, and the reset level follows it
+    /// unless the protocol overrides say otherwise. The catalog's defaults
+    /// describe the embedded protocol; a served point derives `reset: none`
+    /// and `attribution: off`, which only the scenario's own block overrides.
+    pub fn expand(&self, defaults: &Defaults, environment: &GqtEnvironment) -> (ScenarioCase, u32) {
+        self.expand_with(defaults, environment, None)
+    }
+
+    /// [`expand`](Self::expand) with the reset level a `--store` run asks
+    /// for: the scenario's own pin wins, then the run's, then the one the
+    /// environment derives. A clone point derives `attribution: off`, since
+    /// the product's process boundary hides the merge phases.
+    pub fn expand_with(
+        &self,
+        defaults: &Defaults,
+        environment: &GqtEnvironment,
+        run_reset: Option<ResetMode>,
+    ) -> (ScenarioCase, u32) {
+        let environment = environment.clone();
         let served = environment.target == crate::gqt_case::Target::Server;
-        let reset = if served {
+        let derived = if served {
             ResetMode::None
         } else {
             match environment.backend {
@@ -128,22 +128,25 @@ impl Scenario {
                     filesystem: LocalFilesystem::Apfs,
                     ..
                 } => ResetMode::LocalClonefile,
-                _ => ResetMode::PlainCopy,
+                Backend::LocalFs { .. } => ResetMode::PlainCopy,
+                Backend::S3 { .. } => ResetMode::Clone,
             }
         };
+        let reset = self.protocol.reset.or(run_reset).unwrap_or(derived);
+        let restored = !served && reset != ResetMode::Clone;
+        fn embedded_default<T>(restored: bool, value: Option<T>) -> Option<T> {
+            if restored { value } else { None }
+        }
         let protocol = Protocol {
-            deadline_seconds: self
-                .deadline_seconds
-                .or(defaults.deadline_seconds)
-                .unwrap_or(Some(60)),
+            deadline_seconds: None,
             attribution: self
                 .protocol
                 .attribution
-                .or(defaults.protocol.attribution)
-                .unwrap_or(if served {
-                    Attribution::Off
-                } else {
+                .or(embedded_default(restored, defaults.protocol.attribution))
+                .unwrap_or(if restored {
                     Attribution::PerPhase
+                } else {
+                    Attribution::Off
                 }),
             schedule: self
                 .protocol
@@ -153,8 +156,9 @@ impl Scenario {
             reset: self
                 .protocol
                 .reset
-                .or(defaults.protocol.reset)
-                .unwrap_or(reset),
+                .or(run_reset)
+                .or(embedded_default(restored, defaults.protocol.reset))
+                .unwrap_or(derived),
             timer: self
                 .protocol
                 .timer
@@ -162,20 +166,26 @@ impl Scenario {
                 .unwrap_or(Timer::Monotonic),
         };
         (
-            GqtCaseV1 {
-                version: 1,
+            ScenarioCase {
                 id: self.id.clone(),
-                scenario: GqtScenario::GqtV1,
                 fixture: self.fixture.definition(),
-                workload: GqtWorkload {
-                    queries: self.workload.clone(),
-                    measured_step: self.measured_step.clone(),
-                },
+                queries: self.workload.clone(),
+                step: self.measured_step.clone(),
                 environment,
                 protocol,
             },
-            self.repetitions.or(defaults.repetitions).unwrap_or(5),
+            self.repetitions(defaults),
         )
+    }
+}
+
+/// The served environment a `--server` run supplies: the receipt's backend
+/// at the position the run declares.
+pub fn served_environment(backend: Backend, network_position: NetworkPosition) -> GqtEnvironment {
+    GqtEnvironment {
+        backend,
+        target: crate::gqt_case::Target::Server,
+        network_position,
     }
 }
 
@@ -198,8 +208,12 @@ pub struct Catalog {
 }
 impl Catalog {
     pub fn load(path: &Path) -> Result<Self, Vec<Diagnostic>> {
-        let metadata =
-            std::fs::metadata(path).map_err(|e| vec![error("config_read_error", e.to_string())])?;
+        let metadata = std::fs::metadata(path).map_err(|e| {
+            vec![error(
+                "config_read_error",
+                format!("{}: {e}", path.display()),
+            )]
+        })?;
         if !metadata.is_file() {
             return Err(vec![error(
                 "invalid_config_file",
@@ -261,6 +275,12 @@ impl Catalog {
         })
     }
 
+    /// The scenario ids a selector names: one scenario, one suite, or the
+    /// catalog's run list.
+    pub fn selection(&self, selector: Option<&str>) -> Result<Vec<String>, Vec<Diagnostic>> {
+        select(&self.definition, selector)
+    }
+
     pub fn scenario(&self, id: &str) -> Result<&Scenario, Vec<Diagnostic>> {
         self.definition
             .scenarios
@@ -274,55 +294,121 @@ impl Catalog {
             })
     }
 
+    /// The scenario planned in the host's local default environment.
     pub fn plan(&self, id: &str) -> Result<PlannedGqt, Vec<Diagnostic>> {
+        self.plan_in(id, &local_environment())
+    }
+
+    pub fn plan_in(
+        &self,
+        id: &str,
+        environment: &GqtEnvironment,
+    ) -> Result<PlannedGqt, Vec<Diagnostic>> {
+        self.plan_with(id, environment, None)
+    }
+
+    /// [`plan_in`](Self::plan_in) under the reset level a `--store` run asks for.
+    pub fn plan_with(
+        &self,
+        id: &str,
+        environment: &GqtEnvironment,
+        run_reset: Option<ResetMode>,
+    ) -> Result<PlannedGqt, Vec<Diagnostic>> {
+        let mut points = self.points_with(id, environment, run_reset)?.plans;
+        Ok(points.swap_remove(0))
+    }
+
+    /// The scenario's points in the host's local default environment.
+    pub fn points(&self, id: &str) -> Result<gqt_case::ScenarioPoints, Vec<Diagnostic>> {
+        self.points_with(id, &local_environment(), None)
+    }
+
+    /// The repetitions every point of `scenario` runs when the command line
+    /// names none: the entry's, else its workload's `--- bench` section's,
+    /// else the defaults'.
+    pub fn repetitions(&self, scenario: &Scenario, points: &gqt_case::ScenarioPoints) -> u32 {
+        scenario
+            .repetitions
+            .or(points.repetitions)
+            .or(self.definition.defaults.repetitions)
+            .unwrap_or(5)
+    }
+
+    /// Every point the scenario plans: one per value its workload sweeps,
+    /// one for a workload that sweeps nothing.
+    pub fn points_with(
+        &self,
+        id: &str,
+        environment: &GqtEnvironment,
+        run_reset: Option<ResetMode>,
+    ) -> Result<gqt_case::ScenarioPoints, Vec<Diagnostic>> {
         let scenario = self.scenario(id)?;
-        let (definition, _) = scenario.expand(&self.definition.defaults);
-        gqt_case::load_with_root(&self.path, definition, &self.root)
+        let (case, _) = scenario.expand_with(&self.definition.defaults, environment, run_reset);
+        gqt_case::load_points(&self.path, case, &self.root)
             .map_err(|message| vec![Diagnostic::error("invalid_scenario", id, message)])
     }
 
+    /// The selection resolved in the host's local default environment.
     pub fn resolve(
         &self,
         selector: Option<&str>,
         repetitions: Option<u32>,
     ) -> Result<ResolvedSuite, Vec<Diagnostic>> {
+        self.resolve_in(selector, repetitions, &local_environment())
+    }
+
+    pub fn resolve_in(
+        &self,
+        selector: Option<&str>,
+        repetitions: Option<u32>,
+        environment: &GqtEnvironment,
+    ) -> Result<ResolvedSuite, Vec<Diagnostic>> {
+        self.resolve_with(selector, repetitions, environment, None)
+    }
+
+    /// [`resolve_in`](Self::resolve_in) under the reset level a `--store` run asks for.
+    pub fn resolve_with(
+        &self,
+        selector: Option<&str>,
+        repetitions: Option<u32>,
+        environment: &GqtEnvironment,
+        run_reset: Option<ResetMode>,
+    ) -> Result<ResolvedSuite, Vec<Diagnostic>> {
         let ids = select(&self.definition, selector)?;
-        let configured: Vec<_> = ids
-            .iter()
-            .map(|id| {
-                let scenario = self.scenario(id)?;
-                let repetitions =
-                    repetitions.unwrap_or(scenario.expand(&self.definition.defaults).1);
-                check_repetitions(repetitions)?;
-                Ok((id, repetitions))
-            })
-            .collect::<Result<_, Vec<Diagnostic>>>()?;
-        if configured
-            .iter()
-            .map(|(_, reps)| u64::from(*reps))
-            .sum::<u64>()
-            > MAX_TOTAL_REPETITIONS
-        {
-            return Err(vec![error(
-                "repetition_budget_exceeded",
-                "selection exceeds 100000 repetitions",
-            )]);
-        }
+        self.admit_named_repetitions(&ids, repetitions)?;
         let mut runs = Vec::with_capacity(ids.len());
         let mut identities = BTreeSet::new();
-        for (id, repetitions) in configured {
-            let plan = self.plan(id)?;
-            if !identities.insert(plan.planned_sha256.clone()) {
-                return Err(vec![error(
-                    "duplicate_planned_identity",
-                    format!("scenario '{id}' duplicates an experiment in this selection"),
-                )]);
+        let mut total = 0u64;
+        for id in &ids {
+            let scenario = self.scenario(id)?;
+            let points = self.points_with(id, environment, run_reset)?;
+            let repetitions = repetitions.unwrap_or_else(|| self.repetitions(scenario, &points));
+            check_repetitions(repetitions)?;
+            for plan in points.plans {
+                total += u64::from(repetitions);
+                if total > MAX_TOTAL_REPETITIONS {
+                    return Err(budget_exceeded());
+                }
+                if runs.len() == MAX_SUITE_RUNS {
+                    return Err(vec![error(
+                        "selection_budget_exceeded",
+                        format!(
+                            "the selection plans more than {MAX_SUITE_RUNS} runs; a swept scenario is one run per value"
+                        ),
+                    )]);
+                }
+                if !identities.insert(plan.planned_sha256.clone()) {
+                    return Err(vec![error(
+                        "duplicate_planned_identity",
+                        format!("scenario '{id}' duplicates an experiment in this selection"),
+                    )]);
+                }
+                runs.push(ResolvedRun {
+                    case_path: self.path.clone(),
+                    repetitions,
+                    case: ValidatedCase::Gqt(plan),
+                });
             }
-            runs.push(ResolvedRun {
-                case_path: self.path.clone(),
-                repetitions,
-                case: ValidatedCase::Gqt(plan),
-            });
         }
         Ok(ResolvedSuite {
             definition: SuiteV1 {
@@ -334,6 +420,35 @@ impl Catalog {
             runs,
         })
     }
+
+    /// Refuses, before any source is read, a selection that exceeds the
+    /// budget by the repetitions the command line and the entries name alone;
+    /// a workload's own count and its swept points are added once it is read.
+    fn admit_named_repetitions(
+        &self,
+        ids: &[String],
+        repetitions: Option<u32>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let mut least = 0u64;
+        for id in ids {
+            let named = repetitions.or(self.scenario(id)?.repetitions);
+            if let Some(named) = named {
+                check_repetitions(named)?;
+            }
+            least += u64::from(named.unwrap_or(1));
+        }
+        if least > MAX_TOTAL_REPETITIONS {
+            return Err(budget_exceeded());
+        }
+        Ok(())
+    }
+}
+
+fn budget_exceeded() -> Vec<Diagnostic> {
+    vec![error(
+        "repetition_budget_exceeded",
+        "selection exceeds 100000 repetitions",
+    )]
 }
 
 pub fn find_config(explicit: Option<&Path>) -> Result<PathBuf, Vec<Diagnostic>> {
@@ -372,13 +487,13 @@ fn check_repetitions(value: u32) -> Result<(), Vec<Diagnostic>> {
 fn validate(config: &ConfigV2) -> Result<(), Vec<Diagnostic>> {
     if config.scenarios.is_empty()
         || config.scenarios.len() > MAX_SUITE_RUNS
-        || config.groups.len() > MAX_SUITE_RUNS
+        || config.suites.len() > MAX_SUITE_RUNS
         || config.run.len() > MAX_SUITE_RUNS
     {
         return Err(vec![error(
             "invalid_catalog_size",
             format!(
-                "config requires 1..={MAX_SUITE_RUNS} scenarios and at most {MAX_SUITE_RUNS} groups"
+                "config requires 1..={MAX_SUITE_RUNS} scenarios and at most {MAX_SUITE_RUNS} suites"
             ),
         )]);
     }
@@ -396,13 +511,13 @@ fn validate(config: &ConfigV2) -> Result<(), Vec<Diagnostic>> {
                 ),
             )]);
         }
-        let (definition, repetitions) = scenario.expand(&config.defaults);
+        let (case, repetitions) = scenario.expand(&config.defaults, &local_environment());
         check_repetitions(repetitions)?;
-        gqt_case::validate_definition(&definition)
+        case.validate()
             .map_err(|e| vec![Diagnostic::error("invalid_scenario", &scenario.id, e)])?;
-        for path in fixture_paths(&definition.fixture)
+        for path in fixture_paths(&case.fixture)
             .into_iter()
-            .chain([definition.workload.queries.as_path()])
+            .chain([case.queries.as_path()])
         {
             if path.is_absolute()
                 || path.as_os_str().is_empty()
@@ -418,25 +533,25 @@ fn validate(config: &ConfigV2) -> Result<(), Vec<Diagnostic>> {
             }
         }
     }
-    for (name, members) in &config.groups {
+    for (name, members) in &config.suites {
         if !valid_kebab_id(name) || name.len() > 128 || names.contains(name.as_str()) {
             return Err(vec![error(
-                "invalid_group_id",
-                format!("group '{name}' must be unique kebab-case, distinct from scenario IDs"),
+                "invalid_suite_id",
+                format!("suite '{name}' must be unique kebab-case, distinct from scenario IDs"),
             )]);
         }
         if members.is_empty() || members.len() > MAX_SUITE_RUNS {
             return Err(vec![error(
-                "invalid_group_size",
-                format!("group '{name}' is empty or too large"),
+                "invalid_suite_size",
+                format!("suite '{name}' is empty or too large"),
             )]);
         }
         let mut seen = BTreeSet::new();
         for id in members {
             if !names.contains(id.as_str()) || !seen.insert(id) {
                 return Err(vec![error(
-                    "invalid_group_member",
-                    format!("group '{name}' has duplicate or unknown scenario '{id}'"),
+                    "invalid_suite_member",
+                    format!("suite '{name}' has duplicate or unknown scenario '{id}'"),
                 )]);
             }
         }
@@ -454,21 +569,21 @@ fn select(config: &ConfigV2, selector: Option<&str>) -> Result<Vec<String>, Vec<
     if selectors.is_empty() {
         return Err(vec![error(
             "empty_selection",
-            "supply a scenario/group name or an explicit run list in the config",
+            "supply a suite or scenario name or an explicit run list in the config",
         )]);
     }
     let names: BTreeSet<_> = config.scenarios.iter().map(|s| s.id.as_str()).collect();
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
     for selector in selectors {
-        let members = if let Some(members) = config.groups.get(selector) {
+        let members = if let Some(members) = config.suites.get(selector) {
             members.clone()
         } else if names.contains(selector) {
             vec![selector.to_owned()]
         } else {
             return Err(vec![error(
                 "unknown_selection",
-                format!("unknown scenario or group '{selector}'"),
+                format!("unknown suite or scenario '{selector}'"),
             )]);
         };
         for id in members {

@@ -69,18 +69,25 @@ macro_rules! scenario_tests {
 fn catalog() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks")
 }
+/// The recorded identities were taken on APFS with the clonefile reset.
 fn recorded_catalog() -> crate::catalog::Catalog {
     let mut catalog = crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml")).unwrap();
-    catalog.definition.defaults.environment =
-        Some(GqtEnvironment::embedded(crate::case::Backend::LocalFs {
-            filesystem: crate::case::LocalFilesystem::Apfs,
-            storage_class: crate::case::LocalStorageClass::NvmeSsd,
-        }));
     catalog.definition.defaults.protocol.reset = Some(crate::case::ResetMode::LocalClonefile);
     catalog
 }
+fn apfs_backend() -> crate::case::Backend {
+    crate::case::Backend::LocalFs {
+        filesystem: crate::case::LocalFilesystem::Apfs,
+        storage_class: crate::case::LocalStorageClass::NvmeSsd,
+    }
+}
+fn recorded_environment() -> GqtEnvironment {
+    GqtEnvironment::embedded(apfs_backend())
+}
 fn plan(name: &str) -> PlannedGqt {
-    recorded_catalog().plan(name).unwrap()
+    recorded_catalog()
+        .plan_in(name, &recorded_environment())
+        .unwrap()
 }
 #[derive(Debug, Default)]
 struct Signals {
@@ -202,73 +209,75 @@ async fn retained_unattached_chain(root: &Path) -> (Vec<GraphCommit>, Vec<GraphC
     (chain, published)
 }
 #[test]
-fn original_pairs_and_groups_preserve_pre_migration_identity() {
+fn original_pairs_and_suites_preserve_pre_migration_identity() {
     let catalog = recorded_catalog();
     let baseline: serde_json::Value =
         serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-identity.json")).unwrap();
     let baseline = baseline.as_object().unwrap();
     assert_eq!(baseline.len(), 40);
-    for (id, old) in baseline {
+    let mut fresh = serde_json::Map::new();
+    for id in baseline.keys() {
         let scenario = catalog
             .definition
             .scenarios
             .iter()
             .find(|scenario| scenario.id == *id)
             .unwrap_or_else(|| panic!("original scenario {id} is missing"));
-        let plan = catalog.plan(&scenario.id).unwrap();
+        let plan = catalog
+            .plan_in(&scenario.id, &recorded_environment())
+            .unwrap();
         plan.revalidate().unwrap();
-        assert_eq!(
-            old["planned_sha256"], plan.planned_sha256,
-            "{}",
-            scenario.id
-        );
-        assert_eq!(old["recipe_sha256"], plan.recipe_sha256);
-        assert_eq!(old["workload_sha256"], plan.queries.sha256);
-        assert_eq!(old["needs_indices"], plan.needs_indices);
         let bound = plan
             .bind(
                 &"a".repeat(64),
                 crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
             )
             .unwrap();
-        assert_eq!(old["bound_point_id"], bound.point_id);
-        assert_eq!(
-            old["measured_step"],
-            serde_json::to_value(&plan.definition.workload.measured_step).unwrap()
-        );
-        assert_eq!(
-            old["environment"],
-            serde_json::to_value(&plan.definition.environment).unwrap()
-        );
-        assert_eq!(
-            old["protocol"],
-            serde_json::to_value(&plan.definition.protocol).unwrap()
-        );
-        assert_eq!(
-            old["cache_condition"],
-            serde_json::to_value(&plan.cache_condition).unwrap()
-        );
-        assert_eq!(
-            old["repetitions"],
-            scenario.expand(&catalog.definition.defaults).1
+        fresh.insert(
+            id.clone(),
+            serde_json::json!({
+                "planned_sha256": plan.planned_sha256,
+                "recipe_sha256": plan.recipe_sha256,
+                "needs_indices": plan.needs_indices,
+                "cache_condition": plan.cache_condition,
+                "workload_sha256": plan.queries.sha256,
+                "measured_step": plan.definition.workload.measured_step,
+                "environment": plan.definition.environment,
+                "protocol": plan.definition.protocol,
+                "repetitions": scenario.repetitions(&catalog.definition.defaults),
+                "bound_point_id": bound.point_id,
+            }),
         );
     }
-    let groups: std::collections::BTreeMap<String, Vec<(String, u32)>> =
-        serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-groups.json")).unwrap();
-    assert_eq!(groups.len(), 8);
+    if fresh != *baseline {
+        let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gqt-catalog-identity.candidate.json");
+        std::fs::write(&candidate, serde_json::to_string_pretty(&fresh).unwrap()).unwrap();
+        for (id, old) in baseline {
+            assert_eq!(
+                *old,
+                fresh[id],
+                "{id}: the recorded identity moved; the recomputed baseline is at {}",
+                candidate.display()
+            );
+        }
+    }
+    let suites: std::collections::BTreeMap<String, Vec<(String, u32)>> =
+        serde_json::from_str(include_str!("../tests/fixtures/gqt-catalog-suites.json")).unwrap();
+    assert_eq!(suites.len(), 8);
     let selection = |name: Option<&str>| {
         catalog
-            .resolve(name, None)
+            .resolve_in(name, None, &recorded_environment())
             .unwrap()
             .runs
             .into_iter()
             .map(|run| (run.case.id().to_owned(), run.repetitions))
             .collect::<Vec<_>>()
     };
-    for (group, expected) in &groups {
-        assert_eq!(selection(Some(group)), *expected, "group {group}");
+    for (suite, expected) in &suites {
+        assert_eq!(selection(Some(suite)), *expected, "suite {suite}");
     }
-    assert_eq!(selection(None), groups["local-fast"]);
+    assert_eq!(selection(None), suites["local-fast"]);
     assert_eq!(
         selection(Some("search")),
         vec![
@@ -388,14 +397,14 @@ fn query_shape_catalog_selects_complete_queries_with_bounded_plans() {
     use crate::case::{EnginePreparation, PageCacheCondition, ProcessLifecycle};
 
     let catalog = crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml")).unwrap();
-    for (group, expected) in [
+    for (suite, expected) in [
         ("query-shapes", QUERY_SHAPES.to_vec()),
         (
             "traversal",
             TRAVERSAL_SHAPES.iter().map(|(id, _)| *id).collect(),
         ),
     ] {
-        let selected = catalog.resolve(Some(group), None).unwrap();
+        let selected = catalog.resolve(Some(suite), None).unwrap();
         assert_eq!(
             selected
                 .runs
@@ -403,7 +412,7 @@ fn query_shape_catalog_selects_complete_queries_with_bounded_plans() {
                 .map(|run| (run.case.id(), run.repetitions))
                 .collect::<Vec<_>>(),
             expected.into_iter().map(|id| (id, 1)).collect::<Vec<_>>(),
-            "{group}"
+            "{suite}"
         );
     }
     for (name, warm) in query_shape_cases() {
@@ -524,6 +533,132 @@ fn query_shape_scenario_tests_cover_every_catalog_scenario() {
     );
 }
 
+/// A planned case with its reset and backend replaced, its identity recomputed.
+fn with_reset(
+    p: &PlannedGqt,
+    backend: crate::case::Backend,
+    reset: crate::case::ResetMode,
+) -> PlannedGqt {
+    let mut changed = p.clone();
+    changed.definition.environment = GqtEnvironment::embedded(backend);
+    changed.definition.protocol.reset = reset;
+    changed.cache_condition = crate::gqt_case::admit_point_queries(
+        &changed.queries.parse().unwrap(),
+        &changed.definition.workload.measured_step,
+        changed.definition.environment.target,
+        reset,
+    )
+    .unwrap();
+    changed.case_digest = crate::model::typed_sha256(&changed.definition).unwrap();
+    changed.planned_sha256 = changed.planned_hash().unwrap();
+    changed
+}
+/// CI declares the image it starts. Other fixture runs use a synthetic identity.
+fn s3_backend() -> crate::case::Backend {
+    let image = std::env::var("OMNIGRAPH_S3_TEST_RUSTFS_IMAGE")
+        .unwrap_or_else(|_| format!("rustfs/rustfs:fixture@sha256:{}", "e".repeat(64)));
+    let (version, digest) = image
+        .strip_prefix("rustfs/rustfs:")
+        .and_then(|reference| reference.split_once('@'))
+        .expect("OMNIGRAPH_S3_TEST_RUSTFS_IMAGE must name rustfs/rustfs:<version>@<digest>");
+    crate::case::Backend::S3 {
+        implementation: crate::case::S3Implementation::Rustfs,
+        implementation_version: version.into(),
+        region: "us-east-1".into(),
+        storage_class: "STANDARD".into(),
+        versioning: crate::case::S3Versioning::Disabled,
+        image_digest: Some(digest.into()),
+    }
+}
+fn point_id(p: &PlannedGqt) -> String {
+    p.bind(
+        &"a".repeat(64),
+        crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+    )
+    .unwrap()
+    .point_id
+}
+
+#[test]
+fn clone_is_a_reset_level_of_its_own_on_local_and_s3_stores() {
+    use crate::case::{Backend, LocalFilesystem, LocalStorageClass, ResetMode};
+    let apfs = Backend::LocalFs {
+        filesystem: LocalFilesystem::Apfs,
+        storage_class: LocalStorageClass::NvmeSsd,
+    };
+    let xfs = Backend::LocalFs {
+        filesystem: LocalFilesystem::Xfs,
+        storage_class: LocalStorageClass::NvmeSsd,
+    };
+    let p = plan("tiny-read");
+    assert_eq!(p.definition.protocol.reset, ResetMode::LocalClonefile);
+    let admitted = [
+        with_reset(&p, apfs.clone(), ResetMode::Clone),
+        with_reset(&p, xfs.clone(), ResetMode::Clone),
+        with_reset(&p, s3_backend(), ResetMode::Clone),
+    ];
+    for changed in &admitted {
+        changed.revalidate().unwrap();
+        changed.dataset_build_plan().unwrap().revalidate().unwrap();
+        assert_ne!(
+            point_id(changed),
+            point_id(&p),
+            "clone is a new point beside the restore level"
+        );
+    }
+    assert_ne!(
+        point_id(&admitted[0]),
+        point_id(&admitted[2]),
+        "the store's backend stays in the point"
+    );
+    for (backend, reset) in [
+        (apfs.clone(), ResetMode::PlainCopy),
+        (xfs, ResetMode::LocalClonefile),
+        (s3_backend(), ResetMode::S3Versioning),
+        (s3_backend(), ResetMode::LocalClonefile),
+        (apfs, ResetMode::None),
+    ] {
+        let refused = with_reset(&p, backend.clone(), reset);
+        assert!(
+            refused.revalidate().is_err(),
+            "{backend:?} under {reset:?} is not an admitted embedded pair"
+        );
+    }
+    let mut served = with_reset(&p, s3_backend(), ResetMode::Clone);
+    served.definition.environment.target = Target::Server;
+    served.definition.environment.network_position = crate::case::NetworkPosition::SameHost;
+    served.case_digest = crate::model::typed_sha256(&served.definition).unwrap();
+    served.planned_sha256 = served.planned_hash().unwrap();
+    assert!(
+        served.revalidate().is_err(),
+        "a served case keeps reset: none"
+    );
+}
+
+#[test]
+fn an_s3_environment_derives_the_clone_reset() {
+    let catalog = crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml")).unwrap();
+    assert_eq!(catalog.definition.defaults.protocol.reset, None);
+    assert_eq!(catalog.definition.scenarios.len(), 82);
+    let plan = catalog
+        .plan_in("tiny-read", &GqtEnvironment::embedded(s3_backend()))
+        .unwrap();
+    assert_eq!(
+        plan.definition.protocol.reset,
+        crate::case::ResetMode::Clone
+    );
+    assert_eq!(plan.definition.environment.backend, s3_backend());
+    let local = catalog.plan("tiny-read").unwrap();
+    assert_eq!(
+        local.definition.environment,
+        crate::catalog::local_environment()
+    );
+    assert_ne!(
+        local.definition.protocol.reset,
+        crate::case::ResetMode::Clone
+    );
+}
+
 #[test]
 fn content_identity_excludes_authored_locations_and_selectors() {
     let p = plan("tiny-read");
@@ -634,6 +769,8 @@ async fn selected_read_restart_mutation_branch_and_single_load_use_engine_receip
         "tiny-mutate-unattached",
         "tiny-branch",
         "tiny-load",
+        "tiny-optimize",
+        "tiny-read-optimized",
     ] {
         let p = plan(name);
         let (sample, _) = run_sample(&p)
@@ -650,6 +787,98 @@ async fn selected_read_restart_mutation_branch_and_single_load_use_engine_receip
         assert!(sample.verification.following_assertions > 0);
         assert!(sample.merge.is_none());
     }
+}
+/// The two tiny fixtures differ by the `--- optimize` line and hash apart; in
+/// a workload the step is a write, refused as a prefix and admitted as the
+/// measured step, and no verification on its own.
+#[test]
+fn optimize_is_in_the_recipe_identity_and_a_write_in_a_workload() {
+    let loaded = plan("tiny-read");
+    let optimized = plan("tiny-read-optimized");
+    assert_ne!(loaded.recipe_sha256, optimized.recipe_sha256);
+    assert_ne!(loaded.planned_sha256, optimized.planned_sha256);
+    let selected = plan("tiny-optimize");
+    assert_eq!(
+        selected.definition.workload.measured_step.text.trim(),
+        "--- optimize"
+    );
+    let c = selected.queries.parse().unwrap();
+    assert_eq!(c.steps()[0].kind, StepKind::Optimize);
+    let mut later = selected.definition.workload.measured_step.clone();
+    later.ordinal = 2;
+    later.text = loaded.definition.workload.measured_step.text.clone();
+    let refused = admit_queries(&c, &later).unwrap_err();
+    assert!(
+        refused.contains("writes before the measured step are forbidden"),
+        "{refused}"
+    );
+    assert!(!explicit_verification(StepKind::Optimize));
+    let omnigraph_gqt_core::Item::Step(step) = &c.items[0] else {
+        panic!("the workload's first item is its optimize step");
+    };
+    assert!(
+        served_step_refusal(step, 1)
+            .unwrap()
+            .contains("a fixture of its own")
+    );
+}
+/// A fixture's `load csv` steps read under a policy the build installs: a
+/// `--- csv` section written beside the build, a `file://` source, and a second
+/// one after a `--- restart` that reopens with the same policy; all three load.
+#[tokio::test]
+async fn an_authored_fixture_loads_its_csv_sections_and_uri_sources() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().canonicalize().unwrap();
+    let sources = entry.join("sources");
+    std::fs::create_dir(&sources).unwrap();
+    std::fs::write(sources.join("more.csv"), "key,val\nc,3\n").unwrap();
+    std::fs::write(sources.join("after.csv"), "key,val\nd,4\n").unwrap();
+    let fixture = format!(
+        "# issue: none\n# notes: Seed rows, a section, a file source and a second one after a restart.\n\n\
+         --- runner\ntimeout_ms: 60000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n\
+         --- schema\nnode Item {{ key: String @key val: I64 }}\n\n\
+         --- seed\n{{\"type\":\"Item\",\"data\":{{\"key\":\"a\",\"val\":1}}}}\n\n\
+         --- csv people.csv\nkey,val\nb,2\n\n\
+         --- mutate\nload csv \"people.csv\" into node:Item mode append header\n--- expect ok\n\n\
+         --- mutate\nload csv \"file://{sources}/more.csv\" into node:Item mode append header\n--- expect ok\n\n\
+         --- restart\n\n\
+         --- mutate\nload csv \"file://{sources}/after.csv\" into node:Item mode append header\n--- expect ok\n",
+        sources = sources.display()
+    );
+    let fixture_path = entry.join("fixture.gqt");
+    std::fs::write(&fixture_path, fixture).unwrap();
+    let plan = DatasetBuildPlan {
+        dataset: DatasetRecipe::Gqt {
+            source: read_source(&fixture_path).unwrap(),
+        },
+        index_queries: None,
+        recipe_sha256: "0".repeat(64),
+        environment: recorded_environment(),
+        reset: crate::case::ResetMode::LocalClonefile,
+        needs_indices: false,
+    };
+    let active = entry.join("active");
+    let scratch = entry.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let (logical, _) =
+        crate::dataset_worker::build_dataset(&plan, active.to_str().unwrap(), &scratch, None)
+            .await
+            .unwrap();
+    assert!(
+        scratch.join("people.csv").is_file(),
+        "the section is written beside the build"
+    );
+    let main = logical
+        .branches
+        .iter()
+        .find(|branch| branch.name == "main")
+        .unwrap();
+    let items = main
+        .node_tables
+        .iter()
+        .find(|table| table.name == "Item")
+        .unwrap();
+    assert_eq!(items.rows, 4, "{logical:?}");
 }
 /// `repetitions` of `plan` on `kind` as the run loop prepares them: a
 /// restored route gets a verified copy of the frozen template, read-through
@@ -947,12 +1176,19 @@ fn request_budget_and_projection_budget_are_admitted_before_io() {
     assert!(serde_json::to_vec(&b).unwrap().len() < 512 * 1024);
 }
 
-async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
+pub(crate) async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
+    let record = authority_record(plan("tiny-read")).await;
+    crate::gqt_record::validate(&record).unwrap();
+    record
+}
+
+/// One repetition of `plan` on a fresh dataset under the legacy fixture's
+/// machine, build and backend evidence, as the record a run would publish.
+async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1 {
     use crate::gqt_record::{GqtMeasurementsV1, GqtRunIdentityV1, GqtRunRecordV1};
     use crate::record::{
         AcquisitionStatusV1, AcquisitionV1, EvidenceStrengthV1, WallClockSummaryV1,
     };
-    let plan = plan("tiny-read");
     let directory = tempfile::tempdir().unwrap();
     let active = directory.path().join("active");
     let scratch = directory.path().join("scratch");
@@ -990,7 +1226,7 @@ async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
     let mut invocation = legacy.invocation;
     invocation.invocation_id.replace_range(25..26, "C");
     let elapsed = sample.elapsed_us;
-    let record = GqtRunRecordV1 {
+    GqtRunRecordV1 {
         format_version: 1,
         invocation,
         run: GqtRunIdentityV1 {
@@ -1019,6 +1255,7 @@ async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
             },
         }),
         dataset_cache_hit: Some(true),
+        base: None,
         acquisition: AcquisitionV1 {
             status: AcquisitionStatusV1::Complete,
             requested_repetitions: 1,
@@ -1038,9 +1275,7 @@ async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
             layer_presence: legacy.measurements.layer_presence,
             claim_policy: legacy.measurements.claim_policy,
         },
-    };
-    crate::gqt_record::validate(&record).unwrap();
-    record
+    }
 }
 fn rehash_record(record: &mut crate::gqt_record::GqtRunRecordV1) {
     record.run.point_id = crate::model::typed_sha256(&record.run.run_spec).unwrap();
@@ -1260,6 +1495,9 @@ async fn completed_gqt_prefix_has_one_owner_and_failed_repetition_is_retained() 
         fixture: record.fixture,
         dataset_cache_hit: Some(true),
         server_receipt: None,
+        base: None,
+        product: None,
+        observed_backend: None,
         samples: vec![sample.clone()],
         wall_clock: crate::runner::WallClockSummary {
             observed_repetitions: 1,
@@ -1387,6 +1625,9 @@ async fn expected_parameter_error_does_not_claim_a_warming_engine_read() {
 #[path = "gqt_served_tests.rs"]
 mod served;
 
+#[path = "gqt_concurrent_tests.rs"]
+mod concurrent;
+
 #[tokio::test]
 async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
     use crate::gqt_record::GqtSutIdentityV1;
@@ -1446,6 +1687,9 @@ async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
         fixture: record.fixture.clone(),
         dataset_cache_hit: record.dataset_cache_hit,
         server_receipt: None,
+        base: None,
+        product: None,
+        observed_backend: None,
         samples: record.measurements.raw_samples.clone(),
         wall_clock: WallClockSummary {
             observed_repetitions: 1,
@@ -1466,4 +1710,45 @@ async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
         error.to_string().contains("unknown receipt ordinal"),
         "{error}"
     );
+}
+
+/// The names a `--store` child inherits: the credential sources object_store
+/// renews (container endpoint, web identity, the region) must stay in the
+/// list, or a run longer than one session dies at the expiry with no error here.
+#[test]
+fn child_environment_passes_every_renewing_credential_source() {
+    let names = crate::gqt_runner::CHILD_ENVIRONMENT;
+    for name in [
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+    ] {
+        assert!(names.contains(&name), "{name} is not passed to the child");
+    }
+    for name in [
+        "GITHUB_TOKEN",
+        "ACTIONS_RUNTIME_TOKEN",
+        "OMNIGRAPH_BENCH_PRODUCT",
+    ] {
+        assert!(
+            !names.contains(&name),
+            "{name} reaches the measured process"
+        );
+    }
+}
+
+/// The endpoint names the harness's own store client reads must reach the
+/// child too, or the product writes to another service than the one the
+/// harness listed.
+#[test]
+fn child_environment_passes_every_endpoint_name_the_store_client_reads() {
+    let names = crate::gqt_runner::CHILD_ENVIRONMENT;
+    for name in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"] {
+        assert!(names.contains(&name), "{name} is not passed to the child");
+    }
 }

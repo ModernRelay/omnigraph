@@ -66,6 +66,7 @@ mod fts_compat_tests {
                 &[IndexBuildSpec::FullText {
                     column: "body".into(),
                 }],
+                &crate::table_store::MaintenanceBudget::default(),
             )
             .await
             .unwrap();
@@ -112,14 +113,9 @@ mod fts_compat_tests {
         verify_index(&cloud_reader, &index).await.unwrap();
         let cold = tracked_store.io_stats_incremental();
         let methods: Vec<_> = cold.requests.iter().map(|request| request.method).collect();
-        // object_store 0.14 routes a single bounded range through get_opts.
-        // Keep the observable contract pinned: one HEAD, then exactly the
-        // validated certificate extent, without an unbounded payload read.
-        assert_eq!(
-            methods,
-            vec!["get_opts", "get_opts"],
-            "HEAD then payload GET"
-        );
+        // Lance labels get_opts with its HEAD flag separately from a payload
+        // read. The second request must span exactly the validated extent.
+        assert_eq!(methods, vec!["head", "get_opts"], "HEAD then payload GET");
         let certificate_bytes = index
             .files
             .as_ref()
@@ -164,13 +160,8 @@ mod fts_compat_tests {
         )
         .await
         .unwrap();
-        let mut cloned =
-            // forbidden-api-allow: test-only same-session clone proves certificate ownership cannot alias by UUID.
-            lance::dataset::builder::DatasetBuilder::from_uri(clone_uri.to_str().unwrap())
-                .with_session(dataset.session())
-                .load()
-                .await
-                .unwrap();
+        let mut cloned = dataset.checkout_branch("certificate-clone").await.unwrap();
+        assert_ne!(cloned.uri(), dataset.uri());
         let clone_index = cloned.load_indices().await.unwrap()[0].clone();
         assert_eq!(clone_index.uuid, index.uuid);
         assert!(Arc::ptr_eq(&cloned.session(), &dataset.session()));
@@ -255,8 +246,7 @@ mod fts_compat_tests {
             verify_index(&cold, &index).await,
             Err(OmniError::FullTextIndexRebuildRequired { .. })
         ));
-        // forbidden-api-allow: test-only cold clone must observe deletion at its source-owned certificate path.
-        let cold_clone = Dataset::open(clone_uri.to_str().unwrap()).await.unwrap();
+        let cold_clone = cold.checkout_branch("certificate-clone").await.unwrap();
         assert!(matches!(
             verify_index(&cold_clone, &clone_index).await,
             Err(OmniError::FullTextIndexRebuildRequired { .. })
@@ -343,7 +333,7 @@ mod branch_control_tests {
         );
         assert!(!manifest_branch_is_live("feature", &retired).unwrap());
         assert!(
-            !list_branch_contents(&dataset)
+            list_branch_contents(&dataset)
                 .await
                 .unwrap()
                 .contains_key("feature")
@@ -438,17 +428,26 @@ mod branch_control_tests {
                 .await
                 .unwrap();
             archive_retired_manifest_branches(&dataset).await.unwrap();
-            assert!(matches!(
-                dataset.branches().get("feature").await,
-                Err(lance::Error::RefNotFound { .. })
-            ));
+            assert_eq!(
+                dataset.branches().get("feature").await.unwrap().identifier,
+                expected
+            );
             retire_branch_recoverably(&dataset, "feature", &expected)
                 .await
                 .unwrap();
             assert!(
-                reclaim_ref_absent_tree(&mut dataset, "feature")
+                !reclaim_ref_absent_tree(&mut dataset, "feature")
                     .await
-                    .is_err()
+                    .unwrap()
+            );
+            unlink_branch_ref(&dataset, "feature").await.unwrap();
+            let refused = reclaim_ref_absent_tree(&mut dataset, "feature")
+                .await
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("retired native history remains")
             );
             assert_eq!(
                 list_archived_manifest_branches(&dataset).await.unwrap()["feature"].identifier,
@@ -465,8 +464,16 @@ mod branch_control_tests {
         let mut dataset = test_dataset(&dir).await;
         let native = "team/data/feature";
         let version = dataset.version().version;
-        dataset.create_branch(native, version, None).await.unwrap();
-        let identifier = dataset.branches().get(native).await.unwrap().identifier;
+        let identifier = lance::dataset::refs::BranchIdentifier::new(
+            &lance::dataset::refs::BranchIdentifier::main(),
+            version,
+        );
+        install_branch_ref(&dataset, native, version, &identifier, 1)
+            .await
+            .unwrap();
+        omnigraph_core::lance_clone::create_branch_tree(&dataset, native, version, None)
+            .await
+            .unwrap();
         retire_branch_recoverably(&dataset, native, &identifier)
             .await
             .unwrap();
@@ -479,10 +486,10 @@ mod branch_control_tests {
         let archives = list_archived_manifest_branches(&dataset).await.unwrap();
         assert_eq!(archives.len(), 1);
         assert_eq!(archives[native].identifier, identifier);
-        assert!(matches!(
-            dataset.branches().get(native).await,
-            Err(lance::Error::RefNotFound { .. })
-        ));
+        assert_eq!(
+            dataset.branches().get(native).await.unwrap().identifier,
+            identifier
+        );
         let error =
             create_branch_recoverably(&mut dataset, "team/data/feature/child", version, None)
                 .await

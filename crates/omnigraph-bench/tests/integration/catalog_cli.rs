@@ -61,7 +61,7 @@ fn public_inventory_is_sorted_complete_and_stable() {
                 expected
             );
             assert_eq!(
-                first["value"]["groups"]["search"].as_array().unwrap().len(),
+                first["value"]["suites"]["search"].as_array().unwrap().len(),
                 2
             );
         }
@@ -91,30 +91,77 @@ fn shared_catalog_leaves_the_volume_to_the_host() {
         omnigraph_bench::catalog::Catalog::load(&root().join("benchmarks/benchmarks.yaml"))
             .unwrap()
             .definition;
-    assert_eq!(shared.defaults.environment, None);
     assert_eq!(shared.defaults.protocol.reset, None);
+    assert_eq!(shared.scenarios.len(), 82);
     let (filesystem, reset) = if cfg!(target_os = "macos") {
         ("apfs", "local-clonefile")
     } else {
         ("xfs", "plain-copy")
     };
-    let shown = run(&root(), &["show", "tiny-read", "--json"], true);
-    assert_eq!(
-        shown["value"]["environment"]["backend"]["filesystem"],
-        filesystem
-    );
-    assert_eq!(shown["value"]["protocol"]["reset"], reset);
-    for pinned in [
-        "branch-merge-d50-process-cold-xfs",
-        "branch-merge-d50-history64-xfs",
+    for id in [
+        "tiny-read",
+        "branch-merge-d50-process-cold",
+        "branch-merge-d50-history64",
     ] {
-        let shown = run(&root(), &["show", pinned, "--json"], true);
+        let shown = run(&root(), &["show", id, "--json"], true);
         assert_eq!(
-            shown["value"]["environment"]["backend"]["filesystem"],
-            "xfs"
+            shown["value"]["environment"]["backend"]["filesystem"], filesystem,
+            "{id}"
         );
-        assert_eq!(shown["value"]["protocol"]["reset"], "plain-copy");
+        assert_eq!(shown["value"]["protocol"]["reset"], reset, "{id}");
     }
+    for suite in ["aws-xfs-process-cold", "aws-xfs-history64"] {
+        assert_eq!(shared.suites[suite].len(), 1, "{suite}");
+    }
+}
+#[test]
+fn a_swept_scenario_shows_its_block_run_and_every_point() {
+    let shown = run(&root(), &["show", "concurrent-writes", "--json"], true);
+    let value = &shown["value"];
+    assert_eq!(value["measured_step"]["ordinal"], 1);
+    assert!(
+        value["measured_step"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("--- concurrent measured\nwriter x${W}:"),
+        "the entry echoes no step, so the block's text is read off the workload"
+    );
+    assert_eq!(value["repetitions"], 1);
+    assert_eq!(
+        value["block"],
+        serde_json::json!({"warmup_seconds": 5, "duration_seconds": 30})
+    );
+    let points = value["points"].as_array().unwrap();
+    assert_eq!(
+        points
+            .iter()
+            .map(|point| point["sweep"]["W"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 4, 8, 16]
+    );
+    assert_eq!(points[0]["planned_sha256"], value["planned_sha256"]);
+    let distinct: std::collections::BTreeSet<_> = points
+        .iter()
+        .map(|point| point["planned_sha256"].as_str().unwrap())
+        .collect();
+    assert_eq!(distinct.len(), 5, "every swept value is a point of its own");
+
+    let single = run(&root(), &["show", "tiny-read", "--json"], true);
+    assert!(single["value"].get("block").is_none());
+    assert!(single["value"].get("points").is_none());
+    let refused = run(
+        &root(),
+        &["run", "tiny-read", "--duration-seconds", "5", "--json"],
+        false,
+    );
+    assert_eq!(refused["diagnostics"][0]["code"], "invalid_run_input");
+    assert!(
+        refused["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("measures no `--- concurrent measured` block"),
+        "{refused}"
+    );
 }
 #[test]
 fn human_and_machine_help_need_no_catalog_or_cache() {
@@ -136,7 +183,7 @@ fn human_and_machine_help_need_no_catalog_or_cache() {
     let help = run(directory.path(), &["help", "--json"], true);
     assert_eq!(help["value"]["config_version"], 2);
     let commands = help["value"]["commands"]["subcommands"].as_array().unwrap();
-    for name in ["list", "show", "run", "cache", "init", "help"] {
+    for name in ["list", "show", "check", "run", "cache", "init", "help"] {
         assert!(commands.iter().any(|c| c["name"] == name));
     }
     assert!(
@@ -151,6 +198,38 @@ fn human_and_machine_help_need_no_catalog_or_cache() {
             .contains("exactly one")
     );
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+#[test]
+fn long_version_names_the_source_commit_and_tree_state_the_build_was_stamped_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let version = |flag: &str| {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(directory.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let name = format!("omnigraph-bench {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(version("-V"), format!("{name}\n"));
+
+    let long = version("--version");
+    let lines: Vec<&str> = long.lines().collect();
+    assert_eq!(lines.len(), 3, "{long}");
+    assert_eq!(lines[0], name);
+    let commit = lines[1].strip_prefix("source commit: ").expect(&long);
+    assert!(
+        commit == "unknown"
+            || ([40, 64].contains(&commit.len())
+                && commit
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        "{long}"
+    );
+    let dirty = lines[2].strip_prefix("source tree dirty: ").expect(&long);
+    assert!(["true", "false", "unknown"].contains(&dirty), "{long}");
 }
 #[test]
 fn argument_and_domain_errors_have_versioned_json() {
@@ -236,6 +315,48 @@ fn copy_pair(directory: &Path) {
         directory.join("workloads/tiny_read.gqt"),
     )
     .unwrap();
+}
+#[test]
+fn init_on_a_measured_block_writes_a_scenario_without_a_step() {
+    let directory = tempfile::tempdir().unwrap();
+    for folder in ["fixtures", "workloads"] {
+        fs::create_dir(directory.path().join(folder)).unwrap();
+        fs::copy(
+            root()
+                .join("benchmarks")
+                .join(folder)
+                .join("concurrent_writes.gqt"),
+            directory.path().join(folder).join("concurrent_writes.gqt"),
+        )
+        .unwrap();
+    }
+    run(
+        directory.path(),
+        &[
+            "init",
+            "--fixture",
+            "fixtures/concurrent_writes.gqt",
+            "--workload",
+            "workloads/concurrent_writes.gqt",
+            "--step",
+            "1",
+            "--output",
+            "custom.yaml",
+            "--json",
+        ],
+        true,
+    );
+    let written = fs::read_to_string(directory.path().join("custom.yaml")).unwrap();
+    assert!(!written.contains("measured_step"), "{written}");
+    let show = run(
+        directory.path(),
+        &["show", "custom", "--config", "custom.yaml", "--json"],
+        true,
+    );
+    assert_eq!(show["value"]["measured_step"]["ordinal"], 1);
+    assert_eq!(show["value"]["block"]["duration_seconds"], 30);
+    assert_eq!(show["value"]["repetitions"], 5);
+    assert_eq!(show["value"]["points"].as_array().unwrap().len(), 5);
 }
 #[test]
 fn init_emits_a_valid_exact_selector_and_never_replaces_existing_output() {
@@ -496,15 +617,14 @@ fn served_preflight_rejects_incompatible_selection_before_acquisition() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let config = root().join("benchmarks/benchmarks.yaml");
     let catalog = omnigraph_bench::catalog::Catalog::load(&config).unwrap();
-    let group = catalog
-        .resolve(Some("query-shapes-served"), Some(1))
-        .unwrap();
-    let first = group.runs[0].case.gqt().unwrap();
-    assert!(
-        group.runs[1..]
-            .iter()
-            .any(|run| { run.case.gqt().unwrap().recipe_sha256 != first.recipe_sha256 })
+    let served = omnigraph_bench::catalog::served_environment(
+        omnigraph_bench::case::Backend::LocalFs {
+            filesystem: omnigraph_bench::case::LocalFilesystem::Apfs,
+            storage_class: omnigraph_bench::case::LocalStorageClass::NvmeSsd,
+        },
+        omnigraph_bench::case::NetworkPosition::SameHost,
     );
+    let first = &catalog.plan_in("e2e-query-count", &served).unwrap();
     let receipt = ServerDeploymentReceiptV1 {
         format_version: 1,
         endpoint_sha256: omnigraph_bench::gqt_case::sha256_bytes(
@@ -542,16 +662,22 @@ fn served_preflight_rejects_incompatible_selection_before_acquisition() {
 
     for (selector, token_env, code, detail) in [
         (
-            "query-shapes-served",
+            "query-shapes",
             None,
-            "invalid_run_input",
-            "dataset recipe",
+            "invalid_scenario",
+            "matching admitted local-filesystem environment",
         ),
         (
             "tiny-read",
             None,
+            "invalid_scenario",
+            "matching admitted local-filesystem environment",
+        ),
+        (
+            "e2e-query-count-bare",
+            None,
             "invalid_run_input",
-            "embedded scenarios refuse",
+            "dataset recipe",
         ),
         (
             first.definition.id.as_str(),
@@ -627,7 +753,7 @@ fn served_preflight_rejects_incompatible_selection_before_acquisition() {
         .timeout(std::time::Duration::from_secs(10))
         .args([
             "run",
-            "query-shapes-served",
+            "e2e-query-count",
             "--config",
             config.to_str().unwrap(),
             "--server",
@@ -667,78 +793,458 @@ fn served_preflight_rejects_incompatible_selection_before_acquisition() {
 }
 
 #[test]
-fn cache_status_of_a_served_scenario_is_not_applicable() {
+fn the_catalog_names_no_environment_and_no_twin() {
+    let catalog =
+        omnigraph_bench::catalog::Catalog::load(&root().join("benchmarks/benchmarks.yaml"))
+            .unwrap();
+    let source = fs::read_to_string(&catalog.path).unwrap();
+    assert!(!source.contains("environment:"), "the run names where");
+    for scenario in &catalog.definition.scenarios {
+        assert!(
+            !scenario.id.ends_with("-served") && !scenario.id.ends_with("-xfs"),
+            "{} pins an environment in its name",
+            scenario.id
+        );
+    }
+    for suite in catalog.definition.suites.keys() {
+        assert!(!suite.ends_with("-served"), "{suite}");
+    }
+    let workloads: Vec<_> = fs::read_dir(catalog.root.join("workloads"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with("_served.gqt"))
+        .collect();
+    assert!(workloads.is_empty(), "{workloads:?}");
+}
+
+/// `check` on an empty graph of the fixture's schema: a workload that compiles
+/// passes with its rows ignored; one naming a property the schema lacks fails
+/// with the step and the compiler's error.
+#[test]
+fn check_runs_a_workload_on_an_empty_graph_and_names_the_step_that_fails() {
     let directory = tempfile::tempdir().unwrap();
-    let config = root().join("benchmarks/benchmarks.yaml");
-    let result = run(
+    copy_pair(directory.path());
+    let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
+    fs::write(
+        directory.path().join("workloads/broken_read.gqt"),
+        read.replace("$i.val as val", "$i.nope as val"),
+    )
+    .unwrap();
+    for (workload, name) in [
+        ("workloads/tiny_read.gqt", "custom"),
+        ("workloads/broken_read.gqt", "broken"),
+    ] {
+        run(
+            directory.path(),
+            &[
+                "init",
+                "--fixture",
+                "fixtures/tiny_graph.gqt",
+                "--workload",
+                workload,
+                "--step",
+                "1",
+                "--name",
+                name,
+                "--output",
+                &format!("{name}.yaml"),
+                "--json",
+            ],
+            true,
+        );
+    }
+    let checked = run(
+        directory.path(),
+        &["check", "custom", "--catalog", "custom.yaml", "--json"],
+        true,
+    );
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 2, "{checked}");
+    let failed = run(
+        directory.path(),
+        &["check", "broken", "--catalog", "broken.yaml", "--json"],
+        false,
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(
+        failed["diagnostics"][0]["code"], "scenario_failed",
+        "{failed}"
+    );
+    assert_eq!(failed["diagnostics"][0]["path"], "broken", "{failed}");
+    let message = failed["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("step 1 (query)") && message.contains("nope"),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["value"]["scenarios"][0]["status"], "failed",
+        "{failed}"
+    );
+    assert_eq!(failed["value"]["scenarios"][0]["steps"], 2, "{failed}");
+}
+/// `check` relaxes what depends on the data and drops the fixture's loads: a
+/// fixture loading from a path that does not exist and a workload whose rows,
+/// shape and `affected:` count are wrong check `ok`.
+#[test]
+fn check_relaxes_data_expectations_and_drops_the_fixture_loads() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
+        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode append header\n--- expect ok\n";
+    fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
+    let workload = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt"))
+        .unwrap()
+        .replace("{\"key\":\"a\",\"val\":1}", "{\"key\":\"zzz\",\"val\":0}")
+        .replace("key: String\nval: I64", "key: I64\nval: String")
+        + "\n--- mutate\nquery add() { insert Item { key: \"c\", val: 3 } }\n--- expect affected: nodes=42 edges=3\n";
+    fs::write(directory.path().join("workloads/wrong_read.gqt"), workload).unwrap();
+    run(
         directory.path(),
         &[
-            "cache",
-            "status",
-            "e2e-query-count-served",
-            "--config",
-            config.to_str().unwrap(),
-            "--dataset-cache",
-            "cache",
+            "init",
+            "--fixture",
+            "fixtures/loading_graph.gqt",
+            "--workload",
+            "workloads/wrong_read.gqt",
+            "--step",
+            "1",
+            "--name",
+            "relaxed",
+            "--output",
+            "relaxed.yaml",
             "--json",
         ],
         true,
     );
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["value"]["source"], "not_applicable");
-    assert_eq!(result["value"]["cache"], "unknown");
-    assert_eq!(
-        result["diagnostics"][0]["code"],
-        "served_scenario_has_no_dataset_cache"
+    let checked = run(
+        directory.path(),
+        &["check", "relaxed", "--catalog", "relaxed.yaml", "--json"],
+        true,
     );
-    assert!(!directory.path().join("cache").exists());
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(
+        checked["value"]["scenarios"][0]["status"], "ok",
+        "{checked}"
+    );
+    assert_eq!(checked["value"]["scenarios"][0]["steps"], 3, "{checked}");
+}
+/// `check --sources`: a present `file://` source `ok` named once with both scenarios, a
+/// missing one `missing`, a workload's source outside the fixture's directory `ok` and its
+/// `s3://` source `denied` as the run has them, a `--- csv` section no source; exit 0, 1, 2.
+#[test]
+fn check_sources_probes_every_load_csv_source_once_by_the_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    fs::create_dir(directory.path().join("sources")).unwrap();
+    let sources = directory.path().join("sources").canonicalize().unwrap();
+    fs::write(sources.join("items.csv"), "key,val\nc,3\n").unwrap();
+    fs::create_dir(directory.path().join("other")).unwrap();
+    let other = directory.path().join("other").canonicalize().unwrap();
+    fs::write(other.join("more.csv"), "key,val\ne,5\n").unwrap();
+    let present = format!("file://{}/items.csv", sources.display());
+    let missing = format!("file://{}/absent.csv", sources.display());
+    let elsewhere = format!("file://{}/more.csv", other.display());
+    let bucket = "s3://absent-bucket/items.csv";
+    let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
+        + &format!(
+            "\n--- mutate\nload csv \"{present}\" into node:Item mode append header\n--- expect ok\n"
+        );
+    fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
+    let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
+    fs::write(
+        directory.path().join("workloads/loading_read.gqt"),
+        read + &format!(
+            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode append header\n--- expect ok\n"
+        ),
+    )
+    .unwrap();
+    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    fs::write(
+        directory.path().join("sources.yaml"),
+        format!(
+            "version: 2\nscenarios:\n- id: clean\n  fixture: fixtures/loading_graph.gqt\n  workload: workloads/tiny_read.gqt\n{step}- id: loading\n  fixture: fixtures/loading_graph.gqt\n  workload: workloads/loading_read.gqt\n{step}suites:\n  both:\n  - clean\n  - loading\nrun:\n- clean\n"
+        ),
+    )
+    .unwrap();
+    let clean = run(
+        directory.path(),
+        &[
+            "check",
+            "clean",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(clean["ok"], true, "{clean}");
+    assert_eq!(clean["value"]["selection"], "clean", "{clean}");
+    assert_eq!(
+        clean["value"]["sources"],
+        serde_json::json!([{"uri": present, "status": "ok", "detail": "12 bytes, no version id", "scenarios": ["clean"]}]),
+        "{clean}"
+    );
+    let both = run(
+        directory.path(),
+        &[
+            "check",
+            "both",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ],
+        false,
+    );
+    assert_eq!(both["ok"], false, "{both}");
+    let rows = both["value"]["sources"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{both}");
+    let by_uri = |uri: &str| {
+        rows.iter()
+            .find(|row| row["uri"] == uri)
+            .unwrap_or_else(|| panic!("no row for {uri}: {both}"))
+    };
+    let absent = by_uri(&missing);
+    assert_eq!(absent["status"], "missing", "{both}");
+    assert!(
+        absent["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not resolve external Blob file target"),
+        "{both}"
+    );
+    assert_eq!(
+        absent["scenarios"],
+        serde_json::json!(["loading"]),
+        "{both}"
+    );
+    let shared = by_uri(&present);
+    assert_eq!(shared["status"], "ok", "{both}");
+    assert_eq!(
+        shared["scenarios"],
+        serde_json::json!(["clean", "loading"]),
+        "{both}"
+    );
+    let outside = by_uri(&elsewhere);
+    assert_eq!(outside["status"], "ok", "{both}");
+    assert_eq!(outside["detail"], "12 bytes, no version id", "{both}");
+    let refused = by_uri(bucket);
+    assert_eq!(refused["status"], "denied", "{both}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("new external Blob URI ingress is denied for this graph"),
+        "{both}"
+    );
+    let diagnostics = both["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2, "{both}");
+    assert_eq!(diagnostics[0]["code"], "source_missing", "{both}");
+    assert_eq!(diagnostics[0]["path"], missing, "{both}");
+    assert_eq!(diagnostics[1]["code"], "source_denied", "{both}");
+    assert_eq!(diagnostics[1]["path"], bucket, "{both}");
+    let unknown = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(directory.path())
+        .args([
+            "check",
+            "nope",
+            "--catalog",
+            "sources.yaml",
+            "--sources",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        unknown.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&unknown.stdout)
+    );
+}
+/// Two catalogs on one call: a name resolves in the first that declares it,
+/// `show` names that catalog, `list --json` answers one inventory per catalog.
+#[test]
+fn several_catalogs_resolve_a_name_in_the_first_that_declares_it() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_pair(directory.path());
+    run(
+        directory.path(),
+        &[
+            "init",
+            "--fixture",
+            "fixtures/tiny_graph.gqt",
+            "--workload",
+            "workloads/tiny_read.gqt",
+            "--step",
+            "1",
+            "--output",
+            "custom.yaml",
+            "--json",
+        ],
+        true,
+    );
+    let custom = directory.path().canonicalize().unwrap().join("custom.yaml");
+    let custom = custom.to_str().unwrap();
+    let public = root()
+        .join("benchmarks/benchmarks.yaml")
+        .canonicalize()
+        .unwrap();
+    let public = public.to_str().unwrap();
+    let listed = run(
+        &root(),
+        &[
+            "list",
+            "scenarios",
+            "--catalog",
+            "benchmarks",
+            "--catalog",
+            custom,
+            "--json",
+        ],
+        true,
+    );
+    let catalogs = listed["value"]["catalogs"].as_array().unwrap();
+    assert_eq!(catalogs.len(), 2, "{listed}");
+    assert_eq!(catalogs[0]["config"], public, "{listed}");
+    assert_eq!(catalogs[1]["config"], custom, "{listed}");
+    assert_eq!(catalogs[1]["entries"][0]["id"], "custom", "{listed}");
+    let shown = run(
+        &root(),
+        &[
+            "show",
+            "custom",
+            "--catalog",
+            "benchmarks",
+            "--catalog",
+            custom,
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(shown["value"]["config"], custom, "{shown}");
+    let shown = run(
+        &root(),
+        &[
+            "show",
+            "tiny-read",
+            "--catalog",
+            custom,
+            "--catalog",
+            "benchmarks",
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(shown["value"]["config"], public, "{shown}");
+    let missing = run(
+        &root(),
+        &[
+            "show",
+            "missing",
+            "--catalog",
+            "benchmarks",
+            "--catalog",
+            custom,
+            "--json",
+        ],
+        false,
+    );
+    assert_eq!(
+        missing["diagnostics"][0]["code"], "unknown_selection",
+        "{missing}"
+    );
+    let message = missing["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(custom) && message.contains(public),
+        "{missing}"
+    );
 }
 
+/// `--config` beside `--catalog` is a usage error; a catalog missing later in
+/// the list fails naming its path; `--catalog` takes the catalog route past a
+/// local file named like the scenario.
 #[test]
-fn served_groups_pin_their_scenarios_and_twin_measured_text() {
-    let catalog =
-        omnigraph_bench::catalog::Catalog::load(&root().join("benchmarks/benchmarks.yaml"))
-            .unwrap();
-    let query_shapes = [
-        "e2e-query-scan",
-        "e2e-query-wide-scan",
-        "e2e-query-filter",
-        "e2e-query-lookup",
-        "e2e-query-count",
-        "e2e-query-grouped",
-        "e2e-query-top-people",
-        "e2e-query-friends",
-        "e2e-query-filtered-friends",
-        "e2e-query-no-friends",
-        "e2e-query-count-bare",
-        "e2e-query-destination-projection",
-        "e2e-query-grouped-fanout",
-    ];
-    let traversals = [
-        "e2e-traversal-hop1",
-        "e2e-traversal-hop2",
-        "e2e-traversal-hop3",
-    ];
-    for (group, twins) in [
-        ("query-shapes-served", &query_shapes[..]),
-        ("traversal-served", &traversals[..]),
+fn catalog_flags_refuse_the_conflict_a_missing_catalog_and_the_legacy_route() {
+    let public = root().join("benchmarks");
+    let public = public.to_str().unwrap();
+    let config = root().join("benchmarks/benchmarks.yaml");
+    let config = config.to_str().unwrap();
+    for args in [
+        [
+            "list",
+            "scenarios",
+            "--config",
+            config,
+            "--catalog",
+            public,
+            "--json",
+        ],
+        [
+            "run",
+            "tiny-read",
+            "--config",
+            config,
+            "--catalog",
+            public,
+            "--json",
+        ],
     ] {
-        let suite = catalog.resolve(Some(group), None).unwrap();
-        let ids: Vec<_> = suite
-            .runs
-            .iter()
-            .map(|run| run.case.id().to_owned())
-            .collect();
-        let expected: Vec<_> = twins.iter().map(|twin| format!("{twin}-served")).collect();
-        assert_eq!(ids, expected, "{group}");
-        for twin in twins {
-            let served = catalog.plan(&format!("{twin}-served")).unwrap();
-            let embedded = catalog.plan(twin).unwrap();
-            assert_eq!(
-                served.definition.workload.measured_step.text,
-                embedded.definition.workload.measured_step.text,
-                "{twin}"
-            );
-        }
+        let conflict = run(&root(), &args, false);
+        assert_eq!(
+            conflict["diagnostics"][0]["code"], "invalid_arguments",
+            "{conflict}"
+        );
     }
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let missing = run(
+        &root(),
+        &[
+            "show",
+            "tiny-read",
+            "--catalog",
+            public,
+            "--catalog",
+            empty.to_str().unwrap(),
+            "--json",
+        ],
+        false,
+    );
+    assert_eq!(
+        missing["diagnostics"][0]["code"], "config_read_error",
+        "{missing}"
+    );
+    let message = missing["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(empty.join("benchmarks.yaml").to_str().unwrap()),
+        "{missing}"
+    );
+    fs::write(directory.path().join("tiny-read"), "not a case\n").unwrap();
+    fs::write(
+        directory.path().join("benchmarks.yaml"),
+        "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as key } }\n",
+    )
+    .unwrap();
+    let legacy = run(directory.path(), &["run", "tiny-read", "--json"], false);
+    assert_eq!(
+        legacy["diagnostics"][0]["code"], "invalid_case_yaml",
+        "{legacy}"
+    );
+    let catalog = run(
+        directory.path(),
+        &["run", "tiny-read", "--catalog", ".", "--json"],
+        false,
+    );
+    assert_eq!(
+        catalog["diagnostics"][0]["code"], "invalid_scenario",
+        "{catalog}"
+    );
 }

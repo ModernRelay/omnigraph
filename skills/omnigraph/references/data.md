@@ -24,7 +24,7 @@ edits.
 | Additive-only bulk | `load --mode append` | fails on key collision |
 | Replace complete batches by type | `load --mode overwrite` | **destructive for represented types**; absent types remain |
 | Bulk load onto a fresh review branch | `load --from main --mode merge --branch <name>` | forks `<name>` from `main`, loads onto it, leaves it for review |
-| Load one CSV object into one type | `mutate -e 'load csv "<uri>" into node:<Type> mode merge header'` | typed by the `.pg`; `omnigraph load` reads JSONL only; the source must sit under the graph's external Blob policy (a direct run admits its own `file://` directory) and within `load_source_max_bytes` |
+| Load one CSV object into one type | `mutate -e 'load csv "<uri>" into node:<Type> mode merge header'` | typed by the `.pg`; `omnigraph load` reads JSONL only; the source must sit under the graph's external Blob policy (a direct run admits its own `file://` directory, outside the cluster's storage root) and within `load_source_max_bytes` |
 
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
@@ -43,10 +43,22 @@ edits.
 > input path also limits its request body and decoded Arrow memory to 32 MiB,
 > including `overwrite`; ordinary streamed overwrite can exceed the keyed
 > envelope. Check the selected transport's limits before splitting an import.
+> A JSONL source over `load_source_max_bytes` (default 32 MiB) is refused from
+> its length before it is read or parsed, at every door (CLI file, `POST /load`,
+> `POST /load/ndjson`, MCP `load`), as `resource_limit` `load_source_bytes`;
+> the message names the setting and the CSV path. For more than that, load CSV:
+> `mutate -e 'load csv "<uri>" into node:<Type> mode overwrite header'`.
 > Each 32 MiB allowance above, except the HTTP request body, is the
 > `write_max_bytes` setting (default 32 MiB). Raise it for a direct load with
 > `--set write_max_bytes=<bytes>` or `OMNIGRAPH_WRITE_MAX_BYTES`; a served JSONL
 > load uses the server's value and refuses `--set`.
+> These bounds apply per commit. A later `branch merge` validates every commit
+> since its merge base together and keeps their keys (ids, `@key`/`@unique`
+> values, checked edge endpoints, removed ids, not other property values) under
+> a fixed 32 MiB limit that no setting raises: past it the merge fails with
+> `branch-merge retained validation key bytes` and publishes nothing. Merge such a
+> branch in stages: `branch create <stage> --from-commit <id>` at a commit partway
+> along the source, merge `<stage>`, then merge the source.
 > Against a non-local
 > target, `--mode overwrite` (like `cleanup` and `branch delete`) requires
 > explicit `--yes` consent in non-interactive runs.
@@ -267,4 +279,6 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > `lock_id` from `cluster status --target ROOT --json`, then
 > `cluster force-unlock <LOCK_ID> --target ROOT`. Data commands refuse an
 > inline cloud URI; an `s3://` root reaches only cluster and maintenance
-> commands.
+> commands, except a graph shallow clone: `--base s3://BASE` with an inline
+> `s3://` clone root reaches graph reads and writes, and every reopen of the
+> clone passes the same `--base`.

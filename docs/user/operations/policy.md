@@ -1,6 +1,6 @@
 # Authorization and actors
 
-OmniGraph uses Cedar policy bundles to authorize graph, server, and cluster
+Omnigraph uses Cedar policy bundles to authorize graph, server, and cluster
 configuration actions.
 Policies are declared in `cluster.yaml` and installed by `cluster apply`.
 Servers load applied policies at startup and activate policy changes during
@@ -33,6 +33,12 @@ Graph-scoped actions:
 applied graph IDs and display names, without gaining permission to read their
 schema or contents. See [signed data credentials](server.md#signed-data-credentials).
 
+On a ready graph, a caller with no graph actions can ask `access` for its
+own empty permission report. An ad-hoc query from that caller receives 403
+before the server reads or parses the request body. Once admitted to the
+graph, the caller gets the usual syntax diagnostics and the server checks
+the permission for the requested operation.
+
 `config_manage` is cluster-scoped. It authorizes configuration changes through
 the identity-authorized cluster API, including stored queries, graph creation,
 and policy membership/binding changes on existing graphs. Grants and revocations
@@ -52,8 +58,8 @@ operation maintains (`main` for optimize) and takes
 `branch_scope`; `reclaim` covers every branch's history and takes no branch
 scope. `change` admits no maintenance: index builds and the full-text rebuild
 need `maintain` on their branch. The engine checks these actions whenever a policy is installed on the
-graph handle; the direct maintenance commands load no policy (see
-[maintenance](maintenance.md)).
+graph handle, which a direct command on a cluster graph does (see
+[direct writes](#actor-identity)).
 
 ## Bind a policy
 
@@ -69,7 +75,10 @@ policies:
 ```
 
 A bundle may target graph IDs or the `cluster` scope, but not both. Only one
-bundle may bind a given scope. The target `og_catalog` binds the
+bundle may bind a given scope. `cluster validate` refuses a configuration that
+breaks either rule, and the server, direct writes, `access` and the `policy`
+commands refuse an applied state that breaks one, so they always select the
+same bundle for a graph. The target `og_catalog` binds the
 [engine catalogue](../queries/catalogue.md), which every server serves and no
 `graphs:` entry declares: its `read` rule decides catalogue reads with the
 resource `og_catalog` and no branch, and the bundle is applied and activated
@@ -218,8 +227,8 @@ With the example graph policy above, `act-alice` gets:
   branch as their target. Schema apply and the
   system-column upgrade target `main` only, and a storage upgrade authorizes
   each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. `branch_claim` is not listed: no command or route
-  performs it in this release.
+  apply possible there. The direct CLI also checks `branch_claim` for an
+  explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.
 
@@ -234,6 +243,9 @@ decide; a server without
 authentication allows every graph action and reports `actor_id: null`. The MCP
 `access` tool returns the same body, and `omnigraph access` prints it for a
 server or managed target ([what you may do at a target](../cli/targets.md#what-you-may-do-at-a-target)).
+For a direct cluster target it evaluates the policy the cluster applied to the
+graph, which also judges the CLI's direct writes and maintenance there. Direct
+reads are not judged: storage access is their trust boundary.
 
 It reports policy actions, not actor views, so a view can still refuse a
 `change` the policy allows. It does not report `reclaim`, since no server
@@ -254,9 +266,17 @@ For direct CLI writes, actor resolution is:
 
 The version-1 operator document has no actor field.
 
-When a policy is installed, a missing actor is denied. Only the server
-resolves a served write's actor; there `--as` is an assertion the server checks
-against the token ([Assert the actor](server.md#assert-the-actor)).
+A direct write to a cluster graph, through its root target with `--graph`
+or through its own store, installs the policy the cluster applied to that
+graph, the policy `omnigraph access` reports for that target. Every write and
+maintenance command is then judged by it before any effect, and a missing actor is
+denied. A standalone graph has no policy. A direct actor is self-declared, so
+this keeps a storage owner within the policy rather than authenticating them:
+storage permissions remain the trust boundary. A refused direct write, like
+every direct writer, keeps the cluster's admission lock
+([S3 cluster roots](s3-cluster-roots.md)). Only the server resolves a
+served write's actor; there `--as` is an assertion the server checks against
+the token ([Assert the actor](server.md#assert-the-actor)).
 
 Successful graph commits record the actor for the whole atomic change. Inspect
 the audit trail with:
@@ -273,7 +293,7 @@ For static token authentication:
 | Tokens | Policy | Startup and authorization |
 |---|---|---|
 | none | none | Requires explicit `--unauthenticated`; otherwise startup fails |
-| configured | none | Only the `read` action is allowed; all other actions are denied |
+| configured | none | Every action is denied, reads included; `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1` lets static tokens `read` ([authentication](server.md#authentication)) |
 | configured | configured | The policy decides each action |
 | none | configured | Startup fails because no request could establish an actor |
 

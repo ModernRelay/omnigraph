@@ -268,6 +268,80 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
     assert_eq!(count_rows(&db, "node:Person").await, 1);
 }
 
+/// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
+/// parser sees a byte, at the file read the CLI uses and `check_load_source_len` (the server and CLI tests own
+/// their doors; the embedded loaders are deliberately unbounded here), with the same `load_source_bytes` refusal, which names the setting and the
+/// CSV bulk path, and publishes nothing. The payloads are not valid JSON (and the file not valid
+/// UTF-8), so a refusal that came after parsing or reading would be a different error.
+/// Rust: the property is "refused before work", which only a payload that cannot parse can show.
+#[tokio::test]
+async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let limited = with_setting(&db, "load_source_max_bytes", "64");
+
+    let oversized = "{ not json ".repeat(10);
+    assert!(oversized.len() > 64);
+    let check = |error: OmniError| {
+        assert!(
+            matches!(
+                &error,
+                OmniError::ResourceLimitExceeded { resource, limit: 64, actual }
+                    if resource == "load_source_bytes" && *actual > 64
+            ),
+            "expected the source-length refusal, got {error}"
+        );
+        let text = error.to_string();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(text.contains(named), "the refusal names {named}: {text}");
+        }
+    };
+
+    // The embedded engine APIs apply no source bound of their own (the lenient loader keeps its
+    // bulk-replacement contract, the strict batch its own parse accounting): the doors do.
+    let lenient = limited
+        .load("main", &oversized, LoadMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(lenient, OmniError::ResourceLimitExceeded { .. }),
+        "the lenient embedded loader is not source-bounded: {lenient}"
+    );
+
+    // The file read the CLI door uses: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
+    let file = dir.path().join("big.jsonl");
+    std::fs::write(&file, [0xffu8; 128]).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    // A file of exactly the limit is read; one byte more is refused.
+    std::fs::write(&file, "x".repeat(64)).unwrap();
+    assert_eq!(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap()
+            .len(),
+        64
+    );
+    std::fs::write(&file, "x".repeat(65)).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    assert_eq!(head_commit_id(uri).await, head, "nothing was published");
+}
+
 /// Mutation text the parser refuses keeps its diagnostic through the engine
 /// door, as read text does: the code and the position survive, and nothing
 /// is published.
@@ -788,22 +862,6 @@ fn operation_refusal(error: &OmniError, label: &str) -> bool {
         OmniError::ResourceLimitExceeded { resource, limit: OPERATION_BYTES, actual }
             if resource == label && *actual > OPERATION_BYTES
     )
-}
-
-fn files_under(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
-    let mut files = std::collections::BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.insert(path);
-            }
-        }
-    }
-    files
 }
 
 async fn native_heads(db: &Omnigraph, table_keys: &[&str]) -> Vec<u64> {
@@ -1453,6 +1511,87 @@ async fn load_csv_statement_probes_and_reads_its_source_once() {
             helpers::count_rows_branch(&db, "main", "node:Person").await,
             expected_rows
         );
+    }
+}
+
+/// The source probe, no row loaded: a readable `file://` object with its size, a missing
+/// one, a symlink to nothing, one outside every base, the default `Deny`. Rust: the engine
+/// surface `check --sources` calls, over a store no `.gqt` case reaches.
+#[tokio::test]
+async fn probe_external_source_answers_readable_missing_and_denied() {
+    use omnigraph::ExternalSourceProbe;
+    const SCHEMA: &str = "node Person { id: I64 @key name: String }";
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, "id,name\n2,bob\n").unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let missing = format!("file://{}", dir.path().join("absent.csv").display());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = format!("file://{}", outside_dir.path().join("people.csv").display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let db = Omnigraph::init(graph_dir.path().join("graph").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap()
+        .with_external_blob_policy(policy)
+        .unwrap();
+
+    assert_eq!(
+        db.probe_external_source(&source).await,
+        ExternalSourceProbe::Readable {
+            size: 14,
+            versioned: false
+        }
+    );
+    match db.probe_external_source(&missing).await {
+        ExternalSourceProbe::Missing(text) => assert!(
+            text.contains("could not resolve external Blob file target"),
+            "{text}"
+        ),
+        other => panic!("a missing object: {other:?}"),
+    }
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("dangling.csv");
+        std::os::unix::fs::symlink(dir.path().join("gone.csv"), &link_path).unwrap();
+        let dangling = format!("file://{}", link_path.display());
+        match db.probe_external_source(&dangling).await {
+            ExternalSourceProbe::Missing(text) => assert!(
+                text.contains("could not resolve external Blob file target"),
+                "{text}"
+            ),
+            other => panic!("a symlink to nothing: {other:?}"),
+        }
+    }
+    match db.probe_external_source(&outside).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("URI is outside every configured external Blob base"),
+            "{text}"
+        ),
+        other => panic!("a URI outside the base: {other:?}"),
+    }
+    assert_eq!(
+        helpers::count_rows_branch(&db, "main", "node:Person").await,
+        0,
+        "a probe loads no row"
+    );
+
+    let denying = Omnigraph::init(graph_dir.path().join("denying").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap();
+    match denying.probe_external_source(&source).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("new external Blob URI ingress is denied for this graph"),
+            "{text}"
+        ),
+        other => panic!("the default policy: {other:?}"),
     }
 }
 
@@ -3509,6 +3648,148 @@ async fn chained_updates_with_overlapping_predicate_respects_intermediate_value(
     );
 }
 
+/// Issue 925: repeated updates to the same row in one mutation must retain
+/// only the latest pending version per id, so 16 sequential updates stay at
+/// 1 pending entity (instead of doubling past `KEYED_WRITE_MAX_ROWS`),
+/// repeated Blob-row updates keep retained payload bytes bounded, and
+/// unordered `load` duplicate-key / `@unique` refusals stay unchanged.
+#[tokio::test]
+async fn issue_925_multi_update_keeps_one_pending_version_and_preserves_load_semantics() {
+    use omnigraph::loader::LoadMode;
+
+    const SCHEMA: &str = r#"
+node Item {
+    label: String
+    step: I64
+}
+node Doc {
+    slug: String @key
+    tag: String @unique
+    note: String?
+    body: Blob?
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+
+    db.load_jsonl(
+        concat!(
+            r#"{"type":"Item","data":{"label":"solo","step":0}}"#,
+            "\n",
+            r#"{"type":"Doc","data":{"slug":"d1","tag":"t1","note":"v0","body":"base64:AQIDBA=="}}"#,
+            "\n",
+        ),
+        LoadMode::Merge,
+    )
+    .await
+    .unwrap();
+
+    // 1. 16 sequential updates on one unkeyed row: pre-fix this reads 2^(k-2)
+    //    copies and fails at statement 15 with `keyed entities for node:Item`
+    //    (16,384 > 8,192). Post-fix it retains 1 pending row and reports 16.
+    let mut updates = String::from("query sixteen_updates() {\n");
+    for step in 1..=16 {
+        updates.push_str(&format!(
+            "    update Item set {{ step: {step} }} where label = \"solo\"\n"
+        ));
+    }
+    updates.push_str("}\n");
+    let res = db
+        .mutate(
+            "main",
+            &updates,
+            "sixteen_updates",
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("16 sequential updates on one row must stay within keyed entity cap");
+    assert_eq!(res.affected_nodes, 16);
+    assert_eq!(count_rows(&db, "node:Item").await, 1);
+
+    // 2. Four sequential non-blob updates on a keyed Blob row with a tight
+    //    `write_max_bytes` (enough for 2 copies during a scan, less than 4
+    //    accumulated copies): retained payload bytes must reflect the latest
+    //    version so 4 updates succeed and preserve the Blob bytes.
+    let blob_payload = vec![0x5Au8; 1024];
+    use base64::Engine as _;
+    let b64 = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&blob_payload)
+    );
+    let blob_query = r#"set write_max_bytes = 3072;
+query four_blob_updates($b: String) {
+    insert Doc { slug: "d2", tag: "t2", note: "n0", body: $b }
+    update Doc set { note: "n1" } where slug = "d2"
+    update Doc set { note: "n2" } where slug = "d2"
+    update Doc set { note: "n3" } where slug = "d2"
+    update Doc set { note: "n4" } where slug = "d2"
+}"#;
+    let blob_res = db
+        .mutate(
+            "main",
+            blob_query,
+            "four_blob_updates",
+            &params(&[("$b", &b64)]),
+        )
+        .await
+        .expect("4 updates on a pending Blob row must not multiply retained payload bytes");
+    assert_eq!(blob_res.affected_nodes, 5);
+    let stored_blob = read_managed_blob_bytes(
+        &db,
+        ReadTarget::branch("main"),
+        node_blob_cell("Doc", "d2", "body"),
+    )
+    .await;
+    assert_eq!(&stored_blob[..], &blob_payload[..]);
+
+    // 3. Loads do not take the statement fold: a key repeated in one load's
+    //    input is refused in `append` and in `merge` mode alike, and so is a
+    //    `@unique` value shared by two keys. None of them writes a row.
+    for (label, mode, rows, refusal) in [
+        (
+            "append load with a repeated key",
+            LoadMode::Append,
+            [
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u1"}}"#,
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u2"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'dup'",
+        ),
+        (
+            "merge load with a repeated key",
+            LoadMode::Merge,
+            [
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r1","note":"first"}}"#,
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r2","note":"last"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'rep'",
+        ),
+        (
+            "merge load with one @unique value on two keys",
+            LoadMode::Merge,
+            [
+                r#"{"type":"Doc","data":{"slug":"m1","tag":"shared"}}"#,
+                r#"{"type":"Doc","data":{"slug":"m2","tag":"shared"}}"#,
+            ],
+            "@unique violation on Doc.tag: value 'shared'",
+        ),
+    ] {
+        let error = db
+            .load_jsonl(&format!("{}\n{}\n", rows[0], rows[1]), mode)
+            .await
+            .expect_err(label)
+            .to_string();
+        assert!(error.contains(refusal), "{label} must fail loudly: {error}");
+    }
+    assert_eq!(
+        count_rows(&db, "node:Doc").await,
+        2,
+        "no refused load wrote a row: only d1 and d2 remain"
+    );
+}
+
 /// Two `delete` ops on the same node table in one query. Pre-fix,
 /// op-2's `open_table_for_mutation` went through
 /// `open_for_mutation_on_branch` which trips `ensure_expected_version`
@@ -3611,6 +3892,92 @@ query cascade_then_explicit($name: String, $other: String) {
         post_knows, 0,
         "both cascade + explicit delete must complete (Bob→Diana would survive if op-2 no-op'd)",
     );
+}
+
+/// A node delete's cascade reads the edge table through
+/// `validate::RemovalEdgeReads`: never one filter over every removed id,
+/// whose memory grew with removed ids times edge fragments (#1442). The
+/// removal holds more ids than one filter, so with no index every fragment
+/// is read whole once and matched in memory; after `ensure_indices`, the
+/// indexed fragments are probed one chunk of 8,192 ids per scan and the two
+/// appended since are matched. Either way: an edge whose
+/// deleted endpoint sits in the last chunk is found, an edge with both
+/// endpoints deleted (first chunk as `src`, last chunk as `dst`) is counted
+/// once, and a later `delete <Edge>` statement that selects that edge again
+/// skips it by its recorded row address.
+/// The scale symptom, peak RSS, is guarded by the `heavy-repro:` tests in
+/// `integration/repro_issue_1442.rs`.
+#[tokio::test]
+async fn delete_cascade_across_removed_id_chunks_counts_each_edge_once_issue_1442() {
+    const SCHEMA: &str = "\
+node Doc { slug: String @key }
+edge Link: Doc -> Doc
+";
+    const QUERY: &str = r#"
+query drop_docs($first: String) {
+    delete Doc where slug != "keep"
+    delete Link where from = $first
+}
+"#;
+    let removed = 2 * 8_192 + 5;
+    let first = format!("d{:07}", 0);
+    let middle = format!("d{:07}", 8_192 + 3);
+    let last = format!("d{:07}", removed - 1);
+
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+                .await
+                .unwrap(),
+        );
+        let mut input = vec![serde_json::json!({"type":"Doc","data":{"slug":"keep"}}).to_string()];
+        input.extend((0..removed).map(|i| {
+            serde_json::json!({"type":"Doc","data":{"slug":format!("d{i:07}")}}).to_string()
+        }));
+        db.load_jsonl(&input.join("\n"), LoadMode::Overwrite)
+            .await
+            .unwrap();
+        // One edge per append, so every edge is its own fragment.
+        let append = |from: &str, to: &str| {
+            serde_json::json!({"edge":"Link","from":from,"to":to}).to_string()
+        };
+        for (from, to) in [("keep", last.as_str()), (first.as_str(), last.as_str())] {
+            db.load_jsonl(&append(from, to), LoadMode::Append)
+                .await
+                .unwrap();
+        }
+        if indexed {
+            db.ensure_indices_as(None).await.unwrap();
+        }
+        for (from, to) in [("keep", middle.as_str()), ("keep", "keep")] {
+            db.load_jsonl(&append(from, to), LoadMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let result = db
+            .mutate(
+                "main",
+                QUERY,
+                "drop_docs",
+                &params(&[("$first", first.as_str())]),
+            )
+            .await
+            .expect("a cascade over several removed-id chunks must succeed");
+        assert_eq!(result.affected_nodes, removed, "indexed: {indexed}");
+        assert_eq!(
+            result.affected_edges, 3,
+            "keep->{last}, {first}->{last} and keep->{middle} are cascaded once each; \
+             the explicit delete adds nothing (indexed: {indexed})"
+        );
+        assert_eq!(count_rows(&db, "node:Doc").await, 1);
+        assert_eq!(
+            count_rows(&db, "edge:Link").await,
+            1,
+            "only keep->keep survives (indexed: {indexed})"
+        );
+    }
 }
 
 /// The engine cardinality path must enforce `min` bounds. Pre-fix the

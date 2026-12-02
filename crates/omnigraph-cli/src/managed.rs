@@ -19,7 +19,7 @@ mod deployment;
 mod lifecycle;
 mod members;
 mod organization;
-pub(crate) use auth::VerifiedIdentity;
+pub(crate) use auth::{OrganizationChoice, ProfileRegistration, VerifiedIdentity};
 
 pub(crate) fn import_custody(
     source: &Path,
@@ -48,14 +48,31 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug)]
-struct Failure {
+pub(crate) struct Failure {
     body: Value,
     exit: i32,
     /// Trusted transport evidence, kept separate from an endpoint's error body.
     response_status: Option<StatusCode>,
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.body.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl Failure {
+    pub(crate) fn emit(
+        self,
+        json: bool,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> color_eyre::Result<i32> {
+        Output::from_result(Err(self), json, 0).emit(stdout, stderr)
+    }
+
     fn new(kind: &str, detail: &str, exit: i32) -> Self {
         Self {
             body: json!({"type":kind,"title":kind.replace('_', " "),"detail":detail}),
@@ -409,26 +426,6 @@ pub(crate) async fn credential_lock() -> color_eyre::Result<auth::LockGuard> {
         .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
 }
 
-pub(crate) async fn register_login(
-    api: String,
-    organization: Option<&str>,
-    stderr: &mut dyn Write,
-) -> color_eyre::Result<Value> {
-    auth::login(api, organization, stderr)
-        .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
-}
-
-pub(crate) async fn discard_registration(
-    api: String,
-    organization: &str,
-) -> color_eyre::Result<()> {
-    auth::logout(api, Some(organization))
-        .await
-        .map(|_| ())
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
-}
-
 pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<String> {
     if binding.cluster.is_some() {
         let client = data::resource(binding, None).await?;
@@ -645,7 +642,9 @@ struct Response {
 struct ResponseLimits {
     timeout: Duration,
     max_body: usize,
-    preserve_contents: bool,
+    /// The one `data` field a successful response keeps verbatim, exempt from
+    /// credential scrubbing: exact source files, or a secret disclosed once.
+    preserved: Option<&'static str>,
     auth_verification_status: bool,
 }
 
@@ -777,7 +776,7 @@ impl Api {
             ResponseLimits {
                 timeout,
                 max_body: MAX_BODY,
-                preserve_contents: false,
+                preserved: None,
                 auth_verification_status: false,
             },
         )
@@ -795,7 +794,7 @@ impl Api {
         let ResponseLimits {
             timeout,
             max_body,
-            preserve_contents,
+            preserved,
             auth_verification_status,
         } = limits;
         if auth_verification_status && (method != Method::GET || path != "/v1/auth/session") {
@@ -895,18 +894,18 @@ impl Api {
         }
         let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::protocol())?;
         if let Some(token) = &token {
-            // Source export is byte-exact, but reflected credentials in its
+            // A preserved field is byte-exact, but reflected credentials in the
             // remaining metadata and in every error must still be redacted.
-            let files = (status.is_success() && preserve_contents)
-                .then(|| {
-                    body.get_mut("data")
-                        .and_then(Value::as_object_mut)?
-                        .remove("files")
-                })
-                .flatten();
+            let kept = preserved.filter(|_| status.is_success()).and_then(|field| {
+                let value = body
+                    .get_mut("data")
+                    .and_then(Value::as_object_mut)?
+                    .remove(field)?;
+                Some((field, value))
+            });
             auth::scrub_value(&mut body, token);
-            if let Some(files) = files {
-                body["data"]["files"] = files;
+            if let Some((field, value)) = kept {
+                body["data"][field] = value;
             }
         }
         let validate = || -> Result<()> {
@@ -1055,11 +1054,28 @@ async fn cluster_command(
     deployment::dispatch(&api, context, command, stderr).await
 }
 
+/// Refuse, before anything writes, a client secret destination that another
+/// output of this invocation would replace. Returns the refusal and whether
+/// it should render as JSON.
+pub(crate) fn output_collision(
+    cli: &Cli,
+    input: &crate::operator::InvocationConfig,
+) -> Option<(Failure, bool)> {
+    match &cli.command {
+        Command::Organization { args, command } => {
+            organization::output_collision(command, input, cli.stats.as_deref())
+                .map(|failure| (failure, args.json))
+        }
+        _ => None,
+    }
+}
+
 /// Only a resolved managed target enters this dispatcher; project folders never route.
 pub(crate) async fn dispatch(
     cli: &Cli,
     binding: &Binding,
     input: &crate::operator::InvocationConfig,
+    prompt: &mut crate::input::Input<'_>,
     stderr: &mut dyn Write,
 ) -> Option<Output> {
     match &cli.command {
@@ -1067,7 +1083,21 @@ pub(crate) async fn dispatch(
             if let Err(error) = reject_scope(cli).and_then(|()| binding.account()) {
                 return Some(Output::from_result(Err(error), args.json, 2));
             }
-            Some(organization::dispatch(input, binding, args, command, stderr).await)
+            Some(
+                organization::dispatch(
+                    organization::Invocation {
+                        input,
+                        binding,
+                        profile: cli.profile.as_deref(),
+                        yes: cli.yes,
+                        prompt,
+                    },
+                    args,
+                    command,
+                    stderr,
+                )
+                .await,
+            )
         }
         Command::Login {
             json,

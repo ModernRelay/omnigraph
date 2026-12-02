@@ -339,6 +339,8 @@ impl DisplayAs for CsvSourceExec {
 }
 
 impl ExecutionPlan for CsvSourceExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "CsvSourceExec"
     }

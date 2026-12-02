@@ -79,6 +79,18 @@ graphs:
     schema: knowledge.pg
 ```
 
+A graph ID is 1–64 ASCII letters, digits or hyphens, starts with a letter,
+and is not `policies`, `healthz`, `openapi` or `graphs`. The server refuses at
+startup every ID outside the character, length and reserved-name rules.
+Deployment addresses and the cluster's recorded state require a letter or `_`
+first, and the server refuses `_`, so a graph ID must start with a letter.
+`cluster validate`, `plan` and `apply` refuse any other ID with
+`invalid_resource_id` before anything is written. Policy bundle, query and
+embedding provider names may contain `_`. If a cluster already
+declares a graph whose ID breaks this rule, no other change applies until you
+rename or remove that graph in `cluster.yaml`. Renaming or removing it deletes
+the old graph root and its history.
+
 Optional fields:
 
 | Field | Meaning |
@@ -149,17 +161,28 @@ overlaps its own graph root.
 
 A base is compared only with a storage root of its own kind: an `s3://` base
 with an `s3://` root, a `file://` base with a local root. When the root is
-spelled with a path component a base URI cannot express (an empty component
-such as `s3://bucket/a//cluster`, or a percent sign in a local path), a
+spelled with a path component a base URI cannot express (a backslash
+such as `s3://bucket/a\b/cluster`, or a percent sign in a local path), a
 same-kind base is refused with `external_blob_storage_root_uncomparable`,
 because disjointness cannot be proven. Moving the base does not clear that
 code; the storage root spelling does.
 
 The allow-list controls which external objects an authorized writer may cause
 the process to inspect: a new external Blob reference, and the source of a
-`load csv` statement, which the engine reads in full once
+`load csv` statement, which the engine reads
 ([CSV loading](../mutations/index.md#csv-loading)). Cedar policy separately
 decides who may write. See [Blob values](../blobs.md).
+
+The allow-list admits a source; the process's storage credentials must also
+be allowed to read it the way the engine reads it. A `load csv` source is read
+pinned to the version its probe saw: one `HEAD` of the key, then every `GET`
+with that `versionId` and `If-Match`. On S3 a bucket with versioning enabled
+or suspended therefore needs `s3:GetObjectVersion` beside `s3:GetObject` on
+the source's key; a bucket that never had versioning needs `s3:GetObject`
+alone. An external Blob reference is read without a version and needs
+`s3:GetObject` alone. No `s3:ListBucket` is called. A credential missing the
+version action passes the probe and fails the first `load csv` read with
+`external blob source '<uri>' is unavailable: … 403 … s3:GetObjectVersion`.
 
 ## Policies
 
@@ -185,10 +208,38 @@ If present, `storage` is an equality assertion: a mismatch refuses before
 effects. Remote operations require an absolute path or `file://`, `s3://` or
 `az://` URI and read only source files from the caller's filesystem.
 
+An `s3://` root must name one object key, at the root and for every object
+below it, in one spelling. Any other root is refused before any request with
+`invalid_storage_root` (`target_invalid` for a `--target`), in one of three
+cases:
+
+- **Two keys.** A character a URL writes as an escape (a space, a non-ASCII
+  letter, a brace, a quote; the caret aside), an escape Lance decodes to
+  another character (`%41`, `%20`, `%2F`, a dot escaped inside a segment), or
+  a space at the end of the path, which becomes part of every key below the
+  root. Omnigraph and Lance would store its objects under two key prefixes, so
+  removing a graph would delete nothing. The message names both keys.
+- **No key.** A query, a fragment, an empty segment, or a control character at
+  the end of the path. Such a root names no key for the objects below it, so
+  the message names no replacement: choose a prefix of plain characters.
+- **Another spelling.** A dot segment, escaped too (`%2e%2e`), a port, user
+  information, a tab or a newline, which the URL parser resolves or drops
+  before either key is derived. The root names the same objects as a shorter
+  one under a second cluster identity. The message names that spelling, and
+  only when it names the same keys at the root and below it.
+
+An escape neither route decodes (`%zz`, a lone `%`) is an ordinary key
+character. Two spellings of one prefix, such as `aAb` and `a%41b`, are
+therefore never two clusters. A cluster an earlier release created at such a
+root is refused too, and its recovery follows the case the refusal names; see
+[the upgrade guide](../operations/upgrade.md#s3-roots-that-name-two-keys).
+
 Registered direct targets accept local files only. The storage assertion above
 describes the deployment root; it does not select a target. An inline `s3://`
-root reaches only the commands listed in
-[S3 cluster roots](../operations/s3-cluster-roots.md).
+address reaches only the commands listed in
+[S3 cluster roots](../operations/s3-cluster-roots.md): a root for deployment
+and maintenance, a graph for the direct reads and for `init`, `schema apply`
+and `load`.
 Cloud storage credentials and provider settings belong to the server or embedded
 initializer. Azure remains a qualification preview and requires its admission
 wrapper for every writer; see [Deployment](../deployment.md#azure-blob-preview).
@@ -217,9 +268,9 @@ Prefer relative paths; they are what keep a bundle portable and hermetic.
 | `status` | no | Read recorded deployment and lock status; server status also observes activation |
 | `observe` | no | Report current observations without changing authority |
 | `force-unlock` | yes | Remove one proven-stale lock by exact ID |
-| `upgrade-ledger` | state only | Convert a stopped legacy ledger without resetting graph data |
+| `upgrade-ledger` | state only | Convert v1 to legacy v2 or normalize legacy v2 receipts while writers are stopped |
 
-All execution uses ledger v2 and requires `state.lock: true`. A server target
+All execution uses ledger v5 and requires `state.lock: true`. A server target
 submits apply to its existing writer and activates without restart. Direct
 apply owns exclusive admission and requires an explicit handoff before serving.
 Retained graph roots and storage formats stay fixed. Policy/provider/Blob bindings

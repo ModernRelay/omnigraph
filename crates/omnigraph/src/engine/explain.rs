@@ -258,6 +258,7 @@ fn document_rows(
         physical_plan,
         pipelines,
         statistics,
+        decisions,
         passes,
         validation,
     } = explain;
@@ -299,6 +300,9 @@ fn document_rows(
     }
     if let Some(statistics) = statistics {
         rows.push_field("statistics", statistics)?;
+    }
+    if !decisions.is_empty() {
+        rows.push_field("decisions", decisions)?;
     }
     if let Some(validation) = validation {
         rows.push_field("validation", validation)?;

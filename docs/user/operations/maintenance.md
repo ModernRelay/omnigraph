@@ -1,6 +1,6 @@
 # Maintenance
 
-OmniGraph provides four direct-storage maintenance commands:
+Omnigraph provides four maintenance commands that work on storage directly:
 
 - `optimize` compacts data and reconciles declared indexes on `main`.
 - `index build` brings one branch's declared indexes up to its rows.
@@ -8,8 +8,10 @@ OmniGraph provides four direct-storage maintenance commands:
 - `cleanup` permanently removes unretained table versions and unused table
   forks left by branches created before storage format v11.
 
-They do not run through the HTTP server; a cluster server runs optimize as a
-[recorded operation](recorded-operations.md). Address a graph directly, or from a cluster root:
+Only `optimize` also runs through the HTTP server: a cluster server runs it as
+a [recorded operation](recorded-operations.md), and
+`omnigraph optimize --target <server>` submits one. Otherwise, address a graph
+directly, or from a cluster root:
 
 ```bash
 omnigraph optimize --target ./graph.omni
@@ -18,16 +20,21 @@ omnigraph optimize --target ./cluster-root --graph knowledge
 
 Follow the command-specific concurrency requirements below. Registered direct
 targets accept local files only; an inline [S3 cluster root](s3-cluster-roots.md)
-is the one cloud-direct exception. See
+is maintenance's cloud-direct exception (reads and loads take an `s3://` graph). See
 [operator configuration](../cli/targets.md#transport-and-capability-boundaries).
 
-Each command acts as the operator configuration's `operator.actor`, and the
-commit it publishes records that actor; `index build` and `index rebuild` also
-accept `--as` in its place. Direct CLI access, including `--target`, does not
-load the server's Cedar policy; storage permissions are its trust boundary. An
-embedded host that installs a policy checker enforces the
+Each command acts as its `--as` actor, and the commit it publishes records
+that actor. On a cluster graph the CLI installs the policy the cluster applied
+to it, and an embedded host may install its own; either checks the
 [policy actions](policy.md#actions) before any effect: `maintain` for optimize,
-index builds and the full-text rebuild, and `reclaim` for cleanup.
+index builds and the full-text rebuild, and `reclaim` for cleanup. A standalone
+graph has no policy. The actor is self-declared, so storage permissions remain
+the trust boundary.
+
+To publish on a claimed `main`, stop the cluster server and pass `--claim` to the direct command, for example `omnigraph index build --claim --target ./cluster-root --graph knowledge`.
+The actor needs both `branch_claim` and the permission for the work. A successful claim remains effective if maintenance fails. Inspect `branch list --detailed` before retrying.
+On a cluster graph the flag claims `main` only. Before a `load --from` can claim `main` to create a branch, the actor needs `change` on the destination and `branch_create` from the source to that destination. A merge with `--delete-branch` claims `main` to retire a named source. A merge from `main` into a named branch refuses `--claim` even with `--delete-branch`, because `main` cannot be retired.
+Follow the [cluster lock release procedure](../clusters/index.md) after the command. The next serving admission claims `main` before accepting writes.
 
 ## Optimize
 
@@ -67,27 +74,39 @@ moved; none reports a conflict for it. Lance compacts neighbouring fragments onl
 same indexes cover them, so a table whose index coverage was uneven before a run
 may coalesce fully only on the next run, after the rebuilt coverage is in place.
 
-Compacting a table with Blob properties reads each managed Blob value into
-memory. Optimize sizes each compaction batch from its largest row, whatever
-`LANCE_DEFAULT_BATCH_SIZE` says, so one batch holds at most 32 MiB of managed
-Blob payload; a larger row is read whole, external references are not read,
-and the writer's own copies come on top. A Blob descriptor the decoder rejects
-refuses the compaction before that table is rewritten. Optimize plans up to
-`OMNIGRAPH_MAINTENANCE_CONCURRENCY` tables ahead (default 8) and rewrites up to
-that many at once, with that many compaction tasks, index folds and builds in
-all (a Blob table's tasks one at a time): budget for that many Blob tables.
+Optimize sizes each Blob batch from the table task's largest row, overriding
+`LANCE_DEFAULT_BATCH_SIZE`. A batch holds up to 32 MiB of managed payload or one larger row, plus writer copies.
+External Blobs stay unread. An invalid descriptor stops the rewrite of its table.
+
+Direct optimize plans and rewrites up to `OMNIGRAPH_MAINTENANCE_CONCURRENCY`
+tables at once (default 8). The run shares that many slots. Each compaction task
+uses one slot, with one task at a time per Blob table. Each BTREE build uses a
+quarter of the slots rounded up (four builds at width 8, two at width 5).
+Full-text and vector builds use all slots. Served optimize uses one slot.
 
 ### Bounding a run
 
-Writes to `main` wait while optimize holds its writer gates. A run given
-`--max-gate-hold 30s` starts no table after that long except the first: the
-rest are `deferred`, finished tables publish, and a writer waits at most the
-bound plus one rewrite. Tables run in type-key order; `resume_at` names the
-first deferred one, and `--tables` runs only the listed tables, in order. Each
-table's `outcome` is `optimized`, `unchanged`, `deferred` or
-`failed` (with its `error`; the other tables still publish). The report adds
+With `--max-gate-hold 30s`, the first table always runs. After the deadline, writers
+wait for tables already started, graph publication and configuration clear.
+Remaining tables are deferred. Direct runs visit tables in type-key order. Copy
+the printed `--start-at` argument to resume there and wrap around. JSON returns
+that key in `resume_at`. A [server](recorded-operations.md) remembers its position.
+Use `--datasets` to visit only the listed tables, in order.
+
+Check each table's `outcome` even on exit 0. It can be `optimized`, `unchanged`,
+`deferred` or `failed`. A failed table includes its `error`. Other tables still publish.
+If index maintenance or its coverage check fails after a rewrite or index build,
+completed work publishes as `optimized` with `reason: index_failed` and the error.
+The direct report keeps any indexes already identified as pending in `pending_indexes`.
+The next run checks coverage and plans remaining work. The report includes
 `input_commit`, `graph_commit_id`, `gate_hold_ms` and the `configuration_clear`
-and `artifact` outcomes, which never fail a published run.
+and `artifact` outcomes. Neither of those last two can fail a published run.
+
+A served run also applies the server's
+[table ceilings and byte budget](recorded-operations.md#table-ceilings-and-the-byte-budget).
+A table over a ceiling is `deferred` with reason `resource_limit` on every run
+until a ceiling is raised or a direct run optimizes it, and does not set
+`resume_at`.
 
 Optimize also persists the traversal-adjacency artifact
 (`__graph_index/csr-current.bin`), which cold traversal builds load instead of
@@ -113,19 +132,22 @@ omnigraph index build --target ./cluster-root --graph knowledge \
   --branch review --json
 ```
 
+Up to four BTREEs build together across tables. A full-text or vector build runs alone.
 On any branch, `index build` builds every declared index a table lacks, such as
 those of a type whose first rows were loaded there, and rebuilds whole each
 BTREE or vector index that leaves rows uncovered. Every table publishes in one
 graph commit on that branch; other branches and snapshots keep their indexes,
-and a branch with nothing to do publishes nothing. The default branch is `main`.
+and a branch with nothing to do publishes nothing. The default branch is `main`. [Index status](index-status.md) says which indexes are missing, lagging or incompatible.
 As with optimize, a write that lands on a table while its batch is staged fails
 the run with a read-set conflict; run the command again. A vector property with
 no vectors yet and full-text coverage stay pending: only `index rebuild --kind
 full-text` refreshes a full-text index's coverage, and queries match uncovered
-rows with the index's analyzer meanwhile.
+rows with the index's analyzer meanwhile. Pending covers only a vector
+property with nothing to train on; a rebuild that fails for any other reason,
+a storage failure for one, fails the command.
 
 JSON reports `branch`, `graph_commit_id` (null for a no-op), `indexes` with each
-`type_key`, `property` (the indexed column, `__id` for the identity index),
+`type_key`, `property` (the indexed property; `@id`, `@src` or `@dst` for the identity and endpoint indexes),
 `kind` (`btree`, `full_text` or `vector`) and `action` (`built` or `refreshed`),
 and `pending_indexes` with each `type_key`, `property` and `reason`.
 
@@ -171,22 +193,17 @@ the graph commits its policy keeps, takes the table versions those commits pin
 as roots, marks every file the root manifests reference (base and overlay data
 files, deletion files, index directories, transaction files), and deletes
 unretained table versions and the files only they reference. Selected merge
-bases and native tagged snapshots are retained in addition to the versions
+bases that remain eligible and valid native tagged snapshots are retained in addition to the versions
 selected by the policy. Historical table lifetimes participate even after a type
 is dropped or its name is re-added under a new identity. Blob sidecars follow
 their parent data file's reachability.
 
-`omnigraph cleanup` is the only cleanup to run against a graph root. Lance's
-own cleanup (`cleanup_old_versions`, and every vacuum or retention tool built
-on it) does not trace OmniGraph's detached table versions. On Lance 13 it can
-delete files used only by detached versions once those files are older than
-seven days, leaving the manifests present but affected snapshots unreadable.
-This can affect the current graph or a recent commit that inherits an old file;
-files shared with retained attached versions remain protected. The same risk
-applies to the graph's catalog dataset, whose unpublished proposals and
-unattached snapshots are detached versions. If an external cleanup has run,
-stop writes and check for missing files; restore the whole root from a verified
-backup if data was deleted.
+`omnigraph cleanup` is the supported way to reclaim storage from a graph.
+Lance 15's dataset cleanup retains every detached version. Only Omnigraph
+can determine which table versions a retained graph snapshot needs. Use graph
+cleanup for the catalog and all of its tables. If an external tool has removed
+versions or files, stop writes and check the affected snapshots. Restore the
+graph from a verified backup if data is missing.
 
 A table version no graph commit ever named is unpublished staging: a write
 in flight, or one that failed before its publication. Unless a native tag
@@ -199,34 +216,39 @@ inventories; an overlapping change refuses the plan before deletion. Cleanup als
 left by branches created before storage format v11 once nothing references
 them and the graph branch incarnation in their name is gone. Branch deletion
 and later writes leave reclamation to this command. Without `--confirm`, the
-CLI only echoes the requested retention policy and exits before opening the
-graph; it does not enumerate candidates:
+CLI echoes the policy and exits before opening the graph or enumerating candidates.
 
 ```bash
 omnigraph cleanup --keep 10 --older-than 7d --target ./graph.omni
 ```
 
-Run the reviewed policy with `--confirm`:
+Run the reviewed policy with `--confirm`. On a stopped cluster with a claimed `main`, add `--claim` and use an actor allowed both `branch_claim` and `reclaim`:
 
 ```bash
 omnigraph cleanup --keep 10 --older-than 7d --confirm --target ./graph.omni
+omnigraph cleanup --target ./cluster-root --graph knowledge --keep 10 --confirm --claim
 ```
 
-At least one retention option is required:
+Cleanup checks the current claim before inventory and again before deletion. A displaced writer receives `writer_fenced` even on an empty sweep. If the claim succeeds and `reclaim` is denied, the claim persists. With `--json`, the refusal reports `effects: partial` and exits 2. Retry with both permissions and `--claim`. Keep other writers stopped until cleanup finishes because a later takeover can overlap deletes already in flight.
+
+On freshly initialized v20 graphs, cleanup records which snapshots it releases on `main`. After a crash, the successor can rerun cleanup with its claim. It inventories merge pins again after preparation and resumes deletion after completion. A fork or merge that needs a released snapshot returns `snapshot_released` (HTTP 410). Choose a retained snapshot.
+
+Each native manifest tag inventory (names and stored tag bytes), cleanup proposal, and completed decision has a separate 1 MiB limit. A preparation references its previous completed decision by version. Exceeding a limit stops cleanup before it authorizes deletion.
+
+Supply at least one retention option.
 
 | Option | Meaning |
 |---|---|
 | `--keep N` | Retain the newest `N` graph commits of every live branch, and every table version they pin |
 | `--older-than DURATION` | Also retain every graph commit newer than the cutoff, on every live branch; and collect a pre-v11 table fork only once every data and branch-reference object of the fork is older than the cutoff |
 
-A graph commit survives when either option retains it. The current HEAD of
-every live branch is always retained, and a named branch also keeps its
+A graph commit survives when either option retains it. Cleanup always keeps every live head. A named branch also keeps its
 oldest commit, the copy of the parent's commit it was created from, while
 the branch lives; for a branch started at a past commit, that is the commit
 it names. A commit cleanup no longer retains starts no branch
 ([start a branch at a commit](../branching/index.md#start-a-branch-at-a-commit)).
 Cleanup also retains the selected merge bases between
-current branch heads and accepted merge inputs. Native tags protect the exact
+current branch heads and accepted merge inputs while those bases remain eligible. Native tags protect the exact
 snapshots they name. A tagged graph snapshot retains all its table versions; a
 tagged table snapshot retains that version, including a detached version or a
 version on main.
@@ -249,10 +271,7 @@ Before cleanup:
    need;
 5. review the exact retention command and confirmation target.
 
-Cleanup fails closed per table: a trace that does not finish (a pinned
-version missing from the table's version listing, or a read that failed)
-deletes nothing for that table and reports why in its result row; fix the
-cause and rerun cleanup to converge. Cleanup deletes a table version's unused
+An incomplete trace reports the cause in the table’s result row. On v20 it stops the whole sweep before deletion. Earlier formats skip the affected table. Fix the cause and rerun cleanup. Cleanup deletes a table version's unused
 files before the version itself. If a run stops between the two steps, the
 next run finds that version again, counts the files already gone as removed,
 and deletes the version. The run derives each branch's history
@@ -261,10 +280,12 @@ versions, incarnations and tags still match after all table inventories.
 A changed observation refuses the whole plan before deletion; rerun with the
 same policy. This includes a branch deleted after cleanup listed it: cleanup
 returns a retryable conflict, and a new run captures the current branches.
-Retirement archives exact branch identity and ancestry inside
-its native tree, then removes the active ref. Creation does not scan retired
-histories. Cleanup removes unneeded retired trees and their archives, while
-preserving trees needed by live descendants, merge bases or tags.
+Below storage format v18, retirement archives exact branch identity and
+ancestry inside its native tree, then removes the active ref; from v18 the
+branch stays a retired catalog entry. Cleanup removes unneeded retired trees
+and their archives (then, from v18, the entry), preserving trees needed by
+live descendants, merge bases or tags; from v18 a tag does not block deletion.
+On v20, cleanup leaves directories without a registered incarnation name in place because they may contain a live branch. Creation does not scan retired histories.
 
 Ordinary graph writes and branch merges may overlap cleanup. A merge protects
 its accepted source, target and base snapshots with durable native tags;
@@ -285,44 +306,32 @@ the snapshot, in which case its version is a root, or after it, in which
 case its staging is kept for the same reason. Staging left by a write that
 failed before publication is kept until that branch publishes again or is
 deleted; on a branch that never publishes again it stays, and its table's
-result row counts it under `unpublished_manifests`. Age alone never decides
-anything: an old staging is not proof that its writer stopped, and an old
-pinned version is never removed while a retained graph commit names it.
-Files no listed manifest references follow Lance's seven-day unverified-file
-rule, including temporary manifests. Each orphan Blob sidecar must satisfy
-that age rule itself, even when its parent data file is older.
+result row counts it under `unpublished_manifests`. Age never decides a
+table version: an old staging does not prove its writer stopped, and a
+retained commit's pin is never removed. Unreferenced files, a running write's
+included, follow Lance's seven-day rule on the storage's clock, as does each
+orphan Blob sidecar on its own; a write stalled past it is refused, unchanged,
+and can be sent again.
 
 Each table's result row (under `--json`) carries `bytes_removed`,
-`manifests_removed` (table versions deleted: published ones no retained
-graph commit names, and dead staging), `unpublished_manifests` and
+`manifests_removed` (table versions deleted: published ones no retained graph
+commit names, and dead staging), `unpublished_manifests` and
 `unpublished_bytes` (the staging the run found, dead ones included),
-`foreign_versions` (Lance versions above the table's last linear version,
-which the run never deletes) and `error`, set only when the table's trace
-did not finish, in which case its counts are zero. `old_versions_removed`
-stays for one release beside `manifests_removed` and carries the same
-number; nothing defers a table, so the row has no `deferred` field.
+`foreign_versions` (Lance versions above the table's last linear version, which
+the run never deletes) and `error`. A row skipped because a trace failed
+explains the failure and reports zero removals. `old_versions_removed` stays for one
+release beside `manifests_removed` and carries the same number. Nothing defers
+a table; from v18 a run that reclaims deleted branches adds a catalog row:
+`manifest_trees_removed` (retired trees removed), `branch_entries_removed`
+(retired entries removed), `branch_entries_deferred` (entries a concurrent
+catalog write left for the next run) and `ref_files_unlinked` (native refs removed after their
+branch trees are reclaimable). When one is nonzero the text report prints their
+sums as `branches: N trees removed, N entries removed (N deferred), N refs unlinked`.
 
 Exit 0 means every table was visited and that nothing a retained graph
 commit pins, and no file such a commit references, was removed. It does not mean every table was collected: read the result rows
-for tables with an `error`.
-
-### Foreign versions
-
-Every Omnigraph table write is a detached Lance commit that a graph commit
-pins, so a table's linear Lance history ends where the table was created. The
-registration records that point as its last linear version
-(`omnigraph.last_linear_version`). A linear commit above it came from
-something other than Omnigraph writing the table directory, such as a Lance
-client pointed at it. No read or write of the graph resolves the linear
-HEAD, so a foreign version changes no query result and blocks no writer, and
-no command adopts it. A confirmed cleanup run (`cleanup --keep N --confirm`,
-which also removes what its policy does not retain) lists these versions per
-table, under `foreign_versions` with `--json` and by name in the human report,
-and leaves them and their files in place. The preview without `--confirm`
-does not open the graph and lists nothing. Embedded hosts can read the same
-list from the read-only `Omnigraph::cleanup_plan`. To discard them,
-export the graph and load it into a new one; see
-[Troubleshooting](troubleshooting.md#foreign-versions).
+for tables with an `error`. Versions Omnigraph did not write are
+[foreign versions](cleanup-foreign-versions.md).
 
 ## Suggested cadence
 

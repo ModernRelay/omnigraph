@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,12 @@ use tempfile::{NamedTempFile, TempDir, tempdir};
 /// Hermetic default: point OMNIGRAPH_HOME at a path that exists on no
 /// machine, so spawned binaries never read the developer's real
 /// ~/.omnigraph/ (an absent operator config is an empty layer). Tests
-/// exercising the operator layer override the var explicitly.
+/// exercising the operator layer override the var explicitly. The home must
+/// be absolute, so Windows names a drive.
+#[cfg(not(windows))]
 pub const HERMETIC_OPERATOR_HOME: &str = "/nonexistent/omnigraph-test-home";
+#[cfg(windows)]
+pub const HERMETIC_OPERATOR_HOME: &str = r"C:\nonexistent\omnigraph-test-home";
 
 /// Controlled diagnostics use the same explicit pool in fixture and SUT children.
 pub const HTTP_DIAGNOSTIC_LANCE_POOL_BYTES: &str = "104857600";
@@ -38,18 +43,46 @@ pub fn bootstrap_cluster_fixture(config: &Path, root: &str) {
     unlock_storage_fixture(root);
 }
 
-/// Only call after the fixture's writer has stopped: completed direct owners
-/// retain admission and serving restarts need an explicit exact-ID handoff.
+/// Change a stopped local cluster's accepted graph contract without updating
+/// the deployment ledger. The direct owner must claim main before publishing.
+pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
+    use omnigraph::db::Omnigraph;
+    use omnigraph::storage::{CapturedStorageBinding, StorageDestination};
+
+    let root = format!("file://{}", root.display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, graph)
+            .await
+            .unwrap();
+        let binding = CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
+        let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
+        let (owner, _) = command.acquire(&binding, &root).await.unwrap();
+        drop(command);
+        let db = owner
+            .bind_graph(Omnigraph::open(&uri).await.unwrap())
+            .await
+            .unwrap();
+        db.claim_branch_writer("main").await.unwrap();
+        db.apply_schema(schema).await.unwrap();
+        drop(db);
+        owner.release_after_settlement().await.unwrap();
+    });
+}
+
+/// Only call after the fixture's writer has stopped: completed direct writers
+/// other than a converged apply retain admission, and serving restarts need an
+/// explicit exact-ID handoff.
 pub fn unlock_storage_fixture(root: &str) {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
         let status = omnigraph_cluster::deployment_status(root, None, &caller)
             .await
             .unwrap();
-        let lock = status.lock_id.expect("fixture owner retains exact lock");
-        omnigraph_cluster::force_unlock_storage_root(root, &lock)
-            .await
-            .unwrap();
+        if let Some(lock) = status.lock_id {
+            omnigraph_cluster::force_unlock_storage_root(root, &lock)
+                .await
+                .unwrap();
+        }
     });
 }
 
@@ -117,6 +150,7 @@ pub fn cli_process() -> StdCommand {
 }
 
 pub mod managed_http;
+pub mod predecessors;
 pub mod tls_gateway;
 #[cfg(unix)]
 pub mod unix_gateway;
@@ -449,63 +483,10 @@ impl TestServer {
         self.operator.env(token)
     }
 
-    /// Only predecessor executables use their historical operator format.
-    pub fn legacy_credential(&self, token: &str) -> [(&'static str, std::ffi::OsString); 2] {
-        let home = self.operator.home().join("legacy");
-        fs::create_dir_all(&home).unwrap();
-        fs::write(
-            home.join("config.yaml"),
-            format!(
-                "servers:\n  {KEYED_SERVER_NAME}:\n    url: {}\n",
-                yaml_string(&self.legacy_base_url())
-            ),
-        )
-        .unwrap();
-        [
-            ("OMNIGRAPH_HOME", home.into_os_string()),
-            (KEYED_SERVER_TOKEN_ENV, token.into()),
-        ]
-    }
-
-    /// The predecessor predates configured CA trust. Its historical HTTP
-    /// fixture stays behind the gateway; current binaries always use base_url.
-    pub fn legacy_base_url(&self) -> String {
-        tls_gateway::http_upstream(&self.base_url)
-    }
-
     pub fn stop(mut self) -> String {
         let _ = self.child.kill();
         self.child.wait().expect("reap test server");
         read_stderr(&self.stderr_log)
-    }
-
-    /// Settle an otherwise idle process through the real shutdown path before
-    /// a cross-version test releases its retained writer lock.
-    #[cfg(unix)]
-    pub fn stop_gracefully(mut self) -> String {
-        // The owned child has not been reaped, so its pid cannot be reused.
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
-            0,
-            "signal test server"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = self.child.try_wait().expect("wait for test server") {
-                assert!(
-                    status.success(),
-                    "server shutdown: {status}\n{}",
-                    self.stderr()
-                );
-                return self.stderr();
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server failed to settle\n{}",
-                self.stderr()
-            );
-            sleep(Duration::from_millis(20));
-        }
     }
 
     /// Everything the server wrote to stderr so far; the diagnostic of a
@@ -809,20 +790,27 @@ pub fn converged_loaded_cluster(graph_id: &str, policy_yaml: Option<&str>) -> Cl
 
     apply_cluster_fixture(&dir);
 
-    let served_root = dir.join("graphs").join(format!("{graph_id}.omni"));
-    output_success(
-        cli()
-            .arg("load")
-            .arg("--data")
-            .arg(fixture("test.jsonl"))
-            .arg("--mode")
-            .arg("overwrite")
-            .arg("--target")
-            .arg(&served_root),
+    // `POLICY_YAML` lets no actor change the protected `main`.
+    let served_root = applied_graph_path(&dir, graph_id);
+    seed_as_storage_owner(
+        &served_root,
+        &fs::read_to_string(fixture("test.jsonl")).unwrap(),
     );
 
-    unlock_cluster_fixture(&dir);
     ClusterFixture { _temp: temp, dir }
+}
+
+/// Overwrite `graph`'s `main` with the JSONL `data` as a storage owner's
+/// embedded host that installs no policy. A direct CLI load of a cluster graph
+/// is judged by the graph's applied policy, which may admit no actor to `main`.
+pub fn seed_as_storage_owner(graph: &Path, data: &str) {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let db = Omnigraph::open(&graph.to_string_lossy()).await.unwrap();
+        session_over(db)
+            .load_jsonl(data, omnigraph::loader::LoadMode::Overwrite)
+            .await
+            .unwrap();
+    });
 }
 
 /// Build a converged cluster with one graph `graph_id` and the policy layout
@@ -941,6 +929,10 @@ cases:
 "#;
 
 pub fn manifest_dataset_version(graph: &std::path::Path) -> u64 {
+    main_snapshot(graph).graph_manifest_version()
+}
+
+pub fn main_snapshot(graph: &Path) -> omnigraph::db::Snapshot {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         Omnigraph::open(graph.to_string_lossy().as_ref())
             .await
@@ -948,7 +940,6 @@ pub fn manifest_dataset_version(graph: &std::path::Path) -> u64 {
             .snapshot_of(ReadTarget::branch("main"))
             .await
             .unwrap()
-            .graph_manifest_version()
     })
 }
 
@@ -1023,7 +1014,16 @@ rules:
   - id: cluster-operators-change
     allow:
       actors: { group: cluster_operators }
-      actions: [change, schema_apply]
+      actions: [change, schema_apply, maintain]
+  - id: cluster-operators-branch
+    allow:
+      actors: { group: cluster_operators }
+      actions: [branch_create]
+      target_branch_scope: any
+  - id: cluster-operators-reclaim
+    allow:
+      actors: { group: cluster_operators }
+      actions: [reclaim]
 "#,
     )
     .unwrap();
@@ -1456,9 +1456,7 @@ policies:
     );
     unlock_cluster_fixture(&cluster_dir);
 
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let policy = omnigraph::ExternalBlobPolicy::allow(vec![
             omnigraph::ExternalBlobBase::new(
@@ -1571,11 +1569,15 @@ rules:
 /// server is cluster-only, so a graph selector is required).
 pub const PARITY_GRAPH_ID: &str = "parity";
 
+pub fn parity_served_graph(cluster_dir: &Path) -> PathBuf {
+    applied_graph_path(cluster_dir, PARITY_GRAPH_ID)
+}
+
 /// Build the remote arm's configuration (RFC-011 cluster-only server).
 ///
 /// The remote arm is served from a converged cluster directory whose single
 /// graph (id `parity`) carries the parity Cedar bundle (bound to the graph
-/// scope). The cluster's derived graph root (`<dir>/graphs/parity.omni`) is
+/// scope). The cluster's applied graph root is
 /// seeded with the SAME fixture data as the local twin so the two arms compare
 /// like-for-like. The local (`--store`) arm carries no Cedar policy (RFC-011),
 /// which is fine because the parity bundle is permissive for `act-parity`.
@@ -1642,7 +1644,7 @@ policies:
     )
     .unwrap();
 
-    // Converge the cluster (creates the empty graph at the derived root),
+    // Converge the cluster (creates the empty graph at its recorded root),
     // then seed it with the same fixture data the local twin holds.
     output_success(
         fixture_cli()
@@ -1654,12 +1656,13 @@ policies:
             .arg(&cluster_dir),
     );
     unlock_cluster_fixture(&cluster_dir);
-    let served_root = cluster_dir
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
+    let served_root = parity_served_graph(&cluster_dir);
+    // A direct write to the cluster graph is judged by its applied policy,
+    // which admits `act-parity`.
     output_success(
         fixture_cli()
             .arg("load")
+            .args(["--as", "act-parity"])
             .arg("--data")
             .arg(fixture("test.jsonl"))
             .arg("--mode")

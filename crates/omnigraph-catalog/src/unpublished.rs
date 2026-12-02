@@ -92,7 +92,7 @@ impl ExpectedTableVersionRecord {
 #[serde(deny_unknown_fields)]
 pub struct UnpublishedMergeInputs {
     pub source_branch: String,
-    /// The source's native ref at capture, `None` for main.
+    /// The native ref that published the source head, `None` for main.
     pub source_native: Option<String>,
     /// The source `__manifest` version the held records are read from.
     pub source_manifest_version: u64,
@@ -515,8 +515,20 @@ pub(crate) async fn resolve_recorded_target(
     match (graph_branch, native_branch) {
         (None, None) => Ok(Some(main.clone())),
         (Some(logical), Some(native)) => {
-            match crate::branch_control::resolve_live_native_branch(main, logical).await? {
-                Some(live) if live == native => match main.checkout_branch(native).await {
+            let live = match crate::layout::has_branch_rows(main) {
+                true => crate::BranchRows::decode(main.manifest())?
+                    .by_logical(logical)
+                    .map(|row| row.native.clone()),
+                false => crate::branch_control::resolve_live_native_branch(main, logical).await?,
+            };
+            match live {
+                Some(live) if live == native => match crate::layout::checkout_manifest_branch(
+                    main,
+                    native,
+                    crate::instrumentation::VersionResolution::Latest,
+                )
+                .await
+                {
                     Ok(dataset) => Ok(Some(dataset)),
                     Err(lance::Error::RefNotFound { .. }) => Ok(None),
                     Err(error) => Err(OmniError::storage(error)),

@@ -1,0 +1,131 @@
+# issue: none
+# traversal: auto
+# notes: `--- optimize` between steps runs the engine's optimize on main. A write leaves the edge BTREE uncovered, so the hop plans csr; the optimize catches the index up, so the same hop plans indexed_scan again; the rows never change, before and after a restart, and a write after the optimize is read.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+
+--- schema
+node Person {
+    name: String @key
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"name":"start"}}
+{"type":"Person","data":{"name":"middle"}}
+{"type":"Person","data":{"name":"end"}}
+{"edge":"Knows","from":"start","to":"middle"}
+{"edge":"Knows","from":"middle","to":"end"}
+
+--- query
+query two_hops() {
+    match {
+        $a: Person { name: "start" }
+        $a knows{1,2} $b
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"middle"}
+{"b.name":"end"}
+--- expect shape
+b.name: String
+--- expect plan
+expand $a Knows $b: mode indexed_scan ran indexed_scan
+pass expand_mode
+
+--- mutate
+query add_side() {
+    insert Person { name: "side" }
+}
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query link_side() {
+    insert Knows { from: "start", to: "side" }
+}
+--- expect affected: nodes=0 edges=1
+
+--- query
+query two_hops() {
+    match {
+        $a: Person { name: "start" }
+        $a knows{1,2} $b
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"middle"}
+{"b.name":"side"}
+{"b.name":"end"}
+--- expect shape
+b.name: String
+--- expect plan
+expand $a Knows $b: mode csr ran csr
+pass expand_mode
+
+--- optimize
+
+--- query
+query two_hops() {
+    match {
+        $a: Person { name: "start" }
+        $a knows{1,2} $b
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"middle"}
+{"b.name":"side"}
+{"b.name":"end"}
+--- expect shape
+b.name: String
+--- expect plan
+expand $a Knows $b: mode indexed_scan ran indexed_scan
+pass expand_mode
+
+--- restart
+
+--- query
+query two_hops() {
+    match {
+        $a: Person { name: "start" }
+        $a knows{1,2} $b
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"middle"}
+{"b.name":"side"}
+{"b.name":"end"}
+--- expect shape
+b.name: String
+--- expect plan
+expand $a Knows $b: mode indexed_scan ran indexed_scan
+pass expand_mode
+
+--- mutate
+query link_end() {
+    insert Knows { from: "side", to: "end" }
+}
+--- expect affected: nodes=0 edges=1
+
+--- query
+query from_side() {
+    match {
+        $a: Person { name: "side" }
+        $a knows $b
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"end"}
+--- expect shape
+b.name: String

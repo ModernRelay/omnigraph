@@ -51,10 +51,24 @@ environments:
 ```
 
 With schema and seed, the complete scenario executes against a fresh graph
-for each environment. These two target/storage combinations are implemented.
-With `--store`, direct engine execution opens an existing `file://`, `s3://`
-or `az://` root matching the declared `local-filesystem`, `s3-compatible` or
-`azure-blob-storage` backend. It skips initialization, seed loading and
+for each environment. These two target/storage combinations are implemented,
+and two more: `omnigraph-engine-dst` with `storage: s3-compatible` or
+`storage: google-cloud-storage` runs the case on a simulated bucket, an
+in-memory store the engine reaches at an `s3://` or `gs://` root through the
+paths a real bucket takes (the control adapter's client and Lance's store of
+that scheme), with no endpoint and no network. The simulated GCS bucket
+conditions writes on the object generation and refuses a write conditioned on
+its ETag, as Google Cloud Storage does. `--store` is refused there, since the
+bucket starts empty. A cross-section of the corpus declares both buckets beside
+its other environments, one seed each: branch create, delete and merge,
+proposals and snapshots, Blob writes, index builds and the fault seams around
+them (`grep -l 'storage: google-cloud-storage' cases/`). Declare them on a case
+whose storage path no enrolled case already takes, not on every case: each
+adds two DST runs. No GQT statement runs `cleanup` or reads the change feed,
+so neither runs on a simulated bucket here.
+With `--store`, direct engine execution opens an existing `file://`, `s3://`,
+`az://` or `gs://` root matching the declared `local-filesystem`,
+`s3-compatible`, `azure-blob-storage` or `google-cloud-storage` backend. It skips initialization, seed loading and
 automatic index building; ordinary steps may change the supplied store, and
 seams and concurrent blocks are refused there. An `omnigraph-engine-dst`
 environment takes `--store` with a `file://` root instead: the in-memory
@@ -144,6 +158,32 @@ order, and that shape is derived, so a `show` step writes no `--- expect shape`
 section; a `process` setting in a case body refuses the case at parse time. GQ operations
 and GQT rows, shape, affected counts, errors and loop semantics are shared by
 both paths. Unordered row comparison preserves duplicate counts.
+
+`--- optimize` runs the engine's optimize on `main`, the run `omnigraph
+optimize` makes: compaction, the catch-up of the declared indexes, the
+adjacency artifact under `__graph_index/`. The header is bare and the step
+carries no `--- expect`: a failed run fails the step with the engine's error,
+and what the run changed is pinned by the steps after it (a hop that plans
+`indexed_scan` again once the edge BTREE a write left uncovered is caught up,
+`cases/optimize_catches_up_the_edge_index_and_changes_no_answer.gqt`); an
+optimized store answers every query as before. The run publishes one
+maintenance commit on `main` when it compacts a table or catches an index up,
+so `main`'s head moves: a branch created before the step merges back as
+`merged`, never as `fast_forward`
+(`cases/optimize_advances_main_so_a_branch_merge_is_three_way.gqt`). The
+engine stays open across the step, and its report (the commit published, each
+table's outcome, the artifact's refresh) is the step's `optimize` record. Against a server the
+step submits the recorded operation (`POST /graphs/{id}/operations/optimize`
+under the run's token) and reads its record every 500 ms until it is
+terminal, as the CLI's default wait does; `succeeded` passes the step and any
+other terminal state fails it with the record's reason. That door needs the
+server's operation routes, an applied cluster and an actor with `maintain`,
+which the corpus conformance server has not, so a corpus case with the step
+declares the engine target only and the served step is proven on a
+cluster-backed server by
+`crates/omnigraph-gqt-served/tests/gqt_served_optimize.rs`. A benchmark
+fixture recipe may end in the step: the optimized store is then a fixture of
+its own ([benchmarks](../../benchmarks/README.md)).
 
 A write's commit id can be bound for the rest of the case (RFC "Unpublished
 graph commits"): `--- bind commit $name`, an empty section directly after the
@@ -284,6 +324,35 @@ in generator bodies and headers is refused. Seed headers require an explicit
 unsigned 64-bit seed and `generate: v1`; load headers additionally require a
 mode. A load requires at least one nonempty batch; empty recipes are admitted
 only as seeds. Unknown, repeated or inapplicable arguments are refused.
+
+A third fixture section may follow the seed. `--- branches generate: v1
+seed: <u64> count: <n> prefix: <name> [from: <branch>]` declares `count`
+branches named `<prefix>0` to `<prefix><count-1>`, forked from `from`
+(default `main`) after the seed has loaded and, under a `# traversal:` pin,
+after its indexes are built, each then loaded with the
+section's recipe in append mode, `${branch}` in the recipe bound to that
+branch's name; an empty body forks bare branches, and a recipe that loads
+nothing is refused as a load's is. `${branch}` is replaced as text before
+the recipe is read as YAML, so inside a flow mapping it is quoted as the
+YAML needs. It is state the case
+declares, built before step 1 on every route, so no step, label, report
+row, measure row or DST observation names it; a failure is a setup failure
+as a seed's is. `count` is in `1..=10000`, the loop's cap. `${branch}` is
+the only marker the body admits, and the recipe is validated once with the
+longest name substituted; a `${` in the header is refused as on any section
+header. The section is refused before `--- seed`, after any step, and twice:
+
+```yaml
+--- branches generate: v1 seed: 0 count: 64 prefix: w from: main
+tables:
+  - kind: node
+    name: Chunk
+    rows: 4
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: ${branch}-, width: 3}
+      n: {kind: ordinal, start: 0, step: 1}
+```
 
 Each table requires `kind: node|edge`, `name`, `rows`, `commits` and `columns`.
 `start` defaults to zero; row `i` has ordinal `start + i`. Optional `wrap`
@@ -462,12 +531,21 @@ does not support process crashes, server/CLI sessions or network simulation.
 
 ## Concurrent block
 
-A `--- concurrent` section runs two to four labeled GQ statements at the
-same time on the case's one handle, in the order its `order:` line names;
-it is one step of the case and runs under the DST runner only.
+A concurrent section runs two to four labeled GQ statements at the same
+time on the case's one handle; it is one step of the case, and its header
+says which block it is. `--- concurrent scripted` is a scripted block, its
+last line the `order:` script, run in the order the script names under the
+DST runner only. `--- concurrent` is a free-running block, which takes no
+`order:` line; the plain host runs it once per session order (every order
+up to three sessions, six seeded orders above, each pass on a fresh store,
+`timeout_ms` budgeting one pass) and the DST runner once per session with
+the seed's interleaving. A scripted block without its script and a
+free-running block with one are refused. `--- concurrent measured` is the
+free-running block `omnigraph-bench` times (§Measured block below); this
+runner runs it as any free-running block.
 
 ```text
---- concurrent
+--- concurrent scripted
 w1: query add_bob() { insert Person { name: "bob" } }
 r1: query all() { match { $p: Person } return { $p.name } }
 order: w1 park put __manifest/_versions/, r1 start, r1, w1 put __manifest/_versions/
@@ -476,11 +554,30 @@ w1: ok
 r1: ok
 ```
 
-A session is `<label>[ on <branch>]: <statement>` at column 0, continued on
-the lines that follow: one query or mutation declaration with no parameters,
-on `main` unless `on <branch>` says otherwise. Every session is a `Session`
-over the case handle, so the sessions share its in-process locks the way a
-server's requests do. `order:` closes the block: comma-separated entries,
+A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
+continued on the lines that follow: one query or mutation declaration with
+no parameters, a `branch merge <source> into <target>`, or a `load
+generate: v1 seed: <u64> mode: <append|merge>` recipe on the indented lines
+after it, on `main` unless `on <branch>` says otherwise. A block declares
+at most four labels. `x<n>` declares `n` workers `<label>.0` to
+`<label>.<n-1>` with the same statement (a scripted host admits at most 8
+under one label; the `--- expect` names the label once for all of them),
+and `${worker}` on the session line is the worker's index, refused inside
+a recipe; a counted label belongs to a free-running block. A recipe is a
+dealt stream over one node table with a `kind: key` column and no `blob`
+column: worker `w` on its run `s` loads row `w + n·s`, keys disjoint by
+construction, and after the block every dealt row is read back by its key
+as a node match and compared column by column with the generated row, a
+missing or changed row failing the block; a dealt session expected to fail
+is not read back. A case with several free-running blocks runs the largest
+block's pass count, a smaller block cycling its own orders. A session's authority conflicts are the
+times its write prepared again after `ReadSetChanged`, the engine's
+pre-effect reprepares plus the host's own retries (up to 32): a measurement
+in the block's detail beside the grants and wall times, not replay-compared
+(two replays of one DST seed can differ) and named by no expect line.
+Every session is a `Session` over the case handle, so the
+sessions share its in-process locks the way a server's requests do.
+`order:` closes a scripted block: comma-separated entries,
 each `<label> start` (the session's statement begins; the runner holds it
 before that), `<label>` (the session's completion, reported as `done`),
 `<label> <verb> <key-suffix>` (the session's next store request of that
@@ -556,6 +653,51 @@ requests are the only points an entry can name in this version; seams and
 in-process gates as entries, control statements as sessions and sessions on
 separate handles are later extensions.
 
+### Measured block
+
+`--- concurrent measured` marks the free-running block a measuring host
+times, and a `--- bench` section directly after `--- runner` describes that
+run. The two require each other, and a case holds one measured block.
+
+```text
+--- bench
+warmup_seconds: 5
+duration_seconds: 30
+sweep: { W: [1, 2, 4, 8, 16] }
+
+--- concurrent measured
+writer x${W}: load generate: v1 seed: 42 mode: append
+  tables:
+    - kind: node
+      name: Chunk
+      rows: 4096000
+      commits: 1000
+      columns:
+        slug: {kind: key, prefix: cw-, width: 7}
+        n: {kind: ordinal, start: 100000, step: 1}
+reader x4: query seeded_row() { match { $c: Chunk { slug: "seed-0017" } } return { $c.n } }
+--- expect
+writer: ok
+reader: ok
+```
+
+The section is YAML: `duration_seconds` (1 to 3600), and optionally
+`warmup_seconds` (0 to 3600, 0 when absent), `repetitions` (1 to 10000) and
+`sweep: { <NAME>: [<n>, ...] }`, one name of the form `[A-Z][A-Z0-9_]*`, at
+most 16 characters, with 1 to 16 rising values between 1 and 4096. A `rate:`
+key is refused: it belongs to an open-loop driver, which no host runs.
+`${<NAME>}` on any line outside the section is replaced by one value of the
+sweep before the file is parsed, so `writer x${W}` is a worker count.
+
+This runner and the DST runner read the sweep and nothing else of the
+section: they bind its first value and run the block as any free-running
+block, every worker once per pass, under the bound of 8 workers per label.
+`omnigraph-bench` runs the case once per value of the sweep, each value a
+point of its own, and loops every worker through the warmup and then the
+duration; its README (Measured blocks) says what it records. There a dealt
+recipe must hold the rows its workers take, since worker `w` on its run `s`
+loads row `w + n·s` and a stream that runs out fails the block.
+
 ## Plan expectations
 
 A query step may carry an `--- expect plan` section directly after its
@@ -575,6 +717,7 @@ expand $d Knows $e: mode indexed_scan
 filter reads [d.rank, e.rank]
 sort tiebreak [$d, $e]
 hydrate $d: columns [body]
+decision access_path $e: hash_join
 pass projection_pushdown
 not pass aggregate_pushdown
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
@@ -711,7 +854,18 @@ trailing `ran <side>` (`hash join $e ran id_lookup`, `mode indexed_scan ran
 csr`): the side of the node's declared switch the run took, read from the
 execution report of the same run (the last attempt of the node's row, joined
 to the explain row by the node's `id`); it fails when the run recorded no
-side on that node or another side. A `scan <Type>[ as $var]: ranked
+side on that node or another side. A `scan <Type>[ as $var]: sent <=
+<n>` line claims the work the selected scans did: the rows each sent in the
+run, summed over its attempts, read from the same execution report by the
+node's `id`, at most `n` (an attempt that never polled the scan sent no
+rows, so `sent <= 0` holds for a scan the run skipped); it fails when a
+scan sent more, when the run
+recorded no row count on it, or when the scan was not drained or the run did
+not say (a consumer that stopped early leaves a floor, not a count). A line
+that fails is the step's failure, which no `expect` form pins, so the failing
+directions live in the crate's unit test. It is the one line that
+sees a scan reading a whole type for an answer that needed a few rows, which
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -722,6 +876,30 @@ what acceptance checked of the plan, as the document's `validation` reports
 it; a failed planning step has no document and keeps its `expect error:`.
 Nothing is compared as rendered text, so a planner that reaches the same
 facts by another route keeps the case green.
+
+A `decision <pass> $var[ $var]: <choice>` line selects the records of the
+explain document's `decisions` that `<pass>` made for the named bindings (the
+destination binding of `access_path`, the source and destination of
+`expand_mode`, the binding of `late_materialization`, the correlation binding
+of `anti_join_strategy`) and claims what each chose: `hash_join` or
+`id_lookup`, `csr` or `indexed_scan`, `late` or `early`, `key_set` or
+`correlated`. It fails when the document records no such decision, which is
+how a choice no cost rule made reads: a pinned traversal mode writes no
+record. `early` leaves no node of its own in the plan, so this line is its
+only claim; on a `correlated` block it tells a priced one from a block with
+no `key_set` form, which has no record.
+
+Every successful inspected query also holds the document's `decisions` to its
+own physical plan, without a plan section: every `HashJoin`, every `Expand`
+that lists an alternative, every hydrated binding and every `key_set` block
+has a record with its choice (an `Expand`'s also with its
+`frontier_estimate`), and no more records than nodes; every record stands on
+such a node, on an id-lookup scan or on a `correlated` block, with that
+node's input as its `rows_of`, an `early` one on the scan of its binding; and
+every `rows_of` has a row in the execution report. The second arm of an `rrf`
+plan is a copy of the first, so one record stands for both arms' nodes and
+names the first arm's. A record that breaks one is the step's failure, so
+the failing directions live in the crate's unit test.
 
 A nearest ranked-scan line may end in `diagnostics present`, for example
 `scan Doc as $d: ranked nearest fetch 3 diagnostics present`. Every selected
@@ -868,7 +1046,47 @@ cargo run --bin omnigraph-gqt -- --replay ../../target/gqt-artifacts/invocation-
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --trace
 cargo run --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run --bin omnigraph-gqt -- --check cases/dst_restart_preserves_rows.gqt
+cargo run --bin omnigraph-gqt -- --check --json cases/
+cargo run --bin omnigraph-gqt -- --explain missing_expect
+cargo run --bin omnigraph-gqt -- --grammar
+cargo run --bin omnigraph-gqt -- --version
 ```
+
+`--check <case.gqt|dir>...` parses every case named and runs nothing: it
+prints every format error the case carries, one `path:line: code: message`
+line per error with the source line quoted under it and the fix under that,
+`ok <path>` for a clean case, and exits 1 when any file has an error. Beside
+the parser's rules it applies the corpus admission the runner would refuse on
+(`timeout_ms` above 10000 under `cases/`, for a case named there or resolved
+there through a link). It reads a case as a run does, so a file the run
+refuses to read (not a regular file, over 256 MiB, not UTF-8) is one error
+under its path. A directory that holds no case is one error under its own
+path; the other paths are still checked, and the exit is 1. `--json` prints
+one JSON object per file or refused path,
+`{"gqt_format", "path", "errors": [{"code", "line", "source", "message", "fix"}]}`,
+for tools. The refusal of a run (`refused: …`) carries the same text, one
+`invalid_case:` line per error. `--corpus` reads every named case as a
+member of the required corpus wherever it lives, so a case drafted outside
+`cases/` hears the corpus cap before it moves in.
+
+Every error carries a code, the stable name of the rule it breaks, and a
+fix, the line to write. `--explain <code>` prints the rule and, beside a
+source tree, the case under `crates/omnigraph-gqt-core/tests/invalid/` that
+demonstrates it with the errors `--check` reports for it. That directory is
+the negative corpus: one case per rule, broken on purpose at a known line,
+and a library test holds the (code, line) pairs each one must report, so a
+rule that moves, drops or misnames its error is a red test, and a new code
+without a case is one too.
+
+`--grammar` prints the surface of the case format: its version, the header
+keys, the section kinds, the expect modes, the corpus cap and every rule
+under its code. `crates/omnigraph-gqt-core/tests/grammar/v<N>.txt` pins that
+text, so a change to the surface is a diff in review; a change a case
+written for the previous version would not survive is a new version.
+`--version` names the binary's crate version and the format version it
+reads, and every `--check --json` object carries the latter as
+`gqt_format`.
 
 `--store` may precede or follow the case paths. External-store reports retain
 the URI and step evidence, but cannot replay: the report does not freeze the

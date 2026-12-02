@@ -34,9 +34,7 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+        uses: ./.github/actions/build-deps
 
       - name: Install pinned toolchain
         run: rustup toolchain install
@@ -73,6 +71,7 @@ jobs:
           filter=""
           owners=()
           for test_name in \
+            client::tests::managed_branch_merge_outlives_the_thirty_second_deadline_issue_1457 \
             client::tests::managed_mutations_use_thirty_second_deadline_without_retrying \
             client::tests::managed_reads_use_thirty_second_deadline_without_retrying \
             client::tests::graph_http_discovery_has_its_own_five_second_bound \
@@ -92,9 +91,16 @@ jobs:
             cli_cluster::managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity \
             repro_issue_723::grouped_transfer_aggregation_streams_at_scale_issue_723 \
             repro_issue_703::expand_projection_avoids_offset_overflow_scale_issue_703 \
+            repro_issue_1442::delete_of_many_ids_over_few_edge_fragments_stays_bounded_issue_1442 \
+            repro_issue_1442::delete_of_one_chunk_over_many_edge_fragments_stays_bounded_issue_1442 \
+            repro_issue_1442::overwrite_of_many_ids_over_few_edge_fragments_stays_bounded_issue_1442 \
+            repro_issue_1442::overwrite_of_one_chunk_over_many_edge_fragments_stays_bounded_issue_1442 \
+            repro_issue_1442::delete_of_many_ids_over_indexed_and_unindexed_edge_fragments_stays_bounded_issue_1442 \
             mutation_keyed_write_row_cap_accepts_limit_and_rejects_one_over_pre_effect \
             merge_fast_forward::hydration_chunks_stay_bounded_when_row_widths_step_up \
-            merge_fast_forward::hydration_chunks_stay_bounded_when_wide_rows_interleave
+            merge_fast_forward::hydration_chunks_stay_bounded_when_wide_rows_interleave \
+            gqt_tests::concurrent::owned_server::process::a_rebuild_repetition_runs_against_the_builds_own_server \
+            gqt_tests::concurrent::owned_server::process::every_statement_kind_runs_against_the_builds_own_server
           do
             filter="${filter:+$filter + }test(=$test_name)"
             owners+=(--passed "$test_name")

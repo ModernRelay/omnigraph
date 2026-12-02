@@ -87,6 +87,10 @@ impl PlanSource for Recorded<'_> {
         self.source.is_unique_property(type_key, property)
     }
 
+    fn distinct_count(&self, type_key: &str, property: &str) -> Option<u64> {
+        self.source.distinct_count(type_key, property)
+    }
+
     fn list_parameter_len(&self, name: &str) -> Option<usize> {
         self.read.borrow_mut().params.insert(name.to_string());
         self.source.list_parameter_len(name)
@@ -984,6 +988,9 @@ impl LogicalView {
             physical_plan: optimized.map(|optimized| optimized.physical.to_json()),
             pipelines: optimized.map(|optimized| optimized.physical.pipelines_json()),
             statistics: optimized.map(|optimized| optimized.statistics.clone()),
+            decisions: optimized
+                .map(|optimized| optimized.decisions.clone())
+                .unwrap_or_default(),
             passes: optimized
                 .map(|optimized| optimized.fired.clone())
                 .unwrap_or_else(|| rewritten.to_vec()),

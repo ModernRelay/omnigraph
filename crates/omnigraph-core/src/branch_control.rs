@@ -1,13 +1,13 @@
 //! Crash classification for Lance's public native branch controls.
 //!
-//! Graph retirement archives exact native authority before unlinking its active
-//! ref. Native trees remain available until dependency-aware cleanup. Controls remain serialized by
-//! OmniGraph's single-writer-process schema, branch, and table gates.
+//! Catalog registrations supply the immutable native identity of a graph branch.
+//! Its ref and tree remain addressable until dependency-aware cleanup. On
+//! pre-registration formats the active ref is archived during retirement.
 
 use std::collections::HashMap;
 use std::future::Future;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::refs::{
     BranchContents, BranchIdentifier, branch_contents_path, check_valid_branch,
@@ -65,9 +65,33 @@ fn is_raced_ref_read(error: &lance::Error) -> bool {
 /// retry boundary. Relisting is safe: it has no durable effect and does not
 /// replay the enclosing graph operation; churn beyond the bound keeps the error.
 pub async fn list_branch_contents(dataset: &Dataset) -> Result<HashMap<String, BranchContents>> {
-    read_branch_refs(|| dataset.list_branches(), is_raced_ref_read)
+    let root = dataset
+        .branch_location()
+        .find_main()
+        .map_err(OmniError::storage)?;
+    let store = dataset
+        .object_store(None)
         .await
-        .map_err(OmniError::storage)
+        .map_err(OmniError::storage)?;
+    read_branch_refs(
+        || async {
+            let refs = list_branch_ref_paths(&store, &root.path).await?;
+            futures::stream::iter(refs)
+                .map(|(name, path)| {
+                    let store = &store;
+                    async move {
+                        let contents = read_ref_contents(store, &path, &name).await?;
+                        Ok((name, contents))
+                    }
+                })
+                .buffer_unordered(10)
+                .try_collect()
+                .await
+        },
+        is_raced_ref_read,
+    )
+    .await
+    .map_err(OmniError::storage)
 }
 
 /// Read one physical ref through the same bounded retry boundary; the caller
@@ -93,10 +117,9 @@ pub async fn get_branch_contents(dataset: &Dataset, branch: &str) -> lance::Resu
 }
 
 /// Read one ref object in a single GET. Lance's `BranchContents::from_path`
-/// heads the object for its size and then reads that range, and
-/// `Branches::get` heads it once more for existence: three requests, and the
-/// head/range pair can observe a rewrite between them (the torn read the
-/// retry boundary above absorbs). One GET returns one whole object version.
+/// heads the object for its size, then reads that range. A rewrite between
+/// the two requests can produce a partial record. One GET returns one whole
+/// object version.
 /// A ref written before identifiers existed falls back to Lance's reader,
 /// which derives its private synthetic identifier.
 pub(crate) async fn read_ref_contents(
@@ -165,11 +188,13 @@ async fn live_manifest_branches_matching(
         .await
         .map_err(OmniError::storage)?;
     let mut live = Vec::new();
-    for native in list_branch_ref_names(&store, &root.path).await? {
+    for (native, path) in list_branch_ref_paths(&store, &root.path)
+        .await
+        .map_err(OmniError::storage)?
+    {
         if !matches(crate::branch_names::logical_branch_name(&native)) {
             continue;
         }
-        let path = lance::dataset::refs::branch_contents_path(&root.path, &native);
         let (path, store, name) = (&path, &store, native.as_str());
         let read = || async move { read_ref_contents(store, path, name).await };
         match read_branch_refs(read, is_torn_ref_read).await {
@@ -231,7 +256,9 @@ pub async fn ensure_manifest_branch_create_namespace(
     Ok(())
 }
 
-async fn branch_ref_names(dataset: &Dataset) -> Result<Vec<String>> {
+/// Every native ref name under `_refs/branches/`, live or retired; no ref is
+/// read.
+pub async fn branch_ref_names(dataset: &Dataset) -> Result<Vec<String>> {
     let root = dataset
         .branch_location()
         .find_main()
@@ -240,7 +267,12 @@ async fn branch_ref_names(dataset: &Dataset) -> Result<Vec<String>> {
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
-    list_branch_ref_names(&store, &root.path).await
+    Ok(list_branch_ref_paths(&store, &root.path)
+        .await
+        .map_err(OmniError::storage)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
 }
 
 async fn branch_tree_exists(dataset: &Dataset, branch: &str) -> Result<bool> {
@@ -261,30 +293,31 @@ async fn branch_tree_exists(dataset: &Dataset, branch: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Every native ref name under `_refs/branches/`, decoded the way Lance's own
-/// listing decodes them; no ref is read.
-async fn list_branch_ref_names(
+/// Preserve each listed path: adapters may expose an encoded slash as a path
+/// separator. Lance's native listing skips a listed ref that returns NotFound;
+/// complete graph inventories must relist before accepting its disappearance.
+async fn list_branch_ref_paths(
     store: &lance::io::ObjectStore,
     root: &object_store::path::Path,
-) -> Result<Vec<String>> {
+) -> lance::Result<Vec<(String, object_store::path::Path)>> {
+    use object_store::path::Path;
     let directory = lance::dataset::refs::base_branches_contents_path(root);
-    let files = store
-        .read_dir(directory)
-        .await
-        .map_err(OmniError::storage)?;
-    files
-        .iter()
-        .filter_map(|file| file.strip_suffix(".json"))
-        .map(|encoded| {
-            object_store::path::Path::from_url_path(encoded)
-                .map(|path| path.to_string())
-                .map_err(|error| {
-                    OmniError::storage(lance::Error::InvalidRef {
-                        message: format!("branch ref name '{encoded}' does not decode: {error}"),
-                    })
-                })
-        })
-        .collect()
+    let mut entries = store.list(Some(directory.clone()));
+    let mut refs = Vec::new();
+    while let Some(meta) = entries.try_next().await? {
+        let Some(parts) = meta.location.prefix_match(&directory) else {
+            continue;
+        };
+        let relative = Path::from_iter(parts);
+        let Some(encoded) = relative.as_ref().strip_suffix(".json") else {
+            continue;
+        };
+        let name = Path::from_url_path(encoded).map_err(|error| lance::Error::InvalidRef {
+            message: format!("branch ref name '{encoded}' does not decode: {error}"),
+        })?;
+        refs.push((name.to_string(), meta.location));
+    }
+    Ok(refs)
 }
 
 /// Enumerate physical native lifetimes, including retired graph manifests.
@@ -341,7 +374,7 @@ pub async fn list_live_manifest_branch_contents(
     Ok(live)
 }
 
-/// Retired refs left by older writers or an interrupted archive publication.
+/// Marked native refs that still address their retired lifetimes.
 pub async fn list_retired_manifest_branch_contents(
     dataset: &Dataset,
 ) -> Result<HashMap<String, BranchContents>> {
@@ -448,7 +481,8 @@ pub async fn list_archived_manifest_branches(
     Ok(archives)
 }
 
-fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
+/// Whether two receipts record the exact same Lance branch history and metadata.
+pub fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
     left.identifier == right.identifier
         && left.parent_branch == right.parent_branch
         && left.parent_version == right.parent_version
@@ -457,8 +491,58 @@ fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
         && left.metadata == right.metadata
 }
 
-/// Archive before unlinking: a crash leaves either retired authority or its
-/// immutable history, and never makes a retired native path reusable.
+/// Install the Lance address of a graph branch from the registration that won
+/// main's CAS. Lance's native reservation chooses a new identifier of its own;
+/// retrying this projection instead preserves the exact accepted lifetime.
+pub async fn install_branch_ref(
+    source: &Dataset,
+    native: &str,
+    parent_version: u64,
+    identifier: &BranchIdentifier,
+    created_at: u64,
+) -> lance::Result<()> {
+    if source.version().version != parent_version {
+        return Err(lance::Error::invalid_input(
+            "branch source differs from its registered version",
+        ));
+    }
+    let store = source.object_store(None).await?;
+    let manifest = source.manifest_location();
+    let size = match manifest.size {
+        Some(size) => size,
+        None => store.size(&manifest.path).await?,
+    };
+    let contents = BranchContents {
+        identifier: identifier.clone(),
+        parent_branch: source.manifest().branch.clone(),
+        parent_version,
+        create_at: created_at,
+        manifest_size: usize::try_from(size).map_err(|_| {
+            lance::Error::invalid_input("branch source manifest size exceeds usize")
+        })?,
+        metadata: HashMap::new(),
+    };
+    let path = branch_contents_path(&source.branch_location().find_main()?.path, native);
+    if let Err(error) = store
+        .put_if_absent(&path, serde_json::to_vec(&contents)?.into())
+        .await
+    {
+        match get_branch_contents(source, native).await {
+            Ok(found) if same_branch_contents(&found, &contents) => {}
+            Ok(_) => {
+                return Err(lance::Error::RefConflict {
+                    message: format!("branch ref '{native}' differs from its catalog registration"),
+                });
+            }
+            Err(lance::Error::RefNotFound { .. }) => return Err(error.into()),
+            Err(read_error) => return Err(read_error),
+        }
+    }
+    Ok(())
+}
+
+/// Preserve the exact retirement record while retaining Lance's physical
+/// address. Cleanup reclaims the native ref together with its unreachable tree.
 async fn archive_retired_ref(
     dataset: &Dataset,
     branch: &str,
@@ -500,15 +584,23 @@ async fn archive_retired_ref(
     }
     fail(&BRANCH_DELETE_POST_ARCHIVE)?;
     match get_branch_contents(dataset, branch).await {
-        Ok(observed) if same_branch_contents(&observed, contents) => {}
-        Ok(_) => {
-            return Err(OmniError::manifest_conflict(format!(
-                "branch '{branch}' changed before ref unlink"
-            )));
-        }
-        Err(lance::Error::RefNotFound { .. }) => return Ok(()),
-        Err(error) => return Err(OmniError::storage(error)),
+        Ok(observed) if same_branch_contents(&observed, contents) => Ok(()),
+        Ok(_) => Err(OmniError::manifest_conflict(format!(
+            "branch '{branch}' changed during retirement"
+        ))),
+        Err(lance::Error::RefNotFound { .. }) => Ok(()),
+        Err(error) => Err(OmniError::storage(error)),
     }
+}
+
+/// Delete the ref file of `branch` under `_refs/branches/` and nothing else:
+/// the tree stays. An absent ref is done; a failed delete is one only while
+/// the ref is still there.
+pub async fn unlink_branch_ref(dataset: &Dataset, branch: &str) -> Result<()> {
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
     let root = dataset
         .branch_location()
         .find_main()
@@ -569,11 +661,12 @@ decide_seam! {
 }
 
 decide_seam! {
-    /// After immutable retirement history is durable, before unlinking its ref.
+    /// After the retirement archive is durable and the native ref is still readable.
     pub static BRANCH_DELETE_POST_ARCHIVE = ("branch_delete.post_archive", BranchDelete, [Fail]);
 }
 
-/// Revoke logical authority, archive its exact history, then unlink only the ref.
+/// Revoke logical authority and archive its exact identity. Lance keeps the
+/// marked ref to address the retired tree until cleanup.
 /// Callers hold schema, branch, and table gates in one writer process.
 /// The metadata replacement is one-object publication, without a native CAS.
 pub async fn retire_branch_recoverably(
@@ -646,7 +739,7 @@ pub async fn retire_branch_recoverably(
         .metadata
         .insert(RETIRED_MANIFEST_BRANCH_KEY.to_string(), value);
     // From submission onward, a refusal-shaped cause cannot establish that
-    // retirement and its required archive/unlink completion made no effects.
+    // retirement and its required archive made no effects.
     let completion = async {
         let result = match dataset
             .branches()
@@ -906,9 +999,16 @@ pub async fn create_branch_recoverably(
         return Ok(BranchCreateOutcome::RefAlreadyExists);
     }
     if let Some(conflicting) = path_collision(&initial_branches, branch) {
+        let contents = get_branch_contents(source, conflicting)
+            .await
+            .map_err(|error| OmniError::storage(error).before_effect())?;
+        let state = if manifest_branch_is_live(conflicting, &contents)? {
+            "live"
+        } else {
+            "retired"
+        };
         return Err(OmniError::manifest_conflict(format!(
-            "cannot create branch '{branch}' while live branch '{conflicting}' shares its \
-             physical Lance path; live graph branch names may not be ancestors or descendants"
+            "cannot create branch '{branch}' while {state} branch '{conflicting}' shares its physical Lance path"
         )));
     }
     refuse_archived_path_ancestor(source, branch)
@@ -1039,12 +1139,11 @@ mod tests {
         /// A synthetic `NotFound`; the ref itself stays intact.
         NotFound,
         /// `head` reports two bytes less than the object holds, so the
-        /// following `get_range` returns a prefix: the rewrite race. The
-        /// injection counts pin Lance 11's `head` per read; they move at the bump.
+        /// following `get_range` returns a prefix. Whole-object GETs avoid
+        /// this race and never consume the injection.
         StaleHeadSize,
-        /// `head` reports a size that cuts the object inside its first
-        /// multi-byte character, so the prefix is not UTF-8 at all.
-        StaleHeadSizeMidChar,
+        /// The returned body ends inside the first multibyte UTF-8 character.
+        TruncatedBodyMidChar,
         /// A whole-object GET answers the object less its last two bytes:
         /// an unreadable ref for a reader that sends no HEAD.
         TruncatedBody,
@@ -1052,7 +1151,7 @@ mod tests {
 
     impl InjectedRefRead {
         fn injects_on_head_only(self) -> bool {
-            matches!(self, Self::StaleHeadSize | Self::StaleHeadSizeMidChar)
+            matches!(self, Self::StaleHeadSize)
         }
     }
 
@@ -1078,14 +1177,8 @@ mod tests {
             Self::new(target_file, 1, InjectedRefRead::StaleHeadSize)
         }
 
-        /// `Branches::get` probes the ref with `exists` (one `head`) before
-        /// `from_path`'s own `head`; the second stale answer is the torn read.
-        fn stale_head_size_twice(target_file: &str) -> Self {
-            Self::new(target_file, 2, InjectedRefRead::StaleHeadSize)
-        }
-
-        fn stale_head_size_mid_char_once(target_file: &str) -> Self {
-            Self::new(target_file, 1, InjectedRefRead::StaleHeadSizeMidChar)
+        fn truncated_body_mid_char_once(target_file: &str) -> Self {
+            Self::new(target_file, 1, InjectedRefRead::TruncatedBodyMidChar)
         }
 
         fn new(target_file: &str, failures: usize, read: InjectedRefRead) -> Self {
@@ -1191,7 +1284,9 @@ mod tests {
                         result.meta.size -= 2;
                         return Ok(result);
                     }
-                    InjectedRefRead::TruncatedBody if !options.head => {
+                    InjectedRefRead::TruncatedBody | InjectedRefRead::TruncatedBodyMidChar
+                        if !options.head =>
+                    {
                         let result = self.target.get_opts(location, options).await?;
                         let (meta, range, attributes, extensions) = (
                             result.meta.clone(),
@@ -1200,7 +1295,16 @@ mod tests {
                             result.extensions.clone(),
                         );
                         let bytes = result.bytes().await?;
-                        let cut = bytes.slice(..bytes.len().saturating_sub(2));
+                        let cut_at = if self.fault.read == InjectedRefRead::TruncatedBodyMidChar {
+                            bytes
+                                .iter()
+                                .position(|b| *b >= 0x80)
+                                .expect("multibyte fixture")
+                                + 1
+                        } else {
+                            bytes.len().saturating_sub(2)
+                        };
+                        let cut = bytes.slice(..cut_at);
                         return Ok(GetResult {
                             payload: object_store::GetResultPayload::Stream(Box::pin(
                                 futures::stream::once(async move { Ok(cut) }),
@@ -1211,17 +1315,7 @@ mod tests {
                             extensions,
                         });
                     }
-                    InjectedRefRead::TruncatedBody => {}
-                    InjectedRefRead::StaleHeadSizeMidChar => {
-                        let mut result = self.target.get_opts(location, options).await?;
-                        let bytes = self.target.get(location).await?.bytes().await?;
-                        let first_multibyte = bytes
-                            .iter()
-                            .position(|byte| *byte >= 0x80)
-                            .expect("the target ref must carry a multi-byte character");
-                        result.meta.size = (first_multibyte + 1) as u64;
-                        return Ok(result);
-                    }
+                    InjectedRefRead::TruncatedBody | InjectedRefRead::TruncatedBodyMidChar => {}
                 }
             }
             self.target.get_opts(location, options).await
@@ -1235,6 +1329,9 @@ mod tests {
         }
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            if prefix.is_some_and(is_branch_ref_directory) {
+                self.fault.branch_lists.fetch_add(1, Ordering::SeqCst);
+            }
             self.target.list(prefix)
         }
 
@@ -1347,7 +1444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_enumeration_relists_after_a_ref_rewrite_between_head_and_get() {
+    async fn branch_enumeration_relists_after_a_truncated_ref_read() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = test_dataset(&dir).await;
         let version = dataset.version().version;
@@ -1360,8 +1457,10 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
+        let fault = Arc::new(VanishingBranchRefFault::new(
             "retiring.json",
+            1,
+            InjectedRefRead::TruncatedBody,
         ));
         let wrapped = dataset
             .with_object_store_wrappers(vec![Arc::clone(&fault) as Arc<dyn WrappingObjectStore>]);
@@ -1383,7 +1482,7 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_twice(
+        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1417,7 +1516,7 @@ mod tests {
             .await
             .unwrap();
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_mid_char_once(
+        let fault = Arc::new(VanishingBranchRefFault::truncated_body_mid_char_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1440,7 +1539,7 @@ mod tests {
             .unwrap();
         let expected = dataset.branches().get("retiring").await.unwrap().identifier;
 
-        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_twice(
+        let fault = Arc::new(VanishingBranchRefFault::stale_head_size_once(
             "retiring.json",
         ));
         let wrapped = dataset
@@ -1483,7 +1582,7 @@ mod tests {
         let fault = Arc::new(VanishingBranchRefFault::new(
             &format!("{other}.json"),
             usize::MAX,
-            InjectedRefRead::StaleHeadSize,
+            InjectedRefRead::TruncatedBody,
         ));
         let wrapped = dataset
             .with_object_store_wrappers(vec![Arc::clone(&fault) as Arc<dyn WrappingObjectStore>]);
@@ -1543,6 +1642,36 @@ mod tests {
             "a candidate reclaimed between the listing and its read is skipped, not an error"
         );
         assert_eq!(vanish.injected_failures(), 1);
+    }
+
+    /// Replaying a lost create-only receipt can adopt exactly the projection
+    /// of the row that already landed, without overwriting a differing ref.
+    #[tokio::test]
+    async fn replay_branch_ref_requires_the_original_catalog_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = test_dataset(&dir).await;
+        let version = source.version().version;
+        let id = BranchIdentifier::new(&BranchIdentifier::main(), version);
+        let created_at = 100;
+        let name = "feature";
+        install_branch_ref(&source, name, version, &id, created_at)
+            .await
+            .unwrap();
+        let original = get_branch_contents(&source, name).await.unwrap();
+        install_branch_ref(&source, name, version, &id, created_at)
+            .await
+            .unwrap();
+        let other_id = BranchIdentifier::new(&BranchIdentifier::main(), version);
+        for (id, time) in [(&other_id, created_at), (&id, created_at + 1)] {
+            let error = install_branch_ref(&source, name, version, id, time)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, lance::Error::RefConflict { .. }), "{error}");
+        }
+        assert!(same_branch_contents(
+            &original,
+            &get_branch_contents(&source, name).await.unwrap()
+        ));
     }
 
     /// Relevant damaged refs fail authority reads; unrelated refs do not.

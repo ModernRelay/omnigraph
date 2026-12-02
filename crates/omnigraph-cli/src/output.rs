@@ -22,11 +22,7 @@ pub(crate) fn write_optimize(
     stdout: &mut dyn Write,
 ) -> Result<()> {
     use omnigraph::db::{ArtifactRefresh, ConfigurationClear, TableOptimizeOutcome};
-    let stats = &report.tables;
-    let reason = |outcome: &TableOptimizeOutcome| match outcome {
-        TableOptimizeOutcome::Deferred(reason) => Some(reason.as_str()),
-        _ => None,
-    };
+    let stats = &report.datasets;
     let clear_error = match &report.configuration_clear {
         ConfigurationClear::Failed(error) | ConfigurationClear::Unknown(error) => Some(error),
         _ => None,
@@ -55,12 +51,18 @@ pub(crate) fn write_optimize(
             "datasets": stats.iter().map(|s| serde_json::json!({
                 "type_key": s.type_key,
                 "outcome": s.outcome.as_str(),
-                "reason": reason(&s.outcome),
+                "reason": s.reason(),
                 "fragments_removed": s.fragments_removed,
                 "fragments_added": s.fragments_added,
                 "committed": s.committed(),
                 "duration_ms": s.duration.as_millis() as u64,
-                "error": s.failure.as_ref().map(|error| error.to_string()),
+                // A failed table's error, or, under the reason
+                // `index_failed`, the index failure of an optimized one.
+                "error": s
+                    .failure
+                    .as_ref()
+                    .or(s.index_failure.as_ref())
+                    .map(|error| error.to_string()),
                 "pending_indexes": s.pending_indexes.iter().map(|p| serde_json::json!({
                     "property": p.property,
                     "reason": p.reason,
@@ -82,6 +84,11 @@ pub(crate) fn write_optimize(
                         "  {:<40} frags {} → {} ✓",
                         subject, s.fragments_removed, s.fragments_added
                     )?;
+                    if let Some(error) = &s.index_failure {
+                        let error = error.to_string();
+                        let first = error.lines().next().unwrap_or("unknown error");
+                        writeln!(stdout, "    ↳ index maintenance incomplete: {first}")?;
+                    }
                 }
                 TableOptimizeOutcome::Failed => {
                     let error = s.failure.as_ref().map(|error| error.to_string());
@@ -105,7 +112,7 @@ pub(crate) fn write_optimize(
             writeln!(stdout, "graph commit: {commit}")?;
         }
         if let Some(key) = &report.resume_at {
-            writeln!(stdout, "resume at: {}", graph_type_subject(key))?;
+            writeln!(stdout, "resume with: --start-at {key}")?;
         }
         match clear_error {
             Some(error) => writeln!(
@@ -275,6 +282,10 @@ pub(crate) fn write_cleanup(
                 "unpublished_manifests": s.unpublished_manifests,
                 "unpublished_bytes": s.unpublished_bytes,
                 "foreign_versions": s.foreign_versions,
+                "manifest_trees_removed": s.manifest_trees_removed,
+                "branch_entries_removed": s.branch_entries_removed,
+                "branch_entries_deferred": s.branch_entries_deferred,
+                "ref_files_unlinked": s.ref_files_unlinked,
             })).collect::<Vec<_>>(),
         });
         write_json(&value, stdout)?;
@@ -295,6 +306,21 @@ pub(crate) fn write_cleanup(
             total_bytes,
             stats.len() - failed.len()
         )?;
+        let branches = stats.iter().fold([0_u64; 4], |sum, s| {
+            [
+                sum[0] + s.manifest_trees_removed,
+                sum[1] + s.branch_entries_removed,
+                sum[2] + s.branch_entries_deferred,
+                sum[3] + s.ref_files_unlinked,
+            ]
+        });
+        if branches.iter().sum::<u64>() > 0 {
+            writeln!(
+                stdout,
+                "  branches: {} trees removed, {} entries removed ({} deferred), {} refs unlinked",
+                branches[0], branches[1], branches[2], branches[3]
+            )?;
+        }
         if !failed.is_empty() {
             writeln!(
                 stdout,
@@ -698,6 +724,101 @@ pub(crate) fn write_load_human(
     if let Some(diagnostic) = payload.embedding_generation {
         writeln!(writer, "{}", diagnostic.message())?;
     }
+    if let Some(error) = &payload.index_check_error {
+        writeln!(
+            writer,
+            "the index check after the load failed ({error}); see `omnigraph index status`"
+        )?;
+    }
+    if let Some(indexes) = payload.indexes_not_current.as_deref()
+        && !indexes.is_empty()
+    {
+        writeln!(
+            writer,
+            "{} declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):",
+            indexes.len()
+        )?;
+        for index in indexes {
+            write_index_status_line(index, writer)?;
+        }
+    }
+    Ok(())
+}
+
+/// One index of an index-status report, by its logical type name (not the
+/// table key).
+fn write_index_status_line(
+    index: &omnigraph_api_types::IndexStatusOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let (kind, name) = index
+        .type_key
+        .split_once(':')
+        .unwrap_or(("type", &index.type_key));
+    write!(
+        writer,
+        "  {} {}, property {} ({}): {}",
+        kind,
+        name,
+        index.property,
+        index.kind,
+        serde_json::to_value(index.state)?
+            .as_str()
+            .unwrap_or("unknown")
+    )?;
+    match (index.entities_indexed, index.entities_unindexed) {
+        (Some(indexed), Some(unindexed)) => {
+            write!(writer, ", {indexed} entities indexed, {unindexed} not")?
+        }
+        _ => write!(writer, ", coverage unknown")?,
+    }
+    if let Some(message) = &index.message {
+        write!(writer, " - {message}")?;
+    }
+    writeln!(writer)?;
+    Ok(())
+}
+
+/// `omnigraph index status`: one line per declared index, then a summary.
+pub(crate) fn write_index_status_human(
+    report: &omnigraph_api_types::IndexStatusReportOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    writeln!(
+        writer,
+        "index status of branch {} at graph manifest version {}",
+        report.graph_branch, report.graph_manifest_version
+    )?;
+    if report.indexes.is_empty() {
+        writeln!(writer, "no declared indexes")?;
+        return Ok(());
+    }
+    for index in &report.indexes {
+        write_index_status_line(index, writer)?;
+    }
+    let count = |state| {
+        report
+            .indexes
+            .iter()
+            .filter(|index| index.state == state)
+            .count()
+    };
+    use omnigraph_api_types::IndexState;
+    let unsupported = count(IndexState::Unsupported);
+    let needing_attention = report.indexes.len() - count(IndexState::Current) - unsupported;
+    write!(
+        writer,
+        "{} of {} declared indexes are not current",
+        needing_attention + unsupported,
+        report.indexes.len()
+    )?;
+    if unsupported > 0 {
+        write!(
+            writer,
+            " ({unsupported} unsupported: a declaration no index is built for; no command clears it)"
+        )?;
+    }
+    writeln!(writer)?;
     Ok(())
 }
 
@@ -787,6 +908,11 @@ pub(crate) fn render_schema_plan_step(step: &SchemaMigrationStep) -> String {
             schema_type_kind_label(*type_kind),
             type_name
         ),
+        SchemaMigrationStep::RelaxCardinality {
+            type_name,
+            from,
+            to,
+        } => format!("relax cardinality on edge '{type_name}' from {from} to {to}"),
         SchemaMigrationStep::UpdateTypeMetadata {
             type_kind,
             name,
@@ -1073,7 +1199,9 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
 /// One line per branch: its name, then with details its head, where it
 /// started, and its creation and last-move times, under the keys the JSON
 /// output uses. A branch without details (one the caller may not read) writes
-/// its name alone.
+/// its name alone; a branch whose tree a delete tombstoned writes
+/// `<name> deleted (retirement pending)`; one whose create wrote no tree
+/// writes `<name> not_ready` with where it started and its creation time.
 pub(crate) fn write_branch_list_human(
     list: &BranchListOutput,
     writer: &mut dyn Write,
@@ -1084,14 +1212,31 @@ pub(crate) fn write_branch_list_human(
             writeln!(writer, "{branch}")?;
             continue;
         };
-        let mut line = format!("{branch} head={}", detail.head.graph_commit_id);
-        if let (Some(from), Some(from_commit_id)) = (&detail.from, &detail.from_commit_id) {
-            line.push_str(&format!(" from={from} from_commit_id={from_commit_id}"));
+        if detail.retirement_pending {
+            writeln!(writer, "{branch} deleted (retirement pending)")?;
+            continue;
+        }
+        let mut line = match &detail.head {
+            Some(head) => format!("{branch} head={}", head.graph_commit_id),
+            None => format!("{branch} not_ready"),
+        };
+        if let Some(from) = &detail.from {
+            line.push_str(&format!(" from={from}"));
+        }
+        if let Some(from_commit_id) = &detail.from_commit_id {
+            line.push_str(&format!(" from_commit_id={from_commit_id}"));
         }
         if let Some(created_at) = detail.created_at {
             line.push_str(&format!(" created_at={created_at}"));
         }
-        writeln!(writer, "{line} updated_at={}", detail.updated_at)?;
+        if let Some(updated_at) = detail.updated_at {
+            line.push_str(&format!(" updated_at={updated_at}"));
+        }
+        line.push_str(&format!(
+            " writer_epoch={} held={}",
+            detail.writer_epoch, detail.held
+        ));
+        writeln!(writer, "{line}")?;
     }
     Ok(())
 }
@@ -2009,7 +2154,7 @@ mod tests {
             .optimize_as(None, omnigraph::db::OptimizeRequest::default())
             .await
             .unwrap();
-        let mut compacted = report.tables.pop().unwrap();
+        let mut compacted = report.datasets.pop().unwrap();
         compacted.type_key = "node:Person".into();
         compacted.fragments_removed = 3;
         compacted.fragments_added = 1;
@@ -2039,7 +2184,15 @@ mod tests {
             "rewrite lost",
         )));
         let failure = failed.failure.as_ref().unwrap().to_string();
-        report.tables = vec![compacted, noop, failed, deferred];
+        // A table whose rewrite published and whose index link then failed.
+        let mut unindexed = compacted.clone();
+        unindexed.type_key = "node:Wombat".into();
+        unindexed.pending_indexes.clear();
+        unindexed.index_failure = Some(std::sync::Arc::new(omnigraph::error::OmniError::manifest(
+            "index build lost",
+        )));
+        let index_failure = unindexed.index_failure.as_ref().unwrap().to_string();
+        report.datasets = vec![compacted, unindexed, noop, failed, deferred];
         report.input_commit = Some("hb1.parent".into());
         report.graph_commit_id = Some("hb1.child".into());
         report.resume_at = Some("node:Zebra".into());
@@ -2049,17 +2202,20 @@ mod tests {
         assert_maintenance_report(
             &format!(
                 concat!(
-                    "optimize graph — 4 datasets\n",
+                    "optimize graph — 5 datasets\n",
                     "  node type 'Person'                       frags 3 → 1 ✓\n",
                     "    ↳ index pending on property 'embedding': no trainable vectors\n",
+                    "  node type 'Wombat'                       frags 3 → 1 ✓\n",
+                    "    ↳ index maintenance incomplete: {index_failure}\n",
                     "  node type 'Yak'                          no-op\n",
                     "  node type 'Xerus'                        failed ({failure})\n",
                     "  node type 'Zebra'                        deferred (the run reached its writer-gate hold limit)\n",
                     "graph commit: hb1.child\n",
-                    "resume at: node type 'Zebra'\n",
+                    "resume with: --start-at node:Zebra\n",
                     "configuration clear: unknown (timed out)\n",
                 ),
-                failure = failure
+                failure = failure,
+                index_failure = index_failure
             ),
             serde_json::json!({
                 "uri":"graph",
@@ -2071,6 +2227,7 @@ mod tests {
                 "artifact":{"outcome":"skipped","reason":"no_edge_types","error":null},
                 "datasets":[
                     {"type_key":"node:Person","outcome":"optimized","reason":null,"fragments_removed":3,"fragments_added":1,"committed":true,"duration_ms":12,"error":null,"pending_indexes":[{"property":"embedding","reason":"no trainable vectors"}]},
+                    {"type_key":"node:Wombat","outcome":"optimized","reason":"index_failed","fragments_removed":3,"fragments_added":1,"committed":true,"duration_ms":12,"error":index_failure,"pending_indexes":[]},
                     {"type_key":"node:Yak","outcome":"unchanged","reason":null,"fragments_removed":0,"fragments_added":0,"committed":false,"duration_ms":3,"error":null,"pending_indexes":[]},
                     {"type_key":"node:Xerus","outcome":"failed","reason":null,"fragments_removed":0,"fragments_added":0,"committed":false,"duration_ms":5,"error":failure,"pending_indexes":[]},
                     {"type_key":"node:Zebra","outcome":"deferred","reason":"gate_hold_limit","fragments_removed":0,"fragments_added":0,"committed":false,"duration_ms":0,"error":null,"pending_indexes":[]},
@@ -2079,7 +2236,7 @@ mod tests {
             |json, writer| super::write_optimize("graph", &report, json, writer),
         );
         let mut empty = report.clone();
-        empty.tables.clear();
+        empty.datasets.clear();
         empty.input_commit = None;
         empty.graph_commit_id = None;
         empty.resume_at = None;
@@ -2120,6 +2277,10 @@ mod tests {
                 unpublished_manifests: 5,
                 unpublished_bytes: 6,
                 foreign_versions: vec![7, 8],
+                manifest_trees_removed: 0,
+                branch_entries_removed: 0,
+                branch_entries_deferred: 0,
+                ref_files_unlinked: 0,
             },
             DatasetCleanupStats {
                 type_key: "edge:Knows".into(),
@@ -2130,6 +2291,10 @@ mod tests {
                 unpublished_manifests: 0,
                 unpublished_bytes: 0,
                 foreign_versions: vec![],
+                manifest_trees_removed: 0,
+                branch_entries_removed: 0,
+                branch_entries_deferred: 0,
+                ref_files_unlinked: 0,
             },
         ];
         let description = "keep 2 versions, remove anything older than 60s";
@@ -2142,8 +2307,8 @@ mod tests {
             serde_json::json!({
                 "uri":"graph", "keep_versions":2,"older_than_secs":60,
                 "datasets":[
-                    {"type_key":"node:Person","bytes_removed":12,"old_versions_removed":3,"error":null,"manifests_removed":4,"unpublished_manifests":5,"unpublished_bytes":6,"foreign_versions":[7,8]},
-                    {"type_key":"edge:Knows","bytes_removed":2,"old_versions_removed":1,"error":"access denied","manifests_removed":0,"unpublished_manifests":0,"unpublished_bytes":0,"foreign_versions":[]},
+                    {"type_key":"node:Person","bytes_removed":12,"old_versions_removed":3,"error":null,"manifests_removed":4,"unpublished_manifests":5,"unpublished_bytes":6,"foreign_versions":[7,8],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
+                    {"type_key":"edge:Knows","bytes_removed":2,"old_versions_removed":1,"error":"access denied","manifests_removed":0,"unpublished_manifests":0,"unpublished_bytes":0,"foreign_versions":[],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
                 ],
             }),
             |json, writer| {
@@ -2470,6 +2635,8 @@ mod tests {
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
             commit: None,
+            indexes_not_current: None,
+            index_check_error: None,
         };
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
@@ -2481,6 +2648,23 @@ mod tests {
         output.embedding_generation = None;
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.indexes_not_current = Some(vec![omnigraph_api_types::IndexStatusOutput {
+            type_key: "node:Doc".to_string(),
+            property: "id".to_string(),
+            kind: "btree".to_string(),
+            state: omnigraph_api_types::IndexState::Missing,
+            reason: Some("not_built".to_string()),
+            remedy: Some("index_build".to_string()),
+            message: None,
+            entities_indexed: Some(0),
+            entities_unindexed: Some(2),
+        }]);
+        assert_human_format(
+            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             1 declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):\n\
+             \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
     }

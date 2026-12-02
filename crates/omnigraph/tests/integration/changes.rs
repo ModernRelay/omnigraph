@@ -2154,7 +2154,7 @@ node Document {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     assert!(
         stats
             .iter()
@@ -2260,7 +2260,7 @@ async fn physical_only_commit_over_a_large_fragment_reads_as_empty_issue_705() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     assert!(
         stats
             .iter()
@@ -4230,7 +4230,10 @@ async fn main_history(db: &Session) -> MainHistory {
             commit.graph_commit_id.clone(),
         ));
         let snapshot = db.snapshot_of(target.clone()).await.unwrap();
-        assert_eq!(
+        assert!(
+            snapshot.graph_manifest_version() >= commit.graph_manifest_version,
+            "the head commit is served from main's current version, which the branch rows \
+             advance past the commit's: {} < {}",
             snapshot.graph_manifest_version(),
             commit.graph_manifest_version
         );

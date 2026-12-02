@@ -5,14 +5,16 @@ release worker. One [`benchmarks.yaml`](../../benchmarks/benchmarks.yaml)
 selects fixtures, workloads and run settings. `run --config FILE` accepts the
 same format for custom experiments; [custom.example.yaml](../../benchmarks/custom.example.yaml)
 is a complete starting point. The measured operation is selected by ordinal
-plus exact header/body echo. GQT remains the language for data,
-operations, and expectations; it has no benchmark timing or cache labels.
+plus exact header/body echo, or is the workload's one
+[measured block](#measured-blocks). GQT remains the language for data,
+operations, and expectations; it has no cache labels, and its one timing
+section, `--- bench`, gives a measured block its run.
 The production parser/executor comes from `omnigraph-gqt-core`, which has no
 build script or normal `test-util` requirement. The GQT binary separately owns
 correctness/DST execution and never supplies these wall-clock measurements.
 
 The [catalog guide](../../benchmarks/README.md) contains complete examples. The
-[`local-regression` group](../../benchmarks/benchmarks.yaml)
+[`local-regression` suite](../../benchmarks/benchmarks.yaml)
 contains bounded history, idle-registration, multi-table, branch-identity,
 churn, configured history-release, and equal-current/different-history pairs.
 The larger [history recipes](../../benchmarks/README.md#opt-in-history-scale) are opt-in.
@@ -28,12 +30,88 @@ target/release/omnigraph-bench run local-fast \
 
 Use `list fixtures`, `list workloads` and `list scenarios` to discover inputs;
 `show NAME` reports effective settings and `show --workload FILE` lists operation
-ordinals. `init --help` explains config generation. All support JSON output.
+ordinals. `check NAME` runs every step of a suite's or a scenario's workload on
+a graph built from its fixture without its seed rows and loads (the schema, the
+declared branches with their recipes, the fixture's own steps minus every `load
+csv`), the data expectations of both relaxed (rows, counts, outcomes, plans and
+shapes ignored, `error:` expects kept): the proof that an entry parses, compiles,
+plans and executes, in seconds and before any fixture is built; exit 1 names
+each scenario that did not. The workload's own loads run. A step whose success
+needs the seed (an edge between seeded nodes, an `error:` the data causes, a
+`bind` on a write that matches nothing) fails under `check` and is the run's to
+prove. `check NAME --sources` probes every `load csv` source of the selected
+scenarios instead of running them: the engine authorizes each URI under the
+policy its load runs under (a fixture's URI under the fixture's source policy
+exactly as the fixture build installs it, so a URI spelled through a symlink of
+its directory is outside the base here as it is there; a workload's URI as the
+run's product binary authorizes a `load csv` of its own, a `file://` source under
+its own directory and any other scheme refused), sends the `HEAD` every external
+read starts from, then one `GET` of the first byte pinned to the version the
+`HEAD` saw, with the process's own credentials, so an object store authorizes the
+exact requests a fixture build sends; no row is loaded. One row per distinct URI
+(`ok` with the object's size and whether a version id was seen, `denied`,
+`missing` or `error` with the engine's text) names the scenarios that load it;
+exit 0 when every source is `ok`, 1 otherwise, 2 on a selection that names
+nothing. A `--- csv` section is staged by the runner and is no source. A fixture
+source whose directory does not exist fails the scenario's source policy, as it
+fails the fixture build. `init --help` explains config generation. All support
+JSON output.
 `cache status NAME` and paginated `cache list` are read-only: `present` validates
 published evidence, while `--verify` audits bytes before reporting `cached`.
 Missing sources and absent cache entries remain distinct. See `help config`,
 `help cache`, or the versioned `help --json` schema. Inspection/help do not need
 a release build or a dataset cache.
+
+## Architecture
+
+The harness is this crate and its binary. It contains a host, and the host
+contains a driver.
+
+| Part | Role | Code |
+|---|---|---|
+| Harness | Everything around a measurement. It plans the points, prepares and resets the fixture, runs each repetition in a fresh process, verifies, and writes the record. | this crate |
+| Host | Runs one frozen GQT program inside the repetition's process. It takes the timings and the store-call counts, and tells the supervisor when the measured interval opens and closes. | `BenchHost` in `src/gqt_runner.rs`, an `ExecutionHost` (the store and the measured block) and an `Observer` (the clock and the records) |
+| Driver | Issues the statements of a measured block, again and again, and times each one. | `drive` and `work` in `src/driver.rs` |
+
+One repetition crosses one process boundary, and a second one when the run
+starts a server:
+
+```text
+omnigraph-bench run                          parent process
+  plan          catalog.rs, gqt_case.rs        one point per scenario and swept value
+  run loop      gqt_runner.rs                  resets, then one worker per repetition
+                gqt_owned_server.rs            the same around a server it starts
+  supervisor    gqt_supervisor.rs              starts the worker, holds its deadline, reaps it
+      |
+      |  gqt_protocol.rs: the request, Ready, Settled, the sample
+      v
+  worker        gqt_worker.rs                child process, fresh per repetition
+    host        BenchHost                      runs the program, times the selected step
+      driver    driver.rs                      only when the selected step is a measured block
+          |
+          |  HTTP, under --server-product only
+          v
+  server        gqt_server_process.rs        omnigraph-server, a child of the parent,
+                                             started and stopped around the worker
+```
+
+The selected step decides whether a driver runs.
+
+- **One operation.** The GQT executor issues it once. The host times it
+  between `operation_started` and `operation_finished`. No driver runs.
+- **A measured block.** The host calls `drive` between the same two
+  callbacks. The driver spawns one task per worker, and each task loops its
+  statement through a `SessionRunner`, embedded or over HTTP, for the warmup
+  and the duration.
+
+The driver is closed-loop: a worker issues its next statement when the last
+one is acknowledged. `Driver` records that on every observation and record
+as `driver: closed-loop`, and [Measured blocks](#measured-blocks) says what
+follows from it. No driver issues statements at a set rate.
+
+Expectations and verification run after the measured interval closes. The
+supervisor and the run loop then validate the sample, and the harness builds
+the record.
 
 ## Execution and identity boundaries
 
@@ -44,8 +122,10 @@ execution; legacy case/suite file readers remain supported. File paths and sourc
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
 Generated selected loads must make one loader call. Prefix writes are refused,
-and at least one following step must carry an explicit verification
-expectation. A restart alone does not meet that requirement.
+an `--- optimize` among them (the optimized store is a fixture of its own, a
+recipe ending in the step, never a workload's prefix), and at least one
+following step must carry an explicit verification expectation. A restart or
+an optimize alone does not meet that requirement.
 
 For embedded execution, the prefix derives process-cold, warmed-by-program,
 or reopened-after-program treatment. Settings/show are neutral. Warming requires observed engine-read
@@ -57,7 +137,11 @@ storage-cold is representable.
 For embedded execution, the engine operation timer and logical counters close
 before expectations and verification. Reads materialize results within the interval. A selected
 restart installs fresh counting storage before timing, measures the engine
-open, and validates its preparation gate after the interval. Generated load
+open, and validates its preparation gate after the interval. A selected
+optimize is measured like a mutation, the run's elapsed time and the logical
+calls it made, and its report (the commit published, each table's outcome,
+the artifact's refresh) is the step's `optimize` evidence; served it is
+refused, since it republishes the graph every repetition shares. Generated load
 rows are prepared outside a single-call measurement. Optional merge probes
 exist only for selected merges with per-phase attribution. The result carries
 operation-kind/ordinal/occurrence receipts, selected elapsed time, verification
@@ -68,8 +152,9 @@ absent unless the record explicitly says otherwise.
 A later assertion, timeout, protocol, or process-exit failure rejects the
 repetition. Accepted Settled timing can survive as diagnostic evidence without
 becoming a valid sample. The parent enforces a separate measured-operation
-watchdog and preparation/verification bounds; the authored whole-file GQT
-budget also applies. The operation alone owns the benchmark clock. Parsing,
+watchdog (the workload's `timeout_ms`) and preparation/verification bounds
+(that budget or 300 seconds, whichever is larger); the worker's whole-file
+timer is the three in a row. The operation alone owns the benchmark clock. Parsing,
 building, restore, warm-up, assertions, archival work, and cleanup are excluded.
 
 Embedded dataset construction runs in a bounded child process. The cache builds at its
@@ -81,6 +166,20 @@ held through all repetitions and final cleanup. APFS requires forced clonefile;
 qualified XFS uses verified plain copies. Both restore the exact original
 active path so Lance shallow-branch references remain valid. Relocatable
 entries also use this conservative stable-path policy.
+
+A fixture's own `load csv` steps read under a policy the build installs from the
+fixture: every `--- csv` section is written beside the build and read through one
+`file://` base, and every source spelled as a URI (`file://`, `s3://`) is
+allowed through an embedded-only base over its directory, one per directory, a
+base inside another dropped; a `--- restart` inside the fixture reopens with the
+same policy. An `s3://` source is read with the credentials the build's child
+process can see, the machine's instance role, since that process's environment
+carries no `AWS_*` variable. The build trusts the fixture's sources the way it trusts its
+schema, and a source's bytes are not part of the recipe's identity: a changed
+file under the same URI is the catalog author's to version (the lab keeps each
+dataset version under its own prefix with its digest). A graph the engine
+serves keeps its own policy, and the GQT runner installs only the `--- csv`
+base, so a corpus case still pins what a graph without a policy refuses.
 
 `dataset build <dataset.gqt>` builds without a measured workload. Optional
 `--queries <queries.gqt>` contributes index requirements; `dataset build
@@ -136,15 +235,16 @@ uncertain containment cannot release a cache entry for safe reuse.
 
 ## Served read-only acquisition
 
-`query-shapes-served` and `traversal-served` add server-target variants with
-separate workload sources and point identities. Select one scenario against
-an already provisioned graph:
+A scenario runs against a server when the run says so; the served point is its
+own identity (the target, the receipt's backend and the network position enter
+`point_id`). Select one scenario against an already provisioned graph:
 
 ```bash
-target/release/omnigraph-bench run e2e-query-count-served \
+target/release/omnigraph-bench run e2e-query-count \
   --server http://127.0.0.1:8080 --graph bench \
   --server-receipt /path/to/deployment.json \
   --server-token-env BENCH_SERVER_TOKEN \
+  --network-position same-host \
   --dataset-cache /path/to/client-scratch --repetitions 5 --json
 ```
 
@@ -200,15 +300,14 @@ but do not independently verify the declaration. Every served record therefore
 has `claim_eligible: false` and `sut.kind: declared-deployment`.
 
 One invocation accepts one receipt, endpoint and graph. All selected scenarios
-must use that receipt's dataset recipe and backend; incompatible groups fail
-before archive creation or network activity. The groups are discovery sets:
+must use that receipt's dataset recipe and backend; incompatible suites fail
+before archive creation or network activity. The suites are discovery sets:
 run their different fixture recipes in separate invocations against matching
-provisioned graphs. A served definition must declare `network_position`; a
-server target without it is refused. For another deployment, author an explicit
-server backend and `same-host`, `same-region`, or `remote` network position in
-custom YAML;
-these declarations enter point identity and are never inferred from the client.
-Explicit `--dataset`/`--queries` pairs are embedded only and refuse `--server`.
+provisioned graphs. The served environment is the run's: the receipt's backend
+and `--network-position` (`same-host` unless given; `same-region` or `remote`
+for another deployment). These declarations enter point identity and are never
+inferred from the client. Explicit `--dataset`/`--queries` pairs are embedded
+only and refuse `--server`.
 
 The entire schema-less query program must be read-only, including loop bodies
 and verification suffixes, or write only unpublished commits: a mutation
@@ -218,8 +317,10 @@ drop "${name}"`. Such a write advances no head, so the provisioned graph is the
 same for every repetition without a reset; its receipt records
 `published: false`, and a record whose write receipt lacks that flag is
 refused. Published writes, `commit publish`, drops of a commit the workload did
-not bind, loads, branch creates and deletes, restarts, index requirements and
-registered-fixture recipes are refused. Settings prefixes on read steps are
+not bind, loads, branch creates and deletes, index requirements and
+registered-fixture recipes are refused, as is a restart before the measured
+step; a restart after it is the long-running lifecycle's no-op and gets a step
+receipt with no door opened. Settings prefixes on read steps are
 refused for served acquisition. Acquisition does not seed, restore,
 restart or clean up the server. It creates a fresh client worker per repetition
 and sends only the admitted GQT steps; a dropped commit leaves its detached
@@ -245,6 +346,13 @@ projection preserves those absences as nulls and marks the SUT evidence
 `declared-deployment`. Killing or reaping a timed-out client proves only client
 containment, not server-side cancellation. Existing clean-client release and
 archive publication guards still apply.
+
+A run can start the server itself instead. `--store` with `--server-product`
+plans the same scenarios at the `rebuild` reset level: the harness starts the
+build's `omnigraph-server` for every repetition over an empty cluster, loads
+the fixture through it, and a workload may publish writes and run a measured
+block, since no repetition shares a graph with another. No receipt, endpoint
+or token is given; see [A server per repetition](#a-server-per-repetition).
 
 ## Logical references for real graphs
 
@@ -404,7 +512,9 @@ contain clean source and release-build evidence, an executable digest,
 process-effective machine and backend evidence, a stamped fixture manifest,
 and logical calls. [Served records](#served-read-only-acquisition) keep the
 declared deployment receipt and observed client evidence separate; unavailable
-server measurements remain absent.
+server measurements remain absent. A run whose measured step is a
+[measured block](#measured-blocks) publishes a `ConcurrentRunRecordV1` around
+the same record.
 
 A dirty or unproved source tree cannot publish a record because the source
 commit would not honestly describe its provenance. The local CLI rechecks that
@@ -455,8 +565,16 @@ If a later repetition fails after at least one earlier repetition was fully
 measured and verified, archive mode publishes exactly that verified prefix as
 a `censored` record, persists the failed repetition index plus a closed stable
 stage and canonical error-code token,
-and still exits nonzero. A repetition that merely reached `Settled` is never
-included. A failure before the first verified sample publishes no record.
+and still exits nonzero, unless the failure is the scenario's budget. A
+repetition that ran past the scenario's budget, the workload's `timeout_ms`
+(`operation_deadline_exceeded` from the supervisor, `gqt_budget_exceeded` from
+the worker's own stop), is not a defect:
+the censored prefix is published the same way, the scenario is recorded under
+`not_finished` in the summary with the budget it ran past and the repetitions
+it completed, and the run goes on to the next scenario and exits 0 unless a
+scenario failed for another reason. A repetition that merely reached `Settled`
+is never included. A failure before the first verified sample publishes no
+record, and a budget stop before it leaves only the `not_finished` row.
 Censored records are permanently ineligible for performance claims. A complete
 acquisition is necessary but not sufficient: `claim_eligible` also requires
 every record-level proof gate, including effective-codegen proof. The current
@@ -526,6 +644,79 @@ root and rebuilding it.
 Query callers choose fixed, parameterized names; arbitrary GQ text is not
 accepted. The projection may be deleted at any time and rebuilt without losing
 evidence.
+
+### The results graph
+
+The same schema serves a graph of your own, wherever `omnigraph` can address
+one. `projection/schema.pg` is the file; `projection/queries/*.gq` are the
+stored queries beside it (`series_for_scenario`, `suite_series`,
+`runs_for_commit`, `scenarios_in_suite`, and without parameters `all_series`,
+`suite_members`, `scenario_facts`, `run_hosts`, the four a rendered page reads,
+and for a point's spec `point_levels` and `points_at`; `projection queries`
+prints them as one GQ file), and the harness emits rows for them from a
+store's records and the catalogs that declared them:
+
+```bash
+target/release/omnigraph-bench projection schema > schema.pg
+omnigraph init s3://bucket/bench/main/graph --schema schema.pg
+target/release/omnigraph-bench projection export \
+  --store s3://bucket/bench/main \
+  --catalog benchmarks --catalog catalogs/private \
+  | omnigraph load --target s3://bucket/bench/main/graph --mode merge --data /dev/stdin
+omnigraph query --target s3://bucket/bench/main/graph \
+  --query projection/queries/series_for_scenario.gq series_for_scenario \
+  --params '{"scenario": "branch-merge-d50-process-cold"}'
+```
+
+`--out <file>` takes the rows in place of stdout and is written whole, once,
+when the export succeeds; an export that stops leaves the file as it was. A run
+row's `archive_object` and `archive_pointer` both name the store's record,
+`records/<sha256>.json`: the store writes no pointer objects, so a record is its
+own pointer.
+
+The rows are graph JSONL in the loader's envelope, every node first and every
+edge after, and the schema's keys say what each row is: a `Scenario` and a
+`Suite` are their names, a `Workload` is its bytes, a `Fixture` its file or
+declaration, a `Revision` a commit, a `Machine` its fingerprint, a
+`BenchmarkRun` its invocation, and a `BenchmarkPoint` the digest of its run's
+spec. A scenario edited in the catalog stays one node carrying the new
+declaration, and what was measured stays apart on the points: a change to the
+spec (the queries, the measured step, the dataset, the protocol) is a new
+point under the same name, and a change to the repetitions alone is the same
+point, each run with its own count. A point's spec is also written as `Level`
+rows, one per field (`protocol.reset` is `clone`), so a query holds any of
+them fixed: `points_at` answers a scenario's points at one level, and
+`point_levels` one point's spec, which tells two points apart. A case name the
+records hold and no catalog declares is still a `Scenario`, with no
+declaration, so its runs stay in the series. Each run `ran` the scenario its
+record names, so two case names that measure one point keep their own runs.
+A second export of the same store under `--mode merge` changes nothing. A
+merge load replaces a row and deletes none: a scenario taken out of a suite
+stays in it, and a scenario the last export did not declare keeps the
+workload and fixture of its last declaration. Its facts are empty when the
+records still hold its name, since the export writes that name's row with no
+declaration; with no record under its name the export writes no row for it,
+and its whole last declaration stays. A fresh
+export loaded into a new graph holds neither; `--mode overwrite` replaces
+only the types its rows carry. One scenario name declared differently by two
+of the catalogs stops the export. The catalog's structure is the graph's:
+`Catalog` declares `Scenario`, `Suite` groups it, it `uses` a `Fixture` and
+`executes` a `Workload` and `defines` the `BenchmarkPoint` the runs measure;
+a run `ran` its `Scenario`, is `built` from a `Revision`, `measuredBy` the
+harness's, and a `Machine` `hosted` it. `Campaign` and `Produced` are a lab's to load
+beside these rows; the harness emits none. A scenario's `repetitions` are the
+ones the harness runs when the command line names none: the entry's, else its
+workload's `--- bench` section's, else the catalog's default. A legacy record
+is skipped and counted, and so is a record no format of this harness parses,
+such as one an older harness wrote; a record whose bytes do not hash to its
+name stops the export, and so do two records of one invocation
+(`export_invocation_conflict`, which names both objects, since the graph
+keys a run by its invocation); an export that stops writes no row. A run whose record names no product commit (a product
+binary that states none, measured without `--at`) has no `Built` edge, so
+`series_for_scenario`, `suite_series`, `runs_for_commit` and `all_series` do
+not return it; the summary counts those runs. The summary line names every
+count. With no `--out` the rows are on stdout, so the summary and a failure's
+report go to stderr, under `--json` too; with `--out` both are on stdout.
 For `declared-deployment` rows (`sut_evidence` and `backend_evidence`), the
 build, machine and backend columns hold the receipt's declared values, and the
 observed client is in `client_build_json` and `client_machine_json`.
@@ -533,7 +724,7 @@ observed client is in `client_build_json` and `client_machine_json`.
 ## Local support envelope
 
 The adapter accepts direct-engine, local-filesystem GQT environments without
-DST seams or concurrent actor blocks. The admitted tuples are APFS with
+DST seams or scripted concurrent blocks. The admitted tuples are APFS with
 local-clonefile or qualified XFS with plain-copy, on the declared NVMe SSD
 backend. The platform probe remains authoritative. Cloud stores, unproved embedded backend declarations, and OS page-cache
 eviction claims are refused; the served path uses the explicit deployment
@@ -557,9 +748,14 @@ execution projection whose runs have `durable_record: false`; it must not be
 copied into the archive. With `--archive`, each complete run is canonically
 encoded, published, and then dropped from CLI memory. A failed run may publish
 one censored verified prefix under the rules above, while the command remains a
-failure. The success output omits
-the raw `runs` array and carries only `completed_run_count` plus authoritative
-content addresses and invocation pointers. Archive-mode failures likewise
+failure; a run stopped by its budget publishes the same prefix and the command
+goes on. The success output omits
+the raw `runs` array and carries only `completed_run_count`, the `not_finished`
+rows when any scenario ran past its budget (case id, the budget and its kind,
+the requested and completed repetitions, the settled time of each completed
+repetition, the runner's code and message), plus
+authoritative content addresses and invocation pointers; the human summary
+prints one line per not-finished scenario after the runs. Archive-mode failures likewise
 report the completed count and known receipts without duplicating previously
 published raw samples. A complete execution or censored verified prefix whose
 record could not be published is retained once as state-neutral
@@ -592,17 +788,310 @@ not), and its runs have `durable_record: false`.
 `scripts/compare-local-routes.py` runs the three routes in alternating order
 over several passes into a fresh output directory and prints the per-route
 p50, the ratios, the storage calls of the measured step and the verdict on the
-read-through threshold.
+read-through threshold; with `--store` and `--product` it runs the clone route
+beside them.
+
+`run --store <directory | s3://bucket/prefix>` runs an engine-target scenario
+at the `clone` reset level over a fixture store: the scenario's frozen base is
+acquired from the store (built there by this harness when absent, under a
+lease; the key names the recipe and the storage format, never the commit; its
+listing is checked against the manifest before and after every scenario, and
+its content re-read and digested once per run, at the first check that meets
+that manifest, the one after the scenario that built it included), and
+every repetition hands a worker an empty clone root under `clones/` that the
+product's `omnigraph` opens with `--target <clone> --base <base>`. Every step
+of the program is its own `omnigraph` process (`query`, `mutate`, `load`, a
+control statement through `mutate -e`, a read statement through `query -e`),
+judged from its `--json` document; the measured step's child is timed from
+spawn to exit, its `--stats` document gives the sample's Lance call counts
+and `peak_rss_bytes`, and the supervising runner lists the clone when the
+worker declares itself ready, before the measured step begins, to witness that
+the preparation wrote nothing there (the worker holds no store credentials;
+the product's children receive the run's `AWS_*` variables). The clone is deleted
+after a verified repetition and kept for inspection after a failed one. A
+deletion removes the current objects and a listing witnesses it; on a
+versioned bucket the noncurrent versions stay until the bucket's lifecycle
+rule expires them, and the same holds for a server's cluster root. The
+sample of a repetition whose clone was deleted carries `repetition_phases`,
+where the repetition's time went: microseconds from its start to the clone
+root witnessed, the worker spawned, its `Ready`, the `Begin`, the `Settled`,
+its completion, its exit and the clone deleted, so a run says what it spent
+outside the measured step; a failed repetition's sample, and a server-target
+run's, carry none. A
+`--- restart` is never the measured step on this route and is a no-op
+elsewhere in the program; `--- schema` and seeds, `--- csv` sections, seams,
+pins, settings and concurrent steps have no command-line form and are refused
+at admission. The derived cache condition names the lifecycle `fresh-per-step`:
+preparation reads give `post-reopen`, never `warm`. `--product <path>` names
+the binary (`omnigraph` beside the bench executable when unset); its `version
+--json` is read once, a binary whose `internal_schema.writes` differs from the
+format this harness builds bases in is refused, and the record's system under
+test is `product-binary`: that document, the binary's sha256 and the harness
+worker build beside it, never claim-eligible. An `s3://` store needs
+`--backend <json or file>`, the declared S3 backend (`implementation`,
+`implementation_version`, `region`, `storage_class`, `versioning`,
+`image_digest`) the record carries with `probe: "declared"`; a local store's
+backend is probed as on every local run. The children run with a cleared
+environment plus the `AWS_*` client variables, `LANCE_MEM_POOL_SIZE`, the
+locale, `PATH`, `HOME` and a `TMPDIR` under the worker's scratch.
+
+The S3 client of this harness and of the measured `omnigraph` is object_store's,
+reading its credential from that crate's own chain, not the AWS SDK's: a
+credential from the instance metadata service, from a container-credentials
+endpoint (`AWS_CONTAINER_CREDENTIALS_FULL_URI` or `_RELATIVE_URI` with
+`AWS_CONTAINER_AUTHORIZATION_TOKEN`) or from a web-identity token file
+(`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`) is renewed by the client
+before it expires; static keys in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+and `AWS_SESSION_TOKEN` are never renewed, so a run longer than such a
+session's lifetime fails at its first store call after the expiry. A run meant
+to outlive one session gives the measured process one of the renewing sources;
+`CHILD_ENVIRONMENT` passes every one of these names through, and a test pins
+the list.
+
+A `--store` run without `--archive` puts every completed run's record into the
+store under `records/<sha256>.json`, put-if-absent, under one session id; the
+`--json` output names them in `store_records`. Nothing censored is put. The
+record names its base by the manifest's identity fields, object count and
+bytes, and the manifest's sha256 (the digest every sample carries), never by
+the object listing, which stays in the store's `base-manifest.json`.
+`run <scenario|suite> --store <uri> --at <ref> [--at <ref>]...` measures
+commits: every ref is resolved with `git rev-parse` in the working directory,
+its `omnigraph` taken from the store's `builds/<sha>/<triple>/omnigraph` or,
+on a miss, built from `git archive <sha>` in a scratch directory under the
+dataset cache with `cargo build --release --locked -p omnigraph-cli --bin
+omnigraph` and put there (a clean tree by construction); `<ref>=<path>` names
+the binary instead and puts nothing, and a full lowercase 40-character commit
+sha in that form is the commit as written, so it needs neither `git` nor a
+repository. Every ref is resolved, then every ref's
+binary is inspected, before any run: a product writing another storage format
+refuses the whole command as `not_comparable`, and a binary whose `version
+--json` names another commit than its ref is refused as
+`product_commit_mismatch` (a development build names no commit and is admitted
+under any ref), and every scenario's run options are checked for every ref, so
+a selection with one point that resets another way is refused whole and
+nothing is measured; then every scenario of the selection, a swept one with
+every point it plans, runs once per ref, in
+`--at` order, before the next scenario (the first ref is the baseline a later
+one is read against, and the refs' runs of one scenario are neighbours in time,
+so a drifting machine or store moves both alike), the records of one ref
+sharing one session id, each record carrying `requested_commit` beside the
+binary's own `source_commit`, and the table prints one row per ref and
+scenario (commit, version, repetitions, min, p50, max, the measured step's
+Lance calls at p50, records put). When a run fails, the failure document
+carries the failing ref's completed runs, and the records put before it are
+printed first, per ref (the table, or one line per ref under `--json`), since
+they are already in the store. `--at` runs catalog scenarios only, never
+a legacy case file, and conflicts with `--archive` and `--product`.
+
+`--catalog <dir | file>`, repeatable on `run`, `report`, `show`, `check`, `list`
+and `cache status`, reads several catalogs in one call (a directory means its
+`benchmarks.yaml`): a name resolves in the first catalog that declares it as a
+suite or a scenario, `run` and `report` use that catalog, `show` names it as
+`config`, and `list` prints every catalog (`--json`: `{"catalogs": [...]}`, one
+inventory each). `--config` keeps its one-catalog meaning and the two conflict.
+A name declared in none of two or more catalogs fails naming every catalog
+read; under one catalog it fails as under `--config`. A catalog missing or
+invalid anywhere in the list fails the command, named by its path.
+
+`report <scenario|suite> --store <uri>` reads the store's `records/` and
+prints the selection's series: one row per record (invocation time, commit,
+harness commit, system under test, version, observed and requested
+repetitions, min, p50, max, status), grouped by scenario, `point_id` and
+machine label; a group is one machine's rows and the report never forms a
+factor across groups. The harness commit is the build that drove and timed
+the row, apart from the commit it measured; a group names the distinct
+harness commits of its rows (`harness_commits`, `harness=mixed(n)` in the
+text form), so a series measured by two instruments reads as two. A record
+whose bytes do not hash to its name, or that is not run-record JSON, fails
+the report.
 
 Machine-readable diagnostic-mode failures keep the suite/case/point identity
 and all completed runs or repetitions. A worker killed at its hard deadline
 contributes structured process-containment evidence, but never a partial
 sample.
 
+## Measured blocks
+
+A scenario whose workload holds a `--- concurrent measured` block measures
+that block; the [catalog guide](../../benchmarks/README.md#measured-concurrent-blocks)
+has the scenarios and the run flags. The block is the selected step. A
+workload whose measured block is another step than the selected one is
+refused, and so is the block against a provisioned server or at the `clone`
+reset level. A label of the block declares up to 256 workers; any other
+free-running block of the program keeps the bound of 8 and runs its sessions
+once, in declaration order.
+
+Planning reads the workload once per value of the section's sweep. The swept
+binding is frozen with the source and enters `GqtPointIdentityV1.sweep` and
+the planned hash, so every value is a point of its own. A workload that
+sweeps nothing serializes and hashes as it did, so no existing point id
+moved. The block's warmup and duration are `PlannedGqt.block`, a run setting
+outside both hashes. Repetitions come from `--repetitions`, else the entry,
+else the section, else the defaults. A route that plans one point (a legacy
+case file, its `--dataset` and `--queries` overrides, an explicit pair)
+refuses a workload that sweeps more than one value and names the catalog
+route.
+
+The worker runs the block between the two protocol signals: `Ready` before
+the warmup's first statement and `Settled` once the last worker returned its
+statement in flight, so `elapsed_us` is warmup, window and drain.
+`driver::drive` spawns one task per worker, each over a `SessionRunner` of
+its own (embedded, a clone of the case session) and under the caller's query
+I/O probes. A phase flag moves from
+warmup to measured to stop. A statement is counted in the phase it started
+in, and its acknowledgement lands in the second of the window it arrived in,
+or in `acked_in_drain` at or past the declared duration. At the flip the host
+discards what its store-call counters saw of the warmup. The two counts
+split a statement at the flip differently: one in flight across it is a
+warmup acknowledgement, the store calls it issues after the flip are the
+window's, and a call in progress at that instant lands on either side. A
+run with no warmup has no such statement: its window opens, and the
+counters start, before the first worker does. A label counts the service
+time of every window statement in buckets: a time under 256 µs has a bucket
+of its own, and above that a bucket is narrower than 1/128 of its times.
+The nearest-rank p50 and p99 are the top of the bucket their statement is
+counted in, so each is less than 1/128 over that statement's own time and
+never over `max`, which is exact. A failed statement stops every worker and
+fails the repetition with no `Settled`. The readback after `Settled` opens a
+fresh handle on the same root.
+
+`GqtRepObservation.concurrent` is the observation: `driver`, `claim_grade`,
+`warmup_seconds`, `measured_seconds`, `sweep`, `window_us`, `drain_us`,
+`tokio_unstable`, `readback` (`rows` found by key, `compared` in full) and
+one row per label (`label`, `kind`, `workers`, `acked`, `warmup_acked`,
+`acked_in_drain`, `acked_per_second_millis`, `per_worker` min and max,
+`service_time_us` p50, p99 and max, `authority_conflicts`,
+`acked_by_second`). The durable record of such a run is
+`ConcurrentRunRecordV1`, the third `AnyRunRecordV1` variant: the run's
+`driver`, `claim_grade`, `warmup_seconds`, `measured_seconds`, `sweep` and
+`tokio_unstable` over an unchanged `GqtRunRecordV1` in `record`. Validation
+parses the echoed block at the record's swept value and refuses a sample
+whose labels, kinds, worker counts, per-second series or rates disagree with
+it, a `claim_grade` of true, a warmup or duration outside the section's
+bounds, and a plain GQT record whose samples carry a block. The projection
+reads the inner record and takes `claim_eligible` from the wrapper, so a
+closed-loop run is never claim-eligible.
+
+`run --archive` publishes the record. A `--store` run at the `clone` reset
+level runs no measured block; one with `--server-product` runs it against a
+server (next section) and puts its record into the store. `report`, which
+reads a store, prints a concurrent record it finds there with its run and,
+per label, every repetition's rate, p50, p99 and conflicts in repetition
+order. It summarizes nothing across repetitions, and its `*_us` columns time
+whole blocks. The supervisor's deadline is the workload's `timeout_ms` counted
+past the block's declared warmup and duration; the worker's whole-file timeout
+is the harness's ceiling around it (`benchmarks/README.md`, The budget).
+
+### A server per repetition
+
+`run --store <directory | s3://bucket/prefix> --server-product[=<path>]`
+plans every selected scenario in the served environment of the store's
+backend, the host's probed local one or the one `--backend` declares for an
+`s3://` store, at `ResetMode::Rebuild`, spelled `rebuild`. A server point at that level is
+`ProcessLifecycle::FreshPerRepetition`, admits a workload step that loads or
+moves a head (the graph is the repetition's own), and admits the measured
+block with at most `SERVED_BLOCK_SESSIONS` (64) sessions. `--server` keeps
+`reset: none` and its refusals. `validate_run_options` requires a store of
+the declared backend's kind (an `s3://` store declares an S3 backend, a local
+store a local one) and the direct route, and refuses the flag on an engine
+point.
+
+`ProductBinary.server` is the server binary's canonical path and file digest:
+the path the flag gives, or `omnigraph-server` beside the product. The record
+names the build through the product's `version --json`, so a started server
+is held to it: once it is ready the owner reads the commit it names at
+`GET /healthz`, and a server that names another commit than the product fails
+the start with `server_commit_mismatch`. A build that names no commit is
+admitted, as the product's is. Under `--at` the flag takes no path and a ref
+without one is refused, since the store's `builds/` holds no server binary.
+
+The owner loop (`execute_owned_server` in `src/gqt_owned_server.rs`, Unix)
+acquires the point's base from the store for two things only, the logical
+digest the point binds and the row count of every node and edge table, and
+never reads it again. Per repetition it:
+
+1. takes `<store>/servers/<run>-<repetition>` from the store, a directory or
+   a prefix of the bucket that a listing shows empty
+   (`FixtureStore::empty_server_root`), and writes a cluster source
+   beside the run's scratch: the fixture's schema, and a policy that lets
+   `act-bench-steps` and one `act-bench-s<n>` per block session read, write,
+   and create, delete, merge, publish and drop on any branch;
+2. runs the product's `omnigraph cluster apply` onto the root, under the
+   run's child environment plus an `OMNIGRAPH_HOME` created empty for the
+   repetition, and refuses a receipt that is not complete and converged, or
+   an admission lock left behind: the lock file under a local root, and
+   under a bucket, where a release keeps the lock's key, a `lock_id` in the
+   product's `cluster status --json`;
+3. starts the server with `--cluster file://<root> --bind 127.0.0.1:0` (a
+   root under a bucket as its `s3://` URI) under
+   the same environment, a `TMPDIR` of its own under the run's scratch and
+   the token map, reads the bound address from its stdout, polls `/readyz`
+   and reads the commit the server names at `/healthz`
+   (`gqt_server_process`);
+4. supervises a worker with `RepetitionInputV2::OwnedServer`: the server's
+   URL, the steps' token, one token per session, the server digest and the
+   expected counts. Tokens are two ULIDs each, made per repetition, sent on
+   the private stdin frame, and redacted from every error;
+5. stops the server (SIGTERM, 40 seconds, then a kill), takes its peak
+   resident set from the reaped process as the sample's `peak_rss_bytes`,
+   and deletes the root through the store, which lists it empty afterwards
+   (`FixtureStore::delete_server_root`).
+
+The worker (`execute_owned_server_rep_signaled`) calls
+`omnigraph_gqt_core::provision_served`, which executes the dataset file
+against the server, counts each node table through `POST /query` and reads
+each edge table's rows from `GET /snapshot` of its branch (the count the
+branch's manifest publishes), then runs the workload with
+`execute_measured_served`. The host's `served_block` opens one
+`ServedSession` per session of the block and hands them to `driver::drive`
+as its `SessionRunner`s, where the embedded block hands it clones of the case
+session, so the phases, the window and the buckets are one implementation.
+The readback asks
+through the `ReadDoor` trait, which a `Session` answers in process and a
+`ServedSession` over HTTP. Over HTTP the readback's scan of a table's keys
+is one `POST /query` answer, and the client reads no answer past 64 MiB: a
+fixture whose keys outgrow one answer ends a correct run with an "over the
+response bound" error.
+
+`ServedSession::run` applies the embedded rule to what the wire shows: an
+HTTP 409 whose body carries `read_set_conflict` is run again up to the
+host's retry bound, each rerun counted, and the session's expect holds
+against the final answer. A conflict whose `disposition` says an earlier
+publication of the same request applied (`effects: partial`) is not run
+again, since the rerun would apply that publication twice; a body without a
+disposition is read as `effects: none`. The server's own reprepares do not
+reach the client, so `authority_conflicts` is lower here than embedded for
+the same work. HTTP 429 fails the run.
+
+Evidence. The proof is `PreparationProofV2::OwnedServer { server_sha256 }`. A
+sample carries `server_executable_sha256` and no receipt, base digest,
+physical digest, store calls or merge evidence; the worker leaves
+`peak_rss_bytes` absent and the owner sets it. The record's SUT is the
+product identity with `server_executable_sha256`, beside the machine, the
+backend (probed for a local store, the run's declaration with
+`probe: "declared"` for a bucket) and the base; a product record names a
+server binary exactly
+when its target is the server. Validation requires the server's peak on
+every sample, and the projection leaves the logical-call columns absent.
+`report` names such a row `product-server`.
+
+A worker error gets the stop's error and the last 4 KiB of each of the
+server's two logs appended: stdout, where the server logs, and stderr. A
+failed start or stop carries the same two tails. A worker failure the cache
+layer classes as contained removes the root. Any other worker failure, and
+every failed apply, start, stop or sample validation, leaves the root and
+the scratch directory, marked quarantined, and names both. A stop that fails
+after a good sample fails the repetition. Every error of a repetition names
+it. Error codes of the parent's side: `server_cluster_apply_failed`,
+`server_start_failed`, `server_commit_mismatch`, `server_stop_failed`.
+
+Not covered: the page cache is uncontrolled, and a bench killed in the
+middle of a repetition leaves its server running.
+
 ## End-to-end query and traversal workloads
 
 The shared [catalog](../../benchmarks/benchmarks.yaml) owns the `end-to-end`,
-`query-shapes` and `traversal` groups. They execute complete public graph
+`query-shapes` and `traversal` suites. They execute complete public graph
 operations with expected rows authored in GQT. Each case identifies its own
 fixture size and cache treatment; bounded replacements have new experiment
 identities and do not preserve the historical Rust timing series.

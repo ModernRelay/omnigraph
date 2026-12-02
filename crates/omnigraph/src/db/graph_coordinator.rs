@@ -15,10 +15,10 @@ use super::commit_graph::{
 #[cfg(any(test, feature = "failpoints"))]
 use super::manifest::DatasetUpdate;
 use super::manifest::{
-    BranchRecords, CapturedManifestProbe, CommitBuffer, ExpectedTableVersions,
+    BranchRecords, CapturedManifestProbe, ClaimPublication, CommitBuffer, ExpectedTableVersions,
     GenesisManifestAttempt, GraphHeadExpectation, HistoryRecord, HistoryReleaseBytes,
     LineageIntent, ManifestChange, ManifestCoordinator, ManifestIncarnation, ManifestInitError,
-    PublishPrecondition, SchemaContractRow, UnattachedCommit, UnattachedIntent,
+    PublishPrecondition, RefreshOutcome, SchemaContractRow, UnattachedCommit, UnattachedIntent,
     UnattachedWriteBase, UnpublishedCommit, UnpublishedMergeInputs,
 };
 use super::omnigraph::normalize_branch_name;
@@ -327,7 +327,20 @@ impl GraphCoordinator {
             }
             None => Self::open_with_session(self.root_uri(), storage, &session).await?,
         };
-        Ok(sibling.sharing_history(self.history().clone()))
+        Ok(sibling
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history().clone()))
+    }
+
+    pub(crate) fn writer_admission(&self) -> Option<u64> {
+        self.manifest.writer_admission()
+    }
+
+    pub(crate) fn with_writer_admission(mut self, generation: Option<u64>) -> Self {
+        if let Some(generation) = generation {
+            self.manifest.bind_writer_admission(generation);
+        }
+        self
     }
 
     /// This coordinator reading settled commits through `history`.
@@ -359,6 +372,20 @@ impl GraphCoordinator {
         self.manifest.incarnation()
     }
 
+    /// Whether this view, produced on a copy of `derived_from` with no lock
+    /// held, may replace `held` as the installed view of its branch: when
+    /// `held` is the view it was copied from, or when it supersedes `held`
+    /// within one lifetime (`ManifestIncarnation::supersedes`). It never
+    /// replaces a newer version of its lifetime, nor a lifetime another
+    /// install has already left. The one rule of every install of a
+    /// coordinator, the bound branch's and each cached branch's.
+    pub(crate) fn may_replace(&self, held: &Arc<Self>, derived_from: Option<&Arc<Self>>) -> bool {
+        derived_from.is_some_and(|derived| Arc::ptr_eq(held, derived))
+            || self
+                .manifest_incarnation()
+                .supersedes(&held.manifest_incarnation())
+    }
+
     pub(crate) fn captured_manifest_probe(&self) -> CapturedManifestProbe {
         self.manifest.captured_probe()
     }
@@ -368,6 +395,15 @@ impl GraphCoordinator {
     /// is deleted and recreated.
     pub(crate) async fn branch_identifier(&self) -> Result<lance::dataset::refs::BranchIdentifier> {
         self.manifest.branch_identifier().await
+    }
+
+    /// The identifier of `branch`'s live row on the main this coordinator
+    /// holds, at or above the branch-row stamp; `None` when no row is live.
+    pub(crate) fn live_row_identifier(
+        &self,
+        branch: &str,
+    ) -> Result<Option<lance::dataset::refs::BranchIdentifier>> {
+        self.manifest.live_row_identifier(branch)
     }
 
     /// The exact head of the active branch: the head commit when this branch
@@ -404,8 +440,14 @@ impl GraphCoordinator {
 
     /// Install the latest version of the branch's `__manifest`: the table
     /// state and the head, from one read of that version.
-    pub async fn refresh(&mut self) -> Result<()> {
+    pub async fn refresh(&mut self) -> Result<RefreshOutcome> {
         self.manifest.refresh().await
+    }
+
+    /// Whether the main this coordinator holds keeps the branch set in its
+    /// rows (at or above the branch-row stamp).
+    pub(crate) fn has_branch_rows(&self) -> bool {
+        omnigraph_catalog::has_branch_rows(self.manifest.main_manifest())
     }
 
     pub(crate) async fn probe_latest_incarnation(&self) -> Result<ManifestIncarnation> {
@@ -595,6 +637,24 @@ impl GraphCoordinator {
             .await
     }
 
+    /// [`Self::branch_delete_captured`] on main's coordinator at or above the
+    /// branch-row stamp, `held` a coordinator this process holds on the
+    /// branch, whose publisher's acknowledged image the tombstone loads from
+    /// (RFC "Branch existence in the catalog" §Delete).
+    pub(crate) async fn branch_delete_through_rows(
+        &mut self,
+        name: &str,
+        expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        held: Option<&GraphCoordinator>,
+    ) -> Result<()> {
+        let branch = normalize_branch_name(name)?
+            .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
+        let chain = held.map(|held| held.manifest.publisher());
+        self.manifest
+            .delete_branch_through(&branch, expected_identifier, chain)
+            .await
+    }
+
     pub async fn snapshot_at_graph_manifest_version(
         &self,
         graph_manifest_version: u64,
@@ -617,25 +677,7 @@ impl GraphCoordinator {
             if normalized.as_deref() == self.current_branch() && self.head_is_current().await? {
                 self
             } else {
-                opened = match normalized.as_deref() {
-                    Some(branch) => {
-                        GraphCoordinator::open_branch_with_session(
-                            self.root_uri(),
-                            branch,
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                    None => {
-                        GraphCoordinator::open_with_session(
-                            self.root_uri(),
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                };
+                opened = self.open_sibling(normalized.as_deref()).await?;
                 &opened
             };
 
@@ -1176,8 +1218,32 @@ impl GraphCoordinator {
 
     /// Claim this coordinator's branch for the process, on the incarnation
     /// this view captured when it opened.
-    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<u64> {
+    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
         self.manifest.claim_writer_epoch().await
+    }
+
+    /// Check this handle's writer authority before cleanup starts any sweep.
+    pub(crate) async fn check_main_writer(&self) -> Result<()> {
+        self.manifest
+            .main_publisher()
+            .refuse_if_fenced()
+            .await
+            .map_err(OmniError::before_effect)
+    }
+
+    /// Publish the collector's control decision on the exact version of main
+    /// whose roots it captured, using the same writer authority as ordinary
+    /// main-row publications.
+    pub(crate) async fn publish_cleanup_release(
+        &self,
+        current: &super::manifest::cleanup_release::CleanupRelease,
+        version: u64,
+        next: &super::manifest::cleanup_release::CleanupRelease,
+    ) -> Result<()> {
+        current
+            .cas(self.manifest.main_publisher().as_ref(), version, next)
+            .await?;
+        Ok(())
     }
 
     /// Mint a [`LineageIntent`] for the next commit on the current branch: a

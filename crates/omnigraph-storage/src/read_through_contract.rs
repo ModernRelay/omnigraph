@@ -28,7 +28,7 @@ use crate::{FrozenDirectory, ReadThroughStore};
 /// S3 fixture's base and clone roots.
 pub fn s3_prefix_store(uri: &str) -> crate::Result<Arc<dyn ObjectStore>> {
     let location = crate::parse_s3_uri(uri)?;
-    let bucket = crate::build_s3_store(crate::s3_bucket_builder(&location.bucket), uri)?;
+    let bucket = crate::s3_store(&location.bucket, uri, |builder| builder)?;
     Ok(Arc::new(PrefixStore::new(
         bucket,
         Path::from(location.key.trim_end_matches('/')),
@@ -67,13 +67,17 @@ async fn text(store: &dyn ObjectStore, key: &str) -> Option<String> {
     }
 }
 
+/// The keys `store` lists under `prefix`, sorted: a listing's order is the
+/// store's, and a local filesystem lists in directory order.
 async fn keys(store: &dyn ObjectStore, prefix: Option<&str>) -> Vec<String> {
-    store
+    let mut keys: Vec<String> = store
         .list(prefix.map(Path::from).as_ref())
         .map_ok(|meta| meta.location.to_string())
         .try_collect()
         .await
-        .unwrap()
+        .unwrap();
+    keys.sort();
+    keys
 }
 
 /// Every object of `store` with its text, sorted by key: the base's bytes.
@@ -216,6 +220,47 @@ pub async fn durable_refuses_a_base_that_holds_an_object_at_the_reserved_name(
     assert!(
         error.contains("the base holds an object named __clone"),
         "{error}"
+    );
+}
+
+/// A layer that holds objects under the mount but no `__clone/created` is
+/// not a clone root: it is refused before any write, so the refusal leaves
+/// it as it was. Objects outside the mount do not count.
+pub async fn durable_refuses_a_layer_that_is_not_a_clone_root(fixture: &dyn Fixture) {
+    let base = fixture.base(&[("a.txt", "base a")]).await;
+    let layer = fixture.clone_root().await;
+    layer
+        .put(
+            &Path::from("elsewhere/x.txt"),
+            PutPayload::from_static(b"x"),
+        )
+        .await
+        .unwrap();
+    drop(durable(&layer, &base).await);
+    assert!(layer.head(&graph("__clone/created")).await.is_ok());
+
+    let layer = fixture.clone_root().await;
+    layer
+        .put(
+            &graph("_versions/1.manifest"),
+            PutPayload::from_static(b"m"),
+        )
+        .await
+        .unwrap();
+    let frozen = FrozenDirectory::over(base).await.unwrap();
+    let error = ReadThroughStore::durable(Arc::clone(&layer), frozen, Path::from(PREFIX))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("it is not a clone root"), "{error}");
+    assert!(error.contains("graph/_versions/1.manifest"), "{error}");
+    assert!(
+        matches!(
+            layer.head(&graph("__clone/created")).await,
+            Err(Error::NotFound { .. })
+        ),
+        "the refusal writes no marker"
     );
 }
 

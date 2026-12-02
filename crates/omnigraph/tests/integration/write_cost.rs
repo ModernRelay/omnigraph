@@ -282,7 +282,7 @@ async fn optimize_writes_no_control_object() {
         .optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
         .unwrap()
-        .tables;
+        .datasets;
     assert!(
         stats
             .iter()
@@ -831,7 +831,7 @@ async fn named_write_capture_reuses_the_exact_local_publication() {
         let dir = tempfile::tempdir().unwrap();
         let db = init_and_load(&dir).await;
         db.branch_create("feature").await.unwrap();
-        for (age, expected_scans) in [(31, 2), (32, 0)] {
+        for (age, expected_scans) in [(31, 1), (32, 0)] {
             let (result, io) = measure(helpers::mutate_branch(
                 &db,
                 "feature",

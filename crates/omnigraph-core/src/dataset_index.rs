@@ -103,15 +103,41 @@ pub async fn validate_full_text_demand(
     // storage-validation future out of every caller's scan/count state.
     Box::pin(async move {
         let indices = ds.load_indices().await.map_err(OmniError::storage)?;
-        for index in indices.iter().filter(|index| {
-            (is_full_text_index(index) || index.index_details.is_none())
-                && (all_columns || index.fields.iter().any(|field| fields.contains(field)))
-        }) {
-            verify_index(ds, index).await?;
-        }
-        Ok(())
+        verify_full_text_for_fields(ds, &indices, all_columns, &fields).await
     })
     .await
+}
+
+/// The segments a full-text search on `fields` (or on every column, when
+/// `all_columns`) must find verified: every full-text segment, and every
+/// segment whose details are missing, keyed on one of the fields, whatever its
+/// coverage and whatever the table's row count. The gate
+/// ([`validate_full_text_demand`]) and `index status` both select with this
+/// one rule, so a status can report `incompatible` exactly when the gate
+/// would refuse.
+pub fn full_text_segments_to_verify<'a>(
+    indices: &'a [IndexMetadata],
+    all_columns: bool,
+    fields: &'a HashSet<i32>,
+) -> impl Iterator<Item = &'a IndexMetadata> {
+    indices.iter().filter(move |index| {
+        (is_full_text_index(index) || index.index_details.is_none())
+            && (all_columns || index.fields.iter().any(|field| fields.contains(field)))
+    })
+}
+
+/// Verify every segment [`full_text_segments_to_verify`] selects. The first
+/// that does not verify refuses with `FullTextIndexRebuildRequired`.
+pub async fn verify_full_text_for_fields(
+    ds: &Dataset,
+    indices: &[IndexMetadata],
+    all_columns: bool,
+    fields: &HashSet<i32>,
+) -> Result<()> {
+    for index in full_text_segments_to_verify(indices, all_columns, fields) {
+        verify_index(ds, index).await?;
+    }
+    Ok(())
 }
 
 pub fn is_full_text_index(index: &IndexMetadata) -> bool {
@@ -277,6 +303,40 @@ pub async fn key_column_uncovered_tail(
     Ok(Some(widest))
 }
 
+/// The current fragments of `ds` on which every index keyed on `column` is a
+/// BTREE that covers them, under [`key_column_index_coverage`]'s rule: on
+/// these Lance answers a `column IN (...)` test from the index and plans no
+/// filter, and on every other fragment it plans the filter, with its own copy
+/// of the key list. Empty when no BTREE can serve the column (none, another
+/// index kind, a segment that does not report its coverage, a fragment
+/// without `physical_rows`), since Lance then filters every fragment.
+pub async fn key_column_covered_fragments(ds: &Dataset, column: &str) -> Result<BTreeSet<u64>> {
+    let Some(field_id) = ds.schema().field(column).map(|field| field.id) else {
+        return Ok(BTreeSet::new());
+    };
+    let indices = ds.load_indices().await.map_err(OmniError::storage)?;
+    let current = current_fragments(ds);
+    let Ok(tails) = key_column_tails(
+        &indices,
+        field_id,
+        column,
+        &current,
+        ds.fragments()
+            .iter()
+            .all(|fragment| fragment.physical_rows.is_some()),
+    ) else {
+        return Ok(BTreeSet::new());
+    };
+    let mut covered = current;
+    for (_, tail) in tails {
+        let Ok(uncovered) = tail else {
+            return Ok(BTreeSet::new());
+        };
+        covered.retain(|fragment| !uncovered.contains(fragment));
+    }
+    Ok(covered)
+}
+
 /// The fragments a BTREE on a key column leaves uncovered, as
 /// [`key_column_uncovered_tail`] reports them: the largest count of such
 /// fragments one index leaves, and the largest total of their data-file
@@ -398,6 +458,18 @@ pub async fn has_unindexed_fragments(ds: &Dataset) -> Result<bool> {
     }))
 }
 
+/// The user segments keyed on exactly `field_id`: the one enumeration the
+/// planner (`has_*_on`) and `index status` both read an index's segments by.
+pub fn user_segments_for_field(
+    indices: &[IndexMetadata],
+    field_id: i32,
+) -> impl Iterator<Item = &IndexMetadata> {
+    indices
+        .iter()
+        .filter(|index| !is_system_index(index))
+        .filter(move |index| index.fields.len() == 1 && index.fields[0] == field_id)
+}
+
 pub async fn user_indices_for_column(ds: &Dataset, column: &str) -> Result<Vec<IndexMetadata>> {
     let field_id = ds
         .schema()
@@ -410,23 +482,31 @@ pub async fn user_indices_for_column(ds: &Dataset, column: &str) -> Result<Vec<I
             ))
         })?;
     let indices = ds.load_indices().await.map_err(OmniError::storage)?;
-    Ok(indices
-        .iter()
-        .filter(|index| !is_system_index(index))
-        .filter(|index| index.fields.len() == 1 && index.fields[0] == field_id)
+    Ok(user_segments_for_field(&indices, field_id)
         .cloned()
         .collect())
 }
 
+/// Whether `index` is a BTREE by its details' type URL: the rule the planner
+/// builds by ([`has_btree_index_on`]) and `index status` reports by.
+pub fn is_btree_details(index: &IndexMetadata) -> bool {
+    index
+        .index_details
+        .as_ref()
+        .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
+}
+
+/// Whether `index` is a vector index.
+pub fn is_vector_index(index: &IndexMetadata) -> bool {
+    index
+        .index_details
+        .as_ref()
+        .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+}
+
 pub async fn has_btree_index_on(ds: &Dataset, column: &str) -> Result<bool> {
     let indices = user_indices_for_column(ds, column).await?;
-    Ok(indices.iter().any(|index| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.ends_with("BTreeIndexDetails"))
-            .unwrap_or(false)
-    }))
+    Ok(indices.iter().any(is_btree_details))
 }
 
 pub async fn has_fts_index_on(ds: &Dataset, column: &str) -> Result<bool> {
@@ -440,15 +520,22 @@ pub async fn has_fts_index_on(ds: &Dataset, column: &str) -> Result<bool> {
     }))
 }
 
+/// Whether index segment `index` covers no fragment: its fragment bitmap is
+/// present and empty, so it holds no rows. Lance uses the same test, for
+/// every index kind, when it reports a segment's statistics as an empty
+/// object. A segment without a bitmap has unknown coverage, not none.
+pub fn covers_no_fragment(index: &IndexMetadata) -> bool {
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|bitmap| bitmap.is_empty())
+}
+
 /// Whether `index` is an untrained full-text segment: an empty fragment
 /// bitmap and no postings. It only declares a declared column's analyzer,
 /// which Lance applies to every row no segment covers, and indexes no row.
 pub fn is_untrained_full_text(index: &IndexMetadata) -> bool {
-    is_full_text_index(index)
-        && index
-            .fragment_bitmap
-            .as_ref()
-            .is_some_and(|bitmap| bitmap.is_empty())
+    is_full_text_index(index) && covers_no_fragment(index)
 }
 
 /// Whether a full-text segment on `column` holds postings: it covers a
@@ -462,11 +549,5 @@ pub async fn has_fts_postings_on(ds: &Dataset, column: &str) -> Result<bool> {
 
 pub async fn has_vector_index_on(ds: &Dataset, column: &str) -> Result<bool> {
     let indices = user_indices_for_column(ds, column).await?;
-    Ok(indices.iter().any(|index| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| IndexDetails(details.clone()).is_vector())
-            .unwrap_or(false)
-    }))
+    Ok(indices.iter().any(is_vector_index))
 }
