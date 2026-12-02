@@ -854,7 +854,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                     json!({"branch":"main", "base_branch":null, "branch_created":false,
                         "mode":"append", "nodes":[{"name":"Document", "entities_loaded":1}],
                         "edges":[], "total_entities":1, "embedding_generation":null,
-                        "actor_id":null, "commit":commit})
+                        "status":"published", "actor_id":null, "commit":commit})
                 } else {
                     json!({"selector":{"entity":"node", "type":"Document", "id":"manual", "property":"content"},
                         "branch":"main", "kind":if command == "put" { "managed" } else { "null" },
@@ -886,6 +886,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                                         data: data.clone(),
                                         mode: CliLoadMode::Append,
                                         settings: Vec::new(),
+                                        options: crate::client::LoadRequestOptions::default(),
                                         json,
                                     },
                                     false,
@@ -1019,6 +1020,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                         data,
                         mode: CliLoadMode::Append,
                         settings: Vec::new(),
+                        options: crate::client::LoadRequestOptions::default(),
                         json: true,
                     },
                     false,

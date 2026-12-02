@@ -9620,7 +9620,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/IngestOutput"
+                  "$ref": "#/components/schemas/LoadReportOutput"
                 }
               }
             }
@@ -9976,6 +9976,34 @@
             }
           },
           {
+            "name": "check",
+            "in": "query",
+            "description": "Run every validation and resolution the load would, write nothing, and\nreport what it would load. Defaults to `false`.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "on_error",
+            "in": "query",
+            "description": "What a faulty record does: `fail` (the default) refuses the whole load,\n`skip` rejects record-level faults (an unparseable line, an unknown\ntype, a value of the wrong type), loads the rest as one atomic commit,\nand lists the rejected records. A fault of the set as a whole (a\nduplicate key, an edge with no endpoint) is never skipped. `skip` is\nrefused with `mode=overwrite`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/LoadOnError"
+            }
+          },
+          {
+            "name": "max_rejected",
+            "in": "query",
+            "description": "With `on_error=skip`, the most records a load may reject before it\nrefuses entirely and loads nothing. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
             "name": "Omnigraph-Http-Api",
             "in": "header",
             "description": "exactly one Omnigraph-Http-Api header with value 0.14 is required",
@@ -10025,7 +10053,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GraphBatchLoadOutput"
+                  "$ref": "#/components/schemas/LoadReportOutput"
                 }
               }
             }
@@ -16282,99 +16310,6 @@
           }
         }
       },
-      "GraphBatchLoadOutput": {
-        "type": "object",
-        "description": "Terminal result for the raw graph-level NDJSON load surface.",
-        "required": [
-          "branch",
-          "branch_created",
-          "mode",
-          "nodes",
-          "edges",
-          "total_entities",
-          "embedding_generation"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "base_branch": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Base branch a fork was requested from, even when the target already\nexisted. `null` when the request omitted `from`."
-          },
-          "branch": {
-            "type": "string"
-          },
-          "branch_created": {
-            "type": "boolean"
-          },
-          "commit": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/CommitOutput"
-              }
-            ]
-          },
-          "edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical edge declarations touched by this batch, sorted by name."
-          },
-          "embedding_generation": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
-                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
-              }
-            ]
-          },
-          "index_check_error": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
-          },
-          "indexes_not_current": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/IndexStatusOutput"
-            },
-            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
-          },
-          "mode": {
-            "$ref": "#/components/schemas/LoadMode"
-          },
-          "nodes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical node declarations touched by this batch, sorted by name."
-          },
-          "total_entities": {
-            "type": "integer",
-            "minimum": 0
-          }
-        }
-      },
       "GraphDiscoveryEntry": {
         "type": "object",
         "description": "A graph's existence, without storage, schema, data, or serving metadata.",
@@ -16654,102 +16589,6 @@
           }
         }
       },
-      "IngestOutput": {
-        "type": "object",
-        "required": [
-          "uri",
-          "branch",
-          "branch_created",
-          "mode",
-          "nodes",
-          "edges",
-          "total_entities",
-          "embedding_generation"
-        ],
-        "properties": {
-          "actor_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "base_branch": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Base branch a fork was requested from (the request's `from`), echoed\neven when the branch already existed. `null` when `from` was absent."
-          },
-          "branch": {
-            "type": "string"
-          },
-          "branch_created": {
-            "type": "boolean"
-          },
-          "commit": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/CommitOutput"
-              }
-            ]
-          },
-          "edges": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical edge declarations touched by this load, sorted by name."
-          },
-          "embedding_generation": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
-                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
-              }
-            ]
-          },
-          "index_check_error": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
-          },
-          "indexes_not_current": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/IndexStatusOutput"
-            },
-            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
-          },
-          "mode": {
-            "$ref": "#/components/schemas/LoadMode"
-          },
-          "nodes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
-            },
-            "description": "Logical node declarations touched by this load, sorted by name."
-          },
-          "total_entities": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "uri": {
-            "type": "string"
-          }
-        }
-      },
       "IngestRequest": {
         "type": "object",
         "required": [
@@ -16762,6 +16601,13 @@
               "null"
             ],
             "description": "Target branch. Defaults to `main`. Without `from`, the branch must\nalready exist — a missing branch is a 404, never an implicit fork."
+          },
+          "check": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Run every validation and resolution the load would, write nothing, and\nreport what it would load (`check: true` in the report, no commit).\nDefaults to `false`."
           },
           "data": {
             "type": "string",
@@ -16904,6 +16750,14 @@
           "merge"
         ]
       },
+      "LoadOnError": {
+        "type": "string",
+        "description": "What a faulty record does in a load.",
+        "enum": [
+          "fail",
+          "skip"
+        ]
+      },
       "LoadOperatorExecutedOutput": {
         "type": "object",
         "description": "What one operator of an executed load plan did.",
@@ -16963,6 +16817,127 @@
           }
         }
       },
+      "LoadReportOutput": {
+        "type": "object",
+        "description": "The one report every load door answers (the CLI's `--json`, `POST /load`,\n`POST /load/ndjson` and the MCP `load` tool), built from the engine's\noutcome by [`load_report`]: the counts per type, the commit, the index\nstates, the records a `skip` load rejected and the stage timings.",
+        "required": [
+          "branch",
+          "branch_created",
+          "mode",
+          "nodes",
+          "edges",
+          "total_entities",
+          "embedding_generation",
+          "status"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base branch a fork was requested from (the request's `from`), echoed\neven when the branch already existed. `null` when `from` was absent."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "branch_created": {
+            "type": "boolean"
+          },
+          "commit": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CommitOutput",
+                "description": "The commit the load published; `null` unless `status` is `published`."
+              }
+            ]
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
+            },
+            "description": "Logical edge declarations touched by this load, sorted by name."
+          },
+          "embedding_generation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LoadEmbeddingGeneration",
+                "description": "`unsupported` when a loaded node type declares `@embed`, including\nwhen all vectors were supplied; `null` otherwise."
+              }
+            ]
+          },
+          "index_check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the index check after the load failed. Present only then, and then\n`indexes_not_current` is absent: a failed check is not \"no index to\nbuild\". The load itself succeeded."
+          },
+          "indexes_not_current": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IndexStatusOutput"
+            },
+            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. An empty list means every index is\nin order. Absent unless the load published, and when the check did not\nsucceed: see `index_check_error`."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LoadMode"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphBatchDeclarationOutput"
+            },
+            "description": "Logical node declarations touched by this load, sorted by name."
+          },
+          "rejected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RejectedRecordOutput"
+            },
+            "description": "The rejected records, at most the first 1000, by source line."
+          },
+          "rejected_count": {
+            "type": "integer",
+            "description": "Records the load rejected (`on_error=skip`); always exact.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoadStatus"
+          },
+          "timings": {
+            "$ref": "#/components/schemas/LoadTimingsOutput",
+            "description": "How long each stage of the load took."
+          },
+          "total_entities": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The graph the load ran on, as the door was asked for it; absent where\nthe route addresses the graph by its path."
+          }
+        }
+      },
       "LoadSliceExecutedOutput": {
         "type": "object",
         "description": "What one slice of a `CsvSource` measured: a byte range of the capture\nparsed whole by one partition.",
@@ -17015,6 +16990,50 @@
             "type": "integer",
             "format": "int64",
             "description": "Nanoseconds after the source's first poll at which the slice was\nclaimed.",
+            "minimum": 0
+          }
+        }
+      },
+      "LoadStatus": {
+        "type": "string",
+        "description": "How a load ended.",
+        "enum": [
+          "published",
+          "checked",
+          "nothing_published"
+        ]
+      },
+      "LoadTimingsOutput": {
+        "type": "object",
+        "description": "How long each stage of a load took, in milliseconds.",
+        "required": [
+          "parse_ms",
+          "validate_ms",
+          "commit_ms",
+          "total_ms"
+        ],
+        "properties": {
+          "commit_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Staging the files and publishing the commit; `0` for a check.",
+            "minimum": 0
+          },
+          "parse_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Reading and parsing the source into records.",
+            "minimum": 0
+          },
+          "total_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "validate_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Typing the records and judging the whole set against the schema.",
             "minimum": 0
           }
         }
@@ -17672,6 +17691,24 @@
         ],
         "properties": {
           "operation_id": {
+            "type": "string"
+          }
+        }
+      },
+      "RejectedRecordOutput": {
+        "type": "object",
+        "description": "One record a `skip` load rejected: where it sat in the source and why.",
+        "required": [
+          "line",
+          "reason"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "description": "The 1-based line of the source.",
+            "minimum": 0
+          },
+          "reason": {
             "type": "string"
           }
         }
