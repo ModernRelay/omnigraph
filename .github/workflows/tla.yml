@@ -1,0 +1,37 @@
+name: TLA+ models
+
+# Model-checks the protocol models under docs/dev/tla and compares each result
+# with the exit status its .cfg expects (docs/dev/tla/README.md). The planted
+# failures must keep failing: they show the checker still finds the bugs the
+# models were written for.
+on:
+  pull_request:
+    paths:
+      - "docs/dev/tla/**"
+      - ".github/workflows/tla.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/dev/tla/**"
+      - ".github/workflows/tla.yml"
+
+concurrency:
+  group: tla-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tla:
+    name: TLA+ models
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Install everystate
+        run: |
+          npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
+          echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check the models
+        run: docs/dev/tla/check.sh
