@@ -1,0 +1,39 @@
+## v0.14.0 -> main
+ops removed: []
+ops added: 3
+schemas removed: []
+schemas added: 11
+props removed: []
+props retyped: []
+newly required: []
+enum values removed: []
+enum values added: ['AccessAction:maintain', 'ErrorCode:branch_deleted', 'ErrorCode:branch_exists', 'ErrorCode:branch_not_ready', 'ErrorCode:not_admitted', 'ErrorCode:staged_object_expired', 'ErrorCode:writer_fenced']
+operationId changed: []
+params removed: [] 0
+new required params: [] 0
+## v0.14.0 -> v0.17.1
+ops removed: []
+ops added: 3
+schemas removed: []
+schemas added: 8
+props removed: []
+props retyped: []
+newly required: []
+enum values removed: []
+enum values added: ['AccessAction:maintain', 'ErrorCode:branch_deleted', 'ErrorCode:branch_exists', 'ErrorCode:branch_not_ready', 'ErrorCode:not_admitted', 'ErrorCode:writer_fenced']
+operationId changed: []
+params removed: [] 0
+new required params: [] 0
+## v0.17.0 -> v0.17.1
+ops removed: []
+ops added: 0
+schemas removed: ['GraphVisibility']
+schemas added: 0
+props removed: ['GraphDiscoveryOutput.actor_id', 'GraphDiscoveryOutput.client_id', 'GraphDiscoveryOutput.visibility']
+props retyped: []
+newly required: []
+enum values removed: []
+enum values added: []
+operationId changed: []
+params removed: [] 0
+new required params: [] 0
