@@ -312,12 +312,12 @@ the snapshot, in which case its version is a root, or after it, in which
 case its staging is kept for the same reason. Staging left by a write that
 failed before publication is kept until that branch publishes again or is
 deleted; on a branch that never publishes again it stays, and its table's
-result row counts it under `unpublished_manifests`. Age alone never decides
-anything: an old staging is not proof that its writer stopped, and an old
-pinned version is never removed while a retained graph commit names it.
-Files no listed manifest references follow Lance's seven-day unverified-file
-rule, including temporary manifests. Each orphan Blob sidecar must satisfy
-that age rule itself, even when its parent data file is older.
+result row counts it under `unpublished_manifests`. Age never decides a
+table version: an old staging does not prove its writer stopped, and a
+retained commit's pin is never removed. Unreferenced files, a running write's
+included, follow Lance's seven-day rule on the storage's clock, as does each
+orphan Blob sidecar on its own; a write stalled past it is refused, unchanged,
+and can be sent again.
 
 Each table's result row (under `--json`) carries `bytes_removed`,
 `manifests_removed` (table versions deleted: published ones no retained graph
