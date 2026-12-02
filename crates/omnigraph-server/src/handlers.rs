@@ -2757,12 +2757,19 @@ async fn run_json_load(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
+    // The one source rule, before admission: the `data` string is already
+    // in memory, so only its length is left to refuse.
+    let session = state.session(&handle, None)?;
+    omnigraph::loader::check_load_source_len(
+        request.data.len() as u64,
+        session.settings().load_source_max_bytes(),
+    )
+    .map_err(ApiError::from_omni)?;
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
         .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
         let receipt = session
@@ -2834,7 +2841,10 @@ pub(crate) async fn server_load(
     ))
 }
 
-async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiError> {
+async fn collect_graph_batch_body(
+    body: Body,
+    source_max_bytes: u64,
+) -> std::result::Result<Bytes, ApiError> {
     let mut body = body.into_data_stream();
     let mut data = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -2842,6 +2852,9 @@ async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiE
             ApiError::bad_request(format!("failed to read graph-batch request body: {err}"))
         })?;
         let actual = data.len().saturating_add(chunk.len());
+        // The one source rule, before the transport ceiling below.
+        omnigraph::loader::check_load_source_len(actual as u64, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
         if actual > INGEST_REQUEST_BODY_LIMIT_BYTES {
             return Err(ApiError::resource_limit(
                 format!(
@@ -2923,12 +2936,21 @@ pub(crate) async fn server_load_ndjson(
         ));
     }
 
-    if let Some(actual) = request
+    let session = state.session(&handle, None)?;
+    let source_max_bytes = session.settings().load_source_max_bytes();
+    let declared_length = request
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
+        .and_then(|value| value.parse::<u64>().ok());
+    // The one source rule, from the declared length alone, before a body byte
+    // is polled.
+    if let Some(actual) = declared_length {
+        omnigraph::loader::check_load_source_len(actual, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
+    }
+    if let Some(actual) =
+        declared_length.filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
     {
         return Err(ApiError::resource_limit(
             format!(
@@ -2948,9 +2970,12 @@ pub(crate) async fn server_load_ndjson(
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let data = tokio::time::timeout_at(deadline.0, collect_graph_batch_body(request.into_body()))
-        .await
-        .map_err(|_| ingress::body_timeout())??;
+    let data = tokio::time::timeout_at(
+        deadline.0,
+        collect_graph_batch_body(request.into_body(), source_max_bytes),
+    )
+    .await
+    .map_err(|_| ingress::body_timeout())??;
     ingress
         .shrink(data.len() as u64)
         .map_err(ApiError::from_workload_reject)?;
@@ -2966,7 +2991,6 @@ pub(crate) async fn server_load_ndjson(
         .try_admit_weighted(&actor_arc, data.len() as u64, COMPUTE_WEIGHT_OPERATION)
         .map_err(ApiError::from_workload_reject)?;
 
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
         let receipt = session

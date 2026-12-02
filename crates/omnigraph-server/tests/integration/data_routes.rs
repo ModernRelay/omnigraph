@@ -4987,6 +4987,58 @@ async fn index_status_route_reports_declared_index_states_issue_1607() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
 }
 
+/// The raw NDJSON load route refuses a source over `load_source_max_bytes` as the one
+/// `load_source_bytes` refusal: from the declared `Content-Length` before the body is polled, and,
+/// for a body that declares nothing true, as it is collected. Both name the setting and the CSV
+/// bulk path and publish nothing. Rust: the declared length and the streamed bytes are transport
+/// facts; the embedded door's counterpart is
+/// `writes.rs::load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collection_issue_1612() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let limit = omnigraph_compiler::settings::SessionSettings::default().load_source_max_bytes();
+    let request = |declared: Option<u64>, body: Vec<u8>| {
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branch=main&mode=append"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson");
+        if let Some(declared) = declared {
+            builder = builder.header("content-length", declared.to_string());
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    for (what, declared, body) in [
+        ("declared", Some(limit + 1), b"{ not json".to_vec()),
+        ("streamed", None, vec![b'x'; limit as usize + 1]),
+    ] {
+        let (status, body) = json_response(&app, request(declared, body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {body}");
+        assert_eq!(
+            body["resource_limit"]["resource"], "load_source_bytes",
+            "{what}: {body}"
+        );
+        assert_eq!(body["resource_limit"]["limit"], limit, "{what}: {body}");
+        let text = body["error"].as_str().unwrap_or_default();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(
+                text.contains(named),
+                "{what}: the refusal names {named}: {body}"
+            );
+        }
+        assert_eq!(
+            main_head_commit_id(&app).await,
+            head,
+            "{what}: nothing published"
+        );
+    }
+}
+
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
 /// mode they name selects a classifier is the mode oracle's claim, pinned by
 /// `crates/omnigraph/tests/integration/merge_cost.rs::merge_lineage_setting_selects_the_completed_classifier`.

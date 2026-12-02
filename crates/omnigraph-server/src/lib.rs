@@ -1833,7 +1833,7 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                OmniError::resource_limit(resource.clone(), limit, actual).to_string(),
                 api::ResourceLimitOutput {
                     resource,
                     limit,

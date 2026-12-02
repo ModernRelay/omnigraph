@@ -532,6 +532,47 @@ fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
+/// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
+/// an I/O error instead. The refusal names the setting and nothing is published.
+#[test]
+fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("big.jsonl");
+    fs::write(&data, vec![0xff_u8; 128]).unwrap();
+
+    let output = output_failure(
+        cli()
+            .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
+            .arg("load")
+            .args(["--mode", "merge", "--json"])
+            .arg("--data")
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for named in [
+        "load_source_bytes",
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "nothing published"
+    );
+}
+
 #[test]
 fn blob_get_honors_branch_and_immutable_snapshot_targets() {
     let temp = tempdir().unwrap();
