@@ -275,7 +275,11 @@ in [Boundary](#boundary).
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
-to try again. When the store cannot be reached, every operation is refused:
+to try again (or that only a configuration change helps); a bulk operation (`optimize`, `export`) first waits a bounded
+time for its turn and is kept from starvation, and a compute refusal names
+the class that refused (`serving` or `bulk`) and an estimate of when to come
+back taken from that class's recent hold times. Compute weight is a claim of
+cores, not a measure of them. When the store cannot be reached, every operation is refused:
 none is served stale or queued.
 *Why:* nobody is watching to notice a hung or shortened answer.
 *Kept by:* invariant 11.
