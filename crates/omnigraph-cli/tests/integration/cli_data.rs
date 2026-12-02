@@ -458,29 +458,40 @@ fn upgrade_check_reports_index_states_issue_1607() {
         "a check writes nothing"
     );
 
-    // Build, then remove the full-text index's certificate: the check names it.
+    // Build, then remove the full-text certificates: the check names the live indexes. Both
+    // string properties (`@key` and `@index`) carry a full-text index, and staging leaves
+    // unreferenced certificate files beside the live ones, so every certificate is removed.
     output_success(cli().args(["index", "build", "--target"]).arg(&graph));
     let built = resolved_snapshot_id(&graph, "main");
-    let certificate = walk_files(&graph)
+    let certificates: Vec<_> = walk_files(&graph)
         .into_iter()
-        .find(|path| {
+        .filter(|path| {
             path.file_name()
                 .is_some_and(|name| name == "omnigraph_fts_compat.json")
         })
-        .expect("the built full-text index carries a certificate");
-    fs::remove_file(&certificate).unwrap();
+        .collect();
+    assert!(certificates.len() >= 2, "{certificates:?}");
+    for certificate in &certificates {
+        fs::remove_file(certificate).unwrap();
+    }
     let report = parse_stdout_json(&output_success(&mut check(true)));
-    let incompatible = report["indexes"]["incompatible"].as_array().unwrap();
-    assert_eq!(incompatible.len(), 1, "{report}");
-    // Both string properties (`@key` and `@index`) carry a full-text index; the walk removed one.
-    let property = incompatible[0]["property"].as_str().unwrap().to_owned();
-    assert!(["slug", "body"].contains(&property.as_str()), "{report}");
+    let mut properties: Vec<_> = report["indexes"]["incompatible"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|index| index["property"].as_str().unwrap())
+        .collect();
+    properties.sort_unstable();
+    assert_eq!(properties, ["body", "slug"], "{report}");
     let human = stdout_string(&output_success(&mut check(false)));
     assert!(
-        human.contains("1 index(es) this binary will refuse to serve"),
+        human.contains("2 index(es) this binary will refuse to serve"),
         "{human}"
     );
-    assert!(human.contains(&format!("property {property}")), "{human}");
+    assert!(
+        human.contains("property body") && human.contains("property slug"),
+        "{human}"
+    );
     assert_eq!(
         resolved_snapshot_id(&graph, "main"),
         built,
