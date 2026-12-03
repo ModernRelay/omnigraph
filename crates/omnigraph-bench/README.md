@@ -848,7 +848,7 @@ records and the binaries stay in the store either way. The store and the bases
 locations are all local paths or all `s3://` prefixes, under the one declared
 backend; under the `clone` reset on local paths the store and the base's
 location are each checked against the declared filesystem. `--server-product`
-takes `--bases` for its base, a local one.
+takes `--bases` for its base under the same one-kind rule.
 
 The S3 client of this harness and of the measured `omnigraph` is object_store's,
 reading its credential from that crate's own chain, not the AWS SDK's: a
@@ -1008,8 +1008,8 @@ moves a head (the graph is the repetition's own), and admits the measured
 block with at most `SERVED_BLOCK_SESSIONS` (64) sessions. `--server` keeps
 `reset: none` and its refusals. `validate_run_options` requires a store of
 the declared backend's kind (an `s3://` store declares an S3 backend, a local
-store a local one) and the direct route, and refuses the flag on an engine
-point.
+store a local one), `--bases` locations of that kind and the direct route, and
+refuses the flag on an engine point.
 
 `ProductBinary.server` is the server binary's canonical path and file digest:
 the path the flag gives, or `omnigraph-server` beside the product. The record

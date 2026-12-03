@@ -1877,6 +1877,11 @@ mod tests {
         );
         runtime.block_on(store_a.delete_clone(&clone)).unwrap();
         runtime.block_on(first.verify_base_once(&base)).unwrap();
+        assert_eq!(
+            store_a.content_verified().len(),
+            1,
+            "the run's locations share one set: the store holds the digest taken in the bases location"
+        );
         nothing_under(store_a, format!("{}/bases", store_a.uri()));
 
         let second = RunStores::open(
@@ -1953,10 +1958,12 @@ mod tests {
             let refused = RunStores::open(&store, &bases, ContentVerified::default()).unwrap_err();
             assert_eq!(refused.code, "invalid_store", "{}", refused.message);
         }
-        assert!(
-            !directory.path().join("bases").exists(),
-            "a refused run opens nothing"
-        );
+        for name in ["store", "bases"] {
+            assert!(
+                !directory.path().join(name).exists(),
+                "a refused run opens nothing: `{name}` was created"
+            );
+        }
     }
 
     #[test]

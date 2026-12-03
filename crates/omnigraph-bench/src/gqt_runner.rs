@@ -1959,6 +1959,20 @@ fn execute_owned(
     }
 }
 
+/// Every `--bases` location is of the store's kind, as the declared backend is.
+fn bases_of_the_stores_kind(options: &RunOptions, s3: bool) -> RunnerResult<()> {
+    if options
+        .bases
+        .iter()
+        .any(|location| location.starts_with("s3://") != s3)
+    {
+        return Err(failure(
+            "every --bases location is of the store's kind: all local paths or all s3:// prefixes, under the one declared backend",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerResult<()> {
     plan.revalidate().map_err(failure)?;
     match (plan.definition.environment.target, &options.served) {
@@ -1982,16 +1996,7 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
                             "an s3:// store declares an S3 backend (--backend) and a local store a local one",
                         ));
                     }
-                    if options
-                        .bases
-                        .iter()
-                        .any(|location| location.starts_with("s3://") != s3)
-                    {
-                        return Err(failure(
-                            "every --bases location is of the store's kind: all local paths or all s3:// prefixes, under the one declared backend",
-                        ));
-                    }
-                    Ok(())
+                    bases_of_the_stores_kind(options, s3)
                 }
                 (None, false) => {
                     if options.backend.is_some()
@@ -2028,11 +2033,7 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
                     "an s3:// store declares an S3 backend (--backend) and a local store a local one",
                 ));
             }
-            if options.bases.iter().any(|bases| bases.starts_with("s3://")) {
-                return Err(failure(
-                    "a server the run starts reads a local base; an s3:// --bases does not apply",
-                ));
-            }
+            bases_of_the_stores_kind(options, s3)?;
             if options.local_route != LocalRouteKind::Direct {
                 return Err(failure(
                     "a server the run starts is reached over HTTP; a local route applies to engine-target scenarios only",

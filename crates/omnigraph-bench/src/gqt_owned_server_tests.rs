@@ -1011,6 +1011,22 @@ fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
         ..RunOptions::default()
     };
     validate_run_options(&plan, &accepted).unwrap();
+    let s3_bases = RunOptions {
+        bases: vec!["s3://bucket/fixtures".into()],
+        ..accepted.clone()
+    };
+    validate_run_options(&plan, &s3_bases).unwrap();
+    let local_bases = RunOptions {
+        bases: vec!["/tmp/bench-bases".into()],
+        ..accepted.clone()
+    };
+    let refusal = validate_run_options(&plan, &local_bases)
+        .unwrap_err()
+        .message;
+    assert!(
+        refusal.contains("is of the store's kind"),
+        "an s3:// store with a local bases location: {refusal}"
+    );
     let local_store = RunOptions {
         store: Some("/tmp/bench-store".into()),
         ..accepted.clone()
@@ -1044,12 +1060,22 @@ fn a_rebuild_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else(
         ..RunOptions::default()
     };
     validate_run_options(&plan, &accepted).unwrap();
+    let local_bases = RunOptions {
+        bases: vec!["/tmp/bench-bases".into()],
+        ..accepted.clone()
+    };
+    validate_run_options(&plan, &local_bases).unwrap();
     type Change = fn(&mut RunOptions);
     let refused: &[(&str, Change, &str)] = &[
         (
             "no store",
             |o| o.store = None,
             "--store with --server-product",
+        ),
+        (
+            "an s3 bases location",
+            |o| o.bases = vec!["s3://bucket/fixtures".into()],
+            "is of the store's kind",
         ),
         (
             "no server binary",
