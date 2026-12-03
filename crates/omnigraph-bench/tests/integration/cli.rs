@@ -1271,6 +1271,117 @@ fn the_clone_route_runs_the_product_binary_over_a_local_store() {
     assert!(clones.is_empty(), "clones left after the run: {clones:?}");
 }
 
+/// The clone route with its bases in a place of their own: the base lies in
+/// the bases location by format and key, the store keeps no base, and a run
+/// of another store reads that base without building.
+#[test]
+#[cfg(not(debug_assertions))]
+fn the_clone_route_reads_its_base_from_the_bases_location_the_run_names() {
+    let Some(product) = std::env::var_os("OMNIGRAPH_BENCH_PRODUCT") else {
+        eprintln!(
+            "skipping clone route locations: OMNIGRAPH_BENCH_PRODUCT names no product binary"
+        );
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let at = |name: &str| directory.path().join(name);
+    let entries = |path: std::path::PathBuf| -> Vec<String> {
+        std::fs::read_dir(path)
+            .map(|found| {
+                found
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let run = |store: &str, locations: &[&str]| {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(repository_root())
+            .env_remove("OMNIGRAPH_BENCH_PRODUCT")
+            .args(["run", "e2e-query-scan", "--config"])
+            .arg(repository_root().join("benchmarks/benchmarks.yaml"))
+            .arg("--dataset-cache")
+            .arg(at("cache"))
+            .arg("--store")
+            .arg(at(store))
+            .args(locations)
+            .arg("--product")
+            .arg(&product)
+            .args(["--repetitions", "1", "--json"])
+            .output()
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{result}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let shared = at("shared").display().to_string();
+    let own = at("own").display().to_string();
+    run("store-a", &["--bases", &shared]);
+    let formats = entries(at("shared"));
+    assert!(
+        formats.len() == 1 && formats[0].starts_with("format-"),
+        "{formats:?}"
+    );
+    let keys = entries(at("shared").join(&formats[0]));
+    assert!(keys.len() == 1 && keys[0].len() == 64, "{keys:?}");
+    let mut entry = entries(at("shared").join(&formats[0]).join(&keys[0]));
+    entry.sort();
+    assert_eq!(entry, ["base-manifest.json", "root"]);
+    let kept = entries(at("store-a"));
+    assert!(!kept.iter().any(|name| name == "bases"), "{kept:?}");
+    assert_eq!(entries(at("store-a").join("records")).len(), 1);
+    assert!(
+        entries(at("store-a").join("clones")).is_empty(),
+        "a clone root was left"
+    );
+    run(
+        "store-b",
+        &["--bases", &shared, "--bases", &own, "--no-build"],
+    );
+    assert!(
+        entries(at("own")).is_empty(),
+        "the shared base was not the one read"
+    );
+    assert_eq!(entries(at("shared").join(&formats[0])), keys);
+}
+
+/// `--bases` describes a `--store` run of one kind: each misuse is refused
+/// before anything is opened.
+#[test]
+fn bases_are_refused_outside_a_store_run_of_one_kind() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let refused = |arguments: &[&str]| {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(repository_root())
+            .args(["run", "e2e-query-scan", "--config"])
+            .arg(repository_root().join("benchmarks/benchmarks.yaml"))
+            .arg("--dataset-cache")
+            .arg(directory.path().join("cache"))
+            .args(arguments)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!output.status.success(), "{arguments:?}: {said}");
+        said
+    };
+    let store_text = store.display().to_string();
+    let said = refused(&["--bases", "elsewhere"]);
+    assert!(said.contains("invalid_arguments"), "{said}");
+    let said = refused(&["--store", &store_text, "--bases", "s3://bucket-1/fixtures"]);
+    assert!(
+        said.contains("all local paths or all s3:// prefixes"),
+        "{said}"
+    );
+    assert!(!store.exists(), "a refused run opened the store");
+}
+
 /// The rebuild route end to end over a local store: `OMNIGRAPH_BENCH_PRODUCT`
 /// and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the build's `omnigraph` and
 /// `omnigraph-server`. Compiled in every profile; a debug build cannot measure.

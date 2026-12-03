@@ -14,7 +14,7 @@ use crate::gqt_runner::{
     resolve_product, store_evidence, summarize_wall_clock, validate_sample,
 };
 use crate::runner::{RunnerError, RunnerResult};
-use crate::store::{FixtureStore, ServerRoot};
+use crate::store::{RunStores, ServerRoot};
 use omnigraph_gqt_core::ServerTarget;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -57,7 +57,8 @@ pub(crate) fn execute_owned_server(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
+    let stores = RunStores::open(store_text, &options.bases, options.content_verified.clone())?;
+    let store = stores.store();
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let inherited = child_environment();
@@ -79,7 +80,7 @@ pub(crate) fn execute_owned_server(
         .clone()
         .ok_or_else(|| failure("reset: rebuild requires --server-product"))?;
     let binding = binding(&plan.dataset, &options.fixture_bindings)?;
-    let base = block_on_own_thread(store.acquire_base(
+    let base = block_on_own_thread(stores.acquire_base(
         &plan.base_build_plan().map_err(failure)?,
         workspace.path(),
         binding,

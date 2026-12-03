@@ -190,6 +190,7 @@ impl OwnedServerInput {
 #[serde(deny_unknown_fields)]
 pub struct CloneInput {
     pub store_uri: String,
+    /// The frozen base's root, in the store or in one of the run's bases locations.
     pub base_root_uri: String,
     pub base_manifest_sha256: String,
     pub clone: CloneRoot,
@@ -226,7 +227,10 @@ impl RepetitionInputV2 {
                     && digest(&input.product_sha256)
                     && input.product.is_absolute()
                     && input.clone.uri.starts_with(&input.store_uri)
-                    && input.base_root_uri.starts_with(&input.store_uri)
+                    && !input.base_root_uri.is_empty()
+                    && !input.base_root_uri.starts_with(&input.clone.uri)
+                    && input.base_root_uri.starts_with("s3://")
+                        == input.store_uri.starts_with("s3://")
                     && input.environment.iter().all(|(name, _)| {
                         !name.is_empty() && !name.contains('=') && !name.contains('\0')
                     }) =>
