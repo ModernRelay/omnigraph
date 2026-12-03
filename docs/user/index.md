@@ -56,6 +56,7 @@ deployment.
 - [CPU budget](operations/cpu-budget.md)
 - [Compute admission](operations/compute-admission.md)
 - [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
+- [Allocator](operations/allocator.md): jemalloc or the platform allocator, its settings, page size per platform and what was measured
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
