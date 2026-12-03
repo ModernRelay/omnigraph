@@ -710,6 +710,7 @@ pub(crate) async fn observe_live_graph(
 ) -> Result<LiveGraphObservation, String> {
     let storage = backend
         .graph_storage(graph_uri)
+        .await
         .map_err(|error| error.message)?;
     let db = Omnigraph::open_read_only_with_storage(graph_uri, storage)
         .await
