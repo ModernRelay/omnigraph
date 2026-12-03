@@ -12,6 +12,7 @@ use std::path::Path;
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
     cluster_dir: &Path,
+    cli_base: Option<&str>,
     cli_bind: Option<String>,
     cli_allow_unauthenticated: bool,
     cli_require_all_graphs: bool,
@@ -23,9 +24,11 @@ pub(crate) async fn load_cluster_settings(
     // Any supported scheme-qualified argument (s3://, az://, file://) is a storage root; a
     // bare path is a config directory.
     let cluster_arg = cluster_dir.to_string_lossy();
-    let admitted = omnigraph_cluster::admit_serving_snapshot(&cluster_arg)
-        .await
-        .map_err(|diagnostics| serving_snapshot_error(cluster_dir, &diagnostics))?;
+    let admitted = match cli_base {
+        Some(base) => omnigraph_cluster::admit_serving_snapshot_over(&cluster_arg, base).await,
+        None => omnigraph_cluster::admit_serving_snapshot(&cluster_arg).await,
+    }
+    .map_err(|diagnostics| serving_snapshot_error(cluster_dir, &diagnostics))?;
     let (snapshot, _, admission) = admitted.into_parts();
     let mut config = match settings_from_snapshot(
         cluster_dir,
@@ -297,6 +300,28 @@ pub async fn load_server_settings(
     let cluster_dir = required_cluster(cli_cluster)?;
     load_cluster_settings(
         cluster_dir,
+        None,
+        cli_bind,
+        cli_allow_unauthenticated,
+        cli_require_all_graphs,
+    )
+    .await
+}
+
+/// [`load_server_settings`] for a storage root read through the applied
+/// cluster root `cli_base` (`--base`): the root holds only what this server
+/// writes, and the base is never written.
+pub async fn load_server_settings_over_base(
+    cli_cluster: Option<&PathBuf>,
+    cli_base: &str,
+    cli_bind: Option<String>,
+    cli_allow_unauthenticated: bool,
+    cli_require_all_graphs: bool,
+) -> Result<ServerConfig> {
+    let cluster_dir = required_cluster(cli_cluster)?;
+    load_cluster_settings(
+        cluster_dir,
+        Some(cli_base),
         cli_bind,
         cli_allow_unauthenticated,
         cli_require_all_graphs,

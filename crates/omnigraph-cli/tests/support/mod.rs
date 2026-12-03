@@ -616,6 +616,38 @@ pub fn spawn_server_with_cluster(cluster_dir: &Path) -> TestServer {
     spawn_server_process(command)
 }
 
+/// Cluster boot on the storage root `root`, read through the applied cluster
+/// root `base` (`--base`): `root` holds only what this server writes.
+pub fn spawn_server_with_cluster_base(root: &Path, base: &Path) -> TestServer {
+    let uri = |path: &Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let mut command = server_process();
+    command
+        .arg("--cluster")
+        .arg(uri(root))
+        .arg("--base")
+        .arg(uri(base))
+        .arg("--unauthenticated");
+    spawn_server_process(command)
+}
+
+/// Every file under `root` with its bytes, keyed by its path under `root`.
+pub fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                files.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
 /// Cluster boot with the server process's cwd set explicitly — used to prove
 /// rule 0 never touches the cwd omnigraph.yaml search.
 pub fn spawn_server_with_cluster_in(cluster_dir: &Path, cwd: &Path) -> TestServer {

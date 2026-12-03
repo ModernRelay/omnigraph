@@ -202,6 +202,12 @@ impl ClusterAdmission {
         self.owner().store.storage_binding()
     }
 
+    /// The base's root of the graph at `uri` when this admission's cluster
+    /// root is read through a base; a descendant graph open reads through it.
+    pub fn graph_base(&self, uri: &str) -> Option<String> {
+        self.owner().store.graph_base(uri)
+    }
+
     pub(crate) fn store(&self) -> ClusterStore {
         self.owner().store.clone()
     }
@@ -1184,6 +1190,7 @@ mod tests {
         let adapter = owner
             .store()
             .graph_storage(graph.to_str().unwrap())
+            .await
             .unwrap();
         // A write to a mutable key, abandoned in flight: the payload is large
         // enough that the local write cannot finish within its first poll.

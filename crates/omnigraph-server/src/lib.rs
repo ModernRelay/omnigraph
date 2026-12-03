@@ -25,8 +25,8 @@ use handlers::*;
 use settings::*;
 pub use settings::{
     ServerRuntimeState, classify_server_runtime_state, load_server_settings,
-    load_server_settings_with_bootstrap_handoff, load_server_settings_with_data_token_trust,
-    load_server_settings_with_identity_trust,
+    load_server_settings_over_base, load_server_settings_with_bootstrap_handoff,
+    load_server_settings_with_data_token_trust, load_server_settings_with_identity_trust,
 };
 pub mod auth;
 pub mod data_tokens;
@@ -4545,7 +4545,15 @@ async fn open_server_engine(
         return Ok(Omnigraph::open(uri).await?);
     };
     let scope = owner.io_scope();
-    let db = if let Some(binding) = owner.storage_binding() {
+    let db = if let Some(base) = owner.graph_base(uri) {
+        let storage = match scope {
+            Some(scope) => {
+                omnigraph::storage::storage_read_through_scoped(&base, uri, scope).await?
+            }
+            None => omnigraph::storage::storage_read_through(&base, uri).await?,
+        };
+        Omnigraph::open_with_storage(uri, storage).await?
+    } else if let Some(binding) = owner.storage_binding() {
         // The claim must reach the same provider destination as the lease,
         // including when graph opening happens later during online activation.
         let graph = binding.for_uri(uri)?;

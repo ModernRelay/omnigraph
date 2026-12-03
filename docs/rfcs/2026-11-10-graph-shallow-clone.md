@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - azimafroozeh
 created: 2026-11-10
-updated: 2026-11-14
+updated: 2026-12-03
 discussion: null
 supersedes: []
 superseded_by: []
@@ -26,7 +26,7 @@ A ***graph shallow clone*** is a new graph that starts with everything another g
 
 This RFC fixes that contract and accepts one implementation of it: ***read-through storage***, an implementation of the object-store API placed below the engine, built from two stores of that API, the base and the clone root. A read is answered from the clone root when the object is there and from the base otherwise. A delete of a base object is recorded as a ***whiteout***, an empty object under a reserved directory of the clone root, written before the delete takes effect. The contract names no backend: the local filesystem and S3 are the two ***instances*** this RFC proves, an instance being the pair of stores a backend provides to the durable form, the local one in phase 1 and S3 in phase 2 (Rollout), and the calls are the same on both. The first user is `omnigraph-bench`, the harness of the end-to-end benchmark ([RFC 0039](0039-end-to-end-benchmark.md)). Its engine target, where the harness opens the graph in its own process instead of through a server, can run a repetition on an empty clone root whose base is the scenario's ***frozen fixture***, the never-opened copy of the validated fixture the harness keeps for restores (RFC 0039 calls a validated fixture frozen), instead of a restored working copy.
 
-An ordinary root is unchanged: no storage format change, no new storage stamp, and an ordinary open reaches its objects as it does today. Outside this RFC, each with its gate in Rollout: a command or HTTP operation that creates and drops clones; `cleanup`, `optimize` and a storage upgrade on a clone; a native form built on `Dataset::shallow_clone`; and replacing the harness's restore. A served graph on a clone is also outside; the product operation's RFC owns it.
+An ordinary root is unchanged: no storage format change, no new storage stamp, and an ordinary open reaches its objects as it does today. Outside this RFC, each with its gate in Rollout: a command or HTTP operation that creates and drops clones; `cleanup`, `optimize` and a storage upgrade on a clone; a native form built on `Dataset::shallow_clone`; and replacing the harness's restore. A served graph on a clone is outside too, except in one form this RFC decides (Rollout, phase 3): `omnigraph-server` started on an empty clone root whose base is a ***cluster root***, the storage root that holds one cluster's own objects and its graphs, by a caller that owns both roots. A clone that a server creates, lists or drops stays with the product operation's RFC.
 
 ## Motivation
 
@@ -49,7 +49,7 @@ let storage = omnigraph::storage::storage_read_through_scoped(base, clone_root, 
 let graph = Omnigraph::open_with_storage(clone_root, counting(storage)).await?;
 ```
 
-The contract names a base root and a clone root on one backend, and one function takes both as root URIs and refuses a pair of different kinds. On the local instance `base` names a local directory that holds a graph, and `clone_root` a directory that does not exist yet or is empty for a new clone, the same directory again for a later open. On the S3 instance the same two roots are `s3://` prefixes of one endpoint, in one bucket or two, through the same function; both clients come from the standard `AWS_*` environment, and a prefix that contains the other or equals it is refused, compared as the canonical keys the stores use (`a//b`, `a/b/` and `a/b` are one prefix). An external Blob source is opened through the process registry, never through the mount, in any bucket, and the mount names the clone root's bucket, so a store of another bucket is built bare: the mount serves the graph's own keys alone. A non-empty root that is not a clone root of this base is not detected; its objects shadow the base's key by key. Nothing checks that `base` holds a graph; the open then fails as it does on an empty root. On the local instance, links under the clone root are followed and links under the base are refused. The result is an ordinary `Omnigraph` handle: no query, mutation or branch statement changes.
+The contract names a base root and a clone root on one backend, and one function takes both as root URIs and refuses a pair of different kinds. On the local instance `base` names a local directory that holds a graph, and `clone_root` a directory that does not exist yet or is empty for a new clone, the same directory again for a later open. On the S3 instance the same two roots are `s3://` prefixes of one endpoint, in one bucket or two, through the same function; both clients come from the standard `AWS_*` environment, and a prefix that contains the other or equals it is refused, compared as the canonical keys the stores use (`a//b`, `a/b/` and `a/b` are one prefix). An external Blob source is opened through the process registry, never through the mount, in any bucket, and the mount names the clone root's bucket, so a store of another bucket is built bare: the mount serves the graph's own keys alone. A non-empty root that holds no `__clone/created` is refused: it is not a clone root, and marking it would make it one. A clone root of another base is not detected; its objects shadow this base's key by key. Nothing checks that `base` holds a graph; the open then fails as it does on an empty root. On the local instance, links under the clone root are followed and links under the base are refused. The result is an ordinary `Omnigraph` handle: no query, mutation or branch statement changes.
 
 ### What a caller observes
 
@@ -75,6 +75,7 @@ The contract names a base root and a clone root on one backend, and one function
 | The base cannot be listed | Error |
 | The base holds a symbolic link (local instance) | Error that names the link: a local base is read from plain files and directories only |
 | The base holds the reserved directory | Error: "it is a clone root, and reading through a clone root is not supported" |
+| The clone root holds objects and no `__clone/created` | Error: "it is not a clone root, and reading a base through it is not supported" |
 | A write or a delete under the reserved directory | Refused: the key "is inside the store's reserved directory" |
 | A read or a listing under the reserved directory | Not found; listings omit it |
 
@@ -91,6 +92,40 @@ Not verified in phase 1: the S3 instance (phase 2); a served graph; and `cleanup
 | `read-through` | An empty clone root over the frozen fixture | The object-store route, through read-through storage, under the same I/O scope |
 
 The argument parser refuses `--archive` together with the option, even as `--local-route direct`, before anything runs (exit code 1, as every argument error of this binary): a run on a route other than `direct` is a comparison and writes no run record, and the default run without the option is the recorded one. The `--json` output of a run that completed carries `local_route` with the route's name when the route is not `direct`; the samples are in that output's `runs`, each with `durable_record: false`. A refused or failed run's output does not name the route, and no other output does. On `read-through` the harness checks the frozen fixture's metadata before every repetition, as every route does, and reads every byte of it after the last repetition of a run whose repetitions all passed: a change made before a repetition fails that repetition with `template metadata changed: …`, a change the byte read finds fails the run with `template bytes changed: …` (exit code 1). The `object-store` route exists because a clone changes two things at once for a local root: it leaves Lance's direct local file path, and it adds read-through storage. Comparing `read-through` with `object-store` isolates read-through storage. On an S3 root Lance already reads and writes every object through the store, so there the clone changes one thing.
+
+### A server on a clone root
+
+Phase 3 of Rollout adds one option to `omnigraph-server`:
+
+```text
+omnigraph-server --cluster <clone root> --base <base>
+```
+
+`<base>` is a cluster root. It holds the cluster's own objects under `__cluster/` (among them the ledger, the lock, the operation record, and the catalog of policies and stored queries) and one root per graph under `graphs/`. The server reads all of it through read-through storage, where the base of `<clone root>/<key>` is `<base>/<key>`, and serves the cluster the base's ledger records, each graph of it as a graph shallow clone of the base's graph of the same name. The ledger needs no change for this: it records a graph's root by its name under `graphs/` and never by a location. The option is the server's form of the `--base` that the `omnigraph` CLI and the GQT runner take, for the same caller: one that owns both roots, hands the server an empty clone root and removes it afterwards. The server records no clone, lists none and drops none; those belong to the product operation (phase 4).
+
+- **A new server answers as a server on the base would.** It serves the base's graphs with the base's policies and stored queries.
+- **Every write lands under the clone root, the server's own included:** its lock on the cluster, the ledger and the operation record it stamps at its start, on S3 the heartbeats of the lock's lease, and the reserved directory of the clone root and of each graph root the server opens.
+- **The base's objects do not change.**
+- **Two servers on two clone roots of one base are independent.**
+- **Dropping it is stopping the server and deleting its root.**
+
+The obligations above hold for the cluster's own objects and for each graph. A server adds three:
+
+- **The base is a cluster at rest.** It was applied, the server that loaded it has stopped, and no deployment is outstanding. Nothing serves it or applies to it while a clone root over it exists; that is the first obligation, stated for a cluster.
+- **The server is the only process on its clone root.** The cluster's lock is written in the clone root, so a second server on it is refused as on any root. An `omnigraph` command addressed to the clone root is a second process and is not supported. A cluster command is not refused: it would read the root without its base.
+- **Every start names the same base.** This is the third obligation, for the server: nothing in the clone root records its base.
+
+The option admits one way to run, and the rest is refused:
+
+| Condition | Outcome |
+|---|---|
+| `--base` without `--cluster`, or beside `--bootstrap-handoff`, `--data-token-trust` or `--oidc-identity-trust` | Argument error. A bootstrap claims the receipt of a fresh empty root, and a trust document names the cluster root it is for; which root a clone's trust names is the product operation's decision. Callers authenticate by the static bearer tokens of the environment, or the server runs `--unauthenticated` |
+| `--cluster` names a config directory | Refused at start: beside `--base` it names a storage root by URI, since a clone root holds no declaration |
+| The roots are of two kinds or contain each other, the clone root is not local or `s3://`, the base is itself a clone root, or the clone root holds objects and no `__clone/created` | The errors read-through storage raises when it is built, before the lock is taken |
+| The root holds `__clone/created` and no `--base` is given | Refused at start: the root is a clone root and is started with the base it was created over, as the CLI refuses to open one without its base |
+| A deployment planned or applied through the server (`POST /cluster/plan`, `POST /cluster/deployments`) | Refused before any effect: a clone root serves the cluster its base holds |
+
+The prototype shows less than this section states; Evidence and tests has what it shows and what phase 3 lands.
 
 ## Design
 
@@ -153,6 +188,14 @@ A clone therefore reads and writes every object through the store; on the local 
 
 Building the storage lists every object of the base and every whiteout of the clone root. The cost follows the number of objects in the base, and the index stays in memory while the storage lives.
 
+### A cluster root is read through one mount for its own objects and one per graph
+
+A server on a clone root builds read-through storage in two places. The cluster's own objects go through one mount that pairs the base cluster root with the clone root. It is built first, under the server's I/O scope, and the server then takes its lock and stamps the ledger through it. The stamp is a conditional write over an object only the base holds, so it lands in the clone root and leaves the base's ledger as it was (Conditional writes keep their meaning over a base object). Each graph the server opens gets a mount of its own, which pairs `<base>/graphs/<name>` with `<clone root>/graphs/<name>`; the ledger supplies the name. A graph root under a clone root is therefore a clone root itself, with a reserved directory of its own, and its handle is built as `Omnigraph::open_clone` builds one, under the same scope.
+
+- **Each clone root has one storage, as the second obligation asks.** While the server serves, the cluster's mount is used for keys under `__cluster/` alone, and each graph root has one storage, the served handle's. Inside the server, every other use the cluster's code makes of a graph root (opening one to create, change or delete a graph, checking that one exists, deleting one) belongs to a deployment or to the bootstrap handoff, and a server on a clone root admits neither.
+- **The lease is renewed in the clone root, outside the server's I/O scope, as on an ordinary root.** On S3 a server's lock is leased and renewed by heartbeat objects under `__cluster/lease/`, and a failed heartbeat must not unsettle the scope the graphs are served under.
+- **A start lists the base cluster root once and each opened graph's base once.** The cluster's mount indexes every object of the base, the graphs' objects included, so a graph's objects are listed twice at a start (Unresolved questions).
+
 ## Invariants
 
 - **1, respect the substrate:** read-through storage sits under the object-store interface Lance calls. It implements no manifest, version, ref, transaction or index logic; Lance owns every dataset in a clone as it does in an ordinary root.
@@ -160,9 +203,9 @@ Building the storage lists every object of the base and every whiteout of the cl
 - **3, one coherent view:** unchanged inside a clone. It rests on the obligation that the base does not change, which nothing enforces in this phase.
 - **5, crash convergence:** the whiteout is written before the delete it records, so an acknowledged delete survives a reopen. `a_stop_between_the_whiteout_and_the_delete_leaves_the_key_deleted_or_untouched` stops between the two steps and reopens: the key is then deleted or untouched, never half of either.
 - **8, loud integrity failures:** a symbolic link in a local base, a base that is a clone root, and a write under the reserved directory are refused with errors that name the object. One gap is named and not closed here: a clone root opened over the wrong base is not detected. A storage wrapper that drops the mount leaves the handle's Lance stores on the bare clone root, where a base-only key is not found; `a_wrapper_that_drops_the_mount_leaves_lance_on_the_bare_root` pins that failure.
-- **11, bounded resource use:** building the storage costs one listing of the base (paged on S3, one request per thousand objects) and one of the clone root's whiteouts, proportional to the base's object count, its history included. The harness will build the storage before its clock starts, for a measured restart too, so the listing is outside every measured step. A bound on that listing cost is a gate for any served use (phase 4).
+- **11, bounded resource use:** building the storage costs one listing of the base (paged on S3, one request per thousand objects) and one of the clone root's whiteouts, proportional to the base's object count, its history included. The harness will build the storage before its clock starts, for a measured restart too, so the listing is outside every measured step. A server on a clone root pays that listing at its start, once for the cluster's own objects and once for each graph it opens, before it serves a request; the harness starts it outside every measured interval. A bound on the cost is a gate for the product operation (phase 4).
 - **12, one source of truth:** a clone's state is its base plus its clone root minus its whiteouts, derived when the storage is built. The clone root holds no copy of base state, and the in-memory index caches state that the first obligation makes immutable.
-- **13, evidence matches the boundary:** the storage contract is tested in `omnigraph-storage`, the engine's use of it in `omnigraph-core`, route agreement in `omnigraph-bench`, and the S3 instance in the `s3_storage` integration tests of `omnigraph-engine`, run over RustFS in the RustFS S3 integration job (phase 2). A cost claim needs a checked-in instrument, which is the `--local-route` option and the comparison loop that drives it over four passes per route, both landing with phase 1; until they land, the timings in this RFC are prototype measurements. Rebuild evidence does not apply: a clone root is disposable, and the rebuild is deleting it and building a new storage over the base.
+- **13, evidence matches the boundary:** the storage contract is tested in `omnigraph-storage`, the engine's use of it in `omnigraph-core`, route agreement in `omnigraph-bench`, and the S3 instance in the `s3_storage` integration tests of `omnigraph-engine`, run over RustFS in the RustFS S3 integration job (phase 2). A server on a clone root is tested by starting the `omnigraph-server` binary on one and reading and writing through it (phase 3). A cost claim needs a checked-in instrument, which is the `--local-route` option and the comparison loop that drives it over four passes per route, both landing with phase 1; until they land, the timings in this RFC are prototype measurements. Rebuild evidence does not apply: a clone root is disposable, and the rebuild is deleting it and building a new storage over the base.
 
 ### Why read-through storage is not a deny-list shape
 
@@ -170,7 +213,7 @@ The deny-list item is "a custom WAL, transaction manager, buffer pool, or storag
 
 ## Compatibility and reversibility
 
-An ordinary root is untouched: its storage format, its stamp, every wire contract and the `omnigraph` CLI stay as they are.
+An ordinary root is untouched: its storage format, its stamp, every wire contract and the `omnigraph` CLI stay as they are. Phase 3 adds `--base` to `omnigraph-server`; a server started without it builds no mount, and the one thing that changes for it is the refusal of a root that holds the clone marker.
 
 A clone root is not an ordinary root. Opened as one, without its base, it holds manifests whose data files and earlier versions are in the base: Lance reports the missing objects, and nothing names the root as a clone root. A new clone root holds only the reserved directory and no graph. No tool turns a clone into an ordinary root in this phase. Clone roots are disposable, and no upgrade path is promised for them.
 
@@ -178,7 +221,7 @@ The reserved directory and the whiteout key shape are the one new commitment to 
 
 In the harness, `--local-route` defaults to `direct`, which keeps today's repetition and the run record and point id of [RFC 0039](0039-end-to-end-benchmark.md). The worker's input frame will omit the route when it is `direct`, so existing frames are unchanged.
 
-Reverting removes the durable form of read-through storage, `storage_read_through`, the per-handle registry, the `read_through_mount()` accessor and its two forwarders, the `delete_prefix` branch, and the harness's `--local-route` option with its worker-frame field. The in-memory form stays; the deterministic simulation harness ([RFC 0037](0037-deterministic-simulation-harness.md)) uses it. No persisted state outside clone roots refers to the facility.
+Reverting removes the durable form of read-through storage, `storage_read_through`, the per-handle registry, the `read_through_mount()` accessor and its two forwarders, the `delete_prefix` branch, the harness's `--local-route` option with its worker-frame field, and the server's `--base` with its refusals. The in-memory form stays; the deterministic simulation harness ([RFC 0037](0037-deterministic-simulation-harness.md)) uses it. No persisted state outside clone roots refers to the facility.
 
 ## Alternatives
 
@@ -195,6 +238,11 @@ Reverting removes the durable form of read-through storage, `storage_read_throug
 | A process-wide table of mounts | Any store built in the process finds its mount | Process-global state keyed by path. The registries of a bound and of a scoped handle are built per handle, and the mount follows them. |
 | Read-through storage without durable whiteouts | No reserved directory and no commitment to a root's layout | Fails inside the supported boundary: see the next paragraph. |
 | A contract for the local instance alone, object storage deferred to the product operation | Nothing beyond phase 1 to prove | RFC 0039 runs the end-to-end benchmark on MinIO and real S3, so the one mechanism it adopts must hold there; the S3 instance is phase 2 (Rollout). |
+| For a served repetition: a load per repetition, RFC 0039's `rebuild` level | No product surface, and the measured commit's server writes the graph it then serves | Stays until the harness's served route lands. A repetition's setup follows the fixture's size, and two commits measure two sets of bytes. |
+| For a served repetition: a branch per repetition on a provisioned server | No product change, and the one route that reaches a deployed server over a network | The scratch branch row above, on a server: every repetition writes the fixture's own root. |
+| For a served repetition: a clone of the frozen fixture with a cluster applied around it | The base the engine target already has | A cluster that declares one of its graphs as a clone of a base is the product operation (phase 4). Reading a whole cluster root through a base needs no declaration. |
+| The server's base named by an environment variable, or by a field of the cluster's declaration | No option on the server | A variable is absent from the command line an operator reads. A clone root holds no declaration, and a field in the base's would make the clone part of the cluster's desired state, which is the product operation. The CLI and the GQT runner already spell it `--base`. |
+| No served form until the product operation's RFC | One decision instead of two | The harness needs less than that operation: its caller keeps the base unchanged, runs one process on a root it creates and removes, and pays the listing outside its measured intervals. It waits on none of the gates phase 4 lists. |
 
 **The design without the whiteout object loses deletes at a later open.** With deletes masked in memory only, a delete hides a base object for the life of the storage and no longer. `e2e_branch_delete.gqt` deletes a branch, restarts and lists branches again; the restart builds a new storage over the same clone root, so the reopened clone would read the deleted objects from the base again. A table of masks shared by every storage of one process would carry that scenario and nothing else: a later process is the case the contract names (a later open finds the clone's own state), and the mount is per handle by the previous row. One empty object per whiteout, rather than one sidecar file rewritten per delete, keeps every durable write of the clone a put of a new key.
 
@@ -300,6 +348,20 @@ The Lance calls of the measured step were identical in all 40 samples of a route
 | `e2e-merge-all-changed` | get 26, put 8, head 25, list 1, delete 3 | get 30, put 3, head 14 |
 | `very-long-history-1000-write` | get 8, put 4, head 6 | get 4, put 3, head 2 |
 
+### A prototype of the server on a clone root
+
+A prototype of phase 3's option ran one test on `main` at `95c83e81`, on the local instance, with the built `omnigraph` and `omnigraph-server` binaries. An applied cluster with a loaded graph is the base, and every file under it is read into memory. `omnigraph-server --cluster <empty directory> --base <base> --unauthenticated` then serves it: a query through the CLI reads a row as the base holds it, an update through the server changes the row, and a second query reads the change. After the server stops, every file under the base has the bytes it had, and the clone root holds `__clone/created` and a ledger of its own. A second server on a second empty directory over the same base reads the row as the base holds it.
+
+On a local root this shows three things: the ledger's conditional stamp lands in the clone root, a clone root for the cluster and one for a graph beneath it work together, and a write that advances a branch head leaves the base as it was. It is one test and no measurement.
+
+Not shown:
+
+- The S3 instance: a lock's release marker read through a base, and the lease.
+- A second start on a clone root the server has written.
+- Policies and stored queries read through a base; the prototype ran unauthenticated.
+- A base built by another build of the product than the one that serves it.
+- Three of the refusals of A server on a clone root, and the lease outside the server's scope. The prototype has the argument errors and read-through storage's own. It reads a config directory as a local storage root, starts on a marked root without a base, does not refuse a deployment, and renews the lease through the scoped storage; phase 3 closes those four differences.
+
 ### What the evidence covers and what it does not
 
 The catalog has 97 scenarios: 79 on the engine target and 18 served. Twelve of the 79 have run on a clone, the ten above plus `e2e-query-scan` and `very-long-history-1000-write` in the timing run. The other 67 have not. The 18 served scenarios are outside this phase.
@@ -307,7 +369,7 @@ The catalog has 97 scenarios: 79 on the engine target and 18 served. Twelve of t
 Not shown:
 
 - Linux with XFS, where the restore is a byte copy.
-- A served graph, and the S3 instance's timing (phase 2 has no timing threshold).
+- A served graph beyond the prototype above, and the S3 instance's timing (phase 2 has no timing threshold).
 - `cleanup`, `optimize` and a storage upgrade on a clone.
 - A process stop between the whiteout and the delete, and a machine crash after an acknowledged delete.
 - A clone root opened over the wrong base, and a handle whose storage wrapper drops the mount.
@@ -315,7 +377,7 @@ Not shown:
 - The cost of building the storage over a large base.
 - Why the merge's measured step is faster on a clone. The instrument times the step and counts calls above the store; it does not attribute time below it.
 
-Two reads stay outside the mount in this phase. Schema-apply settlement reads `__manifest` at an exact version through `read_schema_publication_candidate_at`, which opens the dataset with no session, so on a clone a version only the base holds reads as reclaimed history and settlement answers unknown; the harness and the server do not reach it, the cluster's deployment execution does. Lance's `remove_dir_all` of a directory only the base holds deletes the objects under it through the mount, which hides them, and then answers not found for the clone root's missing directory (`removing_a_directory_only_the_base_holds_hides_it_and_answers_not_found` in `omnigraph-core`); the engine's one caller, the collector's index removal, takes not found as already removed.
+Two reads stay outside the mount in this phase. Schema-apply settlement reads `__manifest` at an exact version through `read_schema_publication_candidate_at`, which opens the dataset with no session, so on a clone a version only the base holds reads as reclaimed history and settlement answers unknown; the harness and the server do not reach it, the cluster's deployment execution does, which is one reason a server on a clone root refuses a deployment. Lance's `remove_dir_all` of a directory only the base holds deletes the objects under it through the mount, which hides them, and then answers not found for the clone root's missing directory (`removing_a_directory_only_the_base_holds_hides_it_and_answers_not_found` in `omnigraph-core`); the engine's one caller, the collector's index removal, takes not found as already removed.
 
 ### Required evidence and thresholds
 
@@ -329,6 +391,8 @@ Three thresholds apply to every scenario the gates cover; they are the local ins
 
 Each gate passes when its named check exits 0: the first gate and thresholds 1 and 2 are the `routes_agree` tests; threshold 3 and the second gate are the comparison loop, run once on this RFC's machine and once on Linux with XFS, its two tables added to this section with their dates.
 
+Phase 3's evidence for the server is not an acceptance gate either: it gates the harness's served route. The option lands with tests that start the `omnigraph-server` binary: the prototype's test; a second start on the same clone root that reads what the first start wrote; each refusal of A server on a clone root; and a request under a policy and a stored query that only the base holds. Before the harness starts a server on a clone root over an object store, the same tests pass against a bucket in the RustFS S3 integration job, where they also hold that the base prefix's listing and ETags are unchanged.
+
 ### Upstream surfaces surveyed
 
 Lance 13.0.0, the pinned crates.io release. In source: `Dataset::shallow_clone` (`lance`, `src/dataset.rs`), `Operation::Clone` (`lance-table`, `src/transaction/operation.rs`), `Manifest::shallow_clone` and `Manifest::base_paths` (`lance-table`, `src/format/manifest.rs`), and the `file` and `file-object-store` providers with `ObjectStore::is_local` and `has_direct_local_paths` (`lance-io`, `src/object_store/providers.rs` and `src/object_store.rs`). In the documentation, read in full on 2026-11-11: the table layout page for base paths and shallow clones, the transaction page for the Clone operation, the branch and tag format page, the tags and branches guide and the object store guide. The documentation does not say whether cleanup of a source dataset keeps files that a Lance shallow clone at another root still references; its source says that dropping a dataset root cannot protect files another dataset references through `base_paths` ([lance#7514](https://github.com/lance-format/lance/issues/7514)). The native form's RFC owns that question.
@@ -337,16 +401,18 @@ Lance 13.0.0, the pinned crates.io release. In source: `Dataset::shallow_clone` 
 
 1. **Read-through storage on the local instance and the route comparison in the harness.** Ships the engine API, the storage and route tests, and `--local-route`. No product surface, no record on a clone route, no change to the default repetition. Phase 1 lands while this RFC is a draft, since the first gate in `blocked_on` needs its route tests and `--local-route`; the API it adds claims no authority until acceptance. `implementation` moves to `in-progress` when phase 1 starts and to `complete` with acceptance, once phase 2 has landed with the evidence above (the registry refuses `complete` on a draft). Phases 3 to 5 advance the `implementation` fields of their own RFCs.
 2. **The S3 instance.** The same contract over an `s3://` base and clone root, through the same function, which for an `s3://` pair reads the standard `AWS_*` environment as the engine's S3 storage does and carries no captured binding; the `s3` provider wrapped in the per-handle registry; and the evidence in the RustFS S3 integration job named under Required evidence. That job reports on pull requests and does not gate `main`; a configured test that skips is a failure there, and a test needs `OMNIGRAPH_S3_TEST_BUCKET` and skips without it, as the engine's `s3_storage` module does. It lands before phase 3, because RFC 0039 names MinIO as the end-to-end benchmark's repeatable rig and real S3 as its truth, so the one mechanism that benchmark adopts must hold on S3.
-3. **The harness's engine target adopts a clone per repetition.** Decided by RFC 0039's amendment of 2026-11-14 (its Decision log): `clone` is a level of the repetition-reset factor with point ids of its own, the frozen fixture lives in a store on a local directory or an object-store prefix and is built there, each repetition opens an empty clone root over it, and the harness drives the commit's product binary. The XFS comparison stays a gate of this RFC's acceptance (`blocked_on`).
-4. **A product operation that creates and drops clones.** Its own RFC. Its gates are the gaps this RFC names: a clone root that records its base's identity and an open that refuses a mismatch, an enforced rule that keeps a base unchanged and its files alive while a clone exists, more than one process on a clone root, `cleanup`, `optimize` and storage upgrades on a clone, a bound on the cost of building the storage, a clone of a clone, a served clone, a base opened at a path other than the one its absolute references name, and `repair`.
+3. **The harness adopts a clone per repetition.** On its engine target, decided by RFC 0039's amendment of 2026-11-14 (its Decision log): `clone` is a level of the repetition-reset factor with point ids of its own, the frozen fixture lives in a store on a local directory or an object-store prefix and is built there, each repetition opens an empty clone root over it, and the harness drives the commit's product binary. The XFS comparison stays a gate of this RFC's acceptance (`blocked_on`). On its served target, decided by RFC 0039's amendment of 2026-12-03: each repetition starts the build's server on an empty clone root over a frozen cluster root. That needs the one product surface this RFC adds, `omnigraph-server --base` (A server on a clone root). The option lands first, with its tests, while this RFC is a draft, as phase 1 did, and claims no authority until acceptance; the harness's route follows it.
+4. **A product operation that creates and drops clones.** Its own RFC. Its gates are the gaps this RFC names: a clone root that records its base's identity and an open that refuses a mismatch, an enforced rule that keeps a base unchanged and its files alive while a clone exists, more than one process on a clone root, `cleanup`, `optimize` and storage upgrades on a clone, a bound on the cost of building the storage, a clone of a clone, a served clone beyond phase 3's server on a clone root (a clone a server creates or drops, a deployment and identity trust on one, a second process beside the server), a base opened at a path other than the one its absolute references name, and `repair`.
 5. **The native form over `Dataset::shallow_clone`.** Its own RFC. It is tested against read-through storage: the same scenarios, the same verification.
 
 ## Unresolved questions
 
 - The reserved names. The prototype uses `__clone/deleted/`, and this RFC adds `__clone/created`. They are the one commitment to a root's layout and are chosen once; the storage tests and the refusal messages carry them and change with them. The name must be one no table or system object can take; the engine's root already reserves `__manifest` and `__history`. Decided by the maintainer at acceptance; the phase 1 PR, whose tests and messages carry the name, forces it.
+- What the cluster's mount indexes. The prototype of phase 3 indexes the whole base cluster root, so a start lists each graph's objects twice, once for the cluster's mount and once for the graph's own. A mount that indexes the keys under `__cluster/` alone lists them once. Decided in the change that lands the option; a caller sees the difference only as start time.
 
 ## Decision log
 
 - 2026-11-10: Created. The decisions, each with what it rejects: **The name.** Graph shallow clone, the term Lance and Delta use, here carrying a whole graph where Lance's carries one version of one dataset. Rejected: fork, a repository's word for a copy with its own history; overlay, a filesystem's name for a mechanism and not a name for the feature. **Where a clone is handed to the engine.** The handle's storage (Alternatives: a URI scheme, a process-wide table). **The whiteout object.** Durable before the delete (Alternatives: the design without it).
 - 2026-11-14: **Rollout 3 decided.** The sentence "Not decided here. Repetition reset is a Protocol factor in RFC 0039 and enters the run spec, so a clone is a new level with new point ids. It needs an amendment to RFC 0039 and the XFS comparison." is replaced by the decision RFC 0039's amendment of the same day records; the XFS comparison stays in `blocked_on`.
 - 2026-11-11: **The contract on the object-store API.** The contract names no backend; the local filesystem and S3 are instances, local in phase 1 and S3 in phase 2 over an S3-compatible service, RustFS in CI and MinIO where the end-to-end benchmark runs, before the harness adopts clones. Rejected: a contract stated for the local instance alone, with object storage deferred to the product operation, since RFC 0039 runs the end-to-end benchmark on MinIO and real S3 and one mechanism must hold on every backend that benchmark runs on.
+- 2026-12-03: **A server on a clone root, for the harness's served target.** From RFC 0039's `rebuild` level, under which a served repetition applies a cluster and loads its fixture before it measures. Rewritten sentences, each named by the text it replaces: Summary replaces "A served graph on a clone is also outside; the product operation's RFC owns it." with the one served form decided here and what stays outside; Opening a clone replaces "A non-empty root that is not a clone root of this base is not detected" with the refusal read-through storage raises for a root that holds objects and no marker, and with the one case still undetected, a clone root of another base, and Refusals gains that refusal's row; User and operational behavior gains the section "A server on a clone root"; Design gains "A cluster root is read through one mount for its own objects and one per graph"; Invariants, 11, replaces "A bound on that listing cost is a gate for any served use (phase 4)." with the server's cost at its start and the product operation's gate, and 13 gains the sentence on how a server on a clone root is tested; Compatibility and reversibility gains the sentence on the option after "stay as they are" and the option in what a revert removes; Alternatives gains five rows; Evidence and tests gains "A prototype of the server on a clone root", replaces "A served graph, and the S3 instance's timing" under Not shown, gains the clause on a refused deployment after "the cluster's deployment execution does", and gains the paragraph on phase 3's evidence for the server; Rollout 3 replaces "The harness's engine target adopts a clone per repetition." with both targets, and Rollout 4 replaces "a served clone" with what stays of it; Unresolved questions gains the cluster mount's index. Decided: the base is named by an option, `--base`, as the CLI and the GQT runner name theirs; a server on a clone root refuses a deployment, identity trust and the bootstrap handoff, and a marked root is refused when it is started without its base. Weighed against it: the five rows Alternatives gains.
