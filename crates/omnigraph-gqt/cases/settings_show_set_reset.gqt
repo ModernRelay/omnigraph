@@ -30,8 +30,6 @@ show all;
 {"name": "merge_lineage", "value": "verify", "default": "on", "source": "default", "scope": "request"}
 {"name": "change_lineage", "value": "verify", "default": "on", "source": "default", "scope": "request"}
 {"name": "ann_nprobes", "value": "20", "default": "20", "source": "default", "scope": "request"}
-{"name": "cpu_threads", "value": "0", "default": "0", "source": "default", "scope": "process"}
-{"name": "compute_inflight_max", "value": "0", "default": "0", "source": "default", "scope": "process"}
 {"name": "stage_write_concurrency", "value": "8", "default": "8", "source": "default", "scope": "process"}
 {"name": "traversal_work_limit", "value": "1000000", "default": "1000000", "source": "default", "scope": "request"}
 {"name": "write_max_bytes", "value": "33554432", "default": "33554432", "source": "default", "scope": "request"}

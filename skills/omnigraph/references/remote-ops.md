@@ -96,8 +96,8 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the operation did not start, a read or a write.
-  Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
+- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
+  retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A

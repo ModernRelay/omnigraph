@@ -22,10 +22,6 @@ pub const DEFAULT_INGRESS_BYTES_MAX: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_READ_INGRESS_INFLIGHT_MAX: u32 = 64;
 pub const DEFAULT_READ_INGRESS_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BODY_TIMEOUT_SECONDS: u64 = 30;
-/// The compute weight of one operation that runs a scan, a decode or a
-/// publication: a read query, a mutation, a load or a merge. A weighted unit is
-/// the general form: `optimize` and index builds can take more than one.
-pub const COMPUTE_WEIGHT_OPERATION: u32 = 1;
 pub const MAX_BODY_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 
 /// Immutable process-wide limits. Zero capacity deliberately refuses that lane.
@@ -43,13 +39,6 @@ pub struct WorkloadLimits {
     pub read_ingress_inflight_max: u32,
     pub read_ingress_bytes_max: u64,
     pub body_timeout: Duration,
-    /// The `compute_inflight_max` setting: the compute weight in flight at
-    /// once, `None` for unlimited. Each read query, mutation, load and merge
-    /// weighs [`COMPUTE_WEIGHT_OPERATION`]; cheap work weighs 0 and is never
-    /// refused by this row. It counts operations, not cores and not actors: one
-    /// actor can hold every unit, and a write holds its unit from admission,
-    /// through the wait for its branch's turn, to completion.
-    pub compute_inflight_max: Option<u32>,
 }
 
 impl Default for WorkloadLimits {
@@ -65,7 +54,6 @@ impl Default for WorkloadLimits {
             read_ingress_inflight_max: DEFAULT_READ_INGRESS_INFLIGHT_MAX,
             read_ingress_bytes_max: DEFAULT_READ_INGRESS_BYTES_MAX,
             body_timeout: Duration::from_secs(DEFAULT_BODY_TIMEOUT_SECONDS),
-            compute_inflight_max: None,
         }
     }
 }
@@ -103,10 +91,6 @@ pub enum RejectReason {
     ReadIngressByteBudgetExceeded {
         cap: u64,
         attempted: u64,
-    },
-    /// The compute weight in flight is at the `compute_inflight_max` setting.
-    ComputeInFlightExceeded {
-        cap: u32,
     },
     /// A caller attempted to grow a precollection lease using `shrink`.
     IngressReservationExceeded {
@@ -149,10 +133,6 @@ impl std::fmt::Display for RejectReason {
                 f,
                 "read ingress byte budget exceeded: would reserve {attempted} bytes against cap {cap}"
             ),
-            Self::ComputeInFlightExceeded { cap } => write!(
-                f,
-                "compute operations in flight are at the limit of {cap}; the operation did not start"
-            ),
             Self::IngressReservationExceeded {
                 reserved,
                 attempted,
@@ -175,7 +155,6 @@ struct State {
     actors: HashMap<Arc<str>, ActorState>,
     operation_count: u64,
     operation_bytes: u64,
-    compute_count: u64,
     write_ingress: IngressState,
     read_ingress: IngressState,
 }
@@ -215,8 +194,6 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct WorkloadSnapshot {
     pub operation_count: u64,
     pub operation_bytes: u64,
-    /// Compute permits held.
-    pub compute_count: u64,
     pub active_actors: usize,
     /// Retained write inputs.
     pub ingress_count: u64,
@@ -300,12 +277,6 @@ impl WorkloadController {
                 "OMNIGRAPH_BODY_TIMEOUT_SECONDS",
                 DEFAULT_BODY_TIMEOUT_SECONDS,
             )),
-            // An invalid value refuses startup through `ProcessDefaults`; the
-            // limit here is the same row, or none.
-            compute_inflight_max: omnigraph::settings::from_env()
-                .ok()
-                .and_then(|(settings, _)| settings.compute_inflight_max())
-                .map(std::num::NonZeroU32::get),
         })
     }
 
@@ -322,7 +293,6 @@ impl WorkloadController {
         WorkloadSnapshot {
             operation_count: state.operation_count,
             operation_bytes: state.operation_bytes,
-            compute_count: state.compute_count,
             active_actors: state.actors.len(),
             ingress_count: state.write_ingress.count,
             ingress_bytes: state.write_ingress.bytes,
@@ -336,52 +306,6 @@ impl WorkloadController {
         &self,
         actor_id: &Arc<str>,
         est_bytes: u64,
-    ) -> Result<AdmissionGuard, RejectReason> {
-        self.try_admit_with(actor_id, est_bytes, 0)
-    }
-
-    /// [`try_admit`](Self::try_admit) with a compute weight, taken in the same
-    /// step as the count and byte reservations, so no operation is half
-    /// admitted. A weight of 0 is `try_admit`.
-    pub fn try_admit_weighted(
-        &self,
-        actor_id: &Arc<str>,
-        est_bytes: u64,
-        compute_weight: u32,
-    ) -> Result<AdmissionGuard, RejectReason> {
-        self.try_admit_with(actor_id, est_bytes, compute_weight)
-    }
-
-    /// Compute weight alone, for a read, which has no other admission. The
-    /// weight is released when the guard drops, with the work it covers.
-    pub fn try_compute(&self, compute_weight: u32) -> Result<AdmissionGuard, RejectReason> {
-        let mut state = locked(&self.inner.state);
-        self.take_compute(&mut state, compute_weight)?;
-        Ok(AdmissionGuard {
-            inner: Arc::clone(&self.inner),
-            charge: None,
-            compute: compute_weight,
-        })
-    }
-
-    fn take_compute(&self, state: &mut State, weight: u32) -> Result<(), RejectReason> {
-        if weight == 0 {
-            return Ok(());
-        }
-        if let Some(cap) = self.limits().compute_inflight_max {
-            if state.compute_count + u64::from(weight) > u64::from(cap) {
-                return Err(RejectReason::ComputeInFlightExceeded { cap });
-            }
-        }
-        state.compute_count += u64::from(weight);
-        Ok(())
-    }
-
-    fn try_admit_with(
-        &self,
-        actor_id: &Arc<str>,
-        est_bytes: u64,
-        compute: u32,
     ) -> Result<AdmissionGuard, RejectReason> {
         let limits = self.limits();
         let mut state = locked(&self.inner.state);
@@ -417,7 +341,6 @@ impl WorkloadController {
                 cap: limits.active_actor_max,
             });
         }
-        self.take_compute(&mut state, compute)?;
         state.operation_count += 1;
         state.operation_bytes = next_global_bytes.expect("checked operation bytes");
         let actor = state.actors.entry(Arc::clone(actor_id)).or_default();
@@ -425,11 +348,8 @@ impl WorkloadController {
         actor.bytes = next_actor_bytes.expect("checked actor bytes");
         Ok(AdmissionGuard {
             inner: Arc::clone(&self.inner),
-            charge: Some(ActorCharge {
-                actor_id: Arc::clone(actor_id),
-                est_bytes,
-            }),
-            compute,
+            actor_id: Arc::clone(actor_id),
+            est_bytes,
         })
     }
 
@@ -492,19 +412,9 @@ impl WorkloadController {
     }
 }
 
-/// What one admitted operation holds: its actor's count and bytes, when it
-/// has them, and its compute weight. One type for every operation, so a new
-/// weight or a new resource is a field, not a new guard.
 #[derive(Debug)]
 pub struct AdmissionGuard {
     inner: Arc<Inner>,
-    /// The per-actor and global count and byte reservations; a read holds none.
-    charge: Option<ActorCharge>,
-    compute: u32,
-}
-
-#[derive(Debug)]
-struct ActorCharge {
     actor_id: Arc<str>,
     est_bytes: u64,
 }
@@ -512,22 +422,18 @@ struct ActorCharge {
 impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         let mut state = locked(&self.inner.state);
-        state.compute_count -= u64::from(self.compute);
-        let Some(charge) = &self.charge else {
-            return;
-        };
         let actor = state
             .actors
-            .get_mut(&charge.actor_id)
+            .get_mut(&self.actor_id)
             .expect("admitted actor remains registered");
         actor.count -= 1;
-        actor.bytes -= charge.est_bytes;
+        actor.bytes -= self.est_bytes;
         let idle = actor.count == 0;
         if idle {
-            state.actors.remove(&charge.actor_id);
+            state.actors.remove(&self.actor_id);
         }
         state.operation_count -= 1;
-        state.operation_bytes -= charge.est_bytes;
+        state.operation_bytes -= self.est_bytes;
     }
 }
 
@@ -708,122 +614,6 @@ mod tests {
         assert_eq!(accepted, 16, "expected exactly 16 successful admits");
         assert_eq!(rejected, 16, "expected exactly 16 rejections");
         assert_eq!(controller.snapshot(), WorkloadSnapshot::default());
-    }
-
-    fn compute_limited(permits: Option<u32>) -> WorkloadController {
-        WorkloadController::with_limits(WorkloadLimits {
-            compute_inflight_max: permits,
-            ..WorkloadLimits::default()
-        })
-    }
-
-    const ONE: u32 = COMPUTE_WEIGHT_OPERATION;
-
-    /// A read holds one unit of compute weight while it runs; the unit after
-    /// the last is refused at once, with no queue, and a dropped guard frees it.
-    #[test]
-    fn reads_take_compute_weight_up_to_the_limit_and_release_it() {
-        let controller = compute_limited(Some(2));
-        let first = controller.try_compute(ONE).unwrap();
-        let _second = controller.try_compute(ONE).unwrap();
-        assert_eq!(controller.snapshot().compute_count, 2);
-        assert_eq!(
-            controller.try_compute(ONE).unwrap_err(),
-            RejectReason::ComputeInFlightExceeded { cap: 2 }
-        );
-        drop(first);
-        assert_eq!(controller.snapshot().compute_count, 1);
-        controller.try_compute(ONE).unwrap();
-    }
-
-    /// Weight is the general form: a heavier operation takes several units or
-    /// is refused whole, and weight 0 is cheap work no limit refuses.
-    #[test]
-    fn weight_counts_units_and_zero_is_never_refused() {
-        let controller = compute_limited(Some(3));
-        let heavy = controller.try_compute(2).unwrap();
-        assert_eq!(
-            controller.try_compute(2).unwrap_err(),
-            RejectReason::ComputeInFlightExceeded { cap: 3 },
-            "two more units do not fit beside two"
-        );
-        let light = controller.try_compute(1).unwrap();
-        let cheap: Vec<_> = (0..100)
-            .map(|_| controller.try_compute(0).unwrap())
-            .collect();
-        assert_eq!(controller.snapshot().compute_count, 3);
-        drop((heavy, light, cheap));
-        assert_eq!(controller.snapshot().compute_count, 0);
-        // A weight above the limit can never run.
-        assert!(controller.try_compute(4).is_err());
-    }
-
-    /// With no limit there is no CPU admission: the behaviour of a host that
-    /// set none.
-    #[test]
-    fn no_limit_admits_every_compute_operation() {
-        let controller = compute_limited(None);
-        let guards: Vec<_> = (0..1000)
-            .map(|_| controller.try_compute(ONE).unwrap())
-            .collect();
-        assert_eq!(controller.snapshot().compute_count, 1000);
-        drop(guards);
-        assert_eq!(controller.snapshot().compute_count, 0);
-    }
-
-    /// A write takes its compute weight in the same step as its count and byte
-    /// reservations: a refusal charges nothing, and the one guard returns all of
-    /// it. Weight 0 is the plain `try_admit`.
-    #[test]
-    fn a_weighted_write_takes_its_weight_with_its_other_reservations() {
-        let controller = compute_limited(Some(1));
-        let actor: Arc<str> = Arc::from("act-a");
-        let held = controller.try_compute(ONE).unwrap();
-        let refused = controller.try_admit_weighted(&actor, 10, ONE).unwrap_err();
-        assert_eq!(refused, RejectReason::ComputeInFlightExceeded { cap: 1 });
-        let snapshot = controller.snapshot();
-        assert_eq!(
-            (
-                snapshot.operation_count,
-                snapshot.operation_bytes,
-                snapshot.active_actors
-            ),
-            (0, 0, 0),
-            "a refused operation charged nothing"
-        );
-        // Cheap work needs no compute weight and is still admitted.
-        let cheap = controller.try_admit(&actor, 10).unwrap();
-        assert_eq!(controller.snapshot().compute_count, 1);
-        drop(cheap);
-        drop(held);
-        let write = controller.try_admit_weighted(&actor, 10, ONE).unwrap();
-        assert_eq!(controller.snapshot().compute_count, 1);
-        assert_eq!(controller.snapshot().operation_count, 1);
-        drop(write);
-        let after = controller.snapshot();
-        assert_eq!(
-            (
-                after.compute_count,
-                after.operation_count,
-                after.operation_bytes
-            ),
-            (0, 0, 0)
-        );
-    }
-
-    /// The limit is the `compute_inflight_max` setting, read from the
-    /// environment like the rest, and unlimited when it is `0` or unset.
-    #[test]
-    fn the_environment_constructor_reads_the_setting() {
-        let expected = omnigraph::settings::from_env()
-            .unwrap()
-            .0
-            .compute_inflight_max()
-            .map(std::num::NonZeroU32::get);
-        assert_eq!(
-            WorkloadController::from_env().limits().compute_inflight_max,
-            expected
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

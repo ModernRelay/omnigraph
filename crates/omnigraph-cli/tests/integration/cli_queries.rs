@@ -797,18 +797,6 @@ fn set_flag_refusals_happen_before_any_open_or_round_trip() {
             "merge_lineage=fast",
             "unknown value `fast` for setting `merge_lineage`",
         ),
-        // A setting read only when the process starts cannot be given per
-        // command, even by a direct run, which is the process: the value would
-        // show without being in force. Issue 1608.
-        (
-            "cpu_threads=2",
-            "setting `cpu_threads` is read once when the process starts; set \
-             `OMNIGRAPH_CPU_THREADS` in its environment",
-        ),
-        (
-            "compute_inflight_max=2",
-            "setting `compute_inflight_max` is read once when the process starts",
-        ),
     ];
     for (flag, expected) in definition_cases {
         let stderr = stderr_string(&output_failure(
@@ -1804,42 +1792,4 @@ fn a_query_without_its_parameter_list_reports_q002_in_every_output_format() {
     let stderr = stderr_string(&served_human);
     assert!(stderr.contains("error[Q002]:"), "{stderr}");
     assert!(stderr.contains("fix: query name()"), "{stderr}");
-}
-
-/// A `set` line of a start-only setting is refused at parse time, with the
-/// same message as the flag, while `show` still reports the environment's
-/// value, which is the one in force. Issue 1608.
-#[test]
-fn a_start_only_setting_is_refused_in_a_set_line_and_shown_from_the_environment_issue_1608() {
-    let temp = tempdir().unwrap();
-    let graph = temp.path().join("g.omni");
-    let schema = temp.path().join("s.pg");
-    fs::write(&schema, "node P { name: String @key }\n").unwrap();
-    output_success(cli().args(["init", "--schema"]).arg(&schema).arg(&graph));
-    for name in ["cpu_threads", "compute_inflight_max"] {
-        let stderr = stderr_string(&output_failure(
-            embedded("query", &graph)
-                .arg("-e")
-                .arg(format!("set {name} = 3;\nshow {name};")),
-        ));
-        assert!(
-            stderr.contains(&format!(
-                "setting `{name}` is read once when the process starts"
-            )),
-            "{name}: {stderr}"
-        );
-    }
-    // `show` reports the process's value and where it came from.
-    let row = shown_row(&output_success(
-        embedded("query", &graph)
-            .arg("-e")
-            .arg("show cpu_threads;")
-            .arg("--json")
-            .env("OMNIGRAPH_CPU_THREADS", "3"),
-    ));
-    assert_eq!(
-        (&row["value"], &row["source"]),
-        (&serde_json::json!("3"), &serde_json::json!("env"))
-    );
-    assert_eq!(row["scope"], "process");
 }
