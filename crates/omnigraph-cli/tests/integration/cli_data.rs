@@ -4855,11 +4855,21 @@ fn remote_human_and_invalid_json_errors_remain_diagnostics() {
             );
             assert_eq!(failure["http_status"], 403);
             assert_eq!(failure["disposition"]["effects"], "none");
-            // Only the resolved destination precedes it, on stderr.
+            // stderr holds only the resolved destination, then the skill
+            // hint every failure ends with.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (hint, destination) = stderr
+                .lines()
+                .collect::<Vec<_>>()
+                .split_last()
+                .map(|(last, rest)| (*last, rest.to_vec()))
+                .unwrap();
             assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .all(|line| line.starts_with("target ")),
+                hint.starts_with("hint: `omnigraph skill show`"),
+                "{output:?}"
+            );
+            assert!(
+                destination.iter().all(|line| line.starts_with("target ")),
                 "{output:?}"
             );
         } else {
