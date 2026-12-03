@@ -489,6 +489,16 @@ impl TestServer {
         read_stderr(&self.stderr_log)
     }
 
+    /// Stop on SIGTERM and wait for the exit: the graceful shutdown releases
+    /// the cluster's lock, which the kill of [`Self::stop`] never does.
+    #[cfg(unix)]
+    pub fn stop_cleanly(mut self) -> String {
+        let signalled = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(signalled, 0, "SIGTERM reaches the test server");
+        self.child.wait().expect("reap test server");
+        read_stderr(&self.stderr_log)
+    }
+
     /// Everything the server wrote to stderr so far; the diagnostic of a
     /// request that died mid-stream lives here, not in the client's error.
     pub fn stderr(&self) -> String {
@@ -628,6 +638,60 @@ pub fn spawn_server_with_cluster_base(root: &Path, base: &Path) -> TestServer {
         .arg(uri(base))
         .arg("--unauthenticated");
     spawn_server_process(command)
+}
+
+/// [`spawn_server_with_cluster_base`] under credentials: no
+/// `--unauthenticated`, and `envs` in the server's environment.
+pub fn spawn_server_with_cluster_base_env(
+    root: &Path,
+    base: &Path,
+    envs: &[(&str, &str)],
+) -> TestServer {
+    let uri = |path: &Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let mut command = server_process();
+    command
+        .arg("--cluster")
+        .arg(uri(root))
+        .arg("--base")
+        .arg(uri(base));
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    spawn_server_process(command)
+}
+
+/// What the server prints when `args` make it refuse to start. Panics when
+/// it starts, or when it has not exited within the deadline.
+pub fn server_start_refusal(args: &[&str]) -> String {
+    let stderr_log = NamedTempFile::new().unwrap();
+    let mut child = server_process()
+        .args(args)
+        .args(["--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_log.reopen().unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the server did not refuse {args:?} within the deadline; stderr:\n{}",
+                read_stderr(&stderr_log)
+            );
+        }
+        sleep(Duration::from_millis(5));
+    };
+    let stderr = read_stderr(&stderr_log);
+    assert!(
+        !status.success(),
+        "the server refuses {args:?}; it exited {status} with stderr:\n{stderr}"
+    );
+    stderr
 }
 
 /// Every file under `root` with its bytes, keyed by its path under `root`.

@@ -165,17 +165,30 @@ pub async fn admit_serving_snapshot(
     let store = store
         .with_io_scope(omnigraph_storage::StorageIoScope::new())
         .map_err(|diagnostic| vec![diagnostic])?;
+    store
+        .require_no_clone_marker()
+        .await
+        .map_err(|diagnostic| vec![diagnostic])?;
     admit_serving_store(store).await
 }
 
 /// [`admit_serving_snapshot`] for the storage root `cluster` read through the
 /// applied cluster root `base` (the graph shallow clone RFC): the lock and
 /// the admission stamps land under `cluster`, the serving input is the base's
-/// applied revision, and the base is never written.
+/// applied revision, and the base is never written. `cluster` is a storage
+/// root's URI: a clone root holds no declaration, so a config directory is
+/// refused.
 pub async fn admit_serving_snapshot_over(
     cluster: &str,
     base: &str,
 ) -> Result<AdmittedServingSnapshot, Vec<Diagnostic>> {
+    if !cluster.contains("://") {
+        return Err(vec![Diagnostic::error(
+            "storage_root_invalid",
+            "storage",
+            "--base reads a storage root through a base cluster root; name the clone root by its URI (file:// or s3://), not by a config directory",
+        )]);
+    }
     let scope = omnigraph_storage::StorageIoScope::new();
     let store = ClusterStore::for_clone_root(cluster, base, scope)
         .await

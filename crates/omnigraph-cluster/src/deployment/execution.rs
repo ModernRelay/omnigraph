@@ -192,6 +192,17 @@ pub async fn deployment_status_with_binding(
     deployment_status_in_store(ClusterStore::for_storage_binding(binding)?, id, caller).await
 }
 
+/// [`deployment_status`] through an admission's own store. A cluster root
+/// read through a base keeps its catalog payloads in the base, which a store
+/// rebuilt from the root's URI does not read.
+pub async fn deployment_status_under_admission(
+    admission: &ClusterAdmission,
+    id: Option<&str>,
+    caller: &DeploymentCaller,
+) -> Result<DeploymentStatus, Diagnostic> {
+    deployment_status_in_store(admission.store(), id, caller).await
+}
+
 async fn deployment_status_in_store(
     store: ClusterStore,
     id: Option<&str>,
@@ -229,7 +240,24 @@ pub async fn deployment_receipt(
     id: &str,
     identity: &IdentityAuthorization,
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
-    let store = ClusterStore::for_storage_root(root)?;
+    deployment_receipt_in_store(ClusterStore::for_storage_root(root)?, id, identity).await
+}
+
+/// [`deployment_receipt`] through an admission's own store, for a cluster
+/// root read through a base.
+pub async fn deployment_receipt_under_admission(
+    admission: &ClusterAdmission,
+    id: &str,
+    identity: &IdentityAuthorization,
+) -> Result<(DeploymentLookup, u64), Diagnostic> {
+    deployment_receipt_in_store(admission.store(), id, identity).await
+}
+
+async fn deployment_receipt_in_store(
+    store: ClusterStore,
+    id: &str,
+    identity: &IdentityAuthorization,
+) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
     let authority = state

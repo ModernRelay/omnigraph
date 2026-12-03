@@ -208,6 +208,12 @@ impl ClusterAdmission {
         self.owner().store.graph_base(uri)
     }
 
+    /// Whether this admission's cluster root is read through a base. Such a
+    /// root serves the cluster its base holds and takes no deployment.
+    pub fn reads_through_base(&self) -> bool {
+        self.owner().store.reads_through_base()
+    }
+
     pub(crate) fn store(&self) -> ClusterStore {
         self.owner().store.clone()
     }

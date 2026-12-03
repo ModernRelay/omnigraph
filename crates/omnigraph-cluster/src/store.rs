@@ -203,6 +203,10 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
     Ok((state, converted))
 }
 
+/// The object read-through storage writes into a clone root at its first
+/// build (the graph shallow clone RFC); a root that holds it is a clone root.
+const CLONE_ROOT_MARKER: &str = "__clone/created";
+
 impl ClusterStore {
     /// Rebind qualified backends before admission/effects; descendants share
     /// this scope. Azure retains its existing external-admission boundary.
@@ -253,6 +257,9 @@ impl ClusterStore {
     /// base's, and every write lands under `root_uri`. Both are local
     /// directories or `s3://` prefixes of one endpoint. The storage is built
     /// under `scope`, so [`Self::with_io_scope`] leaves this store as it is.
+    /// The lease keeps the root's own adapter, outside `scope`, as on an
+    /// ordinary root: its heartbeats and the lock record it reads are the
+    /// clone root's own objects.
     pub(crate) async fn for_clone_root(
         root_uri: &str,
         base_uri: &str,
@@ -268,11 +275,39 @@ impl ClusterStore {
                 })?;
         Ok(Self {
             adapter: storage.adapter(),
-            lease_adapter: storage.adapter(),
             storage,
             base: Some(base),
             ..plain
         })
+    }
+
+    /// Whether this root is read through a base: it then serves the cluster
+    /// its base holds and takes no deployment.
+    pub(crate) fn reads_through_base(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Refuse a root that holds a clone root's marker and names no base:
+    /// read alone, its graphs miss every file the base holds.
+    pub(crate) async fn require_no_clone_marker(&self) -> Result<(), Diagnostic> {
+        let marked = self
+            .adapter
+            .exists(&self.uri(CLONE_ROOT_MARKER))
+            .await
+            .map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+        if marked {
+            return Err(Diagnostic::error(
+                "storage_root_invalid",
+                "storage",
+                format!(
+                    "{} is a graph shallow clone's root; start the server with --base <the cluster root it was created over>",
+                    self.display_root
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// The base's root of the graph at `uri` when this root is read through a
