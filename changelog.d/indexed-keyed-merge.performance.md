@@ -1,1 +1,1 @@
-- A `merge` load or keyed upsert mixing new and existing keys reads the `id` index instead of joining every id when the table holds over 4,096 rows per batch key. The 8,192-row bound is unchanged.
+- A `merge` load or keyed upsert reads the `id` index instead of joining every id when taking its present rows costs less, so few present keys never scan the table. The 8,192-row cap stays.

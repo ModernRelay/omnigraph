@@ -783,21 +783,32 @@ exact-`id`, filter-bearing MergeInsert adapter:
   BTREE it first runs the strict insert's exact-id probe, while the fragments
   the BTREE leaves uncovered times the source ids stay within one keyed batch
   (8,192), since Lance plans the probe's `IN` list once per uncovered
-  fragment. Rows all new stage through the absence-proven insert writer; rows
-  all present stage as a known-present update only while the BTREE covers
-  more fragments than it leaves and those uncovered fragments' recorded
-  data-file sizes are known and total at most 1 MiB
-  (`KNOWN_PRESENT_TAIL_MAX_BYTES`): that indexed merge scans each uncovered
-  fragment for every source column (Lance 13), so the fragment rule bounds
-  its requests and the byte budget bounds its bytes whatever the row width.
-  A mixed batch takes the same indexed merge under the same tail rule when
-  the planner's lookup price favors it (`choose_keyed_merge_route`: the
-  batch's keys times `BTREE_PAGE_ROWS`, 4,096, below the table's rows, since
-  an index lookup reads a whole page per scattered key). Lance 15 builds the inserted-row key filter
-  on the indexed route as on the join (lance-format/lance#10606), and
+  fragment. The probe reads the BTREE pages of the keys it finds and leaves
+  them in the index cache, for either route below, and counts the present
+  keys. Rows all new stage through the absence-proven insert writer. Any
+  other batch has two routes. Lance's indexed merge maps each present key to
+  a row address and takes every source column of those rows (Lance 15
+  `merge_insert/job.rs`, `merge_insert_indexed_take`), and scans each
+  fragment the BTREE leaves uncovered for every source column (the same file,
+  the indexed route's unindexed union); the join reads the id column of every
+  fragment. The indexed merge is admissible while the BTREE covers more
+  fragments than it leaves and those uncovered fragments' recorded data-file
+  sizes are known and total at most 1 MiB (`KNOWN_PRESENT_TAIL_MAX_BYTES`),
+  which bounds its requests and its bytes whatever the row width. Within
+  that, `choose_keyed_merge_route` prices the take against the scan, in
+  bytes: present keys times (source columns times `TAKE_CELL_BYTES`, plus the
+  row's bytes) against table rows times `ID_SCAN_ROW_BYTES`. New keys cost
+  the index nothing, so a batch of mostly new keys goes indexed over a table
+  where a batch of many present keys joins, and a wide row joins sooner. The
+  same price decides an all-present batch: on the indexed route it stages as
+  a known-present update, which also drops the insert side. Both routes
+  record the inserted-row key filter (lance-format/lance#10606), and
   `validate_exact_id_filter` refuses a staged merge whose transaction lacks
-  it. Otherwise the upsert takes Lance's
-  full-table merge join (`use_index(false)`), which builds the same filter;
+  it. Otherwise the upsert takes Lance's full-table merge join
+  (`use_index(false)`). Owners: `write_cost.rs`
+  (`keyed_merge_route_and_its_reads_follow_the_price`), the planner's
+  `cost.rs` case table, and the surface guard that the routes read what the
+  price assumes;
 - an `update` whose predicate has `<key> = v` on a single String `@key` adds
   the derived `id = v` conjunct to its match scan when the table has an id
   BTREE, as a node delete does, so the scan reads the index;

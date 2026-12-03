@@ -3041,16 +3041,20 @@ query widen($title: String) {
 /// all of them (one index page at both sizes, so a lookup reads the same
 /// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
 /// (`KeyedUpdate`) and a `load --mode merge` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25). At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// (`MergeLoadPresent`, `MergeLoadNew`). The insert and a merge of new rows
+/// reach their rows through the index and their calls do not follow the
+/// fragment count; the rows of the two sizes differ only in one GET of
+/// `KeyedInsert`, the first write after the reopen, which the forced join
+/// paid as well (it read 10 and 25). The update's `<key> = v` match adds the
+/// derived id conjunct, and the present row's upsert is priced by
+/// `choose_keyed_merge_route`, which compares the bytes of taking its columns
+/// with the bytes of the id scan: a table of 16 or 128 rows scans fewer bytes
+/// than one page of one column, so it joins, and the join reads one object per
+/// fragment, so `KeyedUpdate` and `MergeLoadPresent` follow the fragment count
+/// here (at 2 and 16 fragments `KeyedUpdate` went from 11 and 11 to 12 and 26 GETs, `MergeLoadPresent` from 14 and 14 to 14 and 28). The price counts bytes
+/// and not requests; the instrument for tables large enough to matter is
+/// `write_cost.rs`. At 2 fragments the two writes before `MergeLoadPresent`
+/// leave as many fragments uncovered as covered, so it keeps the join.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
     const WRITES: &str = r#"

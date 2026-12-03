@@ -30,18 +30,31 @@ with one rename-only `Operation::Project` commit per table
 0067, detached-only), which must keep every fragment, field id, the primary-key
 marker and index attachments. Strict insert/upsert uses the sealed
 filter-bearing adapter; raw keyed Append is forbidden. Both of Lance 15's
-merge routes, the full-table join and the indexed probe, record the
+merge routes, the full-table join and the indexed merge, record the
 inserted-key Bloom filter (lance-format/lance#10606), so route choice is a
-cost decision. The filter is a fixed 16 KiB split-block Bloom filter sized for
-8,192 keys: it has no false negatives at any batch size, but above that size
-its false-positive rate rises and concurrent writers to one table conflict
-without sharing a key. That conflict is retryable and never a missed one, and
-is why the 8,192-row keyed bound stays at the engine's retained-memory and
-probe bounds rather than at the filter.
+cost decision, priced in the write path guide. The price assumes what the
+routes read once the exact-id probe has warmed the index: the join reads the
+id column of every row, and the indexed merge takes the source columns of the
+present rows only.
+
+The filter is a fixed 32 KiB split-block Bloom filter (Lance's own comment
+says 16 KiB; `min_log2_bytes` gives 2^15 bytes for 8,192 items at 0.00057). It
+has no false negatives at any batch size, so conflict detection stays
+complete. Its liveness does not: two writers' filters are compared block by
+block, and on Lance 15 two writers that insert disjoint keys conflict about
+0.5% of the time at 1,000 keys each, 10% at 2,000, 87% at 3,000, and always
+from 4,096 (200 pairs at 1,000 and 2,000, 60 at 3,000 and above;
+`disjoint_inserted_key_sets_conflict_from_a_few_thousand_keys`). The
+conflict is retryable and never a missed one, but the engine's 8,192-row
+keyed bound is not what keeps concurrent writers apart: from a few thousand
+new keys per writer, two concurrent upserts into one table refuse each other.
+Work that raises that bound reads this.
 
 **Owners:** `lance_surface_guards.rs`
 (`indexed_route_concurrent_same_key_insert_conflicts`,
-`inserted_key_filter_has_no_false_negatives_above_its_sizing_point`),
+`inserted_key_filter_has_no_false_negatives_above_its_sizing_point`,
+`disjoint_inserted_key_sets_conflict_from_a_few_thousand_keys`,
+`keyed_merge_routes_read_what_the_take_price_assumes`),
 staged-table tests, `forbidden_apis.rs`, `system_column_upgrade.rs`
 
 ### Stable row IDs

@@ -267,6 +267,10 @@ pub struct IoCounts {
     /// merge-insert/RI **scan**, which grows with fragment count (compaction's
     /// domain, not the opener).
     pub data_scan_reads: u64,
+    /// Bytes those data-table reads returned: what a route reads, where the
+    /// request count only says how often (a take of a few rows and a scan of
+    /// every id can use the same number of requests).
+    pub data_read_bytes: u64,
     /// `__manifest` registry scans (publish state; includes the graph-lineage rows
     /// folded into `__manifest` by RFC-013 Phase 7).
     pub manifest_reads: u64,
@@ -326,6 +330,8 @@ pub struct StagedCounts {
     pub stage_merge_insert: u64,
     pub stage_fenced_insert: u64,
     pub stage_known_present_update: u64,
+    /// Of `stage_merge_insert`, the merges that took Lance's indexed route.
+    pub stage_indexed_merge_insert: u64,
     pub stage_vector_index: u64,
     pub scan_staged_combined: u64,
     /// Ordered table cursors opened by branch-merge row selection. A scalar
@@ -364,6 +370,7 @@ struct PrefixCounts {
     writes: u64,
     opener_reads: u64,
     scan_reads: u64,
+    read_bytes: u64,
 }
 
 /// A `WrappingObjectStore` that counts reads/writes and attributes each read to the
@@ -381,6 +388,10 @@ impl PrefixCounter {
             ReadClass::Scan => c.scan_reads += 1,
             ReadClass::Other => {}
         }
+    }
+
+    fn record_bytes(&self, bytes: u64) {
+        self.0.lock().unwrap().read_bytes += bytes;
     }
 
     fn record_write(&self) {
@@ -451,7 +462,10 @@ impl ObjectStore for PrefixCountingStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
         self.counter.record_read(location);
-        self.target.get_opts(location, options).await
+        let result = self.target.get_opts(location, options).await?;
+        self.counter
+            .record_bytes(result.range.end.saturating_sub(result.range.start));
+        Ok(result)
     }
 
     fn delete_stream(
@@ -681,6 +695,7 @@ impl OpProbes {
             data_writes: t.writes,
             data_opener_reads: t.opener_reads,
             data_scan_reads: t.scan_reads,
+            data_read_bytes: t.read_bytes,
             manifest_reads: manifest.read_iops,
             manifest_writes: manifest.write_iops,
             manifest_read_bytes: manifest.read_bytes,
@@ -744,6 +759,7 @@ pub async fn measure_with_staged<F: Future>(op: F) -> (F::Output, IoCounts, Stag
         stage_merge_insert: merge.stage_merge_insert_calls(),
         stage_fenced_insert: merge.stage_fenced_insert_calls(),
         stage_known_present_update: merge.stage_known_present_update_calls(),
+        stage_indexed_merge_insert: merge.stage_indexed_merge_insert_calls(),
         stage_vector_index: merge.stage_vector_index_calls(),
         scan_staged_combined: merge.scan_staged_combined_calls(),
         ordered_cursor_scan: merge.ordered_cursor_scan_calls(),

@@ -6124,23 +6124,133 @@ async fn indexed_route_concurrent_same_key_insert_conflicts() {
     }
 }
 
-/// The planner prices an index lookup at one BTREE page of rows per key
-/// (`BTREE_PAGE_ROWS`), which is Lance's default BTREE batch size.
-#[test]
-fn btree_page_rows_matches_lance_default_batch_size() {
-    assert_eq!(
-        omnigraph_planner::cost::BTREE_PAGE_ROWS,
-        lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE,
-        "Lance changed its BTREE page size; re-price `choose_keyed_merge_route`"
+/// The price of a keyed upsert's route (`choose_keyed_merge_route`) rests on
+/// what each Lance route reads once the exact-id probe has warmed the index:
+/// the join reads the id column of every row whatever the batch, and the
+/// indexed merge takes the source columns of the present rows only, so a
+/// batch of mostly new keys reads next to nothing and the read grows with the
+/// present keys. A Lance change that moves either (an indexed route that
+/// reads the table, a join that reads only what it matches) invalidates
+/// `TAKE_CELL_BYTES` and `ID_SCAN_ROW_BYTES`: re-measure and re-price.
+#[tokio::test]
+async fn keyed_merge_routes_read_what_the_take_price_assumes() {
+    const ROWS: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("price_assumptions.lance");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false).with_metadata(
+            [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        Field::new("value", DataType::Int32, false),
+        Field::new("note", DataType::Utf8, true),
+    ]));
+    let make = |ids: Vec<String>| {
+        let rows = ids.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Int32Array::from((0..rows as i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec![Some("a note of some length"); rows])),
+            ],
+        )
+        .unwrap()
+    };
+    let ids: Vec<String> = (0..ROWS).map(|i| format!("item-{i:08}")).collect();
+    let reader = RecordBatchIterator::new(vec![Ok(make(ids))], schema.clone());
+    let mut dataset = Dataset::write(
+        reader,
+        uri.to_str().unwrap(),
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+        .replace(true)
+        .await
+        .unwrap();
+    let dataset = Arc::new(Dataset::open(uri.to_str().unwrap()).await.unwrap());
+    let store = dataset.object_store(None).await.unwrap();
+
+    // `present` spread keys plus new keys, staged on the route `use_index`
+    // names; the first run warms the index cache as the probe does, the
+    // second is measured.
+    let read_bytes = |present: usize, use_index: Option<bool>| {
+        let dataset = dataset.clone();
+        let store = store.clone();
+        let make = &make;
+        async move {
+            let mut ids: Vec<String> = (0..present)
+                .map(|k| format!("item-{:08}", k * (ROWS / present.max(1))))
+                .collect();
+            ids.extend((0..8).map(|k| format!("new-{k:08}")));
+            let batch = make(ids);
+            stage_pk_merge(
+                dataset.clone(),
+                batch.clone(),
+                "id",
+                WhenMatched::UpdateAll,
+                WhenNotMatched::InsertAll,
+                use_index,
+            )
+            .await;
+            store.io_stats_incremental();
+            stage_pk_merge(
+                dataset,
+                batch,
+                "id",
+                WhenMatched::UpdateAll,
+                WhenNotMatched::InsertAll,
+                use_index,
+            )
+            .await;
+            store.io_stats_incremental().read_bytes
+        }
+    };
+    let join_few = read_bytes(1, Some(false)).await;
+    let join_many = read_bytes(64, Some(false)).await;
+    let indexed_few = read_bytes(1, None).await;
+    let indexed_some = read_bytes(16, None).await;
+    let indexed_many = read_bytes(64, None).await;
+
+    // The join reads the id column whole, whatever the batch.
+    assert!(
+        join_few > (ROWS as u64) * 4,
+        "the join read only {join_few} bytes of {ROWS} ids"
+    );
+    assert!(
+        join_many.abs_diff(join_few) * 10 < join_few,
+        "the join's read moved with the present keys: {join_few} vs {join_many}"
+    );
+    // The indexed merge reads little for one present key, and its read grows
+    // with the present keys.
+    assert!(
+        indexed_few * 10 < join_few,
+        "one present key took {indexed_few} bytes on the indexed route, the join {join_few}"
+    );
+    assert!(
+        indexed_few < indexed_some && indexed_some < indexed_many,
+        "the indexed read did not grow with the present keys: {indexed_few}, {indexed_some}, {indexed_many}"
     );
 }
 
-/// The key-existence filter is a fixed 16 KiB split-block Bloom filter sized
-/// for 8,192 keys (`BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS`) whatever the batch.
+/// The key-existence filter is a fixed split-block Bloom filter (32 KiB: Lance
+/// sizes it for `BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS` = 8,192 keys at a
+/// false-positive rate of 0.00057, which needs 2^15 bytes) whatever the batch.
 /// A Bloom filter has no false negatives at any load, so conflict detection
-/// stays complete above that size; only its false-positive rate, which makes
-/// disjoint writers conflict, grows. This guard pins the completeness the
-/// engine relies on above the sizing point, on both routes.
+/// stays complete above that size. Only the false-positive rate grows, and
+/// two filters are compared by a block-aware test that fires much sooner than
+/// the sizing point (`disjoint_inserted_key_sets_conflict_from_a_few_thousand_keys`:
+/// disjoint writers conflict at about 3,000 keys each). This guard pins the
+/// completeness the engine relies on above the sizing point, on both routes.
 #[tokio::test]
 async fn inserted_key_filter_has_no_false_negatives_above_its_sizing_point() {
     const KEYS: usize = 40_000;
@@ -9931,4 +10041,44 @@ async fn vector_index_build_without_trainable_vectors_is_unprocessable_lance_13(
             }
         }
     }
+}
+
+/// How much concurrency the inserted-key filter leaves. It is 32 KiB whatever
+/// the batch, and two writers' filters are compared block by block, so disjoint
+/// key sets start to collide long before the 8,192 keys it is sized for. The
+/// engine's cap on keyed rows is not what bounds this: a writer that inserts
+/// 4,096 new keys into a table refuses every concurrent writer of that table
+/// that also inserts 4,096, though they share no key. Measured on Lance 15
+/// (200 pairs at 1,000 keys: 1 conflict; 200 at 2,000: 21; 60 at 3,000: 52;
+/// 60 at 4,096 and at 8,192: all 60). Work that lifts the cap reads this.
+#[test]
+fn disjoint_inserted_key_sets_conflict_from_a_few_thousand_keys() {
+    use lance::dataset::write::merge_insert::inserted_rows::{KeyExistenceFilterBuilder, KeyValue};
+    let conflicts = |keys: usize, trials: usize| {
+        (0..trials)
+            .filter(|trial| {
+                let mut left = KeyExistenceFilterBuilder::new(vec![1]);
+                let mut right = KeyExistenceFilterBuilder::new(vec![1]);
+                assert_eq!(left.estimated_size_bytes(), 32 * 1024);
+                for key in 0..keys {
+                    left.insert(KeyValue::String(format!("a-{trial}-{key}")))
+                        .unwrap();
+                    right
+                        .insert(KeyValue::String(format!("b-{trial}-{key}")))
+                        .unwrap();
+                }
+                left.build().intersects(&right.build()).unwrap().0
+            })
+            .count()
+    };
+    assert_eq!(
+        conflicts(500, 30),
+        0,
+        "500 disjoint keys each must not conflict"
+    );
+    assert_eq!(
+        conflicts(4_096, 30),
+        30,
+        "4,096 disjoint keys each conflict"
+    );
 }

@@ -961,3 +961,199 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
         }
     }).await;
 }
+
+// ── (D) Keyed merge routes: the decision AND what each route reads ──
+//
+// Contract: keeps E2, E3, E5, write:5; the cost claim is for the Sync activity
+// (small keyed upserts into a large table) and Acquire (keyed loads in bounded
+// batches) of docs/dev/workload.md, in opposite directions.
+//
+// A `load --mode merge` that mixes new and present keys stages through Lance's
+// merge-insert on one of two routes (`choose_keyed_merge_route`): the indexed
+// route takes every source column of the present rows through the id BTREE and
+// reads nothing else of the table; the join reads the id column of every
+// fragment. The price compares those two reads, so each case pins the route the
+// engine chose (the `StagedCounts` probe) and the bytes that route read, on a
+// local store where Lance's request log is deterministic. Two table sizes above
+// the crossover show the indexed route's read does not follow the table and the
+// join's does; a wide table shows the same batch changing route.
+
+const KEYED_COST_SCHEMA_NARROW: &str = "node Item {\n  slug: String @key\n  n: I32\n}\n";
+
+fn keyed_cost_schema_wide() -> String {
+    let mut schema = String::from("node Item {\n  slug: String @key\n");
+    for column in 0..12 {
+        schema.push_str(&format!("  p{column}: String?\n"));
+    }
+    schema.push_str("}\n");
+    schema
+}
+
+fn keyed_cost_row(wide: bool, id: usize, tag: &str) -> String {
+    let mut data = format!("\"slug\":\"item-{id:08}\"");
+    if wide {
+        for column in 0..12 {
+            data.push_str(&format!(",\"p{column}\":\"{tag}-{column}-{id}\""));
+        }
+    } else {
+        data.push_str(&format!(",\"n\":{}", id % 1000));
+    }
+    format!("{{\"type\":\"Item\",\"data\":{{{data}}}}}\n")
+}
+
+/// A table of `rows` items with its id BTREE built. Callers measure on a
+/// session opened afterwards (`keyed_cost_session`): a handle the build kept
+/// warm would carry no tracker, and its reads would go uncounted.
+async fn keyed_cost_table(dir: &tempfile::TempDir, wide: bool, rows: usize) {
+    let schema = if wide {
+        keyed_cost_schema_wide()
+    } else {
+        KEYED_COST_SCHEMA_NARROW.to_string()
+    };
+    let db = helpers::session(
+        omnigraph::db::Omnigraph::init(dir.path().to_str().unwrap(), &schema)
+            .await
+            .unwrap(),
+    );
+    let data: String = (0..rows)
+        .map(|id| keyed_cost_row(wide, id, "base"))
+        .collect();
+    db.load_jsonl(&data, omnigraph::loader::LoadMode::Overwrite)
+        .await
+        .unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+}
+
+async fn keyed_cost_session(dir: &tempfile::TempDir) -> omnigraph::Session {
+    helpers::session(
+        omnigraph::db::Omnigraph::open(dir.path().to_str().unwrap())
+            .await
+            .unwrap(),
+    )
+}
+
+/// One merge load of `present` existing keys spread over the table and `new`
+/// new keys: the route the engine took and the data bytes and requests read.
+async fn keyed_merge_cost(
+    dir: &tempfile::TempDir,
+    wide: bool,
+    rows: usize,
+    present: usize,
+    new: usize,
+) -> (crate::helpers::cost::StagedCounts, IoCounts) {
+    let mut batch = String::new();
+    for k in 0..present {
+        batch.push_str(&keyed_cost_row(wide, k * (rows / present.max(1)), "upd"));
+    }
+    for k in 0..new {
+        batch.push_str(&keyed_cost_row(wide, rows + k, "new"));
+    }
+    let db = keyed_cost_session(dir).await;
+    let (result, io, staged) =
+        measure_with_staged(db.load_jsonl(&batch, omnigraph::loader::LoadMode::Merge)).await;
+    result.unwrap();
+    eprintln!(
+        "keyed merge {} rows={rows} present={present} new={new}: merge_insert={} indexed={} known_present={} fenced={} | data reads={} bytes={}",
+        if wide { "wide" } else { "narrow" },
+        staged.stage_merge_insert,
+        staged.stage_indexed_merge_insert,
+        staged.stage_known_present_update,
+        staged.stage_fenced_insert,
+        io.data_reads,
+        io.data_read_bytes
+    );
+    (staged, io)
+}
+
+#[tokio::test]
+async fn keyed_merge_route_and_its_reads_follow_the_price() {
+    cost_harness(async {
+        // Narrow table, two sizes above the crossover for a few present keys.
+        let mut few_present: Vec<(usize, IoCounts)> = Vec::new();
+        let mut many_present: Vec<(usize, IoCounts)> = Vec::new();
+        for rows in [50_000usize, 200_000] {
+            let dir = tempfile::tempdir().unwrap();
+            keyed_cost_table(&dir, false, rows).await;
+
+            // Mostly new keys, one present: the indexed route, which reads next
+            // to nothing of the table whatever its size.
+            let (staged, io) = keyed_merge_cost(&dir, false, rows, 1, 49).await;
+            assert_eq!(staged.stage_merge_insert, 1, "{rows} rows, 1 present");
+            assert_eq!(
+                staged.stage_indexed_merge_insert, 1,
+                "{rows} rows, 1 present: indexed route"
+            );
+            assert!(
+                io.data_read_bytes < (rows as u64) * 9 / 2,
+                "{rows} rows: the indexed route read {} bytes, half an id scan is {}",
+                io.data_read_bytes,
+                rows * 9 / 2
+            );
+            few_present.push((rows, io));
+
+            // Many present keys: the take costs more than the id scan, so the
+            // join, which reads the id column of every row.
+            let (staged, io) = keyed_merge_cost(&dir, false, rows, 1_500, 10).await;
+            assert_eq!(staged.stage_merge_insert, 1, "{rows} rows, 1500 present");
+            assert_eq!(
+                staged.stage_indexed_merge_insert, 0,
+                "{rows} rows, 1500 present: join"
+            );
+            assert!(
+                io.data_read_bytes > (rows as u64) * 4,
+                "{rows} rows: the join read {} bytes, an id scan is about {}",
+                io.data_read_bytes,
+                rows * 9
+            );
+            many_present.push((rows, io));
+        }
+        let (small, large) = (&few_present[0].1, &few_present[1].1);
+        assert!(
+            large.data_read_bytes <= small.data_read_bytes * 2 + 64 * 1024,
+            "the indexed route's read followed the table: 50k rows {} bytes, 200k rows {} bytes",
+            small.data_read_bytes,
+            large.data_read_bytes
+        );
+        let (small, large) = (&many_present[0].1, &many_present[1].1);
+        assert!(
+            large.data_read_bytes > small.data_read_bytes * 2,
+            "the join's read did not follow the table: 50k rows {} bytes, 200k rows {} bytes",
+            small.data_read_bytes,
+            large.data_read_bytes
+        );
+
+        // The same batch over the same number of rows: a wide table costs more
+        // to take per present row, so it changes route.
+        let rows = 60_000usize;
+        let narrow_dir = tempfile::tempdir().unwrap();
+        keyed_cost_table(&narrow_dir, false, rows).await;
+        let (staged, narrow_io) = keyed_merge_cost(&narrow_dir, false, rows, 40, 10).await;
+        assert_eq!(
+            staged.stage_indexed_merge_insert, 1,
+            "narrow, 40 present: indexed route"
+        );
+        let wide_dir = tempfile::tempdir().unwrap();
+        keyed_cost_table(&wide_dir, true, rows).await;
+        let (staged, wide_io) = keyed_merge_cost(&wide_dir, true, rows, 40, 10).await;
+        assert_eq!(staged.stage_merge_insert, 1, "wide, 40 present");
+        assert_eq!(
+            staged.stage_indexed_merge_insert, 0,
+            "wide, 40 present: join"
+        );
+        assert!(
+            wide_io.data_read_bytes > (rows as u64) * 4,
+            "the join over the wide table read {} bytes, an id scan is about {}",
+            wide_io.data_read_bytes,
+            rows * 9
+        );
+        let _ = narrow_io;
+
+        // All present, few: the same price picks the known-present update.
+        // On a fresh table: the merges above left an uncovered tail.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        keyed_cost_table(&fresh_dir, false, rows).await;
+        let (staged, _) = keyed_merge_cost(&fresh_dir, false, rows, 5, 0).await;
+        assert_eq!(staged.stage_known_present_update, 1, "5 present, none new");
+    })
+    .await;
+}

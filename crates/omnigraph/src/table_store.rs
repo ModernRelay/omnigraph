@@ -86,6 +86,8 @@ use crate::storage_layer::{
     KeyedWriteSemantics, PendingScanBudget, ProvenInsertChunk,
 };
 
+use omnigraph_planner::cost::{KeyedMergeCostInputs, KeyedMergeRoute, choose_keyed_merge_route};
+
 pub(crate) use crate::error::is_scratch_exhaustion;
 pub(crate) use omnigraph_core::dataset_index::FtsFilterDemand;
 pub use omnigraph_core::dataset_index::IndexCoverage;
@@ -4067,8 +4069,9 @@ impl TableStore {
     /// This adapter fixes the join key to the graph's system id column and
     /// derives Lance actions from a closed logical enum.
     /// StrictInsert exact-probes its pinned parent, then stages the shared
-    /// join-free filter-bearing insertion-only `Update`; Upsert keeps Lance's
-    /// forced-v2 MergeInsert route. These are the only production
+    /// join-free filter-bearing insertion-only `Update`; Upsert stages
+    /// through Lance's MergeInsert, on the indexed route or the full-table
+    /// join (`choose_keyed_merge_route`). These are the only production
     /// insertion-bearing routes for keyed graph tables.
     ///
     /// Each call stages against the supplied committed view and cannot see
@@ -4127,25 +4130,36 @@ impl TableStore {
                 .await;
         }
         // Lance's insert-capable merge route joins the source against every
-        // id of the table. An upsert whose rows are all new or all present
-        // needs neither that join nor its inserted-key filter: the exact-id
-        // probe a strict insert runs decides which, through the id BTREE.
-        // All new, it stages through the absence-proven insert writer and
-        // reads no more than the probe. All present, it may stage as a
-        // known-present update, whose indexed merge reads the BTREE's pages
-        // and then scans each fragment the BTREE leaves uncovered for every
-        // source column (Lance 13 `merge_insert.rs`, the indexed route's
-        // unindexed union), where the join reads only the id column of every
-        // fragment. So it switches only while both costs of that tail are
-        // bounded: the BTREE covers more fragments than it leaves (requests),
-        // and the tail's recorded data files hold at most
-        // `KNOWN_PRESENT_TAIL_MAX_BYTES` (bytes, whatever the row width). An
-        // unrecorded file size keeps the join. A mixed batch keeps the join,
-        // and so does a table without the BTREE, where the probe itself would
-        // read every id. Lance plans the probe's IN list once per uncovered
-        // fragment, so the probe runs only while those copies hold no more
-        // ids than one keyed batch (#1225).
-        let mut indexed_insert_route = false;
+        // id of the table. An upsert whose rows are all new needs neither
+        // that join nor its inserted-key filter: the exact-id probe a strict
+        // insert runs decides, through the id BTREE, and stages it through
+        // the absence-proven insert writer, reading no more than the probe.
+        // The probe is also what makes the remaining choice cheap to price:
+        // it has counted the present keys, and has read and cached the BTREE
+        // pages for both routes. Lance's indexed merge then maps those keys
+        // to row addresses and takes every source column of the present rows
+        // (`merge_insert/job.rs`, `merge_insert_indexed_take`), and it scans
+        // every fragment the BTREE leaves uncovered for every source column
+        // (the same file, the indexed route's unindexed union); the join
+        // reads the id column of every fragment instead. The indexed merge is
+        // admissible while both costs of that tail are bounded: the BTREE
+        // covers more fragments than it leaves (requests), and the tail's
+        // recorded data files hold at most `KNOWN_PRESENT_TAIL_MAX_BYTES`
+        // (bytes, whatever the row width); an unrecorded file size keeps the
+        // join, and so does a table without the BTREE, where the probe
+        // itself would read every id. Lance plans the probe's IN list once
+        // per uncovered fragment, so the probe runs only while those copies
+        // hold no more ids than one keyed batch (#1225). Within that, the
+        // planner prices the take of the present rows against the id scan
+        // (`choose_keyed_merge_route`), for a mixed batch and an all-present
+        // one alike; an all-present batch on the indexed route stages as a
+        // known-present update, which also drops the insert side. Both routes
+        // record the inserted-key filter, which `validate_exact_id_filter`
+        // requires of every insert-capable merge.
+        let mut route = match semantics {
+            KeyedWriteSemantics::Upsert => KeyedMergeRoute::Join,
+            _ => KeyedMergeRoute::Indexed,
+        };
         let tail = match semantics {
             KeyedWriteSemantics::Upsert => {
                 crate::dataset_index::key_column_uncovered_tail(&ds, system_columns.id)
@@ -4179,25 +4193,19 @@ impl TableStore {
                     .data_file_bytes
                     .is_some_and(|bytes| bytes <= KNOWN_PRESENT_TAIL_MAX_BYTES);
             if tail_is_bounded {
-                if present == source_ids.len() {
-                    semantics = KeyedWriteSemantics::KnownPresentUpdate;
-                } else {
-                    // A mixed batch. Lance 15's indexed merge route records
-                    // the inserted-key conflict filter as the full-table join
-                    // does (lance-format/lance#10606), so the route is a cost
-                    // choice only, and `validate_exact_id_filter` still
-                    // refuses a staged write that lacks the filter. The
-                    // planner's lookup price decides: per-key index reads
-                    // against the table's id column.
-                    let table_rows: u64 = ds
+                let rows = batch.num_rows().max(1) as u64;
+                route = choose_keyed_merge_route(KeyedMergeCostInputs {
+                    table_rows: ds
                         .fragments()
                         .iter()
                         .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
-                        .sum();
-                    indexed_insert_route = omnigraph_planner::cost::choose_keyed_merge_route(
-                        source_ids.len() as u64,
-                        table_rows,
-                    ) == omnigraph_planner::cost::KeyedMergeRoute::Indexed;
+                        .sum(),
+                    present_keys: present as u64,
+                    source_columns: batch.num_columns() as u64,
+                    source_row_bytes: batch_bytes / rows,
+                });
+                if route == KeyedMergeRoute::Indexed && present == source_ids.len() {
+                    semantics = KeyedWriteSemantics::KnownPresentUpdate;
                 }
             }
         }
@@ -4222,7 +4230,7 @@ impl TableStore {
                 stream,
                 merged_rows,
                 semantics,
-                indexed_insert_route,
+                route,
                 id_field_id,
                 system_columns,
                 "stage_keyed_write",
@@ -4654,7 +4662,7 @@ impl TableStore {
         stream: SendableRecordBatchStream,
         merged_rows: u64,
         semantics: KeyedWriteSemantics,
-        indexed_insert_route: bool,
+        route: KeyedMergeRoute,
         id_field_id: i32,
         system_columns: SystemColumns,
         context: &'static str,
@@ -4677,14 +4685,10 @@ impl TableStore {
                 .map_err(OmniError::lance_internal)?;
         builder.when_matched(WhenMatched::UpdateAll);
         builder.when_not_matched(when_not_matched);
-        let update_only = matches!(
-            semantics,
-            KeyedWriteSemantics::KnownPresentUpdate | KeyedWriteSemantics::KnownPresentColumnPatch
-        );
-        if !update_only && !indexed_insert_route {
-            // The upsert cost model chose the full-table key join for this
-            // batch: the id BTREE leaves an unbounded tail uncovered, and an
-            // indexed merge reads every source column of that tail.
+        if route == KeyedMergeRoute::Join {
+            // The full-table key join: reads the id column of every
+            // fragment, where the indexed merge takes every source column of
+            // the present rows and scans an uncovered tail for them.
             builder.use_index(false);
         }
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
@@ -4719,7 +4723,7 @@ impl TableStore {
             crate::instrumentation::record_stage_known_present_update(merged_rows);
         } else {
             crate::instrumentation::record_stage_merge_insert(merged_rows);
-            if indexed_insert_route {
+            if route == KeyedMergeRoute::Indexed {
                 crate::instrumentation::record_stage_indexed_merge_insert();
             }
         }

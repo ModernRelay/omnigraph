@@ -703,38 +703,22 @@ pub struct ValidateCostInputs {
     pub index_coverage: ValidateIndexCoverage,
 }
 
-/// Rows one BTREE page holds: Lance's `DEFAULT_BTREE_BATCH_SIZE`
-/// (`lance-index` `scalar/btree.rs`, pinned by a surface guard). An index
-/// lookup reads whole pages, so keys scattered through a table cost a page
-/// each until the pages are all read.
-pub const BTREE_PAGE_ROWS: u64 = 4_096;
+/// Bytes Lance reads to take one cell of one present row by row address: a
+/// column page, whatever the cell's size. Measured on a local store with an
+/// id BTREE over 200,000 rows by reading `io_stats_incremental` around the
+/// merge after the exact-id probe: 2.6 to 3.2 KiB per cell for 3 and 12
+/// columns of short strings, scattered keys, 1 to 128 present keys.
+pub const TAKE_CELL_BYTES: u64 = 3_000;
 
-/// Estimated row work of finding `input` keys among `table` rows: the probe
-/// builds its key list, one entry per input row, then an indexed lookup pays
-/// `rows_per_key` rows for each key and an unindexed one reads the table once
-/// per call; the scan reads the table once. The one price every
-/// committed-key lookup shares: a load validation's probe
-/// (`HASH_JOIN_RATIO` rows per key, its dependent-scan factor), and a keyed
-/// upsert's choice between the id index and the full-table join
-/// (`BTREE_PAGE_ROWS` rows per key, the page read measured on object storage).
-pub fn lookup_costs(
-    input: u64,
-    table: u64,
-    coverage: ValidateIndexCoverage,
-    calls: u64,
-    rows_per_key: u64,
-) -> (u64, u64) {
-    let lookup = if coverage != ValidateIndexCoverage::Absent {
-        input.saturating_mul(rows_per_key)
-    } else {
-        table.saturating_mul(calls).saturating_add(input)
-    };
-    (lookup.saturating_add(input), table.saturating_add(input))
-}
+/// Bytes the join reads per table row of the id column: 1,757,296 bytes for
+/// 200,000 ids of 13 characters (8.8), 179,872 for 20,000 (9.0). A wider id
+/// compresses less and reads more, which moves the crossover toward the join.
+pub const ID_SCAN_ROW_BYTES: u64 = 9;
 
-/// How a keyed upsert of rows that are partly new and partly present finds
-/// its present ids: through the id BTREE, or by joining against the id
-/// column of the whole table.
+/// How a keyed upsert reaches the rows it replaces: Lance's indexed merge
+/// (the id BTREE maps each present key to a row address, then every source
+/// column of those rows is taken), or the join against the id column of every
+/// fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyedMergeRoute {
@@ -742,19 +726,53 @@ pub enum KeyedMergeRoute {
     Join,
 }
 
-/// The cheaper route under [`lookup_costs`] with the BTREE covering the
-/// table (the caller admits only a bounded uncovered tail). Keys of unknown
-/// spread each read a page, so the index wins while the batch's keys times
-/// `BTREE_PAGE_ROWS` stay below the table's rows; a tie keeps the join.
-pub fn choose_keyed_merge_route(input_rows: u64, table_rows: u64) -> KeyedMergeRoute {
-    let (probe, scan) = lookup_costs(
-        input_rows,
-        table_rows,
-        ValidateIndexCoverage::Full,
-        1,
-        BTREE_PAGE_ROWS,
-    );
-    if probe < scan {
+/// What a keyed upsert's price reads: the exact-id probe has already run, so
+/// the number of present keys is known.
+///
+/// The probe is the same BTREE lookup a load validation's `Probe` runs, and
+/// it is not priced here: it reads one BTREE page for each present scattered
+/// key (about 46 KiB each on 200,000 rows, 1.85 MB for 39 keys) and leaves the
+/// pages in the index cache, so both routes pay it once. That is also why
+/// `HASH_JOIN_RATIO`, the 16 rows a validation probe is priced per key, is not
+/// this route's price: it prices a probe that matches few rows, and the
+/// difference between these routes is the take that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedMergeCostInputs {
+    /// Rows of the table (every fragment's recorded physical rows).
+    pub table_rows: u64,
+    /// Source keys that already exist in the table.
+    pub present_keys: u64,
+    /// Columns of the source batch, each taken for every present row.
+    pub source_columns: u64,
+    /// Average Arrow bytes of one source row: a large cell, a vector, is
+    /// read whole on top of the page each column costs.
+    pub source_row_bytes: u64,
+}
+
+impl KeyedMergeCostInputs {
+    /// Bytes the indexed merge takes: every source column of each present row.
+    /// The BTREE pages that locate the keys are not priced; the probe read
+    /// them for both routes and left them in the index cache.
+    pub fn indexed_bytes(self) -> u64 {
+        let per_row = self
+            .source_columns
+            .saturating_mul(TAKE_CELL_BYTES)
+            .saturating_add(self.source_row_bytes);
+        self.present_keys.saturating_mul(per_row)
+    }
+
+    /// Bytes the join reads: the id column of the whole table.
+    pub fn join_bytes(self) -> u64 {
+        self.table_rows.saturating_mul(ID_SCAN_ROW_BYTES)
+    }
+}
+
+/// The cheaper route, the caller having admitted a BTREE that covers the
+/// table's fragments but a bounded tail. A tie keeps the join, which needs no
+/// index. A batch with no present key takes neither route (the caller stages
+/// it as a plain insert), and the same function prices an all-present batch.
+pub fn choose_keyed_merge_route(inputs: KeyedMergeCostInputs) -> KeyedMergeRoute {
+    if inputs.indexed_bytes() < inputs.join_bytes() {
         KeyedMergeRoute::Indexed
     } else {
         KeyedMergeRoute::Join
@@ -776,7 +794,13 @@ impl ValidateCostInputs {
         } else {
             u64::from(input > 0)
         };
-        let (probe, scan) = lookup_costs(input, table, self.index_coverage, calls, HASH_JOIN_RATIO);
+        let lookup = if self.index_coverage != ValidateIndexCoverage::Absent {
+            input.saturating_mul(HASH_JOIN_RATIO)
+        } else {
+            table.saturating_mul(calls).saturating_add(input)
+        };
+        let probe = lookup.saturating_add(input);
+        let scan = table.saturating_add(input);
         Some((probe, scan, calls))
     }
 }
@@ -908,34 +932,45 @@ mod tests {
         );
     }
 
-    /// Cases as data: (rows in the batch, rows in the table, route). The
-    /// crossover is `input * BTREE_PAGE_ROWS < table`, so a batch of 8,192
-    /// keys takes the index once the table passes 33,554,432 rows, and a
-    /// batch of 256 once it passes 1,048,576.
+    /// Cases as data: (table rows, present keys, source columns, source row
+    /// bytes, route). The crossover is
+    /// `present * (columns * TAKE_CELL_BYTES + row_bytes) < table * ID_SCAN_ROW_BYTES`.
     #[test]
-    fn keyed_merge_route_prices_per_key_lookups_against_the_id_scan() {
+    fn keyed_merge_route_prices_the_take_of_present_rows_against_the_id_scan() {
         use KeyedMergeRoute::{Indexed, Join};
-        for (input, table, expected) in [
-            (1, 0, Join),
-            (1, 4_096, Join),
-            (1, 4_097, Indexed),
-            (2, 8_192, Join),
-            (2, 8_193, Indexed),
-            (256, 1_048_576, Join),
-            (256, 1_048_577, Indexed),
-            (256, 10_000_000, Indexed),
-            (100, 1_000_000, Indexed),
-            (8_192, 1_000_000, Join),
-            (8_192, 10_000_000, Join),
-            (8_192, 33_554_432, Join),
-            (8_192, 33_554_433, Indexed),
-            (0, 0, Join),
-            (u64::MAX, u64::MAX, Join),
+        for (table_rows, present_keys, source_columns, source_row_bytes, expected) in [
+            // The measured table: 200,000 rows, two columns.
+            (200_000, 1, 2, 12, Indexed),
+            (200_000, 39, 2, 12, Indexed),
+            (200_000, 128, 3, 47, Indexed),
+            (200_000, 300, 3, 47, Join),
+            // Few present keys keep the index however many keys are new.
+            (200_000, 1, 3, 47, Indexed),
+            // A tiny table is cheaper to join; a tie keeps the join.
+            (2, 1, 2, 12, Join),
+            (668, 1, 2, 12, Join),
+            (669, 1, 2, 12, Indexed),
+            // Wider rows cost more to take per present key.
+            (200_000, 39, 12, 400, Indexed),
+            (200_000, 60, 12, 400, Join),
+            (20_000, 39, 3, 12_300, Join),
+            // The boundary.
+            (1_000, 0, 2, 12, Indexed),
+            (0, 1, 2, 12, Join),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX, Join),
         ] {
+            let inputs = KeyedMergeCostInputs {
+                table_rows,
+                present_keys,
+                source_columns,
+                source_row_bytes,
+            };
             assert_eq!(
-                choose_keyed_merge_route(input, table),
+                choose_keyed_merge_route(inputs),
                 expected,
-                "{input} keys over {table} rows"
+                "{inputs:?}: indexed {} bytes, join {} bytes",
+                inputs.indexed_bytes(),
+                inputs.join_bytes()
             );
         }
     }
