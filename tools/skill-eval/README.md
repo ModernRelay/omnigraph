@@ -16,6 +16,11 @@ Agents get the skill as they do in the field, from `omnigraph skill show
 | `cli=builtin` | answers from the binary's built-in copy |
 | `new=DIR` | answers from the skill in `DIR`, so a rewrite is measured without rebuilding the CLI |
 
+Adding `,hint` to a `builtin` or `DIR` arm (`--arm new-hint=DIR,hint`) makes
+every failed `omnigraph` call, other than `omnigraph skill`, end with a line on
+stderr naming `omnigraph skill show`. It measures whether an error message that
+points at the skill gets agents to read it.
+
 Only a `builtin` arm runs binaries that still embed the skill. The other arms
 run copies of `omnigraph` and `omnigraph-server` with the skill's bytes blanked:
 control agents did find the real binary through the wrapper script and ran

@@ -445,13 +445,15 @@ def check_isolation():
 
     staged = stage_omnigraph()
     try:
-        arms = {"bare": "none", "old": str(HERE.parent.parent / "skills" / "omnigraph"), "cli": "builtin"}
+        arms = parse_arms(["bare=none", f"old={HERE.parent.parent / 'skills' / 'omnigraph'}", "cli=builtin",
+                           f"old-hint={HERE.parent.parent / 'skills' / 'omnigraph'},hint", "cli-hint=builtin,hint"])
         sources = stage_skills(arms, staged)
         real = {(staged / name).stat().st_ino for name in BINARIES}
-        for arm, source in sources.items():
+        for arm, spec in sources.items():
+            source = spec["skill"]
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
                 root = Path(tmp)
-                prepare_arm(source, root, staged)
+                prepare_arm(spec, root, staged)
                 files = [f for f in root.rglob("*") if f.is_file() or f.is_symlink()]
                 if str(staged) in "".join(f.read_text(errors="ignore") for f in (root / "bin").iterdir()
                                           if f.is_file() and not f.is_symlink()):
@@ -466,11 +468,17 @@ def check_isolation():
                     shown = subprocess.run([root / "lib" / "omnigraph", "skill", "show"], capture_output=True, text=True)
                     if shown.stdout.strip():
                         failures.append(f"{arm}: lib/omnigraph still answers `skill show`")
+                og = root / "bin" / "omnigraph"
+                for argv, want in ((["query", "--target", str(root / "missing.omni"), "-e", "x"], spec["hint"]),
+                                   (["--version"], False), (["skill", "show", "nope.md"], False)):
+                    r = subprocess.run([og, *argv], capture_output=True, text=True)
+                    if (HINT in r.stderr) != want:
+                        failures.append(f"{arm}: `omnigraph {argv[0]}` {'lacks' if want else 'carries'} the hint")
         kind = sandbox_kind()
         if kind:
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
                 root = Path(tmp)
-                prepare_arm("none", root, staged)
+                prepare_arm({"skill": "none", "hint": False}, root, staged)
                 shared = Path("/tmp") / f"og-eval-probe-{os.getpid()}"
                 shared.write_text("another run's file\n")
                 probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"',
@@ -529,33 +537,39 @@ def cmd_validate(args):
 # ---------------------------------------------------------------- run
 
 def parse_arms(specs):
-    """`NAME=none|builtin|DIR`: where the arm's `omnigraph skill` gets its answer."""
+    """`NAME=none|builtin|DIR[,hint]`: where the arm's `omnigraph skill` gets its
+    answer, and whether a failed `omnigraph` call points at it. Returns
+    {name: {"skill": none | builtin | directory, "hint": bool}}."""
     arms = {}
     for spec in specs:
-        name, sep, source = spec.partition("=")
-        if not sep or not name or name in arms:
-            sys.exit(f"bad or repeated arm {spec!r}; write NAME=none, NAME=builtin or NAME=DIR")
+        name, sep, rest = spec.partition("=")
+        source, _, opts = rest.partition(",")
+        if not sep or not name or name in arms or opts not in ("", "hint"):
+            sys.exit(f"bad or repeated arm {spec!r}; write NAME=none, NAME=builtin or NAME=DIR, "
+                     "each optionally followed by ,hint")
+        if opts and source == "none":
+            sys.exit(f"arm {name}: a hint needs a skill to point at")
         if source not in ("none", "builtin"):
             path = Path(source).expanduser().resolve()
             if not (path / "SKILL.md").is_file():
                 sys.exit(f"arm {name}: {path} has no SKILL.md")
             source = str(path)
-        arms[name] = source
+        arms[name] = {"skill": source, "hint": bool(opts)}
     return arms
 
 
 def stage_skills(arms, staged):
     """Copy each arm's skill directory beside the staged CLI (outside home, so the
     harness can read it; outside every run directory, so no agent can). A run
-    copies only its own arm's from here. Returns {arm: none | builtin | directory}."""
+    copies only its own arm's from here. Returns the arms with each directory
+    replaced by its staged copy."""
     out = {}
-    for name, source in arms.items():
-        if source in ("none", "builtin"):
-            out[name] = source
-            continue
-        dest = staged / "skills" / name
-        shutil.copytree(source, dest, ignore=shutil.ignore_patterns("evals", ".*"))
-        out[name] = str(dest)
+    for name, arm in arms.items():
+        out[name] = dict(arm)
+        if arm["skill"] not in ("none", "builtin"):
+            dest = staged / "skills" / name
+            shutil.copytree(arm["skill"], dest, ignore=shutil.ignore_patterns("evals", ".*"))
+            out[name]["skill"] = str(dest)
     return out
 
 
@@ -579,31 +593,40 @@ fi
 REFUSE_SKILL = """if [ "$1" = skill ]; then echo "error: unrecognized subcommand 'skill'" >&2; exit 2; fi
 """
 
+# A hinted arm's failed call (other than `omnigraph skill`) ends by naming the skill.
+HINT = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors"
 
-def prepare_arm(source, root, staged):
+
+def prepare_arm(arm, root, staged):
     """The arm's own corner of its run directory: an empty Claude config dir, a
     temporary directory, and a `bin/` whose `omnigraph` fits the arm. The
     builtin arm runs a binary that still carries the built-in skill; the others
     run `lib/omnigraph`, blanked, beside their `skill/`. Nothing of another arm,
-    and no unblanked binary, is under the run directory."""
+    and no unblanked binary, is under the run directory. A hinted arm's
+    `omnigraph` is a wrapper even for builtin, so that it can add the hint."""
+    source = arm["skill"]
     cfg = root / "claude-config"
     bindir = root / "bin"
     for d in (cfg, bindir, root / "tmp"):
         d.mkdir()
     for name in BINARIES[1:]:  # no skill subcommand: only which copy differs
         link_file(staged / name if source == "builtin" else staged / "blank" / name, bindir / name)
-    if source == "builtin":
+    if source == "builtin" and not arm["hint"]:
         link_file(staged / "omnigraph", bindir / "omnigraph")
         return cfg, bindir
     (root / "lib").mkdir()
-    link_file(staged / "blank" / "omnigraph", root / "lib" / "omnigraph")
-    if source == "none":
-        body = REFUSE_SKILL
+    link_file(staged / ("omnigraph" if source == "builtin" else "blank/omnigraph"), root / "lib" / "omnigraph")
+    if source in ("none", "builtin"):
+        body = REFUSE_SKILL if source == "none" else ""
     else:
         shutil.copytree(source, root / "skill")
         body = f'SKILL="{root / "skill"}"\n' + SERVE_SKILL
+    lib = root / "lib" / "omnigraph"
+    run = (f'"{lib}" "$@"; s=$?\n'
+           f'[ $s -eq 0 ] || [ "$1" = skill ] || echo "{HINT.replace("`", chr(92) + "`")}" >&2\n'
+           'exit $s\n') if arm["hint"] else f'exec "{lib}" "$@"\n'
     wrapper = bindir / "omnigraph"
-    wrapper.write_text("#!/bin/sh\n" + body + f'exec "{root / "lib" / "omnigraph"}" "$@"\n')
+    wrapper.write_text("#!/bin/sh\n" + body + run)
     wrapper.chmod(0o755)
     return cfg, bindir
 
@@ -1269,8 +1292,9 @@ def main():
     v.add_argument("tasks", nargs="*")
     r = sub.add_parser("run")
     r.add_argument("tasks", nargs="*")
-    r.add_argument("--arm", action="append", metavar="NAME=none|builtin|DIR",
-                   help=f"an arm and where its `omnigraph skill` answers from; repeat it "
+    r.add_argument("--arm", action="append", metavar="NAME=none|builtin|DIR[,hint]",
+                   help=f"an arm and where its `omnigraph skill` answers from; `,hint` makes a "
+                        f"failed `omnigraph` call name `omnigraph skill show`; repeat it "
                         f"(default: {' '.join(DEFAULT_ARMS)})")
     r.add_argument("--repeat", type=int, default=5, help="trials per task and arm")
     r.add_argument("--parallel", type=int, default=4)
