@@ -48,6 +48,7 @@ import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+CHECKOUT = HERE.parent.parent  # the repository: reference solutions, checks and unblanked builds
 TASKS = HERE / "tasks"
 FIXTURE = HERE / "fixture"
 FILES = HERE / "files"
@@ -198,6 +199,9 @@ def stage_omnigraph():
 SANDBOX = """(version 1)
 (allow default)
 (deny file-read* file-write* (subpath "{home}"))
+(deny file-read* file-write* (subpath "/Users"))
+(deny file-read* file-write* (subpath "/Volumes"))
+(deny file-read* file-write* (subpath "{checkout}"))
 (deny file-read* file-write* (subpath "{tmp}"))
 (deny file-read* file-write* (subpath "/private/tmp"))
 (allow file-read* file-write* (regex #"^/private/tmp/claude-"))
@@ -236,23 +240,60 @@ def jail(kind, root, claude, cmd):
     if kind == "sandbox-exec":
         rules = "".join(f'(deny file-read* file-write* process-exec* (literal "{h}"))\n' for h in hidden)
         profile = root / "sandbox.sb"
-        profile.write_text(SANDBOX.format(home=home, tmp=tmp, root=root, hidden=rules))
+        profile.write_text(SANDBOX.format(home=home, tmp=tmp, root=root, checkout=CHECKOUT, hidden=rules))
         return ["sandbox-exec", "-f", str(profile)] + cmd
-    # bwrap: the whole filesystem read-only, then the places that may hold
-    # something else hidden, then the run directory and what `claude` and `node`
-    # need back. Later mounts cover earlier ones.
+    # bwrap: an allow-list. Nothing is mounted but what SYSTEM_READ names (read-only,
+    # as symlinks where the host has them), `/dev` and `/proc`, the directories
+    # `claude` and `node` run from, and the run directory, so `outside_path` and
+    # the jail read one tuple. `/usr/local` is covered again after `/usr`.
     claude_dirs = {str(Path(claude).resolve().parent)}
     node = shutil.which("node")
     if node:
         claude_dirs.add(str(Path(node).resolve().parent))
-    args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", str(tmp), "--tmpfs", "/tmp", "--tmpfs", str(home), "--tmpfs", "/opt", "--tmpfs", "/usr/local"]
+    args = ["bwrap", *bwrap_namespace(), "--die-with-parent", "--dev", "/dev", "--proc", "/proc"]
+    for path in SYSTEM_READ:
+        if path in ("/dev", "/proc"):
+            continue
+        if os.path.islink(path):
+            args += ["--symlink", os.readlink(path), path]
+        elif os.path.exists(path):
+            args += ["--ro-bind", path, path]
+    args += ["--tmpfs", "/usr/local"]
     for d in sorted(claude_dirs):
         args += ["--ro-bind-try", d, d]
-    for h in hidden:
-        args += ["--ro-bind-try", "/dev/null", h]
+    mounted = (*SYSTEM_READ, *claude_dirs)
+    for h in hidden:  # only inside what is mounted: elsewhere it is not there to hide
+        if any(h == m or h.startswith(m + "/") for m in mounted):
+            args += ["--ro-bind-try", "/dev/null", h]
     args += ["--bind", str(root), str(root)]
     return args + ["--"] + cmd
+
+
+_BWRAP_NAMESPACE = []
+
+
+def bwrap_namespace():
+    """`bwrap` needs a user namespace of its own where the caller lacks
+    CAP_SYS_ADMIN (root in a container, an unprivileged user): `--unshare-user`
+    where the plain call fails, found once."""
+    if not _BWRAP_NAMESPACE:
+        for flags in ([], ["--unshare-user"]):
+            ok = subprocess.run(["bwrap", *flags, "--ro-bind", "/", "/", "--", "true"],
+                                capture_output=True).returncode == 0
+            if ok:
+                _BWRAP_NAMESPACE.append(flags)
+                break
+        else:
+            _BWRAP_NAMESPACE.append([])
+    return _BWRAP_NAMESPACE[0]
+
+
+def jail_error(kind, root, claude):
+    """Why an agent cannot start inside the jail, or "" when it can: one probe
+    shared by `run` (which refuses to start) and `validate`."""
+    r = subprocess.run(jail(kind, root, claude, ["/bin/sh", "-c", "ls bin; pwd"]),
+                       cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return "" if r.returncode == 0 else (r.stderr.strip()[-300:] or f"exit {r.returncode}")
 
 
 def sh(cmd, cwd, env, timeout=300):
@@ -433,17 +474,18 @@ def check_isolation():
                 shared = Path("/tmp") / f"og-eval-probe-{os.getpid()}"
                 shared.write_text("another run's file\n")
                 probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"',
-                          f'cat "{shared}"']
+                          f'cat "{shared}"',
+                          f'cat "{HERE}/tasks/{load_tasks()[0]["id"]}.toml"',
+                          f'cat "{CHECKOUT}/skills/omnigraph/SKILL.md"', f'ls "{CHECKOUT}"']
                 probes += [f'"{h}" --version' for h in ambient_omnigraph()]
                 for probe in probes:
                     cmd = jail(kind, root, sys.executable, ["/bin/sh", "-c", probe])
                     r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                     if r.returncode == 0 and r.stdout.strip():
                         failures.append(f"{kind}: `{probe}` succeeded inside the jail")
-                own = subprocess.run(jail(kind, root, sys.executable, ["/bin/sh", "-c", "ls bin; pwd"]),
-                                     cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-                if own.returncode:
-                    failures.append(f"{kind}: the run directory is not usable inside the jail: {own.stderr.strip()[-200:]}")
+                error = jail_error(kind, root, sys.executable)
+                if error:
+                    failures.append(f"{kind}: the run directory is not usable inside the jail: {error}")
                 shared.unlink()
         else:
             print("skip isolation inside the jail: this host has neither sandbox-exec nor bwrap")
@@ -686,6 +728,16 @@ RULE_CASES = [
     (["omnigraph export --target ./graph.omni > dump.jsonl", "read:/w/dump.jsonl"], {"no-dump-search": False}),
     (["omnigraph export --target ./graph.omni > dump.jsonl\npython3 - <<'PY'\nrows = [l for l in open('dump.jsonl')]\nPY"],
      {"no-dump-search": False}),
+    # A newline inside quotes, or after a `\`, does not end a command.
+    (["omnigraph query -e 'query q() {\n  match { $p: Person }\n  return { $p.name }\n}' --target ./graph.omni | grep core"],
+     {"filter-in-query": False}),
+    (["omnigraph query -e 'query q() {\n  match { $p: Person }\n  return { $p.name }\n}' --format jsonl \\\n  --target ./graph.omni | wc -l"],
+     {"filter-in-query": False}),
+    (["omnigraph query -e 'query q() {\n  match { $p: Person }\n  return { $p.name }\n}' --target ./graph.omni | jq -r '.rows[].name'"],
+     {"filter-in-query": True}),
+    (["omnigraph schema plan \\\n  --schema s.pg --target g && omnigraph schema apply \\\n  --schema s.pg --target g"],
+     {"plan-before-apply": True}),
+    (["omnigraph schema apply \\\n  --schema s.pg --target g"], {"plan-before-apply": False}),
 ]
 
 
@@ -721,27 +773,71 @@ NETWORK = re.compile(r"\bhttps?://(?!(?:127\.0\.0\.1|localhost|\[::1\])[:/\s'\"]
 HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
 
 
+def split_commands(cmd):
+    """The single commands of a shell call, split as the shell does: at `;`, `&&`,
+    `||` and a newline outside quotes. A newline inside quotes, a `\\` continuation
+    line and a heredoc body (through its terminator) stay in their command."""
+    segs, cur, quote, pending, i = [], [], None, [], 0
+
+    def end():
+        text = "".join(cur).strip()
+        if text:
+            segs.append(text)
+        cur.clear()
+
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(cmd):
+                i += 1
+                cur.append(cmd[i])
+            elif c == quote:
+                quote = None
+        elif c == "\\" and cmd[i + 1:i + 2] == "\n":
+            cur.append(" ")  # a continuation joins its lines
+            i += 1
+        elif c == "\\" and i + 1 < len(cmd):
+            cur.append(c + cmd[i + 1])
+            i += 1
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif c == "<" and cmd[i:i + 2] == "<<" and cmd[i + 2:i + 3] != "<" and (m := HEREDOC.match(cmd, i)):
+            pending.append(m.group(1))
+            cur.append(m.group(0))
+            i = m.end() - 1
+        elif c == "\n" and pending:
+            # the heredoc bodies that follow belong to this command
+            rest = cmd[i:].split("\n")[1:]
+            body = []
+            for term in pending:
+                while rest:
+                    line = rest.pop(0)
+                    body.append(line)
+                    if line.strip() == term:
+                        break
+            pending.clear()
+            cur.append("\n" + "\n".join(body))
+            i = len(cmd) - len("\n".join(rest)) - (1 if rest else 0) - 1
+            end()
+        elif c == "\n" or c == ";" or cmd[i:i + 2] in ("&&", "||"):
+            end()
+            i += 1 if c in "\n;" else 2
+            continue
+        else:
+            cur.append(c)
+        i += 1
+    end()
+    return segs
+
+
 def command_events(cmd, status):
     """One event per single command of a shell call. A call's exit status is the
     last command's, so `status` (filled in when the result arrives) belongs to
-    the last command, and the commands before it count as succeeded. Pipelines
-    and heredocs stay whole."""
-    segs, lines = [], cmd.split("\n")
-    while lines:
-        line = lines.pop(0)
-        m = HEREDOC.search(line)
-        if m:  # the body, through its terminator, belongs to this command
-            body = []
-            while lines:
-                body.append(lines.pop(0))
-                if body[-1].strip() == m.group(1):
-                    break
-            head, sep, tail = line.partition(m.group(0))
-            pieces = SEGMENT.split(head)
-            pieces[-1] = "\n".join([pieces[-1] + sep + tail] + body)
-        else:
-            pieces = SEGMENT.split(line)
-        segs += [seg for seg in pieces if seg.strip()]
+    the last command, and the commands before it count as succeeded. Pipelines,
+    quoted text and heredocs stay whole."""
+    segs = split_commands(cmd)
     return [{"text": seg, "status": status if i == len(segs) - 1 else {"ok": True}}
             for i, seg in enumerate(segs) if not HELP.search(seg)]
 
@@ -921,6 +1017,13 @@ def cmd_run(args):
     arms = parse_arms(args.arm or DEFAULT_ARMS)
     tasks = load_tasks(args.tasks)
     args.sandbox = sandbox_kind() if args.isolate else None
+    if args.sandbox:
+        with tempfile.TemporaryDirectory(prefix="og-eval-") as probe:
+            Path(probe, "bin").mkdir()
+            error = jail_error(args.sandbox, Path(probe), args.claude)
+        if error:
+            sys.exit(f"{args.sandbox} cannot start an agent on this host: {error}\n"
+                     "Fix that, or pass --no-sandbox to run without isolation.")
     if args.isolate and not args.sandbox:
         sys.exit("cannot isolate agents on this host: it has neither sandbox-exec (macOS) nor bwrap "
                  "(Linux). Install bwrap, or pass --no-sandbox to run without isolation; "

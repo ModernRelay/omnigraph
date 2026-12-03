@@ -45,17 +45,30 @@ tools are disabled; Bash can still reach the network, so the report lists any
 run that fetched something (a URL off this machine, `git clone`, a package
 install).
 
-macOS enforces the rule with `sandbox-exec` and Linux with `bwrap`. `run`
-refuses to start on a host with neither, unless you pass `--no-sandbox`. It
-records the tool in `meta.json`. The report lists every run that named an
-absolute path outside its run directory, or a `..` that leaves it, in any tool
-input: the words of a Bash command and the `file_path`, `path` and `pattern` of
-Read, Write, Edit, Grep and Glob. A run without isolation is still listed; it is
-not prevented. `validate` checks the layout of each arm's run directory and the
-escape cases the report must list, and where the host has a sandbox tool it runs
-the escapes inside it and requires them to fail. The `bwrap` path could not be
-run on the host that wrote this change, so it has been checked only up to the
-command it builds.
+On Linux `bwrap` enforces the rule as an allow-list: it mounts only the paths
+of `SYSTEM_READ` (the tuple the report's path check also reads), `/dev`,
+`/proc`, the directories `claude` and `node` run from, and the run directory.
+Nothing else exists in the jail, so a checkout or a build directory is not
+there to read. On macOS `sandbox-exec` starts from "allow everything" and
+denies the user's home, `/Users`, `/Volumes`, this checkout, the temporary
+directory's other entries and the user's installed Omnigraph binaries, so
+another path outside those stays readable there. Neither tool unshares the
+network: an agent can reach another run's server on `127.0.0.1`, and Bash can
+fetch from the network.
+
+`run` refuses to start on a host with neither tool, or where the tool cannot
+start an agent (`bwrap` without permission to create a namespace; it adds
+`--unshare-user` where that helps), unless you pass `--no-sandbox`. It records
+the tool in `meta.json`. The report lists every run that named an absolute path
+outside its run directory, or a `..` that leaves it, in any tool input: the
+words of a Bash command and the `file_path`, `path` and `pattern` of Read,
+Write, Edit, Grep and Glob. A run without isolation is still listed; it is not
+prevented. `validate` checks the layout of each arm's run directory and the
+escape cases the report must list, and where the host has a sandbox tool it
+starts an agent in the jail and runs escapes (the staging directory, the home,
+a shared `/tmp` file, the installed binaries, a task file and the skill in this
+checkout) that must fail. It ran under `bwrap` on Linux; the `sandbox-exec`
+path has not been run.
 
 ```bash
 python3 run.py validate          # every reference solution passes, no check passes untouched, rule cases and isolation hold
