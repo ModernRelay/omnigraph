@@ -318,11 +318,12 @@ pub struct Snapshot {
     /// Native ref of the live branch coordinator; named writes record it as fork owner.
     /// `None` on main and directly built test snapshots.
     native_branch: Option<String>,
-    /// Per-graph read caches (shared `Session` + held-handle cache), injected by
-    /// `Omnigraph::resolved_target` for live Branch reads so dataset opens reuse
-    /// handles (0 IO on a warm repeat) and one `Session`. `None` for write-prelude
-    /// snapshots, time-travel / Snapshot-id reads, and directly-built test
-    /// snapshots, which fall back to a plain open.
+    /// Per-graph read caches (shared `Session` + held-handle cache), attached by
+    /// `set_read_caches` for live Branch reads and by write paths that read
+    /// their base through the shared session, so dataset opens reuse handles
+    /// (0 IO on a warm repeat) and one `Session`. `None` for a write's base
+    /// until it attaches them, time-travel / Snapshot-id reads, and
+    /// directly-built test snapshots, which open at the recorded manifest.
     read_caches: Option<SnapshotReadCaches>,
     /// Table keys this view pins at a version the accepted contract it plans
     /// against was not published with: set by `bind_catalog_aliases` on a
@@ -887,8 +888,10 @@ impl Snapshot {
     }
 
     /// Attach per-graph read caches (shared `Session` + handle cache) so this
-    /// snapshot's dataset opens reuse handles and the session. Set by
-    /// `Omnigraph::resolved_target` for live Branch reads only.
+    /// snapshot's dataset opens reuse handles and the session. Set for live
+    /// branch reads, and by write paths that read their base through the
+    /// shared session. A snapshot without them opens each table at its
+    /// recorded manifest (`open_lance_dataset`).
     pub fn set_read_caches(&mut self, caches: SnapshotReadCaches) {
         self.read_caches = Some(caches);
     }

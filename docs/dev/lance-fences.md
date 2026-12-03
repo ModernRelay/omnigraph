@@ -860,17 +860,23 @@ of its transaction section through that location asks again. A registration
 records the manifest's path, size and ETag when its version is written, and a
 manifest object is written once with a put-if-absent and never rewritten.
 
-An open whose snapshot has no read caches
+`Snapshot::open_lance_dataset` decides by one fact: whether the snapshot
+carries read caches, which only `Snapshot::set_read_caches` attaches. An open
+through a snapshot without them
 (`instrumentation::open_pinned_dataset_at_recorded_manifest`, behind
-`open_dataset_entry_at_recorded_manifest`: a read pinned to a commit, the
-historical snapshots a merge opens, and a write's own snapshot, since only a
-live branch read gets read caches) owns a
+`open_dataset_entry_at_recorded_manifest`) owns a
 session that caches nothing and installs `lance_clone::pinned_commit_handler`,
 whose `resolve_version_location` returns that recorded location
 (`TableVersionMetadata::recorded_manifest`) for the one version whose V2
 manifest path the recorded path ends with at a path-component boundary;
 another version, dataset, branch or naming scheme, and a row without both size
-and ETag, resolve through Lance.
+and ETag, resolve through Lance. A read pinned to a commit and the historical
+snapshots a merge opens take this open, and so does a write's open through its
+base snapshot when that write does not attach the read caches. A live branch
+read, every write path that calls `set_read_caches` on its base, and a
+writer's staging base (`promotion::open_pinned_for_write`, which opens through
+the handle cache directly) use the shared session and handle cache instead,
+and keep the size request.
 
 Lance keeps the resolved location on the dataset, so a dataset opened this way
 reports the recorded size and ETag, not the store's, and passes the pin's
