@@ -1,0 +1,114 @@
+# issue: none
+# red_on: b81c7df8; every full-text predicate beside `order { nearest(...) }` failed with code internal: "Cannot have both nearest and full text search".
+# notes: A full-text predicate (`search`, `match_text`, `fuzzy`) on the binding a `nearest` ordering ranks is a filter like
+# notes: any other: the ranking covers only the rows it keeps. Unfiltered, the two nearest to [0, 1] are a and b; "blue fox"
+# notes: fails each predicate, so the answer is a and c. An `rrf()` whose nearest arm ranks the same binding obeys the same
+# notes: filter: d also passes it but is farther and has no "fox", so a (both arms) leads c (nearest arm only).
+# notes: Findings queue og-stress-nearest-beside-fulltext-predicate-refused.
+# notes: contract: read:4 (`nearest` applies the query's filters before it ranks).
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    body: String @index
+    v: Vector(2) @index
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"a","body":"red fox","v":[0.0,1.0]}}
+{"type":"Doc","data":{"slug":"b","body":"blue fox","v":[0.1,1.0]}}
+{"type":"Doc","data":{"slug":"c","body":"red hen","v":[0.5,0.5]}}
+{"type":"Doc","data":{"slug":"d","body":"red owl","v":[1.0,0.0]}}
+
+--- query
+query unfiltered() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.v, [0.0, 1.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"a"}
+{"d.slug":"b"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_beside_nearest() {
+    match {
+        $d: Doc
+        search($d.body, "red")
+    }
+    return { $d.slug }
+    order { nearest($d.v, [0.0, 1.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"a"}
+{"d.slug":"c"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_beside_nearest() {
+    match {
+        $d: Doc
+        match_text($d.body, "red")
+    }
+    return { $d.slug }
+    order { nearest($d.v, [0.0, 1.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"a"}
+{"d.slug":"c"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_beside_nearest() {
+    match {
+        $d: Doc
+        fuzzy($d.body, "rad", 1)
+    }
+    return { $d.slug }
+    order { nearest($d.v, [0.0, 1.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"a"}
+{"d.slug":"c"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_beside_rrf() {
+    match {
+        $d: Doc
+        search($d.body, "red")
+    }
+    return { $d.slug }
+    order { rrf(nearest($d.v, [0.0, 1.0]), bm25($d.body, "fox")) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"a"}
+{"d.slug":"c"}
+
+--- expect shape
+d.slug: String

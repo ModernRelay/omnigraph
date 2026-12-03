@@ -1,0 +1,1 @@
+- A `search`, `match_text` or `fuzzy` filter on the binding a `nearest` ordering ranks now filters the ranking, where before the query failed with code `internal`.

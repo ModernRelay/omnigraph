@@ -301,6 +301,15 @@ impl SearchMode {
     pub(super) fn eligible_ids(&self) -> Option<&[String]> {
         self.eligible_ids.as_ref().map(|ids| ids.0.as_slice())
     }
+
+    /// Whether the scan's full-text filters are its Lance scanner's search.
+    /// A scanner runs one search and a ranking takes it (Lance refuses a
+    /// full-text query beside `nearest`, and one beside `bm25` would add its
+    /// score to the ranking), so under either ranking the filters resolve to
+    /// id membership first.
+    pub(super) fn filters_search_on_scanner(&self) -> bool {
+        self.nearest.is_none() && self.bm25.is_none()
+    }
 }
 
 /// `rrf(a, b, k)` as the fusion runs it: the rank constant. The query's

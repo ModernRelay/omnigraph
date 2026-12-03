@@ -185,33 +185,35 @@ impl<'n> NodeRead<'n> {
                 hoisted_fts_queries.push(query);
             }
         }
-        let (fts_query, member_ids) = match (ranking, conjoin_fts_queries(hoisted_fts_queries)) {
-            (
-                Some(Bm25Target {
-                    property: prop,
-                    text,
-                }),
-                filter_query,
-            ) => {
-                let ids = match filter_query {
-                    Some(query) => Some(
-                        search_filter_member_ids(
-                            &ds,
-                            filter_expr.as_ref(),
-                            query,
-                            catalog.system_columns.id,
-                            memory,
-                        )
-                        .await?,
-                    ),
-                    None => None,
-                };
-                let ranking_query = FullTextSearchQuery::new(text.clone())
+        let filter_query = conjoin_fts_queries(hoisted_fts_queries);
+        let (scanner_filter_query, membership_query) = if search_mode.filters_search_on_scanner() {
+            (filter_query, None)
+        } else {
+            (None, filter_query)
+        };
+        let member_ids = match membership_query {
+            Some(query) => Some(
+                search_filter_member_ids(
+                    &ds,
+                    filter_expr.as_ref(),
+                    query,
+                    catalog.system_columns.id,
+                    memory,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let fts_query = match ranking {
+            Some(Bm25Target {
+                property: prop,
+                text,
+            }) => Some(
+                FullTextSearchQuery::new(text.clone())
                     .with_column(prop.clone())
-                    .map_err(|error| OmniError::storage_context("fts with_column", error))?;
-                (Some(ranking_query), ids)
-            }
-            (None, filter_query) => (filter_query, None),
+                    .map_err(|error| OmniError::storage_context("fts with_column", error))?,
+            ),
+            None => scanner_filter_query,
         };
         if let Some(ids) = &member_ids {
             let in_list = id_in_list_expr(ids, catalog.system_columns.id);
@@ -925,10 +927,12 @@ pub(super) fn scan_output_schema(
         .query_node_type(type_name)
         .ok_or_else(|| OmniError::manifest(format!("unknown node type '{}'", type_name)))?;
     let nearest = search_mode.nearest.is_some();
-    let mut scores_fts = search_mode.bm25.is_some();
+    let mut filters_search = false;
     for filter in filters {
-        scores_fts |= search_filter_query(filter, params)?.is_some();
+        filters_search |= search_filter_query(filter, params)?.is_some();
     }
+    let scores_fts =
+        search_mode.bm25.is_some() || (filters_search && search_mode.filters_search_on_scanner());
     let columns = ScanColumns::new(
         node_type,
         SearchColumns {
