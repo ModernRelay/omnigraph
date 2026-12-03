@@ -393,8 +393,8 @@ is passed through, not misdirected.
 **The two slot scopes.** `Storage<B>` has two implementations, chosen per seam:
 `Global` (a `RwLock<Option<Arc<B>>>` in the static, `B: Send + Sync`; the
 lock-free `ArcSwapOption` cannot hold an unsized `Arc<dyn Trait>`) for the
-`Decide` seams, `STORAGE` and `OBJECT_STORE`; `ThreadLocal` for `CLOCK`, `IDS`
-and `GATE`, installed once per actor thread. The choice follows where each
+`Decide` seams, `STORAGE`, `OBJECT_STORE` and `PUBLISHER`; `ThreadLocal` for
+`CLOCK`, `IDS` and `GATE`, installed once per actor thread. The choice follows where each
 seam is crossed. 55 of the 157 failpoints tests are `multi_thread` and cross
 their site on a spawned worker (`crates/omnigraph/tests/failpoints.rs:983-1009`),
 and Lance's calls arrive on pool threads (`crates/omnigraph-dst/src/lance_faults.rs:181`
@@ -437,6 +437,7 @@ Under `ThreadLocal` the installed value need not be `Send` or `Sync`, so
 | `GateHook` | the existing `TurnHook` contract from `dst_gate.rs` | `GATE` |
 | `DecorateStorage` | `wrap(&self, Arc<dyn StorageAdapter>) -> Arc<dyn StorageAdapter>`, once per handle | `STORAGE` |
 | `DecorateObjectStore` | `wrap(&self, Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>`, once per call | `OBJECT_STORE` |
+| `DecoratePublisher` | `wrap(&self, Arc<dyn ManifestBatchPublisher>, &PublisherSite) -> Arc<dyn ManifestBatchPublisher>`, once where a coordinator's publisher is chosen | `PUBLISHER` |
 
 `decide` runs once per crossing, may block and may have side effects; any
 counting lives in the installed value's own state, not in the seam.
@@ -804,8 +805,9 @@ message and ignores what follows.
   byte-identically.
 - Every decision seam is declared beside a site and indexed by its crate's
   catalog; every catalog entry has a site, and the entry's `site()` is the
-  declaration the compiler recorded. The five non-decision seams (`CLOCK`, `IDS`, `GATE`, `STORAGE`,
-  `OBJECT_STORE`) are statics the harness names directly.
+  declaration the compiler recorded. The six non-decision seams (`CLOCK`, `IDS`, `GATE`, `STORAGE`,
+  `OBJECT_STORE`, `PUBLISHER`) are statics. The harness names the first five directly;
+  `PUBLISHER` holds a value built in the catalog crate, which the harness does not name.
 
 ## Compatibility and reversibility
 
@@ -1020,12 +1022,12 @@ behind the scheme; it re-pins scenarios and is its own decision.
 - Whether any cluster seam ever becomes reachable from a GQ step, which is the
   only reason the runner would read a second catalog.
 - Whether a seam's kind (decision site, decorator, value source, hook) becomes
-  listed metadata beside `op` and `effects`, so one listing covers the five
+  listed metadata beside `op` and `effects`, so one listing covers the six
   non-decision seams and the runner refuses a `--- seam` naming a decorator
   by rule rather than by absence from `ALL`. Today the kind is the behavior
   type parameter only; the reader that would justify the field is a unified
   listing, and the `dst`/`failpoints` feature split between the catalog and
-  those five statics is the cost to settle first.
+  those six statics is the cost to settle first.
 - Store effects are a second set on the catalog entry, not variants of
   `Effect`; whether they join `Effect` once more than one exists is left
   open, and `crossed()` accepts either shape.
@@ -1118,3 +1120,17 @@ behind the scheme; it re-pins scenarios and is its own decision.
   under a wrong object name, which no engine line produces and no `fail` or
   `skip` can plant, and the DST target ran without the decoration the nightly
   runs with, so a store fault the nightly can inject had no case form.
+- 2026-12-03, the publisher seam: a sixth non-decision seam, `PUBLISHER`, with
+  the behavior trait `DecoratePublisher`, declared in
+  `crates/omnigraph-catalog/src/publisher_seam.rs` by the RFC
+  [Infrastructure for specialized storage formats: the catalog writer](2026-12-02-infrastructure-for-specialized-storage-formats.md),
+  §The publisher seam. It is a decoration with `STORAGE`'s shape and a
+  `Global` slot, consulted where a coordinator's publisher is chosen. Its
+  value is code of the catalog crate, since the engine may not re-export
+  `ManifestBatchPublisher`. Replaced sentences: in §Design, "the `Decide`
+  seams, `STORAGE` and `OBJECT_STORE`" in **The two slot scopes**, and the
+  behavior traits table, which gains the `DecoratePublisher` row; in
+  §Invariants, "The five non-decision seams (`CLOCK`, `IDS`, `GATE`,
+  `STORAGE`, `OBJECT_STORE`) are statics the harness names directly"; in
+  §Unresolved questions, "one listing covers the five non-decision seams" and
+  "those five statics".

@@ -3,7 +3,7 @@ rfc: "2026-12-02-infrastructure-for-specialized-storage-formats"
 title: "Infrastructure for specialized storage formats: the catalog writer"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: in-progress
 authors:
   - azimafroozeh
 created: 2026-12-02
