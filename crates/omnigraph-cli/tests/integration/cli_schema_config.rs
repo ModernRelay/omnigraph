@@ -266,7 +266,7 @@ fn a_failure_ends_with_the_skill_hint() {
             true,
         ),
         (vec!["--unknown-option"], true),
-        (vec!["skill", "shwo"], true),
+        (vec!["skill", "list"], true),
         (vec!["skill", "show", "references/absent.md"], false),
         (vec!["snapshot", "--target", graph], false),
     ] {
