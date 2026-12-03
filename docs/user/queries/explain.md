@@ -111,7 +111,14 @@ each outer row. The planner chooses `key_set` only for a block that reads
 nothing of the outer rows but that identity, and only when its row estimate is
 lower; it then records the pass `anti_join_strategy` and the statistic
 `anti_join_rows($x)` with both estimates. Either strategy returns the same
-rows. These downstream
+rows. The row also carries `fallback`, the path the run may take to the kept
+rows instead of its first input: `id_lookup` on an `exists` block (`count {…}
+> 0` and its equivalents included) under `key_set` whose first input is the
+unranked table scan of the block's binding with no full-text filter (every
+key the block's pattern reaches names a row that scan keeps), over a table
+whose id index covers all of it (`index build` or `optimize` builds it; a
+load alone does not), `null` on every other block. Which side ran is in the [`profile`](#profile) rows.
+These downstream
 row keys follow the arm's score and fused node ID; selected edges use
 `$e.@type` before `$e.@id`. Fusion still scores the ranked node by its ID and
 appends the fused score as `<binding>._rrf`. A
@@ -228,7 +235,10 @@ and its operator's JSON report in `detail`:
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
 `id_lookup` on the `HashJoinExec` of a `HashJoin`, `csr` or `indexed_scan`
-on the `ExpandExec` of an `Expand`, the mode the traversal ended on. After
+on the `ExpandExec` of an `Expand`, the mode the traversal ended on, and
+`sequential` or `id_lookup` on the `AntiJoinMaskExec` of an `AntiJoin` whose
+`fallback` is `id_lookup`: whether the block read its outer scan whole or
+fetched the rows of its pattern's distinct keys by id. After
 the node rows, one row per search decision the run took within its plan's
 declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 `postfilter` or `proven_empty`, with its `fallback`, `forced`, `eligible` and

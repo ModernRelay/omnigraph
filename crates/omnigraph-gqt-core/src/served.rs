@@ -533,6 +533,7 @@ impl ServerClient {
 
     async fn load(&self, branch: &str, mode: LoadMode, data: String) -> Result<(), String> {
         let request = IngestRequest {
+            check: None,
             branch: Some(branch.to_string()),
             from: None,
             mode: Some(mode),
@@ -864,6 +865,7 @@ impl ServedSession {
             }
             SessionKind::Load(recipe) => {
                 let request = IngestRequest {
+                    check: None,
                     branch: Some(op.branch.clone()),
                     from: None,
                     mode: Some(recipe.mode),

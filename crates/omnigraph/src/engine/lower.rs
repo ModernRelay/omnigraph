@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::planned_scans::PlannedScans;
+
 use arrow_array::{Array, StringArray};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::datasource::sink::DataSinkExec;
@@ -34,7 +36,7 @@ use omnigraph_planner::{
     HydratedBinding, Lower, NodeId, PhysicalNode, PhysicalPlan, PlanError, Predicate,
     ROW_ADDRESS_PREFIX, RankArm, RankFuseFields, RankKind, RankedAccess, RuntimeFilterKind,
     RuntimeFilterSpec, ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields,
-    ValueTable,
+    ValueTable, outer_scan_of,
 };
 
 use super::adapters::{GqProjectionExpr, LoweringId, Projected};
@@ -42,9 +44,9 @@ use super::exact_aggregate::{EXACT_CARRIER, ExactIntegerUdaf};
 use super::operators::{
     AntiJoinMaskExec, ArmOrder, CatalogueExec, ContainsJoinExec, CrossJoinExec, CsvSourceExec,
     ExpandExec, ExpandExecution, ExpandStep, FilterExec, GraphEnv, HashJoinExec, HydrateExec,
-    LanceFragmentSink, LimitExec, LookupSpec, MetadataCountExec, OuterReferenceExec, OuterSlot,
-    ProjectionExec, RankFuseExec, RuntimeFilterSlot, ScanExec, ScanSource, SortExec, SortKey,
-    ValidateExec, fresh_tag_column, tagged_schema,
+    KeptByKeys, LanceFragmentSink, LimitExec, LookupSpec, MetadataCountExec, OuterReferenceExec,
+    OuterSlot, ProjectionExec, RankFuseExec, RuntimeFilterSlot, ScanExec, ScanSource, SortExec,
+    SortKey, ValidateExec, fresh_tag_column, tagged_schema,
 };
 use super::*;
 use crate::loader::LoadMode;
@@ -67,6 +69,8 @@ pub(super) struct Lowering<'a> {
     pub(super) graph_index: &'a Arc<GraphIndexHandle>,
     pub(super) catalog: &'a Arc<Catalog>,
     pub(super) load: Option<&'a LoadFacts>,
+    /// The Lance plans planning built, for the lowered scans to take.
+    pub(super) planned: &'a PlannedScans,
 }
 
 pub(super) struct Lowered {
@@ -116,6 +120,7 @@ impl<'a> Lowering<'a> {
             graph_index: &context.graph_index,
             catalog: context.catalog,
             load: context.load,
+            planned: &context.planned,
         }
     }
 
@@ -324,6 +329,7 @@ impl<'a> Lowering<'a> {
             lookup.snapshot,
             lookup.catalog,
         )
+        .map(|scan| scan.with_planned_scans(self.planned.clone()))
     }
 
     /// The edge the bulk CSR degree answers for a row-count block: one
@@ -882,10 +888,12 @@ impl Lower for Walk<'_, '_> {
             OmniError::manifest_internal("AntiJoin closed with no outer scope open".to_string())
         })?;
         let PhysicalNode::AntiJoin {
+            input: outer_id,
             inner: inner_id,
             predicate,
             aggregate,
             strategy,
+            fallback,
             ..
         } = self.lowering.node(id)?
         else {
@@ -906,6 +914,24 @@ impl Lower for Walk<'_, '_> {
                 .bulk_row_count(*inner_id, outer_var, predicate)?,
             AntiJoinStrategy::KeySet => None,
         };
+        let kept_by_keys = match fallback {
+            None => None,
+            Some(_) => {
+                let outer_scan = outer_scan_of(self.lowering.plan, *outer_id, outer_var);
+                let spec = outer_scan
+                    .map(|spec| self.lowering.lookup(spec))
+                    .transpose()?;
+                let table_rows = outer_scan.and_then(|spec| {
+                    self.lowering
+                        .snapshot
+                        .and_then(|snapshot| snapshot.dataset(&spec.table.type_key))
+                        .map(|dataset| dataset.entity_count)
+                });
+                KeptByKeys::declared(
+                    *fallback, *strategy, predicate, &outer, outer_var, spec, table_rows,
+                )?
+            }
+        };
         let mask = AntiJoinMaskExec::new(
             outer,
             inner,
@@ -917,6 +943,7 @@ impl Lower for Walk<'_, '_> {
             scope.slot,
             *strategy,
             bulk,
+            kept_by_keys,
             Arc::clone(self.lowering.catalog),
             Arc::clone(self.lowering.graph_index),
         );
