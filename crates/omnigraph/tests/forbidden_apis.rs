@@ -1224,6 +1224,7 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".commit_changes_with_intent_and_expected(", 1, WriteProtocol::Exact("publisher gateway")),
     ("db/graph_coordinator.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/lib.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
+    ("omnigraph-catalog/publisher_seam.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("omnigraph-catalog/unpublished.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("publication of an unpublished commit: its recorded changes through the ordinary publisher under the captured authority, required to allocate the candidate's own id")),
     ("db/omnigraph/table_ops.rs", ".commit_updates_with_actor_with_expected(", 2, WriteProtocol::TestOnly),
     ("db/omnigraph.rs", ".write_text_if_absent(", 2, WriteProtocol::Composed("bootstrap init claim + owned local-root create-if-absent probe")),
@@ -1250,6 +1251,7 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
+    ("omnigraph-catalog/publisher_seam.rs", ".publish_rows(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
@@ -3689,6 +3691,8 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "lib.rs: omnigraph_core::dst_gate",
     "lib.rs: omnigraph_core::dst_ids",
     "lib.rs: omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION",
+    "publisher_seam.rs: omnigraph_catalog::publisher_seam::Forwarder",
+    "publisher_seam.rs: omnigraph_catalog::publisher_seam::PUBLISHER",
     "seams.rs: omnigraph_core::seams::Behavior",
     "seams.rs: omnigraph_core::seams::Counted",
     "seams.rs: omnigraph_core::seams::Decide",
@@ -6131,4 +6135,748 @@ fn test_util_pin_allows_only_the_two_test_crate_enables() {
         ],
         "each allowance names one enabler and one enabled crate, and every other crate is refused"
     );
+}
+
+const FIRST_PUBLISHER: &str = "GraphNamespacePublisher";
+
+/// The functions outside test-gated code that call the first publisher's one
+/// constructor: the select place, and the two that hand back a publisher of
+/// `main`.
+const FIRST_PUBLISHER_CONSTRUCTOR_CALLERS: &[&str] = &[
+    "omnigraph-catalog/lib.rs: ManifestCoordinator::default_batch_publisher",
+    "omnigraph-catalog/publisher.rs: GraphNamespacePublisher::main_sibling",
+    "omnigraph-catalog/publisher.rs: ManifestBatchPublisher::main_publisher",
+];
+
+/// The functions outside test-gated code that hold a struct literal of the
+/// first publisher.
+const FIRST_PUBLISHER_LITERAL_HOLDERS: &[&str] = &[
+    "omnigraph-catalog/publisher.rs: GraphNamespacePublisher::bound_to_admission",
+    "omnigraph-catalog/publisher.rs: GraphNamespacePublisher::main_sibling",
+    "omnigraph-catalog/publisher.rs: GraphNamespacePublisher::new_with_session",
+];
+
+/// Where a file builds the first publisher outside test-gated code: who
+/// declares a function of the constructor's name, who calls one, and who
+/// holds a struct literal of the type, `Self` read inside its `impl` blocks.
+#[derive(Default)]
+struct FirstPublisherBuilds {
+    label: String,
+    owner: Option<String>,
+    function: Option<String>,
+    constructors: BTreeSet<String>,
+    constructor_callers: BTreeSet<String>,
+    literal_holders: BTreeSet<String>,
+}
+
+impl FirstPublisherBuilds {
+    fn site(&self) -> String {
+        let function = self.function.as_deref().unwrap_or("<no function>");
+        match &self.owner {
+            Some(owner) => format!("{}: {owner}::{function}", self.label),
+            None => format!("{}: {function}", self.label),
+        }
+    }
+
+    fn in_owner(
+        &mut self,
+        attributes: &[Attribute],
+        owner: Option<String>,
+        body: impl FnOnce(&mut Self),
+    ) {
+        if cfg_requires_test(attributes) {
+            return;
+        }
+        let outer = std::mem::replace(&mut self.owner, owner);
+        body(self);
+        self.owner = outer;
+    }
+
+    fn in_function(
+        &mut self,
+        attributes: &[Attribute],
+        name: &syn::Ident,
+        body: impl FnOnce(&mut Self),
+    ) {
+        if cfg_requires_test(attributes) {
+            return;
+        }
+        let outer = self.function.replace(name.to_string());
+        if name == "new_with_session" {
+            self.constructors.insert(self.site());
+        }
+        body(self);
+        self.function = outer;
+    }
+}
+
+impl<'ast> Visit<'ast> for FirstPublisherBuilds {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let owner = type_final_ident(&node.self_ty).map(ToString::to_string);
+        self.in_owner(&node.attrs, owner, |builds| {
+            visit::visit_item_impl(builds, node)
+        });
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        self.in_owner(&node.attrs, Some(node.ident.to_string()), |builds| {
+            visit::visit_item_trait(builds, node)
+        });
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.in_function(&node.attrs, &node.sig.ident, |builds| {
+            visit::visit_item_fn(builds, node)
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.in_function(&node.attrs, &node.sig.ident, |builds| {
+            visit::visit_impl_item_fn(builds, node)
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.in_function(&node.attrs, &node.sig.ident, |builds| {
+            visit::visit_trait_item_fn(builds, node)
+        });
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let constructor = node
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "new_with_session");
+        if constructor {
+            self.constructor_callers.insert(self.site());
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        let first = node.path.segments.last().is_some_and(|segment| {
+            segment.ident == FIRST_PUBLISHER
+                || (segment.ident == "Self" && self.owner.as_deref() == Some(FIRST_PUBLISHER))
+        });
+        if first {
+            self.literal_holders.insert(self.site());
+        }
+        visit::visit_expr_struct(self, node);
+    }
+}
+
+#[test]
+fn the_first_publisher_is_built_in_its_registered_functions_alone() {
+    let src = engine_src_root();
+    let mut builds = FirstPublisherBuilds::default();
+    for (relative, file) in labeled_scan_files(&src, true) {
+        if !relative.starts_with("omnigraph-catalog/") {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        builds.label = relative.clone();
+        builds.visit_file(&parse_rust_source(&contents, &relative));
+    }
+    let listed = |sites: &[&str]| {
+        sites
+            .iter()
+            .map(|site| site.to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        builds.constructors,
+        listed(&["omnigraph-catalog/publisher.rs: GraphNamespacePublisher::new_with_session"]),
+        "the pin reads a call by the constructor's name, so one function of the catalog crate bears it"
+    );
+    assert_eq!(
+        builds.constructor_callers,
+        listed(FIRST_PUBLISHER_CONSTRUCTOR_CALLERS),
+        "a coordinator gets its publisher at the select place: a new function that calls the \
+         first publisher's constructor is a second place that chooses"
+    );
+    assert_eq!(
+        builds.literal_holders,
+        listed(FIRST_PUBLISHER_LITERAL_HOLDERS),
+        "a struct literal of the first publisher builds one past its constructor"
+    );
+}
+
+#[test]
+fn first_publisher_pin_reads_self_and_skips_test_gated_code() {
+    let source = r#"
+        struct GraphNamespacePublisher { a: u8 }
+        struct Other { a: u8 }
+        impl GraphNamespacePublisher {
+            fn new_with_session() -> Self { Self { a: 0 } }
+            #[cfg(any(test, feature = "test-util"))]
+            fn new() -> Self { Self::new_with_session() }
+            #[cfg(test)]
+            fn new_holding() -> Self { Self { a: 1 } }
+            fn sibling(&self) -> Self { Self { ..Self::new_with_session() } }
+        }
+        impl Other {
+            fn make() -> Self { Self { a: 2 } }
+            fn first() -> GraphNamespacePublisher { <GraphNamespacePublisher>::new_with_session() }
+        }
+        trait Publisher {
+            fn main() -> GraphNamespacePublisher { GraphNamespacePublisher::new_with_session() }
+        }
+        fn free() -> GraphNamespacePublisher { GraphNamespacePublisher { a: 3 } }
+        #[cfg(test)]
+        mod tests {
+            fn fake() -> super::GraphNamespacePublisher { super::GraphNamespacePublisher { a: 4 } }
+        }
+    "#;
+    let mut builds = FirstPublisherBuilds {
+        label: "fixture.rs".to_string(),
+        ..FirstPublisherBuilds::default()
+    };
+    builds.visit_file(&parse_rust_source(source, "fixture.rs"));
+    let found = |sites: &BTreeSet<String>| sites.iter().cloned().collect::<Vec<_>>();
+    assert_eq!(
+        found(&builds.constructors),
+        ["fixture.rs: GraphNamespacePublisher::new_with_session"]
+    );
+    assert_eq!(
+        found(&builds.constructor_callers),
+        [
+            "fixture.rs: GraphNamespacePublisher::sibling",
+            "fixture.rs: Other::first",
+            "fixture.rs: Publisher::main",
+        ],
+        "a call is read by the constructor's name, through `Self` and a qualified path alike"
+    );
+    assert_eq!(
+        found(&builds.literal_holders),
+        [
+            "fixture.rs: GraphNamespacePublisher::new_with_session",
+            "fixture.rs: GraphNamespacePublisher::sibling",
+            "fixture.rs: free",
+        ],
+        "`Self` is the first publisher inside its own `impl` blocks alone"
+    );
+}
+
+/// The features that install a seam's value or arm one: a build with any of
+/// them on is a harness build.
+const HARNESS_FEATURES: &[&str] = &["dst", "failpoints", "decide", "install"];
+
+/// The packages that turn a harness feature on through a regular dependency
+/// or a default feature, directly or through one another: both unpublished
+/// test crates.
+const REGULAR_HARNESS_ENABLERS: &[&str] = &["omnigraph-dst", "omnigraph-gqt"];
+
+/// The packages a release archive is built from: the `-p` arguments of the
+/// release workflow's `cargo build --release` step.
+fn release_packages() -> Vec<String> {
+    let workflow = engine_src_root()
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("the engine crate lives two levels below the workspace root")
+        .join(".github/workflows/build-release-archives.yml");
+    let text = std::fs::read_to_string(&workflow)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", workflow.display()));
+    let packages = text
+        .lines()
+        .filter(|line| line.contains("cargo build --release"))
+        .flat_map(|line| {
+            let words = line.split_whitespace().collect::<Vec<_>>();
+            words
+                .windows(2)
+                .filter(|pair| pair[0] == "-p")
+                .map(|pair| pair[1].to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !packages.is_empty(),
+        "{} builds no package with `cargo build --release -p`",
+        workflow.display()
+    );
+    packages
+}
+
+/// Every way `(label, Cargo.toml text)` pairs let a harness feature into a
+/// regular build: an enabler `REGULAR_HARNESS_ENABLERS` does not name, a named
+/// one that enables nothing, and a release package that reaches an enabler.
+fn harness_feature_violations(
+    manifests: &[(String, String)],
+    release_packages: &[String],
+) -> Vec<String> {
+    let parsed = manifests
+        .iter()
+        .map(|(label, text)| {
+            let value = toml::from_str::<toml::Value>(text)
+                .unwrap_or_else(|error| panic!("{label} is not TOML: {error}"));
+            (label.as_str(), value)
+        })
+        .collect::<Vec<_>>();
+    let package_name = |manifest: &toml::Value| {
+        manifest
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+    };
+    let members = parsed
+        .iter()
+        .filter_map(|(_, manifest)| package_name(manifest))
+        .collect::<BTreeSet<_>>();
+    let workspace_packages = parsed
+        .iter()
+        .filter_map(|(_, manifest)| {
+            manifest
+                .get("workspace")?
+                .get("dependencies")?
+                .as_table()
+                .cloned()
+        })
+        .flatten()
+        .map(|(key, spec)| {
+            let package = spec
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(&key)
+                .to_string();
+            (key, package)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let package_of = |key: &str, spec: &toml::Value| {
+        let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+        spec.get("package")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                inherited
+                    .then(|| workspace_packages.get(key).cloned())
+                    .flatten()
+            })
+            .unwrap_or_else(|| key.to_string())
+    };
+    let regular_tables = |manifest: &toml::Value| {
+        let sections = ["dependencies", "build-dependencies"];
+        let mut tables = Vec::new();
+        for section in sections {
+            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                tables.push((section.to_string(), table.clone()));
+            }
+        }
+        if let Some(table) = manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml::Value::as_table)
+        {
+            tables.push(("workspace.dependencies".to_string(), table.clone()));
+        }
+        for (target, spec) in manifest
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+        {
+            for section in sections {
+                if let Some(table) = spec.get(section).and_then(toml::Value::as_table) {
+                    tables.push((format!("target.{target}.{section}"), table.clone()));
+                }
+            }
+        }
+        tables
+    };
+    let default_entries = |manifest: &toml::Value| {
+        let table = manifest.get("features").and_then(toml::Value::as_table);
+        let mut seen = BTreeSet::new();
+        let mut pending = vec!["default".to_string()];
+        let mut entries = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            for entry in table
+                .and_then(|table| table.get(&name))
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+            {
+                entries.insert(entry.to_string());
+                if !entry.contains('/') && !entry.starts_with("dep:") {
+                    pending.push(entry.to_string());
+                }
+            }
+        }
+        entries
+    };
+
+    let mut violations = Vec::new();
+    let mut enables = BTreeMap::<String, Vec<String>>::new();
+    let mut regular_dependencies = BTreeMap::<String, BTreeSet<String>>::new();
+    for (label, manifest) in &parsed {
+        let mut found = Vec::new();
+        let mut dependencies = BTreeSet::new();
+        for (section, table) in regular_tables(manifest) {
+            for (key, spec) in &table {
+                let package = package_of(key, spec);
+                if !members.contains(&package) {
+                    continue;
+                }
+                dependencies.insert(package);
+                for feature in spec
+                    .get("features")
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .filter(|feature| HARNESS_FEATURES.contains(feature))
+                {
+                    found.push(format!("{label}: [{section}] `{key}` enables `{feature}`"));
+                }
+            }
+        }
+        for entry in default_entries(manifest) {
+            let feature = entry.rsplit('/').next().unwrap_or(&entry);
+            if HARNESS_FEATURES.contains(&feature) {
+                found.push(format!("{label}: [features] `default` enables `{entry}`"));
+            }
+        }
+        match package_name(manifest) {
+            Some(name) => {
+                regular_dependencies.insert(name.clone(), dependencies);
+                if !found.is_empty() {
+                    enables.insert(name, found);
+                }
+            }
+            None => violations.extend(found),
+        }
+    }
+
+    let mut enablers = enables.keys().cloned().collect::<BTreeSet<_>>();
+    loop {
+        let before = enablers.len();
+        for (name, dependencies) in &regular_dependencies {
+            if dependencies
+                .iter()
+                .any(|package| enablers.contains(package))
+            {
+                enablers.insert(name.clone());
+            }
+        }
+        if enablers.len() == before {
+            break;
+        }
+    }
+    for name in &enablers {
+        if REGULAR_HARNESS_ENABLERS.contains(&name.as_str()) {
+            continue;
+        }
+        match enables.get(name) {
+            Some(found) => violations.extend(found.iter().cloned()),
+            None => violations.push(format!(
+                "`{name}` reaches a harness enabler through its regular dependencies"
+            )),
+        }
+    }
+    for name in REGULAR_HARNESS_ENABLERS {
+        if !enablers.contains(*name) {
+            violations.push(format!(
+                "`{name}` is exempt and turns no harness feature on"
+            ));
+        }
+    }
+    for package in release_packages {
+        if !members.contains(package) {
+            violations.push(format!(
+                "release package `{package}` is not a workspace member"
+            ));
+        }
+        let mut closure = BTreeSet::new();
+        let mut pending = vec![package.clone()];
+        while let Some(next) = pending.pop() {
+            if closure.insert(next.clone()) {
+                pending.extend(
+                    regular_dependencies
+                        .get(&next)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
+        }
+        for enabler in closure.intersection(&enablers) {
+            violations.push(format!(
+                "release package `{package}` reaches the harness enabler `{enabler}`"
+            ));
+        }
+    }
+    violations
+}
+
+/// A release archive holds no seam installer: only a build with `dst` on both
+/// installs and consults the publisher seam, and no release package's regular
+/// dependency closure turns `dst`, `failpoints`, `decide` or `install` on.
+#[test]
+fn harness_features_stay_out_of_the_release_archives() {
+    let violations = harness_feature_violations(&workspace_manifests(), &release_packages());
+    assert!(
+        violations.is_empty(),
+        "a regular dependency or a default feature turns a harness feature on outside the two \
+         exempt test crates (`REGULAR_HARNESS_ENABLERS`), or a release package reaches one:\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+#[test]
+fn harness_pin_refuses_an_unnamed_enabler_and_a_release_route() {
+    let manifest = |label: &str, text: &str| (label.to_string(), text.to_string());
+    let engine = manifest(
+        "engine/Cargo.toml",
+        "[package]\nname = \"omnigraph-engine\"\n[features]\ndst = []\nfailpoints = []\n",
+    );
+    let dst = manifest(
+        "dst/Cargo.toml",
+        "[package]\nname = \"omnigraph-dst\"\n[features]\ndefault = [\"failpoints\"]\n\
+         failpoints = [\"omnigraph-engine/failpoints\"]\n[dependencies]\n\
+         omnigraph-engine = { path = \"../engine\", features = [\"dst\"] }\n",
+    );
+    let gqt = manifest(
+        "gqt/Cargo.toml",
+        "[package]\nname = \"omnigraph-gqt\"\n[dependencies]\n\
+         omnigraph-dst = { path = \"../dst\" }\n",
+    );
+    let server = manifest(
+        "server/Cargo.toml",
+        "[package]\nname = \"omnigraph-server\"\n[dependencies]\n\
+         omnigraph-engine = { path = \"../engine\" }\n[dev-dependencies]\n\
+         omnigraph-gqt = { path = \"../gqt\" }\n\
+         omnigraph = { package = \"omnigraph-engine\", path = \"../engine\", features = [\"failpoints\"] }\n",
+    );
+    let release = ["omnigraph-server".to_string(), "omnigraph-cli".to_string()];
+    assert_eq!(
+        harness_feature_violations(
+            &[engine.clone(), dst.clone(), gqt.clone(), server],
+            &release[..1]
+        ),
+        Vec::<String>::new(),
+        "the two test crates enable, and a release package may reach them from \
+         [dev-dependencies]"
+    );
+    assert_eq!(
+        harness_feature_violations(&[engine.clone(), dst.clone()], &[]),
+        ["`omnigraph-gqt` is exempt and turns no harness feature on"],
+        "an exemption that enables nothing is stale"
+    );
+    let leaking_server = manifest(
+        "server/Cargo.toml",
+        "[package]\nname = \"omnigraph-server\"\n[features]\ndefault = [\"chaos\"]\n\
+         chaos = [\"omnigraph-engine/failpoints\"]\n[dependencies]\n\
+         omnigraph-engine = { path = \"../engine\" }\n",
+    );
+    let cli = manifest(
+        "cli/Cargo.toml",
+        "[package]\nname = \"omnigraph-cli\"\n[dependencies]\n\
+         omnigraph-gqt = { path = \"../gqt\" }\n",
+    );
+    let bench = manifest(
+        "bench/Cargo.toml",
+        "[package]\nname = \"bench\"\n[build-dependencies]\n\
+         omnigraph-engine = { path = \"../engine\", features = [\"dst\"] }\n",
+    );
+    assert_eq!(
+        harness_feature_violations(&[engine, dst, gqt, leaking_server, cli, bench], &release),
+        [
+            "bench/Cargo.toml: [build-dependencies] `omnigraph-engine` enables `dst`",
+            "`omnigraph-cli` reaches a harness enabler through its regular dependencies",
+            "server/Cargo.toml: [features] `default` enables `omnigraph-engine/failpoints`",
+            "release package `omnigraph-server` reaches the harness enabler `omnigraph-server`",
+            "release package `omnigraph-cli` reaches the harness enabler `omnigraph-cli`",
+            "release package `omnigraph-cli` reaches the harness enabler `omnigraph-dst`",
+            "release package `omnigraph-cli` reaches the harness enabler `omnigraph-gqt`",
+        ],
+        "an enabler outside the exemptions is refused by its entry, and a release package that \
+         reaches any enabler is refused, the exempt ones included"
+    );
+}
+
+/// A module of the catalog crate that every other walked file reaches through
+/// `sites` alone: each names it that many times, in a `mod` item, a `use`
+/// tree, a path or a macro's tokens, and no other file names it.
+struct ModuleSites {
+    module: &'static str,
+    home: &'static str,
+    sites: &'static [(&'static str, usize)],
+}
+
+/// The modules a second publisher is built in or reached through. The first
+/// entry holds the publisher seam and the forwarder, which the engine
+/// re-exports for the harness to install.
+const SECOND_PUBLISHER_MODULES: &[ModuleSites] = &[ModuleSites {
+    module: "publisher_seam",
+    home: "omnigraph-catalog/publisher_seam.rs",
+    sites: &[
+        ("lib.rs", 1),
+        ("omnigraph-catalog/lib.rs", 2),
+        ("publisher_seam.rs", 1),
+    ],
+}];
+
+/// Every second implementation of the publisher trait, by file and type.
+const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] =
+    &[("omnigraph-catalog/publisher_seam.rs", "ForwardingPublisher")];
+
+/// The first publisher's files: `publisher.rs`, `commit.rs` and the modules
+/// only those two use.
+const FIRST_PUBLISHER_FILES: &[&str] = &[
+    "omnigraph-catalog/commit.rs",
+    "omnigraph-catalog/publisher.rs",
+];
+
+/// How often `ast` spells the identifier `expected`. A macro's tokens are
+/// read as text, so a word of a string literal inside one counts.
+fn identifier_count(ast: &syn::File, expected: &str) -> usize {
+    struct Count<'a> {
+        expected: &'a str,
+        found: usize,
+    }
+    impl<'ast> Visit<'ast> for Count<'_> {
+        fn visit_ident(&mut self, identifier: &'ast syn::Ident) {
+            if identifier == self.expected {
+                self.found += 1;
+            }
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            self.found += node
+                .tokens
+                .to_string()
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|word| *word == self.expected)
+                .count();
+            visit::visit_macro(self, node);
+        }
+    }
+    let mut count = Count { expected, found: 0 };
+    count.visit_file(ast);
+    count.found
+}
+
+#[test]
+fn a_second_publisher_module_is_named_at_its_registered_sites_alone() {
+    let src = engine_src_root();
+    for registered in SECOND_PUBLISHER_MODULES {
+        let mut observed = BTreeMap::new();
+        for (relative, file) in labeled_scan_files(&src, false) {
+            if relative == registered.home {
+                continue;
+            }
+            let contents = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+            let named =
+                identifier_count(&parse_rust_source(&contents, &relative), registered.module);
+            if named > 0 {
+                observed.insert(relative, named);
+            }
+        }
+        let sites = registered
+            .sites
+            .iter()
+            .map(|(file, count)| (file.to_string(), *count))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            observed, sites,
+            "`{}` lives in {} and is named at its registered sites alone",
+            registered.module, registered.home
+        );
+        let first = registered
+            .sites
+            .iter()
+            .map(|(file, _)| *file)
+            .chain([registered.home])
+            .filter(|file| FIRST_PUBLISHER_FILES.contains(file))
+            .collect::<Vec<_>>();
+        assert!(
+            first.is_empty(),
+            "no file of the first publisher holds or names `{}`: {first:?}",
+            registered.module
+        );
+    }
+}
+
+/// Every `impl` block of `items`, those of inline modules included.
+fn impl_blocks(items: &[Item]) -> Vec<&syn::ItemImpl> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Impl(implementation) => vec![implementation],
+            Item::Mod(module) => module
+                .content
+                .as_ref()
+                .map(|(_, content)| impl_blocks(content))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_second_publisher_names_every_method_of_the_publisher_trait() {
+    let src = engine_src_root();
+    let parsed = |label: &str| {
+        let file = guarded_path(&src, label);
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        parse_rust_source(&contents, label)
+    };
+    let declared = parsed("omnigraph-catalog/publisher.rs")
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Trait(definition) if definition.ident == "ManifestBatchPublisher" => Some(
+                definition
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        syn::TraitItem::Fn(function) => Some((
+                            function.sig.ident.to_string(),
+                            cfg_requires_test(&function.attrs),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>(),
+            ),
+            _ => None,
+        })
+        .expect("publisher.rs declares the publisher trait");
+    for (file, owner) in SECOND_PUBLISHER_IMPLS {
+        let source = parsed(file);
+        let named = impl_blocks(&source.items)
+            .into_iter()
+            .find(|implementation| {
+                implementation.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    syn_path_ends_with(path, &["ManifestBatchPublisher"])
+                }) && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
+            })
+            .unwrap_or_else(|| panic!("{file} implements the publisher trait for {owner}"))
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(function) => Some((
+                    function.sig.ident.to_string(),
+                    cfg_requires_test(&function.attrs),
+                )),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            named, declared,
+            "a trait method `{owner}` leaves out runs its default body, which answers for no second publisher"
+        );
+    }
 }

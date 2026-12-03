@@ -1353,6 +1353,24 @@ the executable and source identity checks still apply. Any other value, `v1`
 and non-UTF-8 values included, produces an `invalid_case` report before
 workers start, including on replay.
 
+`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
+worker installs on the engine's publisher seam before it opens a graph: `off`,
+empty or unset for none, so every coordinator holds the `__manifest` publisher
+alone; `forwarder` for a publisher in front of it that hands every call on, so
+the store is written exactly as under `off`. It is an input of the runner and
+not a setting: a case cannot `set` it.
+
+Invocation reports freeze a value other than `off` in the worker input, and
+replay uses the recorded value; an input without the field means `off`, so the
+input digest of an `off` run is unchanged. Under `forwarder` each worker report
+carries one `second_publisher` evidence row with the value and the count of
+graph publications made through the forwarder, and a case whose inline seed
+loaded rows fails with `environment_changed` when that count is zero. A served
+case is refused: its executions reach the engine through a server's routes,
+and no count is defined for them. So is a case run in process. Any other
+value, non-UTF-8 values included, produces an `invalid_case` report before
+workers start, including on replay.
+
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine
 environment. A subset selection cannot bless a multi-environment case. It rewrites a failing row or shape expectation and still returns
 failure until a subsequent run confirms it. DST cannot bless. The legacy

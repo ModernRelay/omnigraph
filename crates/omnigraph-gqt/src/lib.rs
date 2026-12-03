@@ -39,6 +39,38 @@ pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
 pub const DEFAULT_CASE_TIMEOUT_SECS: u64 = 10;
 pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
 pub const ENGINE_ENV: &str = "OMNIGRAPH_GQ_ENGINE";
+/// The runner's input for the engine's publisher seam: a worker installs this
+/// [`SecondPublisher`] before it opens a graph.
+pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
+
+/// What a worker installs on the engine's publisher seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondPublisher {
+    /// Nothing: a coordinator holds the `__manifest` publisher alone.
+    Off,
+    /// The forwarder (`omnigraph::publisher_seam::Forwarder`): it
+    /// hands every call to the `__manifest` publisher it wraps, so the store
+    /// is written as under `Off`.
+    Forwarder,
+}
+
+impl SecondPublisher {
+    pub const ALL: [Self; 2] = [Self::Off, Self::Forwarder];
+
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Forwarder => "forwarder",
+        }
+    }
+
+    pub fn from_spelling(spelling: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|value| value.spelling() == spelling)
+    }
+}
 pub(crate) const RETIRED_SETTING_ENVIRONMENT: [&str; 1] = ["OMNIGRAPH_TRAVERSAL_MODE"];
 
 /// The runner's host: `base` makes every reopen an `Omnigraph::open_clone`
@@ -193,7 +225,7 @@ fn execute_case<'a>(
     path: &'a Path,
     bless: bool,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    match engine_from_env() {
+    match engine_from_env().and_then(|engine| in_process_second_publisher().map(|()| engine)) {
         Ok(engine) => execute_case_on_engine(case, path, bless, engine, None, None),
         Err(error) => futures::future::ready(Err(error)).boxed(),
     }
@@ -485,6 +517,33 @@ pub fn engine_from_env() -> Result<Engine, String> {
         Ok(v) => Engine::from_spelling(&v).ok_or_else(|| {
             format!("invalid_case: {ENGINE_ENV} takes v2 (or empty/unset), got `{v}`")
         }),
+    }
+}
+
+pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
+    match std::env::var(SECOND_PUBLISHER_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(SecondPublisher::Off),
+        Err(std::env::VarError::NotUnicode(v)) => Err(format!(
+            "invalid_case: {SECOND_PUBLISHER_ENV} requires UTF-8, got {v:?}"
+        )),
+        Ok(v) if v.is_empty() => Ok(SecondPublisher::Off),
+        Ok(v) => SecondPublisher::from_spelling(&v).ok_or_else(|| {
+            format!(
+                "invalid_case: {SECOND_PUBLISHER_ENV} takes off or forwarder (or empty/unset), got `{v}`"
+            )
+        }),
+    }
+}
+
+/// A case run in this process opens its engines under `off`: the switch is a
+/// worker's, installed before the worker opens a graph.
+fn in_process_second_publisher() -> Result<(), String> {
+    match second_publisher_from_env()? {
+        SecondPublisher::Off => Ok(()),
+        value => Err(format!(
+            "invalid_case: {SECOND_PUBLISHER_ENV}={} reaches a worker alone; this case runs in process",
+            value.spelling()
+        )),
     }
 }
 
