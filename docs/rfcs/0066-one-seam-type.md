@@ -806,8 +806,7 @@ message and ignores what follows.
 - Every decision seam is declared beside a site and indexed by its crate's
   catalog; every catalog entry has a site, and the entry's `site()` is the
   declaration the compiler recorded. The six non-decision seams (`CLOCK`, `IDS`, `GATE`, `STORAGE`,
-  `OBJECT_STORE`, `PUBLISHER`) are statics. The harness names the first five directly;
-  `PUBLISHER` holds a value built in the catalog crate, which the harness does not name.
+  `OBJECT_STORE`, `PUBLISHER`) are statics the harness names directly.
 
 ## Compatibility and reversibility
 

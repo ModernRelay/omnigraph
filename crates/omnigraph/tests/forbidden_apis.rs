@@ -1224,6 +1224,7 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".commit_changes_with_intent_and_expected(", 1, WriteProtocol::Exact("publisher gateway")),
     ("db/graph_coordinator.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/lib.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
+    ("omnigraph-catalog/publisher_seam.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("omnigraph-catalog/unpublished.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("publication of an unpublished commit: its recorded changes through the ordinary publisher under the captured authority, required to allocate the candidate's own id")),
     ("db/omnigraph/table_ops.rs", ".commit_updates_with_actor_with_expected(", 2, WriteProtocol::TestOnly),
     ("db/omnigraph.rs", ".write_text_if_absent(", 2, WriteProtocol::Composed("bootstrap init claim + owned local-root create-if-absent probe")),
@@ -1250,6 +1251,7 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
+    ("omnigraph-catalog/publisher_seam.rs", ".publish_rows(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
@@ -3689,6 +3691,8 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "lib.rs: omnigraph_core::dst_gate",
     "lib.rs: omnigraph_core::dst_ids",
     "lib.rs: omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION",
+    "publisher_seam.rs: omnigraph_catalog::publisher_seam::Forwarder",
+    "publisher_seam.rs: omnigraph_catalog::publisher_seam::PUBLISHER",
     "seams.rs: omnigraph_core::seams::Behavior",
     "seams.rs: omnigraph_core::seams::Counted",
     "seams.rs: omnigraph_core::seams::Decide",
@@ -6711,12 +6715,21 @@ struct ModuleSites {
 }
 
 /// The modules a second publisher is built in or reached through. The first
-/// entry holds the publisher seam.
+/// entry holds the publisher seam and the forwarder, which the engine
+/// re-exports for the harness to install.
 const SECOND_PUBLISHER_MODULES: &[ModuleSites] = &[ModuleSites {
     module: "publisher_seam",
     home: "omnigraph-catalog/publisher_seam.rs",
-    sites: &[("omnigraph-catalog/lib.rs", 2)],
+    sites: &[
+        ("lib.rs", 1),
+        ("omnigraph-catalog/lib.rs", 2),
+        ("publisher_seam.rs", 1),
+    ],
 }];
+
+/// Every second implementation of the publisher trait, by file and type.
+const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] =
+    &[("omnigraph-catalog/publisher_seam.rs", "ForwardingPublisher")];
 
 /// The first publisher's files: `publisher.rs`, `commit.rs` and the modules
 /// only those two use.
@@ -6792,6 +6805,78 @@ fn a_second_publisher_module_is_named_at_its_registered_sites_alone() {
             first.is_empty(),
             "no file of the first publisher holds or names `{}`: {first:?}",
             registered.module
+        );
+    }
+}
+
+/// Every `impl` block of `items`, those of inline modules included.
+fn impl_blocks(items: &[Item]) -> Vec<&syn::ItemImpl> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Impl(implementation) => vec![implementation],
+            Item::Mod(module) => module
+                .content
+                .as_ref()
+                .map(|(_, content)| impl_blocks(content))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_second_publisher_names_every_method_of_the_publisher_trait() {
+    let src = engine_src_root();
+    let parsed = |label: &str| {
+        let file = guarded_path(&src, label);
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        parse_rust_source(&contents, label)
+    };
+    let declared = parsed("omnigraph-catalog/publisher.rs")
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Trait(definition) if definition.ident == "ManifestBatchPublisher" => Some(
+                definition
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        syn::TraitItem::Fn(function) => Some((
+                            function.sig.ident.to_string(),
+                            cfg_requires_test(&function.attrs),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>(),
+            ),
+            _ => None,
+        })
+        .expect("publisher.rs declares the publisher trait");
+    for (file, owner) in SECOND_PUBLISHER_IMPLS {
+        let source = parsed(file);
+        let named = impl_blocks(&source.items)
+            .into_iter()
+            .find(|implementation| {
+                implementation.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    syn_path_ends_with(path, &["ManifestBatchPublisher"])
+                }) && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
+            })
+            .unwrap_or_else(|| panic!("{file} implements the publisher trait for {owner}"))
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(function) => Some((
+                    function.sig.ident.to_string(),
+                    cfg_requires_test(&function.attrs),
+                )),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            named, declared,
+            "a trait method `{owner}` leaves out runs its default body, which answers for no second publisher"
         );
     }
 }

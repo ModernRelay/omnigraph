@@ -6,13 +6,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use omnigraph::error::OmniError;
+use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::runner_config::{Environment, Execution};
-use crate::{CaseOutcome, ServerTarget, admit_served, parse_case, stem_of};
+use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case, stem_of};
 
 pub(crate) mod seams;
 mod settings;
@@ -385,6 +386,10 @@ struct Input {
     effective_settings: settings::EffectiveSettings,
     #[serde(default)]
     engine: Engine,
+    /// The value of `OMNIGRAPH_GQ_SECOND_PUBLISHER`, absent when `off`, so the input
+    /// digest of an `off` run is the one it had before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second_publisher: Option<SecondPublisher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store: Option<String>,
     /// `--base`: the `--store` root is opened as a clone of this graph, read
@@ -1577,6 +1582,7 @@ fn run_invocation(
 ) -> Result<(), String> {
     refuse_ambient()?;
     let engine = crate::engine_from_env()?;
+    let second_publisher = crate::second_publisher_from_env()?;
     let selected = selection.target;
     let selected_storage = selection.storage;
     let selected_seed = selection.seed;
@@ -1590,6 +1596,13 @@ fn run_invocation(
         }
     }
     let served = selection.server.is_some();
+    if served && second_publisher != SecondPublisher::Off {
+        return Err(format!(
+            "invalid_case: {}={} covers no served case: a served execution reaches the engine through a server's routes, and no count is defined for it",
+            crate::SECOND_PUBLISHER_ENV,
+            second_publisher.spelling()
+        ));
+    }
     if served {
         if selection.store.is_some() {
             return Err("invalid_case: --server and --store are mutually exclusive".into());
@@ -1776,6 +1789,8 @@ fn run_invocation(
                     seed,
                     effective_settings: settings::EffectiveSettings::for_seed(seed),
                     engine,
+                    second_publisher: (second_publisher != SecondPublisher::Off)
+                        .then_some(second_publisher),
                     store: selection.store.map(str::to_owned),
                     base: selection.base.map(str::to_owned),
                     server: selection.server.cloned(),
@@ -2084,6 +2099,11 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     let csv_dir = tempfile::tempdir().map_err(|e| format!("worker_failed: tempdir: {e}"))?;
     case.materialize_csv_fixtures(csv_dir.path())
         .map_err(|e| format!("invalid_case: {e}"))?;
+    let forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
+        .then(|| std::sync::Arc::new(publisher_seam::Forwarder::default()));
+    let _installed = forwarder
+        .clone()
+        .map(|forwarder| publisher_seam::PUBLISHER.install(forwarder));
     let mut report = match input.seed {
         None => {
             let settings::TokioRuntime::MultiThread {
@@ -2116,6 +2136,12 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         }
         Some(seed) => dst_report(input, &case, seed, input_digest),
     }?;
+    if let Some(value) = input.second_publisher {
+        let publications = forwarder
+            .as_ref()
+            .map_or(0, |forwarder| forwarder.publications());
+        record_second_publisher(&mut report, &case, value, publications);
+    }
     if !case.csv_sections.is_empty() {
         let dir = csv_dir
             .path()
@@ -2133,6 +2159,34 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         }
     }
     Ok(report)
+}
+
+/// The worker's `second_publisher` evidence: its value and the graph
+/// publications made through the installed publisher. A case whose inline seed
+/// loaded rows and that counts none never ran through it, and fails.
+fn record_second_publisher(
+    report: &mut WorkerReport,
+    case: &crate::Case,
+    value: SecondPublisher,
+    publications: u64,
+) {
+    report.evidence.push(serde_json::json!({
+        "kind": "second_publisher",
+        "operation": null,
+        "value": {"value": value.spelling(), "publications": publications},
+    }));
+    let seeded = matches!(
+        case.fixture.as_ref().map(|fixture| &fixture.seed),
+        Some(omnigraph_gqt_core::Seed::Inline(rows)) if !rows.trim().is_empty()
+    );
+    if value != SecondPublisher::Off && seeded && publications == 0 && report.result.is_ok() {
+        report.result = Err(format!(
+            "environment_changed: the seed loaded and no graph publication went through the second publisher under {}={}",
+            crate::SECOND_PUBLISHER_ENV,
+            value.spelling()
+        ));
+        report.code = result_code(&report.result).into();
+    }
 }
 
 /// Keep fixture names and errors in replay evidence without the worker's
@@ -2415,6 +2469,7 @@ fn replay_attempts(
 ) -> Result<(), String> {
     refuse_ambient()?;
     crate::engine_from_env()?;
+    crate::second_publisher_from_env()?;
     if summary.attempts.iter().any(external_attempt) {
         return Err("invalid_case: external-store invocations cannot replay, nor served ones; the report does not freeze store or server contents".into());
     }
@@ -2584,6 +2639,7 @@ mod action_tests {
             seed: Some(0),
             effective_settings: settings::EffectiveSettings::for_seed(Some(0)),
             engine: Engine::V2,
+            second_publisher: None,
             store: None,
             base: None,
             server: None,
@@ -2601,6 +2657,53 @@ mod action_tests {
             .collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["kind"], "start");
+    }
+
+    #[test]
+    fn second_publisher_fails_a_seeded_case_that_counted_no_publication() {
+        use super::*;
+
+        let seeded = include_str!("../cases/dst_restart_preserves_rows.gqt");
+        let row = "{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n";
+        assert!(seeded.contains(row));
+        let empty_seed = seeded.replace(row, "");
+        for (text, publications, refused) in [
+            (seeded, 0, true),
+            (seeded, 1, false),
+            (empty_seed.as_str(), 0, false),
+        ] {
+            let case = parse_case("second_publisher", text)
+                .map_err(String::from)
+                .unwrap();
+            let mut report = WorkerReport {
+                code: result_code(&Ok(())).into(),
+                phase: "execution".into(),
+                input_digest: String::new(),
+                result: Ok(()),
+                observations: Vec::new(),
+                evidence: Vec::new(),
+                measurements: Vec::new(),
+            };
+            record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, publications);
+            assert_eq!(
+                report.evidence,
+                [serde_json::json!({
+                    "kind": "second_publisher",
+                    "operation": null,
+                    "value": {"value": "forwarder", "publications": publications},
+                })]
+            );
+            assert_eq!(
+                report
+                    .result
+                    .as_ref()
+                    .is_err_and(|error| error.starts_with("environment_changed:")),
+                refused,
+                "{:?}",
+                report.result
+            );
+            assert_eq!(report.code, result_code(&report.result));
+        }
     }
 
     #[test]

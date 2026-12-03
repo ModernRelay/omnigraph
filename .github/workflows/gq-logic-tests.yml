@@ -131,7 +131,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        mode: [ordinary, dst, dst-clippy, served]
+        mode: [ordinary, dst, dst-clippy, served, second]
     permissions:
       contents: read
     env:
@@ -219,6 +219,17 @@ jobs:
       - name: Run complete GQ logic tests with DST
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'dst'
         run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core --locked --timings -- --nocapture
+
+      # The case corpus once more, every worker installing a second publisher
+      # before it opens a graph (OMNIGRAPH_GQ_SECOND_PUBLISHER in
+      # crates/omnigraph-gqt/README.md): the forwarder, which hands every call
+      # to the first. A worker that seeded its case and counts no publication
+      # through it fails the case.
+      - name: Run the case corpus through a second publisher
+        if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'second'
+        env:
+          OMNIGRAPH_GQ_SECOND_PUBLISHER: forwarder
+        run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core --locked --timings --test gq_logic_tests -- --nocapture
 
       - name: Clippy GQT with DST
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'dst-clippy'
