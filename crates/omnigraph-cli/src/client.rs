@@ -592,9 +592,6 @@ impl GraphClient {
                         Some(given.get(SettingId::HistoryReleaseBytes).parse()?)
                 }
                 SettingId::RrfPlan
-                | SettingId::CpuThreads
-                | SettingId::ComputeInflightMax
-                | SettingId::BulkComputeMax
                 | SettingId::StageWriteConcurrency
                 | SettingId::ExplainDumpDir => {
                     bail!(

@@ -2725,52 +2725,6 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
-/// The process CPU budget a process reports: the `cpu_threads` setting, the
-/// CPUs the process may use and who chose them, and the size of every pool
-/// derived from the budget. It sizes pools; admission is `compute_inflight_max`. The derivation lives in
-/// `crates/omnigraph/src/cpu_budget.rs`; this carries its result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct CpuBudgetOutput {
-    /// The `cpu_threads` setting; absent when no budget is set, in which case
-    /// every pool keeps its own default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_threads: Option<u64>,
-    /// The CPUs this process may use.
-    pub allowance: CpuAllowanceOutput,
-    pub pools: Vec<CpuPoolOutput>,
-}
-
-/// The CPUs a process may use, and who chose that number.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct CpuAllowanceOutput {
-    pub threads: u64,
-    /// `configured` (the `cpu_threads` setting), `container` (a CPU quota or
-    /// affinity mask leaves fewer CPUs than the host has) or `host`.
-    pub source: String,
-}
-
-impl CpuBudgetOutput {
-    /// The output of an engine budget report, which serializes to this shape
-    /// (`omnigraph::cpu_budget::CpuBudget`); `None` if the shapes ever drift,
-    /// which the engine's report test pins.
-    pub fn from_report(report: &impl Serialize) -> Option<Self> {
-        serde_json::from_value(serde_json::to_value(report).ok()?).ok()
-    }
-}
-
-/// One pool's effective size.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct CpuPoolOutput {
-    /// `tokio_workers`, `lance_cpu`, `lance_io`, `rayon`, `scan_partitions`,
-    /// `maintenance_concurrency` or `load_concurrency`.
-    pub pool: String,
-    /// Absent when the library chooses the size per use.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threads: Option<u64>,
-    /// `budget`, `environment` or `default`.
-    pub source: String,
-}
-
 /// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
@@ -2808,26 +2762,6 @@ pub struct ReadinessOutput {
     /// the indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_counts: Option<IndexStateCountsOutput>,
-    /// The `compute_inflight_max` setting: how many compute operations (read
-    /// queries, mutations, loads, merges) the server runs at once; absent when
-    /// unlimited.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compute_inflight_max: Option<u64>,
-    /// The most compute weight bulk operations (`optimize`, `export`, a change
-    /// baseline) hold at once, from the `bulk_compute_max` setting or its
-    /// derived share; absent when unlimited.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bulk_compute_max: Option<u64>,
-    /// The compute weight held now, in cores claimed.
-    pub compute_held: u64,
-    /// The part of `compute_held` held by bulk operations.
-    pub bulk_compute_held: u64,
-    /// Bulk operations waiting for weight.
-    pub bulk_compute_waiting: u64,
-    /// The process CPU budget and the pool sizes derived from it. Absent when
-    /// the host embedding the server did not install one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_budget: Option<CpuBudgetOutput>,
 }
 
 /// Declares [`ErrorCode`] from one list: each code's wire name, the HTTP
@@ -3130,35 +3064,6 @@ pub struct ResourceLimitOutput {
     pub resource: String,
     pub limit: u64,
     pub actual: u64,
-}
-
-/// Which class of compute work a refusal is about: *serving* work (a read
-/// query, a mutation, a load, a merge) or *bulk* work (`optimize`, `export`,
-/// `changes baseline`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputeClass {
-    Serving,
-    Bulk,
-}
-
-/// A request refused with HTTP 429 because the compute weight in flight is at
-/// its limit. The operation did not start. A serving refusal is immediate and
-/// worth retrying soon; a bulk refusal came after `waited_ms` in the bulk
-/// queue. `retry_after_ms` is an estimate from how long operations of that
-/// class recently held their weight, and `Retry-After` carries it in seconds.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ComputeRefusalOutput {
-    pub class: ComputeClass,
-    /// The class capacity in cores claimed; `0` is a class that admits nothing
-    /// until `bulk_compute_max` is set.
-    pub cap: u64,
-    pub waited_ms: u64,
-    /// When to come back. Absent when no retry can succeed until the operator
-    /// changes the configuration (`class: bulk` with `cap: 0`); the response
-    /// then has no `Retry-After` either.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_ms: Option<u64>,
 }
 
 /// Normalized half-open range details for an unsatisfiable managed Blob read.
@@ -3473,10 +3378,6 @@ pub struct ErrorOutput {
     /// rejected attempt has no durable effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_limit: Option<ResourceLimitOutput>,
-    /// Set with HTTP 429 when the compute weight in flight is at its limit:
-    /// which class refused, its capacity, the wait, and when to come back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compute_refusal: Option<ComputeRefusalOutput>,
     /// Set with HTTP 416 for a valid but unsatisfiable managed Blob byte range.
     /// `start..end` is half-open and `length` is the selected Blob length.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3546,7 +3447,6 @@ impl ErrorOutput {
             writer_fenced: None,
             key_conflict: None,
             resource_limit: None,
-            compute_refusal: None,
             blob_range: None,
             external_blob_source: None,
             recovery_required: None,

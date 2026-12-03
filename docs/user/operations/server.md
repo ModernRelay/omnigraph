@@ -23,8 +23,7 @@ For object storage, replace `./company-brain` with the cluster root, for example
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
-inventory as blocked while healthy graphs serve; see [readiness](../deployment.md). `cpu_threads` sizes its thread pools; see
-[CPU budget](cpu-budget.md).
+inventory as blocked while healthy graphs serve; see [readiness](../deployment.md).
 
 An applied empty cluster creates no default graph and serves an empty inventory.
 `/readyz` reports its applied digest, ledger revision/CAS and zero graph counts.

@@ -131,15 +131,13 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// The definition's refusal of `value`, or of a setting read only at
-    /// start; the session is unchanged then.
+    /// The definition's refusal of `value`; the session is unchanged then.
     pub fn set(
         &mut self,
         id: SettingId,
         value: &SettingValue,
         source: Source,
     ) -> std::result::Result<(), SessionSettingsError> {
-        id.refuse_per_command()?;
         self.settings.set(id, value)?;
         self.sources[id as usize] = source;
         Ok(())

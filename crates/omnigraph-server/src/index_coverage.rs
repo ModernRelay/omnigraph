@@ -155,7 +155,7 @@ async fn probe(engines: Vec<Arc<Omnigraph>>) -> Option<IndexStateCounts> {
     let mut counts = IndexStateCounts::default();
     let mut complete = true;
     for engine in &engines {
-        // Unprobed: a metadata read, outside compute admission.
+        // Unprobed: a metadata read.
         match engine.index_status_unprobed("main", None).await {
             Ok(report) => counts.add(report.counts()),
             Err(error) => {
