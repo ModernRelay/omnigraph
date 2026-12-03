@@ -15,8 +15,13 @@ static VERSION: LazyLock<String> =
     LazyLock::new(|| omnigraph_server::api::build::reported_version(env!("CARGO_PKG_VERSION")));
 /// `--version`: the report `omnigraph version` prints, so the server can be
 /// checked against a CLI before it boots.
-static LONG_VERSION: LazyLock<String> =
-    LazyLock::new(|| omnigraph_server::api::build::version_report(env!("CARGO_PKG_VERSION")));
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\nallocator {}",
+        omnigraph_server::api::build::version_report(env!("CARGO_PKG_VERSION")),
+        omnigraph_allocator::report()
+    )
+});
 
 #[derive(Debug, Parser)]
 #[command(name = "omnigraph-server")]
@@ -98,6 +103,7 @@ async fn async_main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    tracing::info!(allocator = %omnigraph_allocator::report(), "process allocator");
     let mcp = McpSettings::resolve(cli.mcp_allowed_hosts, cli.mcp_setup_url)?;
     if let Some(receipt_path) = cli.bootstrap_handoff.as_deref() {
         let shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
@@ -169,6 +175,8 @@ mod tests {
             format!("http-contract {}", omnigraph_server::api::HTTP_API_CONTRACT),
         ];
         expected.extend(build::SOURCE_COMMIT.map(|commit| format!("commit {commit}")));
+        // The allocator line closes the report, as `omnigraph version` does.
+        expected.push(format!("allocator {}", omnigraph_allocator::report()));
         let rendered = long.to_string();
         assert_eq!(rendered.lines().collect::<Vec<_>>(), expected);
 

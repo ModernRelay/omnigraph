@@ -1,5 +1,7 @@
 #![recursion_limit = "512"]
 mod bench_cli;
+
+use omnigraph_allocator as _;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;

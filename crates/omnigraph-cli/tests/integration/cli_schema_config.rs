@@ -42,7 +42,18 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
         format!("http-contract {HTTP_API_CONTRACT}"),
     ];
     expected.extend(commit.map(|commit| format!("commit {commit}")));
-    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
+    // The allocator line closes the report: the platform allocator, or jemalloc
+    // with the page size it was built for.
+    let lines = stdout.lines().collect::<Vec<_>>();
+    let (allocator, shared) = lines.split_last().expect("a report has lines");
+    assert_eq!(shared, expected);
+    assert!(
+        *allocator == "allocator system"
+            || allocator
+                .strip_prefix("allocator jemalloc page-size ")
+                .is_some_and(|page| page.parse::<usize>().is_ok()),
+        "{allocator}"
+    );
 
     // `--version` prints the first line alone.
     let output = output_success(cli().arg("--version"));
@@ -58,6 +69,14 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     // The pool sizes depend on the host and its environment; the CPU budget
     // test below owns them.
     assert!(json.as_object_mut().unwrap().remove("cpu_budget").is_some());
+    // The allocator is the build's choice: jemalloc with its page size, or the
+    // platform allocator with none.
+    let allocator = json.as_object_mut().unwrap().remove("allocator").unwrap();
+    match allocator["name"].as_str().unwrap() {
+        "jemalloc" => assert!(allocator["page_size"].as_u64().is_some()),
+        "system" => assert!(allocator["page_size"].is_null()),
+        other => panic!("unknown allocator {other}"),
+    }
     assert_eq!(
         json,
         serde_json::json!({

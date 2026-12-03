@@ -195,9 +195,10 @@ omnigraph 0.16.0
 internal-schema 17 (serves v14 to v17)
 http-contract 0.14
 commit 00b8cca842f2bf009bebeefcf765672b5ff64b26
+allocator jemalloc page-size 4096
 ```
 
-`omnigraph-server --version` prints the same report under its own name, so a
+The last line names the allocator the binary was built with; the release archive for arm64 Linux reports `page-size 65536` ([allocator](operations/one-machine.md#allocator)). `omnigraph-server --version` prints the same report under its own name, so a
 CLI and a server can be compared before either connects to the other.
 
 `omnigraph version --json` also reports the machine-readable CLI protocols:

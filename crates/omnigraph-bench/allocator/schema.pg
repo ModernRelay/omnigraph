@@ -1,0 +1,10 @@
+node Person {
+    pid: I64 @key
+    name: String
+    age: I32 @index
+    city: String @index
+    score: F64 @index
+}
+edge Knows: Person -> Person {
+    since: I32
+}

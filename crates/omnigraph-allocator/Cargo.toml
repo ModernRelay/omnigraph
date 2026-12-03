@@ -7,16 +7,17 @@ license = "MIT"
 repository = "https://github.com/ModernRelay/omnigraph"
 
 [features]
-# The one place that says which allocator a binary gets. The CLI and the server
-# forward `default`, so `--no-default-features` builds either with the platform
-# allocator.
+# The one place that says which allocator a binary gets. The CLI, the server
+# and the benchmark harness forward `default`, so `--no-default-features` builds
+# any of them with the platform allocator.
 default = ["jemalloc"]
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 
 # jemalloc has no MSVC port: a Windows build links the platform allocator
 # whatever the feature says.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemalloc-sys = { version = "0.6", optional = true }
 
 [lints]
 workspace = true

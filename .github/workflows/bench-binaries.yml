@@ -133,6 +133,22 @@ jobs:
           target/release/omnigraph-bench --version
           target/release/omnigraph-server --help > /dev/null
 
+      # jemalloc fixes its page size when it is built and aborts on a kernel
+      # with larger pages, so an arm64 Linux build must carry 64 KiB
+      # (`AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE` in
+      # .cargo/config.toml). The binaries report what they were built with.
+      - name: Check the arm64 build carries 64 KiB jemalloc pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for line in \
+            "$(target/release/omnigraph version | tail -n 1)" \
+            "$(target/release/omnigraph-server --version | tail -n 1)"; do
+            echo "$line"
+            [[ "$line" == "allocator jemalloc page-size 65536" ]] \
+              || { echo "::error::expected 64 KiB jemalloc pages, got '$line'"; exit 1; }
+          done
+
       # The artifact is named by SOURCE_SHA, and the harness records nothing
       # unless it was compiled from a whole commit and a clean tree. Its long
       # version names both, so the binary must agree with the artifact's name.

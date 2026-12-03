@@ -1,0 +1,4 @@
+query hop($p: I64) {
+  match { $a: Person { pid: $p } $a knows{2,2} $b }
+  return { count(distinct $b) as n }
+}

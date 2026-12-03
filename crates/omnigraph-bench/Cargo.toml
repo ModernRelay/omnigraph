@@ -12,7 +12,14 @@ publish = false
 name = "omnigraph-bench"
 path = "src/bin/omnigraph-bench.rs"
 
+[features]
+# The allocator is `omnigraph-allocator`'s default feature, as in the shipped
+# binaries, so the in-process repetitions measure what ships. Build with
+# `--no-default-features` to measure the platform allocator.
+default = ["omnigraph-allocator/default"]
+
 [dependencies]
+omnigraph-allocator = { path = "../omnigraph-allocator", version = "0.17.2", default-features = false }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }

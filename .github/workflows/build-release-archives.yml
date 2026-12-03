@@ -133,6 +133,34 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked -p omnigraph-cli -p omnigraph-server -p omnigraph-azure-admission --features omnigraph-server/aws
 
+      # jemalloc fixes its page size when it is built and aborts on a kernel
+      # with larger pages, so the arm64 Linux archive must carry 64 KiB
+      # (`AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE` in
+      # .cargo/config.toml). The binaries report what they were built with.
+      # A Linux runner cannot run the macOS or Windows binaries' kernels'
+      # variants, so those are checked for the allocator name only.
+      - name: Check the allocator the binaries carry
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset_name }}
+        run: |
+          set -euo pipefail
+          case "$ASSET" in
+            omnigraph-linux-arm64) expected="allocator jemalloc page-size 65536" ;;
+            omnigraph-linux-x86_64) expected="allocator jemalloc page-size 4096" ;;
+            omnigraph-macos-arm64) expected="allocator jemalloc page-size " ;;
+            omnigraph-windows-x86_64) expected="allocator system" ;;
+            *) echo "::error::no allocator expectation for $ASSET"; exit 1 ;;
+          esac
+          exe=""; [[ "$ASSET" == omnigraph-windows-* ]] && exe=".exe"
+          for line in \
+            "$(target/release/omnigraph$exe version | tail -n 1)" \
+            "$(target/release/omnigraph-server$exe --version | tail -n 1)"; do
+            echo "$line"
+            [[ "$line" == "$expected"* ]] \
+              || { echo "::error::$ASSET reports '$line', expected '$expected'"; exit 1; }
+          done
+
       # A fixed identifier and Developer ID preserve Keychain's code identity
       # across updates. Sign before packaging so checksums cover the signature.
       - name: Sign and notarize macOS binaries

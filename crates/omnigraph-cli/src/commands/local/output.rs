@@ -27,6 +27,8 @@ pub(crate) struct VersionOutput {
     pub(crate) internal_schema: InternalSchemaOutput,
     /// The process CPU budget and the size of every pool derived from it.
     pub(crate) cpu_budget: Option<omnigraph_api_types::CpuBudgetOutput>,
+    /// The allocator this binary was built with.
+    pub(crate) allocator: AllocatorOutput,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +45,14 @@ pub(crate) struct InternalSchemaOutput {
     pub(crate) writes: u32,
     /// The inclusive range of stamps normal open serves, lowest first.
     pub(crate) serves: [u32; 2],
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AllocatorOutput {
+    /// `jemalloc`, or `system` for the platform allocator.
+    pub(crate) name: &'static str,
+    /// The page size jemalloc was built for, in bytes; null for `system`.
+    pub(crate) page_size: Option<usize>,
 }
 
 impl VersionOutput {
@@ -64,6 +74,13 @@ impl VersionOutput {
             },
             cpu_budget: omnigraph::cpu_budget::installed()
                 .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
+            allocator: {
+                let report = omnigraph_allocator::report();
+                AllocatorOutput {
+                    name: report.name,
+                    page_size: report.page_size,
+                }
+            },
         }
     }
 }
@@ -76,8 +93,9 @@ pub(crate) fn write_version(json: bool, stdout: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         stdout,
-        "omnigraph {}",
-        omnigraph_api_types::build::version_report(env!("CARGO_PKG_VERSION"))
+        "omnigraph {}\nallocator {}",
+        omnigraph_api_types::build::version_report(env!("CARGO_PKG_VERSION")),
+        omnigraph_allocator::report()
     )?;
     Ok(())
 }

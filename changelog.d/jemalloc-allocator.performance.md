@@ -1,1 +1,1 @@
-- The server and CLI release binaries now use jemalloc on Linux and macOS, raising read throughput 20-60% at 1-16 readers and speeding bulk loads about 40%; `--no-default-features` opts out.
+- The server and CLI use jemalloc on Linux and macOS. On Linux x86-64, point lookups run 1.1-1.4x, 1-hop 1.2x and 2-hop up to 1.2x; bulk load takes 23% less time. `--no-default-features` opts out.

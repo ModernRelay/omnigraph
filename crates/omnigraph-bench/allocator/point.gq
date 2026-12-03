@@ -1,0 +1,4 @@
+query point($p: I64) {
+  match { $a: Person { pid: $p } }
+  return { $a.name, $a.age, $a.city }
+}
