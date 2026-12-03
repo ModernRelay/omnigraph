@@ -809,10 +809,6 @@ fn set_flag_refusals_happen_before_any_open_or_round_trip() {
             "compute_inflight_max=2",
             "setting `compute_inflight_max` is read once when the process starts",
         ),
-        (
-            "bulk_compute_max=2",
-            "setting `bulk_compute_max` is read once when the process starts",
-        ),
     ];
     for (flag, expected) in definition_cases {
         let stderr = stderr_string(&output_failure(
@@ -1820,7 +1816,7 @@ fn a_start_only_setting_is_refused_in_a_set_line_and_shown_from_the_environment_
     let schema = temp.path().join("s.pg");
     fs::write(&schema, "node P { name: String @key }\n").unwrap();
     output_success(cli().args(["init", "--schema"]).arg(&schema).arg(&graph));
-    for name in ["cpu_threads", "compute_inflight_max", "bulk_compute_max"] {
+    for name in ["cpu_threads", "compute_inflight_max"] {
         let stderr = stderr_string(&output_failure(
             embedded("query", &graph)
                 .arg("-e")

@@ -54,7 +54,7 @@ use utoipa::ToSchema;
 use crate::extract::{ApiJson, ApiPath};
 use crate::operations::OwnedResult;
 use crate::serving::GraphRequest;
-use crate::workload::{ComputeWeight, IngressLease};
+use crate::workload::IngressLease;
 use crate::{ApiError, AppState, AuthenticatedActor, ErrorCode, PolicyAction, PolicyRequest};
 
 type Actor = Option<Extension<AuthenticatedActor>>;
@@ -696,7 +696,7 @@ type Acceptance = Result<Operation, ApiError>;
         (status = 400, description = "A non-canonical operation_id, or a max_gate_hold_ms above this server's ceiling", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): the same id with a different request (`[operation_request_mismatch]`), an id at or before the eviction mark (`[operation_id_expired]`), an outstanding deployment, four unresolved publications, a record from another ledger (`[operation_record_foreign]`), or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
-        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`. A run that cannot get compute weight is not a 429: it is accepted and its record ends `failed` with a reason starting `[bulk_compute_unavailable]` (retry under a new id) or `[bulk_compute_disabled]` (the operator must set `bulk_compute_max`; retrying does not help)", body = crate::api::ErrorOutput),
+        (status = 429, description = "Another operation is active in the maintenance scope, or that scope's admission gate is held across an acceptance; honor `Retry-After`", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing was accepted), or a record write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
         (status = 503, description = "The routes are not enabled, admission is closed, a storage read of the cluster state, its lock or the operation record failed temporarily or for an unknown reason, or the operation record write was refused; nothing was accepted (a refusal naming an earlier request of unknown outcome clears once a read sees the record change, or, for an unconditional write or a create whose record never appeared, when the server restarts)", body = crate::api::ErrorOutput),
     ),
@@ -1012,55 +1012,6 @@ enum Ending {
     Silent,
 }
 
-/// How a run ends before it started: refused its compute weight, or cancelled
-/// while it waited. Nothing ran and nothing was published.
-#[derive(Debug, PartialEq, Eq)]
-struct NotStarted {
-    state: OperationState,
-    reason: String,
-}
-
-/// Take the run's compute weight, waiting in the bulk queue for at most the
-/// class's bound. A cancel (taken first when both are ready, so an accepted
-/// cancel is never lost, #1605) or a shutdown (`closed`) ends the wait with the
-/// run `cancelled`; a refusal ends it `failed` with the stable
-/// `[bulk_compute_unavailable]` prefix. The caller records the ending.
-async fn take_run_weight(
-    workload: &crate::workload::WorkloadController,
-    weight: ComputeWeight,
-    cancellation: &OptimizeCancellation,
-    cancel_reason: impl FnOnce() -> Option<String>,
-    closed: impl std::future::Future<Output = ()>,
-) -> Result<crate::workload::AdmissionGuard, NotStarted> {
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(NotStarted {
-            state: OperationState::Cancelled,
-            reason: cancel_reason().unwrap_or_else(|| "cancelled".to_string()),
-        }),
-        () = closed => Err(NotStarted {
-            state: OperationState::Cancelled,
-            reason: "the server is shutting down".to_string(),
-        }),
-        granted = workload.compute(weight) => granted.map_err(|refusal| {
-            // A class that admits nothing cannot be cured by a retry: it has its
-            // own code, so a client does not loop on the other.
-            let code = match &refusal {
-                crate::workload::RejectReason::ComputeExceeded(detail)
-                    if detail.retry_after.is_none() =>
-                {
-                    crate::workload::BULK_COMPUTE_DISABLED
-                }
-                _ => crate::workload::BULK_COMPUTE_UNAVAILABLE,
-            };
-            NotStarted {
-                state: OperationState::Failed,
-                reason: format!("{code} {refusal}"),
-            }
-        }),
-    }
-}
-
 async fn run(
     state: AppState,
     owner: ClusterAdmission,
@@ -1069,36 +1020,9 @@ async fn run(
     cancellation: OptimizeCancellation,
     accepted_at: Instant,
 ) -> OwnedResult<()> {
+    let started = Instant::now();
     let id = operation.operation_id.clone();
     let span = tracing::Span::current();
-
-    // The run is bulk work: it takes compute weight for the cores one heavy
-    // step can occupy (a vector or full-text build runs on every core of the
-    // budget, which `with_concurrency` does not narrow), clamped to the bulk
-    // capacity, and holds it to the end. Until it has it, the record says
-    // `accepted`: that wait is the queue time. A wait that ends in a refusal
-    // or a cancel ends the record here, with nothing started.
-    let weight = ComputeWeight::bulk(omnigraph::cpu_budget::heavy_step_cores());
-    let _compute = match take_run_weight(
-        &state.workload,
-        weight,
-        &cancellation,
-        || state.recorded.cancel_reason(&id),
-        state.operations.wait_closed(),
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(not_started) => {
-            tracing::warn!(operation_id = %id, reason = %not_started.reason, "recorded operation did not start");
-            operation.state = not_started.state;
-            operation.reason = Some(omnigraph_cluster::truncate_detail(not_started.reason));
-            operation.timings.queued_ms = Some(accepted_at.elapsed().as_millis() as u64);
-            let ending = Ending::Terminal(Box::new(operation));
-            return settle(&state, &owner, &id, &span, ending, None).await;
-        }
-    };
-    let started = Instant::now();
 
     // `running` in doubt: no table work starts, and the next admission or
     // lookup records the run `interrupted`.
@@ -1243,21 +1167,6 @@ async fn run(
             (ending, Some(ApiError::from_omni(error)))
         }
     };
-    settle(&state, &owner, &id, &span, ending, failure).await
-}
-
-/// Write a decided ending to the record and answer the run. The ending is
-/// decided before this: by the optimize itself, or earlier by a wait for
-/// compute weight that ended in a refusal or a cancel.
-async fn settle(
-    state: &AppState,
-    owner: &ClusterAdmission,
-    id: &str,
-    span: &tracing::Span,
-    ending: Ending,
-    failure: Option<ApiError>,
-) -> OwnedResult<()> {
-    let id = id.to_string();
     match &ending {
         Ending::Terminal(terminal) => {
             if let Some(nonce) = &terminal.nonce {
@@ -1295,7 +1204,7 @@ async fn settle(
             }),
             Ending::Silent => None,
         };
-        let written = update(state, owner, &lock, &[], |record| {
+        let written = update(&state, &owner, &lock, &[], |record| {
             let changed = match &ending {
                 Ending::Terminal(terminal) => record.finish((**terminal).clone()).is_ok(),
                 Ending::Unresolved(reason) => record.defer_publication(&id, reason.clone()).is_ok(),
@@ -1571,178 +1480,6 @@ pub(crate) async fn cancel_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn workload(total: u32, bulk: u32) -> crate::workload::WorkloadController {
-        crate::workload::WorkloadController::with_limits(crate::workload::WorkloadLimits {
-            compute_inflight_max: Some(total),
-            bulk_compute_max: Some(bulk),
-            bulk_admission_wait: Duration::from_millis(150),
-            ..crate::workload::WorkloadLimits::default()
-        })
-    }
-
-    async fn never() {
-        std::future::pending::<()>().await
-    }
-
-    /// A run that takes its weight starts and holds it to the end.
-    #[tokio::test]
-    async fn a_run_takes_its_weight_and_holds_it() {
-        let controller = workload(4, 2);
-        let guard = take_run_weight(
-            &controller,
-            ComputeWeight::bulk(8),
-            &OptimizeCancellation::new(),
-            || None,
-            never(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            controller.snapshot().bulk_compute_count,
-            2,
-            "clamped to the class"
-        );
-        drop(guard);
-        assert_eq!(controller.snapshot().bulk_compute_count, 0);
-    }
-
-    /// A run refused its weight ends `failed` with the stable code prefix and
-    /// the "did not start" message: nothing ran.
-    #[tokio::test]
-    async fn a_run_refused_its_weight_ends_failed_with_the_stable_prefix() {
-        let controller = workload(2, 1);
-        let _held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
-        let ended = take_run_weight(
-            &controller,
-            ComputeWeight::bulk(1),
-            &OptimizeCancellation::new(),
-            || None,
-            never(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(ended.state, OperationState::Failed);
-        assert!(
-            ended.reason.starts_with(
-                "[bulk_compute_unavailable] bulk compute operations in flight are at the limit of 1"
-            ) && ended.reason.ends_with("the operation did not start"),
-            "{}",
-            ended.reason
-        );
-        assert_eq!(controller.snapshot().bulk_waiting, 0, "it left the queue");
-    }
-
-    /// A budget of one refuses a run at once, with the setting named.
-    #[tokio::test]
-    async fn a_run_under_a_budget_of_one_is_refused_at_once_naming_the_setting() {
-        let controller =
-            crate::workload::WorkloadController::with_limits(crate::workload::WorkloadLimits {
-                compute_inflight_max: Some(1),
-                bulk_admission_wait: Duration::from_secs(30),
-                ..crate::workload::WorkloadLimits::default()
-            });
-        let started = Instant::now();
-        let ended = take_run_weight(
-            &controller,
-            ComputeWeight::bulk(1),
-            &OptimizeCancellation::new(),
-            || None,
-            never(),
-        )
-        .await
-        .unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(ended.state, OperationState::Failed);
-        assert!(
-            ended.reason.starts_with("[bulk_compute_disabled] ")
-                && ended.reason.contains("`bulk_compute_max`"),
-            "no retry cures it, so it has its own code: {}",
-            ended.reason
-        );
-    }
-
-    /// A cancel that arrives while the run waits ends it `cancelled` with the
-    /// reason the cancel gave (#1605: an accepted cancel is never lost), and a
-    /// cancel already pending wins over a weight that is free.
-    #[tokio::test]
-    async fn a_cancel_while_queued_ends_the_run_cancelled_with_its_reason() {
-        let controller = workload(2, 1);
-        let held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
-        let cancellation = OptimizeCancellation::new();
-        let waiting = tokio::spawn({
-            let (controller, cancellation) = (controller.clone(), cancellation.clone());
-            async move {
-                take_run_weight(
-                    &controller,
-                    ComputeWeight::bulk(1),
-                    &cancellation,
-                    || Some("cancelled by act-ops".to_string()),
-                    never(),
-                )
-                .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(controller.snapshot().bulk_waiting, 1);
-        cancellation.cancel();
-        let ended = waiting.await.unwrap().unwrap_err();
-        assert_eq!(
-            ended,
-            NotStarted {
-                state: OperationState::Cancelled,
-                reason: "cancelled by act-ops".to_string()
-            }
-        );
-        assert_eq!(controller.snapshot().bulk_waiting, 0, "it left the queue");
-        drop(held);
-        // Taken first: with the weight free and the cancel already pending, the
-        // run does not start. An unbiased select picks a ready branch at random,
-        // so repeat until the chance of missing a regression is nil (2^-64).
-        for round in 0..64 {
-            let ended = take_run_weight(
-                &controller,
-                ComputeWeight::bulk(1),
-                &cancellation,
-                || None,
-                never(),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(ended.state, OperationState::Cancelled, "round {round}");
-            assert_eq!(ended.reason, "cancelled", "round {round}");
-            assert_eq!(controller.snapshot().bulk_compute_count, 0, "round {round}");
-        }
-    }
-
-    /// A shutdown while the run waits ends it `cancelled`.
-    #[tokio::test]
-    async fn a_shutdown_while_queued_ends_the_run_cancelled() {
-        let controller = workload(2, 1);
-        let _held = controller.try_compute(ComputeWeight::EXPORT).unwrap();
-        let (close, closed) = tokio::sync::oneshot::channel::<()>();
-        let waiting = tokio::spawn({
-            let controller = controller.clone();
-            async move {
-                take_run_weight(
-                    &controller,
-                    ComputeWeight::bulk(1),
-                    &OptimizeCancellation::new(),
-                    || None,
-                    async move {
-                        let _ = closed.await;
-                    },
-                )
-                .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        close.send(()).unwrap();
-        let ended = waiting.await.unwrap().unwrap_err();
-        assert_eq!(ended.state, OperationState::Cancelled);
-        assert_eq!(ended.reason, "the server is shutting down");
-        assert_eq!(controller.snapshot().bulk_waiting, 0);
-    }
 
     #[test]
     fn settings_default_off_and_read_their_variables() {

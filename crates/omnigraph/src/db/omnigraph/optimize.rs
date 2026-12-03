@@ -501,8 +501,7 @@ impl OptimizeCancellation {
         self.0.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Resolves once the run is cancelled.
-    pub async fn cancelled(&self) {
+    async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);

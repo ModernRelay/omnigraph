@@ -422,25 +422,6 @@ pub fn resolve(
     })
 }
 
-/// The cores one heavy maintenance step (an index build or a compaction) can
-/// occupy at once: the larger of the Rayon pool and Lance's compute pool, which
-/// is where a vector or HNSW build (Rayon) and a full-text or scalar build
-/// (Lance compute and Tokio) run, and neither can be narrowed per call in the
-/// pinned Lance. It is the installed budget's size, else the host's allowance,
-/// and at least one. This is the weight of such a step in compute units.
-pub fn heavy_step_cores() -> u32 {
-    let cores = installed()
-        .map(|budget| {
-            [Pool::Rayon, Pool::LanceCpu]
-                .into_iter()
-                .filter_map(|pool| budget.threads(pool))
-                .max()
-                .unwrap_or(budget.allowance.threads)
-        })
-        .unwrap_or_else(|| Machine::detect().available);
-    u32::try_from(cores.max(1)).unwrap_or(u32::MAX)
-}
-
 impl CpuBudget {
     /// A pool's effective size.
     pub fn threads(&self, pool: Pool) -> Option<usize> {
@@ -555,19 +536,6 @@ fn build_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
 
 #[cfg(test)]
 mod tests {
-    /// A heavy step claims at least one core, and no more than the host or the
-    /// budget's own pools give it.
-    #[test]
-    fn a_heavy_step_claims_between_one_core_and_the_host() {
-        let cores = heavy_step_cores();
-        assert!(cores >= 1);
-        let host = Machine::detect();
-        assert!(
-            usize::try_from(cores).unwrap() <= host.available.max(host.online),
-            "{cores} cores against {host:?}"
-        );
-    }
-
     use super::*;
     use std::collections::HashMap;
 
