@@ -41,6 +41,9 @@ pub(crate) struct ClusterStore {
     /// public adapter trait, callers cannot implement this handle.
     storage: StorageHandle,
     binding: Option<omnigraph_storage::CapturedStorageBinding>,
+    /// The canonical root of the base cluster this root is read through (the
+    /// graph shallow clone RFC); none for an ordinary root.
+    base: Option<String>,
     /// Normalized storage-root URI, no trailing slash: `file:///abs/dir`
     /// (the default config-dir layout), `s3://bucket/prefix`, or
     /// `az://container/prefix`.
@@ -200,6 +203,10 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
     Ok((state, converted))
 }
 
+/// The object read-through storage writes into a clone root at its first
+/// build (the graph shallow clone RFC); a root that holds it is a clone root.
+const CLONE_ROOT_MARKER: &str = "__clone/created";
+
 impl ClusterStore {
     /// Rebind qualified backends before admission/effects; descendants share
     /// this scope. Azure retains its existing external-admission boundary.
@@ -207,7 +214,7 @@ impl ClusterStore {
         mut self,
         scope: omnigraph_storage::StorageIoScope,
     ) -> Result<Self, Diagnostic> {
-        if self.kind() == StorageKind::Azure {
+        if self.kind() == StorageKind::Azure || self.base.is_some() {
             return Ok(self);
         }
         self.storage = match &self.binding {
@@ -239,9 +246,77 @@ impl ClusterStore {
             adapter,
             storage,
             binding: None,
+            base: None,
             root,
             display_root: local.as_storage_str().to_owned(),
         })
+    }
+
+    /// The cluster root `root_uri` read through the base cluster root
+    /// `base_uri`: the ledger, the catalog and every graph start as the
+    /// base's, and every write lands under `root_uri`. Both are local
+    /// directories or `s3://` prefixes of one endpoint. The storage is built
+    /// under `scope`, so [`Self::with_io_scope`] leaves this store as it is.
+    /// The lease keeps the root's own adapter, outside `scope`, as on an
+    /// ordinary root: its heartbeats and the lock record it reads are the
+    /// clone root's own objects.
+    pub(crate) async fn for_clone_root(
+        root_uri: &str,
+        base_uri: &str,
+        scope: omnigraph_storage::StorageIoScope,
+    ) -> Result<Self, Diagnostic> {
+        let plain = Self::for_storage_root(root_uri)?;
+        let base = Self::for_storage_root(base_uri)?.canonical_root()?;
+        let storage =
+            omnigraph_storage::storage_handle_read_through_scoped(&base, &plain.root, scope)
+                .await
+                .map_err(|error| {
+                    Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+                })?;
+        Ok(Self {
+            adapter: storage.adapter(),
+            storage,
+            base: Some(base),
+            ..plain
+        })
+    }
+
+    /// Whether this root is read through a base: it then serves the cluster
+    /// its base holds and takes no deployment.
+    pub(crate) fn reads_through_base(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Refuse a root that holds a clone root's marker and names no base:
+    /// read alone, its graphs miss every file the base holds.
+    pub(crate) async fn require_no_clone_marker(&self) -> Result<(), Diagnostic> {
+        let marked = self
+            .adapter
+            .exists(&self.uri(CLONE_ROOT_MARKER))
+            .await
+            .map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+        if marked {
+            return Err(Diagnostic::error(
+                "storage_root_invalid",
+                "storage",
+                format!(
+                    "{} is a graph shallow clone's root; start the server with --base <the cluster root it was created over>",
+                    self.display_root
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The base's root of the graph at `uri` when this root is read through a
+    /// base: the same name under the base's `graphs/`, since the ledger
+    /// records a graph root by name and no location.
+    pub(crate) fn graph_base(&self, uri: &str) -> Option<String> {
+        let base = self.base.as_deref()?;
+        let (_, name) = uri.trim_end_matches('/').rsplit_once("/graphs/")?;
+        Some(join_uri(base, &format!("graphs/{name}")))
     }
 
     /// An explicit `storage:` root. `file://` URIs and plain paths normalize
@@ -290,6 +365,7 @@ impl ClusterStore {
             lease_adapter: storage.adapter(),
             storage,
             binding: None,
+            base: None,
             root: normalized.clone(),
             display_root: normalized,
         })
@@ -319,6 +395,7 @@ impl ClusterStore {
             lease_adapter: storage.adapter(),
             storage,
             binding: Some(binding.clone()),
+            base: None,
             root,
             display_root,
         })
@@ -328,11 +405,18 @@ impl ClusterStore {
         self.binding.as_ref()
     }
 
-    pub(crate) fn graph_storage(
+    pub(crate) async fn graph_storage(
         &self,
         uri: &str,
     ) -> Result<Arc<dyn omnigraph::storage::StorageAdapter>, Diagnostic> {
-        let result = if let Some(binding) = &self.binding {
+        let result = if let Some(base) = self.graph_base(uri) {
+            match self.io_scope() {
+                Some(scope) => {
+                    omnigraph::storage::storage_read_through_scoped(&base, uri, scope).await
+                }
+                None => omnigraph::storage::storage_read_through(&base, uri).await,
+            }
+        } else if let Some(binding) = &self.binding {
             let binding = binding.for_uri(uri).map_err(|error| {
                 Diagnostic::error("storage_root_invalid", "storage", error.to_string())
             })?;

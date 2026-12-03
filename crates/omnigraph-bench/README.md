@@ -835,6 +835,21 @@ backend is probed as on every local run. The children run with a cleared
 environment plus the `AWS_*` client variables, `LANCE_MEM_POOL_SIZE`, the
 locale, `PATH`, `HOME` and a `TMPDIR` under the worker's scratch.
 
+A store keeps its bases under `bases/format-<n>/<key>/`, `<n>` the internal
+schema version a base is written in, so a listing and a lifecycle rule tell
+formats apart; a base built under the earlier `bases/<key>/` is not found and
+is built once more. `--bases <directory | s3://bucket/prefix>`, repeatable,
+names where the base is looked up instead, in the order given: a location that
+holds bases alone, `format-<n>/<key>/` straight under its root. A base that is
+in none of them is built in the last one named, under that location's own key
+(the key names the place a base lies in), so a run that may not write a shared
+location names it first and a location of its own last. The clone roots, the
+records and the binaries stay in the store either way. The store and the bases
+locations are all local paths or all `s3://` prefixes, under the one declared
+backend; under the `clone` reset on local paths the store and the base's
+location are each checked against the declared filesystem. `--server-product`
+takes `--bases` for its base under the same one-kind rule.
+
 The S3 client of this harness and of the measured `omnigraph` is object_store's,
 reading its credential from that crate's own chain, not the AWS SDK's: a
 credential from the instance metadata service, from a container-credentials
@@ -993,8 +1008,8 @@ moves a head (the graph is the repetition's own), and admits the measured
 block with at most `SERVED_BLOCK_SESSIONS` (64) sessions. `--server` keeps
 `reset: none` and its refusals. `validate_run_options` requires a store of
 the declared backend's kind (an `s3://` store declares an S3 backend, a local
-store a local one) and the direct route, and refuses the flag on an engine
-point.
+store a local one), `--bases` locations of that kind and the direct route, and
+refuses the flag on an engine point.
 
 `ProductBinary.server` is the server binary's canonical path and file digest:
 the path the flag gives, or `omnigraph-server` beside the product. The record
