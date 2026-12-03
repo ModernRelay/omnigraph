@@ -17451,6 +17451,17 @@
             ],
             "description": "The `config_digest` of the applied revision this process booted from.\nFixed for the life of the process: the server never reloads."
           },
+          "index_counts": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IndexStateCountsOutput",
+                "description": "How many declared indexes of the ready graphs' `main` are in each\nstate (a load builds none, so freshly loaded types count as `missing`):\nthe figure the last background probe found, at most about a minute old.\nAbsent until the first probe finishes, and when a graph could not be\nprobed. Counts only: a load's receipt and `GET .../index-status` name\nthe indexes."
+              }
+            ]
+          },
           "loading_graph_count": {
             "type": "integer",
             "description": "Registered graphs waiting for their initial startup admission.",
