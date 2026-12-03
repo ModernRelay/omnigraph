@@ -13,7 +13,7 @@ Load this when a user runs Omnigraph on one host (workstation, single VM) and as
 - Each open graph handle has a Lance cache capacity of 6 GiB (index) plus 1 GiB (metadata), fixed in the engine with no setting. Bound memory by the number of graphs per process and a process or container memory limit.
 - Per read query memory is `query_memory_bytes`; write input is `write_max_bytes`, `load_source_max_bytes`; a served write also draws on `OMNIGRAPH_GLOBAL_BYTES_MAX`, `OMNIGRAPH_PER_ACTOR_BYTES_MAX`, `OMNIGRAPH_INGRESS_BYTES_MAX` (values: settings table and `docs/user/deployment.md`). None bounds total process memory.
 - Scratch: spill goes to the system temporary directory (`TMPDIR`); a branch merge stages under `OMNIGRAPH_MERGE_STAGING_DIR`, else the same directory.
-- Threads: `TOKIO_WORKER_THREADS`, `LANCE_CPU_THREADS` and `RAYON_NUM_THREADS` size the pools, each defaulting to the host's CPU count (Lance compute leaves `LANCE_IO_CORE_RESERVATION` cores); `LANCE_IO_THREADS` is a request width, not a pool. No Omnigraph setting bounds threads or concurrent operations: use the container CPU quota to bound a process.
+- Threads: `TOKIO_WORKER_THREADS`, `LANCE_CPU_THREADS` and `RAYON_NUM_THREADS` size the pools, each defaulting to the host's CPU count (Lance compute leaves `LANCE_IO_CORE_RESERVATION` cores); `LANCE_IO_THREADS` is a request width, not a pool. No Omnigraph setting bounds threads or the compute that concurrent operations use (served writes and read input still have the admission limits in `docs/user/deployment.md`): use the container CPU quota to bound a process.
 - Neither `GET /readyz` nor `omnigraph version --json` reports Lance cache capacity or scratch locations.
 
 ## Bulk load

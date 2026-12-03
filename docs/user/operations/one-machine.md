@@ -57,8 +57,8 @@ merge ends.
 | `LANCE_IO_THREADS` | The number of concurrent object-store requests one Lance read keeps in flight; it is a width, not a thread pool | 8 on local disk, 64 on object storage |
 | `RAYON_NUM_THREADS` | Rayon's global pool | the host's CPU count |
 
-Defaults come from the libraries (Tokio 1.53, Rayon 1.13, Lance 13.0); read the
-library page if you pin another version. Each process sizes every pool from the
+Defaults come from the libraries at the versions pinned in `Cargo.lock`; read the
+library page for the version you build with. Each process sizes every pool from the
 whole host, and nothing coordinates two
 processes, so N processes on one host can together run N times as many threads
 as it has cores. An unindexed read workload is where this shows: see the
@@ -66,7 +66,8 @@ measured figures below.
 
 Limit each process with the container's or the service's CPU quota to bound
 how much of the host it can use. No Omnigraph setting bounds threads or the
-number of operations a server runs at once. `GET /readyz` and
+compute that concurrent operations use; served writes and read input are still
+admitted by the limits in [Deployment](../deployment.md). `GET /readyz` and
 `omnigraph version --json` do not report the Lance cache capacity or scratch
 locations, so read those from this guide and your environment.
 
