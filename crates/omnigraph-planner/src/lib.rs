@@ -62,7 +62,7 @@ pub use cost::{
     direction_probe_factor, estimate_rows, executed_hops, hydrate_chunk_bytes, scan_row_estimate,
     should_switch_to_csr,
 };
-pub use decision::CostDecision;
+pub use decision::{CostChoice, CostDecision};
 pub use error::PlanError;
 pub use explain::Explain;
 pub use gate::{Decision, Unrouted, accept_query, accept_query_explained, plan_query, route};

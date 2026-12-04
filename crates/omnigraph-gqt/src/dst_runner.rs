@@ -25,7 +25,15 @@ pub(crate) use seams::{admit_seam, arm_seams, finish_seams, refuse_two_store_act
 
 const WORKER_INPUT: &str = "OMNIGRAPH_GQT_WORKER_INPUT";
 const WORKER_REPORT: &str = "OMNIGRAPH_GQT_WORKER_REPORT";
+const WORKER_DOCUMENTS: &str = "OMNIGRAPH_GQT_WORKER_DOCUMENTS";
 const LIMIT: usize = 256 * 1024 * 1024;
+
+/// The directory this worker writes an inspected query step's document to,
+/// handed down by the supervisor; none when the invocation named no
+/// `--artifacts` directory.
+static DOCUMENTS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+static DOCUMENT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOCUMENTS_FAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 tokio::task_local! {
     static OBSERVATIONS: RefCell<Observations>;
@@ -313,6 +321,28 @@ pub(crate) fn record(kind: &str, value: serde_json::Value) {
     });
 }
 
+/// One file per inspected query step under the attempt's documents directory,
+/// `<seq>-step-<ordinal>.json`, the sequence in run order so a looped step's
+/// generations stay apart: the step's explain document and profile rows for a
+/// reader outside the runner. A write that fails is a `documents_failed` line
+/// of the worker's report, outside the replay comparison, so the report names
+/// the file the reader will not find and the two runs of one seed still agree.
+pub(crate) fn document(ordinal: usize, value: impl FnOnce() -> serde_json::Value) {
+    let Some(Some(dir)) = DOCUMENTS.get() else {
+        return;
+    };
+    let sequence = DOCUMENT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let name = format!("{sequence:03}-step-{ordinal}.json");
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| serde_json::to_vec_pretty(&value()).map_err(std::io::Error::other))
+        .and_then(|bytes| std::fs::write(dir.join(&name), bytes));
+    if let Err(error) = written
+        && let Ok(mut failed) = DOCUMENTS_FAILED.lock()
+    {
+        failed.push(format!("{name}: {error}"));
+    }
+}
+
 pub(crate) fn observe_result(result: &QueryResult, ordered: bool) {
     let schema = result.schema().fields().iter().map(|field| serde_json::json!({"name": field.name(), "type": field.data_type().to_string(), "nullable": field.is_nullable(), "metadata": field.metadata()})).collect::<Vec<_>>();
     let rows = result
@@ -423,6 +453,11 @@ struct WorkerReport {
     /// comparison (`comparable`, `replay_difference`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     measurements: Vec<serde_json::Value>,
+    /// The step documents the worker could not write under `--artifacts`,
+    /// `<file>: <reason>` each; outside the replay comparison, since a
+    /// directory the file system refuses is the environment's, not the run's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    documents_failed: Vec<String>,
 }
 
 /// The report minus its measurements: Lance stamps manifests with wall-clock
@@ -437,6 +472,7 @@ fn comparable(report: &WorkerReport) -> WorkerReport {
         observations: report.observations.clone(),
         evidence: report.evidence.clone(),
         measurements: Vec::new(),
+        documents_failed: Vec::new(),
     }
 }
 
@@ -514,6 +550,10 @@ struct Attempt {
     outcome: Result<WorkerReport, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<PathBuf>,
+    /// The directory the attempt's inspected query steps wrote their
+    /// documents to, under `--artifacts`; created by the first document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    documents: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1858,8 +1898,24 @@ fn run_invocation(
                         return Err(failures.join("\n"));
                     }
                 };
-                let first = remaining()
-                    .and_then(|left| dispatch(&input, executable, left, first_trace.as_deref()));
+                let attempt_number = summary.attempts.len() + 1;
+                let documents_dir = |replay: usize| {
+                    selection.artifacts.as_deref().map(|root| {
+                        root.join("documents")
+                            .join(&input.stem)
+                            .join(format!("attempt-{}", attempt_number + replay))
+                    })
+                };
+                let (first_documents, second_documents) = (documents_dir(0), documents_dir(1));
+                let first = remaining().and_then(|left| {
+                    dispatch(
+                        &input,
+                        executable,
+                        left,
+                        first_trace.as_deref(),
+                        first_documents.as_deref(),
+                    )
+                });
                 let spare = (repetitions == 2 && !selection.trace)
                     .then(|| worker_slots.spare())
                     .flatten();
@@ -1878,7 +1934,13 @@ fn run_invocation(
                         }
                     }
                     Some(remaining().and_then(|left| {
-                        dispatch(&input, executable, left, second_trace.as_deref())
+                        dispatch(
+                            &input,
+                            executable,
+                            left,
+                            second_trace.as_deref(),
+                            second_documents.as_deref(),
+                        )
                     }))
                 };
                 let mut unsized_report = None;
@@ -1905,6 +1967,7 @@ fn run_invocation(
                     |replay: usize,
                      input: Input,
                      trace: Option<PathBuf>,
+                     documents: Option<PathBuf>,
                      outcome: Result<WorkerReport, String>| {
                         match &outcome {
                             Ok(report) => {
@@ -1930,13 +1993,14 @@ fn run_invocation(
                             input: persisted(input),
                             outcome,
                             trace,
+                            documents,
                         });
                     };
-                record(0, input.clone(), first_trace, driven.first);
+                record(0, input.clone(), first_trace, first_documents, driven.first);
                 match driven.second {
                     Some(mut outcome) => {
                         evidence_exhausted |= charge_evidence(&mut outcome, &mut retained_bytes)?;
-                        record(1, input, second_trace, outcome);
+                        record(1, input, second_trace, second_documents, outcome);
                     }
                     None if goes_on && ended.is_some() => {
                         failures.extend(ended);
@@ -1994,8 +2058,12 @@ fn run_child(
     executable: &Path,
     budget: Duration,
     trace: Option<&Path>,
+    documents: Option<&Path>,
 ) -> Result<WorkerReport, String> {
-    wait(&mut dispatch(input, executable, budget, trace)?, None)
+    wait(
+        &mut dispatch(input, executable, budget, trace, documents)?,
+        None,
+    )
 }
 
 fn dispatch(
@@ -2003,6 +2071,7 @@ fn dispatch(
     executable: &Path,
     budget: Duration,
     trace: Option<&Path>,
+    documents: Option<&Path>,
 ) -> Result<Running, String> {
     input.effective_settings.verify_expected(input.seed)?;
     let started = Instant::now();
@@ -2023,6 +2092,9 @@ fn dispatch(
         .stderr(Stdio::null());
     if let Some(path) = trace {
         cmd.env(crate::trace::WORKER_PATH, path);
+    }
+    if let Some(dir) = documents {
+        cmd.env(WORKER_DOCUMENTS, dir);
     }
     input.effective_settings.configure(&mut cmd);
     for store in input.store.iter().chain(&input.base) {
@@ -2265,6 +2337,7 @@ pub fn run_worker_if_requested(_path: &Path) -> Result<bool, String> {
             let input: Input = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid_case: worker input: {e}"))?;
             let input_digest = digest(&bytes);
+            let _ = DOCUMENTS.set(std::env::var_os(WORKER_DOCUMENTS).map(PathBuf::from));
             let recording = std::env::var_os(crate::trace::WORKER_PATH)
                 .map(|path| crate::trace::Recording::start(Path::new(&path)))
                 .transpose();
@@ -2282,8 +2355,13 @@ pub fn run_worker_if_requested(_path: &Path) -> Result<bool, String> {
                     observations: vec![],
                     evidence: vec![],
                     measurements: vec![],
+                    documents_failed: vec![],
                 },
             };
+            report.documents_failed = DOCUMENTS_FAILED
+                .lock()
+                .map(|mut failed| std::mem::take(&mut *failed))
+                .unwrap_or_default();
             if let Ok(Some(recording)) = recording {
                 if let Err(error) = recording.finish(&report.code, &report.phase) {
                     report.result = Err(match report.result {
@@ -2524,6 +2602,7 @@ async fn capture(
                 observations: observations.values,
                 evidence: observations.evidence,
                 measurements: crate::measure::take_details(),
+                documents_failed: Vec::new(),
             })
         })
         .await
@@ -2656,6 +2735,7 @@ fn dst_report(
             observations: Vec::new(),
             evidence: Vec::new(),
             measurements: Vec::new(),
+            documents_failed: Vec::new(),
         },
     };
     let cleanup = run
@@ -2812,7 +2892,7 @@ fn replay_attempts(
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
             .ok_or("timeout: replay exceeded wall-time budget")?;
-        let outcome = run_child(&attempt.input, executable, remaining, None);
+        let outcome = run_child(&attempt.input, executable, remaining, None, None);
         let report = match outcome {
             Ok(report) => report,
             Err(error) => {
@@ -2824,6 +2904,7 @@ fn replay_attempts(
                     input: attempt.input.clone(),
                     outcome: Err(error),
                     trace: None,
+                    documents: None,
                 });
                 return Err(failures.join("\n"));
             }
@@ -2844,6 +2925,7 @@ fn replay_attempts(
             input: attempt.input.clone(),
             outcome: Ok(report),
             trace: None,
+            documents: None,
         });
     }
     if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -2945,6 +3027,7 @@ mod pair_tests {
             observations: vec![],
             evidence: vec![],
             measurements: vec![],
+            documents_failed: vec![],
         }
     }
 
@@ -3294,7 +3377,7 @@ mod action_tests {
             measure: false,
             model: String::new(),
         };
-        let error = run_child(&input, &executable, Duration::ZERO, Some(&trace)).unwrap_err();
+        let error = run_child(&input, &executable, Duration::ZERO, Some(&trace), None).unwrap_err();
         assert!(error.starts_with("timeout:"), "{error}");
         assert!(error.contains("contained=true"), "{error}");
         let text = std::fs::read_to_string(trace).unwrap();
@@ -3330,6 +3413,7 @@ mod action_tests {
                 observations: Vec::new(),
                 evidence: Vec::new(),
                 measurements: Vec::new(),
+                documents_failed: Vec::new(),
             };
             record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, publications);
             assert_eq!(
@@ -3644,6 +3728,7 @@ mod action_tests {
             observations: observations.iter().map(|text| text.to_string()).collect(),
             evidence: evidence.to_vec(),
             measurements: Vec::new(),
+            documents_failed: Vec::new(),
         }
     }
 

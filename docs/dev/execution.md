@@ -982,7 +982,12 @@ A query's cost pass decides through a function of named inputs in
 inputs, and `rows_of`, the physical node whose output rows its row estimate
 stands for. A rule that was not asked, or that did not decide, leaves none.
 The records are `Optimized::decisions` and the explain document's
-`decisions`; the bound plan does not carry them, so a replay has none. The
+`decisions`; the bound plan does not carry them, so a replay has none.
+`Executed::profile` asks each record's function again
+(`CostDecision::chosen_from`) with the rows the last pass counted for its
+`rows_of` node (`ExecutionReport::again`) and appends one `decision` row per
+record whose node that pass polled. Nothing is stored in the report, so
+replays compare what they compared. The
 join rule of a diff or merge plan (`late_materialization_wins`) and a load's
 `choose_validate_access` record nothing. The GQT runner holds the records of
 every inspected query to the document's own physical plan
