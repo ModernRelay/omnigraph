@@ -695,7 +695,10 @@ tests in `crates/omnigraph/tests/` (`write_cost.rs`, `warm_read_cost.rs`,
 `changes_cost.rs` and the other cost owners above), which assert a shape (flat
 or growing) through the `IoCounts` harness; a storage-cost contract has both.
 Query operator cost belongs to GQT (`--measure`), and wall time and memory to
-the benchmark harness.
+the benchmark harness. A request threshold on one step is a `.gqt` case: its
+`--- expect requests` section bounds the step's store requests under DST,
+each line at most or exactly, and fails it outside a line ([GQT README](../../crates/omnigraph-gqt/README.md#request-expectations));
+`insert_on_main_stays_within_its_request_caps.gqt` is the first.
 
 Regenerate, then verify, from `crates/omnigraph-dst`, whose Cargo
 configuration the suite needs:

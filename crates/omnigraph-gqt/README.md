@@ -124,9 +124,12 @@ in-process verdict and the same served verdict; `gqt_served_count.rs` totals
 the served and skipped cases and refuses an empty served set. A declared
 `omnigraph-server-dst` environment is refused at admission on every run: no
 runner implements it. The declared `storage` is recorded, not checked: no
-route reports the server's backend. Refused before any request, by name: `--- restart`,
+route reports the server's backend. Refused before any request, by the
+capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
+capabilities, each section, pin and flag needs one; the server offers none
+beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect same as v1`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, `--- expect same as v1`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -1016,6 +1019,40 @@ load write: overwrite fragments
 load executed: partitions 1 rows 2
 ```
 
+## Request expectations
+
+A step may end with an `--- expect requests` section, after its own expect
+sections: the store requests the step may make, one line per pattern,
+`<pattern> <= <N>` for at most `N` and `<pattern> = <N>` for exactly `N`,
+where the pattern is `total`, a class as the `--measure` ledger spells it
+(`<realm>_<kind>.<verb>`, `manifest_meta.put`), or a class prefix ending in
+`*` (`table_*`). A pattern is checked for its shape alone: a class the ledger
+never spells counts 0, so a misspelt class holds under `<=` and under `= 0`
+and fails under `= N`; `*` is every class, the same number as `total`. A `=`
+line fails on fewer requests as on more, so it is for
+a count that is a fact of the step and equal on every seed; a `<=` line is a
+threshold. The runner measures the case whether or not `--measure`
+was given, counts the step's requests under its own label once it ends, and
+fails the step naming every line it breaks and the classes it made. The
+counts are replay-compared evidence, so a line holds or fails the same on
+both runs of a seed. The section bounds one step: it is refused inside a loop,
+directly after one, and after a concurrent block, whose sessions' requests
+are in the block's detail. It runs under DST environments alone, where the
+ledger is: the section needs the `request ledger` capability, which the
+`capabilities` table of `omnigraph-gqt --grammar` gives to `omnigraph-engine-dst`
+alone, so a run that selects a direct engine or a server environment is
+refused before any worker, naming the step and what the route offers.
+
+```text
+--- mutate
+query add() { insert Person { name: "carol" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total <= 15
+table_data.put = 1
+manifest_* <= 8
+```
+
 ## Reference comparison
 
 A query step may end with `--- expect same as v1`, directly after its
@@ -1367,7 +1404,9 @@ Each worker verifies those identities. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace
-`target/gqt-artifacts/` and prints its path and replay command. Reports include
+`target/gqt-artifacts/` and prints its path and replay command; the corpus
+test prints them, and a DST seed's `replay matched` line, for a failing case
+alone, so a green run of the corpus is one line per case. Reports include
 frozen inputs, environment/seed/attempt attribution, assertion evidence,
 executed Arrow column types and rows, mutation counts, fault delivery, lifetime
 events and DST main snapshots. Failed assertions retain actual evidence too.

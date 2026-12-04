@@ -627,6 +627,24 @@ in Seams at an explicit step. A step is one of:
   maintenance commit on `main` when it compacts or catches an index up, so a
   branch created before the step merges back three-way. No expect follows
   it: a failed run fails the step, and the steps after it pin what changed.
+- `--- expect requests`, the ***request expectation***, the last section of
+  a step outside a loop: one `<pattern> <= <N>` or `<pattern> = <N>` line
+  per pattern, the pattern `total`, a request class as `--measure` spells it
+  (`<realm>_<kind>.<verb>`) or a class prefix ending in `*`; `<=` admits at
+  most `<N>` store requests under the pattern and `=` exactly `<N>`, the
+  comparison on the line as `sent <= <n>` is in `--- expect plan`. A pattern
+  is checked for its shape alone: a class the ledger never spells counts 0,
+  and `*` is every class. The
+  runner measures the case, counts the step's requests once it ends, and
+  fails the step outside any line, naming each broken line and the
+  classes the step made; the counts are the `io` evidence the two runs of a
+  seed already compare. One section per step. It is refused before the
+  first step, inside a loop and directly after one, after a concurrent
+  block (a session's requests are in the block's detail), on a line of
+  another shape, on a pattern given twice and when it has no line.
+  A case that carries it runs under DST environments alone, where the
+  ledger is: a selected direct engine environment is refused before any
+  worker, and the served route refuses the section by name.
 - A settings step (a `--- mutate` whose body is a `set ...;` statement) and a
   show step (a `--- query` whose body is `show ...;`) take no `via`: their
   headers stay bare, a `via` on them is refused with the grammar, they
@@ -2310,6 +2328,29 @@ supersedes their implicit execution and ambient-budget rules and assigns the
 complete corpus to the separate configured `GQ Logic Tests` context. Their
 historical command and configuration descriptions are not migration aliases.
 
+- 2026-12-04, capability admission: each execution kind offers a fixed set of
+  capabilities (the request ledger, reopen, seams, gates, free-running blocks,
+  settings, the plan, the reference engine, indices, csv fixtures, the engine
+  knobs, local files; the server none beyond the statements it serves), each
+  section, header pin and runner flag needs one, and the runner refuses a
+  case on a route with one message naming every need the route has no door
+  for and what it offers; a section's need must be offered by every selected
+  environment, a flag's by any one of them, so a mixed case runs `--measure`
+  and `--trace` where it can. The served route's by-name list, the DST-only
+  checks of `--measure`, `--trace` and `--- expect requests` and the
+  seams-and-gates rule of the direct engine become rows of that table;
+  `--grammar` prints the table and the golden pins it. Refusal texts change,
+  admission does not: no case that ran is refused, none that was refused runs.
+- 2026-12-02, the `--- expect requests` section: a step may bound the store
+  requests it makes, in total, by class or by class prefix, each line at
+  most (`<=`) or exactly (`=`), and the runner fails the step outside a
+  line. The counts are the `--measure` ledger's, taken
+  per step and already replay-compared, so a request threshold is a corpus
+  case where it was a Rust cost test or a number read from a report. Added
+  one bullet in §File format; no sentence replaced. First customer: the
+  acceptance thresholds of the
+  [graph log RFC](2026-11-26-graph-writes-through-one-log.md), whose
+  Evidence section makes each one such a case.
 - 2026-11-29, the `--- optimize` step: the format admits the engine's
   optimize run between steps, bare like `--- restart`, with no expect and
   the steps after it pinning what changed. In process it is

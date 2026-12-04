@@ -189,7 +189,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     assert!(
         omnigraph_gqt_core::admit_served(&parsed)
             .unwrap_err()
-            .contains("no door for step 3 (restart), step 5 (restart)"),
+            .contains("no door for step 3 (restart: reopen), step 5 (restart: reopen)"),
         "a conformance case has no measured step to place a restart after"
     );
     let early = p
@@ -207,7 +207,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     )
     .unwrap_err();
     assert!(
-        error.contains("no door for step 1 (restart)"),
+        error.contains("no door for step 1 (restart: reopen)"),
         "a restart before the measured step claims a reopened engine: {error}"
     );
     for (suffix, refusal) in [
