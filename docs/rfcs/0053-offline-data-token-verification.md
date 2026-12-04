@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - andrew
 created: 2026-09-05
-updated: 2026-10-20
+updated: 2026-12-04
 discussion: https://github.com/ModernRelay/omnigraph/pull/633
 supersedes: []
 superseded_by: []
@@ -365,6 +365,11 @@ None for the bounded wire and authorization contract. Implementation and
 qualification remain separate from acceptance.
 
 ## Decision log
+
+2026-12-04: The managed CLI data-access rule that every load timeout requires
+reconciliation now permits two retries within the original deadline when an
+unambiguous native HTTP 408 confirms that admission never ran. A lost or
+ambiguous reply still requires the caller to reconcile the branch.
 
 2026-10-05: The maintainer requested removal of compatibility interfaces.
 Native verification and CLI issuance now accept only version-2 identities;
