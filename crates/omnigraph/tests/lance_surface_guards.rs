@@ -6426,68 +6426,378 @@ async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
     }
 }
 
-// --- Guard: merge-insert refuses an external Blob reference outside the bases ---
+// --- Guard: keyed merge-insert stores a carried external reference unread ---
 //
-// Lance 13 validates source-provided Blob references against the dataset's
-// registered external bases before writing. Its writer permits references
-// already carried from target columns, but a source supplying an outside URI
-// still refuses. The engine reads supplied references and stores managed bytes,
-// or refuses them under a denying policy (RFC 0033 §4.3). When this goes red,
-// reconsider the supplied-reference restriction (RFC 0033, Phase 4).
+// A write carries a stored external Blob reference it does not assign
+// (`docs/dev/writes.md`, External Blob inputs). The keyed writer hands the
+// stored URI back to `merge_insert` as a logical URI cell and builds every job
+// with `with_params(allow_external_blob_outside_bases: true)`; Lance 15 then
+// stores the same external descriptor with no I/O. The object is deleted
+// before each write here, so any open, HEAD or read would fail. Without the
+// parameter the source is refused, which is why every keyed job sets it. A
+// source that omits the Blob column keeps the stored reference unread too
+// (lance#9532).
+//
+// Negative half: no merge-insert route keeps a ranged reference in a table
+// created with the minimal `blob_field`. A full logical source (`data`, `uri`,
+// `position`, `size`) is projected onto the table's minimal type and the
+// subset refill converts through the same type, so both store the whole
+// object (0, 0). The keyed writer therefore refuses to carry a ranged
+// reference through a merge-insert rather than widen it; when this half goes
+// red, carry it and drop that refusal. An append keeps the range from a full
+// logical source, which the proven insert and the branch-merge staging table
+// rely on.
 #[tokio::test]
-async fn merge_insert_refuses_an_external_blob_outside_the_dataset_bases() {
+async fn merge_insert_with_params_stores_a_carried_external_reference_unread() {
+    use arrow_array::types::UInt64Type;
+    use arrow_array::{ArrayRef, LargeBinaryArray, StructArray};
+    use lance::blob::{BlobDescriptorArrayBuilder, BlobRange};
+
     let dir = tempfile::tempdir().unwrap();
-    let external_path = dir.path().join("outside.bin");
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_path = external_dir.path().join("outside.bin");
     std::fs::write(&external_path, b"outside the dataset").unwrap();
-    let external_uri = url::Url::from_file_path(&external_path)
+    let whole_uri = url::Url::from_file_path(&external_path)
+        .unwrap()
+        .to_string();
+    let ranged_uri = url::Url::from_file_path(external_dir.path().join("ranged.bin"))
         .unwrap()
         .to_string();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
         lance::blob::blob_field("content", true),
     ]));
-    let row = |content: arrow_array::ArrayRef| {
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(StringArray::from(vec!["a"])), content],
-        )
-        .unwrap()
-    };
-    let mut managed = BlobArrayBuilder::new(1);
-    managed.push_bytes(b"managed").unwrap();
-    let ds = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(row(managed.finish().unwrap()))], schema.clone()),
-        dir.path().join("table.lance").to_str().unwrap(),
+
+    // `whole` names its whole object, `ranged` 8 bytes at offset 4 of another.
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_uri(whole_uri.as_str()).unwrap();
+    let first = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["whole"])),
+            Arc::new(StringArray::from(vec!["a"])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let uri = dir.path().join("table.lance");
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(first)], schema.clone()),
+        uri.to_str().unwrap(),
         Some(WriteParams {
             mode: WriteMode::Create,
             enable_stable_row_ids: true,
             data_storage_version: Some(LanceFileVersion::V2_2),
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut descriptors = BlobDescriptorArrayBuilder::new("content");
+    descriptors
+        .push_external(ranged_uri.as_str(), Some(BlobRange { offset: 4, size: 8 }))
+        .unwrap();
+    let (descriptor_field, descriptor) = descriptors.finish().unwrap().into_parts();
+    let prepared_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
+        descriptor_field,
+    ]));
+    let ranged = RecordBatch::try_new(
+        prepared_schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["ranged"])),
+            Arc::new(StringArray::from(vec!["b"])),
+            descriptor,
+        ],
+    )
+    .unwrap();
+    ds.append(
+        RecordBatchIterator::new(vec![Ok(ranged)], prepared_schema),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            allow_external_blob_outside_bases: true,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
 
-    let mut external = BlobArrayBuilder::new(1);
-    external.push_uri(external_uri.as_str()).unwrap();
-    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()])
-        .unwrap()
-        .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
-        .try_build()
-        .unwrap();
-    let error = job
+    /// `(id, note, row id, kind, position, size, blob_uri)` per row.
+    async fn stored(ds: &Dataset) -> Vec<(String, String, u64, u8, u64, u64, String)> {
+        let mut scanner = ds.scan();
+        scanner.with_row_id();
+        let batch = scanner
+            .project(&["id", "note", "content"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch.column_by_name("id").unwrap().as_string::<i32>();
+        let notes = batch.column_by_name("note").unwrap().as_string::<i32>();
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let content = batch.column_by_name("content").unwrap().as_struct();
+        let kinds = content
+            .column_by_name("kind")
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt8Type>();
+        let positions = content
+            .column_by_name("position")
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let sizes = content
+            .column_by_name("size")
+            .unwrap()
+            .as_primitive::<UInt64Type>();
+        let uris = content
+            .column_by_name("blob_uri")
+            .unwrap()
+            .as_string::<i32>();
+        let mut rows = (0..batch.num_rows())
+            .map(|row| {
+                (
+                    ids.value(row).to_string(),
+                    notes.value(row).to_string(),
+                    row_ids.value(row),
+                    kinds.value(row),
+                    positions.value(row),
+                    sizes.value(row),
+                    uris.value(row).to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+    let before = stored(&ds).await;
+    assert_eq!(
+        before
+            .iter()
+            .map(|(id, _, _, kind, position, size, uri)| (
+                id.as_str(),
+                *kind,
+                *position,
+                *size,
+                uri.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("ranged", 3, 4, 8, ranged_uri.as_str()),
+            ("whole", 3, 0, 0, whole_uri.as_str()),
+        ],
+        "external descriptors: kind 3, (0, 0) for the whole object"
+    );
+    std::fs::remove_file(&external_path).unwrap();
+
+    // The full logical source the keyed writer builds: each carried cell is
+    // its stored URI, with the stored range when there is one.
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
+        Field::new(
+            "content",
+            DataType::Struct(lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS.clone()),
+            true,
+        )
+        .with_metadata(
+            schema
+                .field_with_name("content")
+                .unwrap()
+                .metadata()
+                .clone(),
+        ),
+    ]));
+    let carried: ArrayRef = Arc::new(
+        StructArray::try_new(
+            lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS.clone(),
+            vec![
+                Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>, None])),
+                Arc::new(StringArray::from(vec![
+                    Some(whole_uri.as_str()),
+                    Some(ranged_uri.as_str()),
+                ])),
+                Arc::new(UInt64Array::from(vec![None, Some(4)])),
+                Arc::new(UInt64Array::from(vec![None, Some(8)])),
+            ],
+            None,
+        )
+        .unwrap(),
+    );
+    let source = RecordBatch::try_new(
+        full_schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["whole", "ranged"])),
+            Arc::new(StringArray::from(vec!["A", "B"])),
+            carried,
+        ],
+    )
+    .unwrap();
+    let job = |ds: Dataset, allow: bool| {
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()]).unwrap();
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll);
+        if allow {
+            builder.with_params(&WriteParams {
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            });
+        }
+        builder.try_build().unwrap()
+    };
+
+    let refused = job(ds.clone(), false)
         .execute_reader(RecordBatchIterator::new(
-            vec![Ok(row(external.finish().unwrap()))],
-            schema.clone(),
+            vec![Ok(source.clone())],
+            full_schema.clone(),
         ))
         .await
-        .expect_err("merge-insert must refuse a reference outside the dataset's bases");
+        .expect_err("without the parameter a source URI outside the bases is refused");
     assert!(
-        error
+        refused
             .to_string()
             .contains("is outside registered external bases"),
-        "{error}"
+        "{refused}"
+    );
+
+    let (written, stats) = job(ds.clone(), true)
+        .execute_reader(RecordBatchIterator::new(vec![Ok(source)], full_schema))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    assert_eq!(
+        Schema::from(written.schema())
+            .field_with_name("content")
+            .unwrap()
+            .data_type(),
+        schema.field_with_name("content").unwrap().data_type(),
+        "a full logical source leaves the table's minimal Blob type as it was"
+    );
+    let after = stored(&written).await;
+    let unchanged = |rows: &[(String, String, u64, u8, u64, u64, String)]| {
+        rows.iter()
+            .map(|(id, _, row_id, kind, position, size, uri)| {
+                (id.clone(), *row_id, *kind, *position, *size, uri.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let whole_object = |rows: &[(String, String, u64, u8, u64, u64, String)]| {
+        rows.iter()
+            .map(|(id, _, row_id, kind, _, _, uri)| (id.clone(), *row_id, *kind, uri.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        whole_object(&after),
+        whole_object(&before),
+        "the carried references and row ids are stored unchanged"
+    );
+    assert_eq!(
+        unchanged(&after),
+        vec![
+            ("ranged".to_string(), 1, 3, 0, 0, ranged_uri.clone()),
+            ("whole".to_string(), 0, 3, 0, 0, whole_uri.clone()),
+        ],
+        "a full logical source loses its range in a minimal Blob column"
+    );
+    assert_eq!(
+        after.iter().map(|row| row.1.as_str()).collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+
+    // A source that omits the Blob column keeps a whole reference too, unread.
+    let subset = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["whole", "ranged"])),
+            Arc::new(StringArray::from(vec!["C", "D"])),
+        ],
+    )
+    .unwrap();
+    let (written, _) = job(ds, false)
+        .execute_reader(RecordBatchIterator::new(
+            vec![Ok(subset.clone())],
+            subset.schema(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged(&stored(&written).await),
+        vec![
+            ("ranged".to_string(), 1, 3, 0, 0, ranged_uri.clone()),
+            ("whole".to_string(), 0, 3, 0, 0, whole_uri.clone()),
+        ],
+        "the subset refill keeps the whole reference and loses the range"
+    );
+    // An append of a full logical source keeps the range.
+    let appended_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
+        Field::new(
+            "content",
+            DataType::Struct(lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS.clone()),
+            true,
+        )
+        .with_metadata(
+            schema
+                .field_with_name("content")
+                .unwrap()
+                .metadata()
+                .clone(),
+        ),
+    ]));
+    let appended: ArrayRef = Arc::new(
+        StructArray::try_new(
+            lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS.clone(),
+            vec![
+                Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>])),
+                Arc::new(StringArray::from(vec![Some(ranged_uri.as_str())])),
+                Arc::new(UInt64Array::from(vec![Some(4)])),
+                Arc::new(UInt64Array::from(vec![Some(8)])),
+            ],
+            None,
+        )
+        .unwrap(),
+    );
+    let row = RecordBatch::try_new(
+        appended_schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["appended"])),
+            Arc::new(StringArray::from(vec!["E"])),
+            appended,
+        ],
+    )
+    .unwrap();
+    let mut target = written.as_ref().clone();
+    target
+        .append(
+            RecordBatchIterator::new(vec![Ok(row)], appended_schema),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged(&stored(&target).await)[0],
+        ("appended".to_string(), 2, 3, 4, 8, ranged_uri.clone())
+    );
+    assert_eq!(
+        Schema::from(target.schema())
+            .field_with_name("content")
+            .unwrap()
+            .data_type(),
+        schema.field_with_name("content").unwrap().data_type(),
     );
 }
 
