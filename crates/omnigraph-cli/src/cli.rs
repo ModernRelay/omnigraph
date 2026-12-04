@@ -247,15 +247,15 @@ pub(crate) enum Command {
     /// discovers or hosts a server. stdout carries only MCP messages and
     /// diagnostics go to stderr.
     Mcp(McpArgs),
-    /// Open Omnigraph Studio on an existing server target, print its link
-    /// and exit.
+    /// Open Omnigraph Studio on a graph of a server or managed target, print
+    /// its link and exit.
     ///
-    /// The `omnigraph-studio://open` link names the target, `--graph` when
-    /// given, and digests of the target's binding and of this operator home,
-    /// which Studio checks against its own resolution of the target. It
-    /// carries no secret and acquires no credential. Direct and managed
-    /// targets refuse. Without Studio, or anything on this platform that
-    /// handles its links, it prints the link and refuses with
+    /// The `omnigraph-studio://graph` link names the graph (`--graph`, else
+    /// the target's `default_graph`) by its address: a server target's
+    /// endpoint, or a managed target's control plane, organization, cluster
+    /// and incarnation. It carries no secret and acquires no credential.
+    /// Direct targets refuse. Without Studio, or anything on this platform
+    /// that handles its links, it prints the link and refuses with
     /// `studio_unavailable`; it never opens a browser.
     Studio(StudioArgs),
     #[command(

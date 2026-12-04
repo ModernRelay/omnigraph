@@ -5,7 +5,7 @@ use url::{Host, Url};
 use super::*;
 
 fn invalid(path: &str, message: &str) -> ConfigError {
-    ConfigError(format!("{path}: {message}"))
+    ConfigError::Invalid(format!("{path}: {message}"))
 }
 
 fn nonempty(value: &str, path: &str) -> Result<(), ConfigError> {
@@ -37,9 +37,6 @@ fn reference<T>(value: &str, entries: &BTreeMap<String, T>, path: &str) -> Resul
 }
 
 pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), ConfigError> {
-    if config.version != 1 {
-        return Err(invalid("version", "must be the integer 1"));
-    }
     if !base.is_absolute() {
         return Err(invalid("base_dir", "must be absolute"));
     }
@@ -65,7 +62,7 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                 cluster_incarnation,
                 endpoint: route,
                 transport: network,
-                default_graph,
+                default_graph: _,
             } => {
                 reference(profile, &config.profiles, &format!("{path}.profile"))?;
                 managed_identifier(cluster_id, 256, &format!("{path}.cluster_id"))?;
@@ -78,19 +75,17 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                     *route = endpoint(route, false, &format!("{path}.endpoint"))?;
                 }
                 transport(network, base, &path)?;
-                graph(default_graph, true, &path)?;
             }
             Target::Server {
                 endpoint: route,
                 auth,
                 transport: network,
-                default_graph,
+                default_graph: _,
             } => {
                 auth_provider(auth, false, base, &format!("{path}.auth"))?;
                 let anonymous = matches!(auth, AuthProfile::Anonymous);
                 *route = endpoint(route, anonymous, &format!("{path}.endpoint"))?;
                 transport(network, base, &path)?;
-                graph(default_graph, true, &path)?;
             }
             Target::Direct {
                 scope,
@@ -101,7 +96,6 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                     return Err(invalid(&path, "direct graph targets forbid default_graph"));
                 }
                 *uri = local_uri(uri, &format!("{path}.uri"))?;
-                graph(default_graph, false, &path)?;
             }
         }
     }
@@ -120,15 +114,7 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
         match (&alias.graph, direct_graph) {
             (Some(_), true) => return Err(invalid(&path, "direct graph aliases forbid graph")),
             (None, false) => return Err(invalid(&path, "multi-graph aliases require graph")),
-            (Some(value), false) => graph_id(
-                value,
-                !matches!(
-                    config.targets.get(&alias.target),
-                    Some(Target::Direct { .. })
-                ),
-                &format!("{path}.graph"),
-            )?,
-            (None, true) => {}
+            (Some(_), false) | (None, true) => {}
         }
         for key in alias.params.keys() {
             nonempty(key, &format!("{path}.params"))?;
@@ -144,27 +130,16 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
 }
 
 fn managed_identifier(value: &str, max_len: usize, path: &str) -> Result<(), ConfigError> {
-    if !crate::helpers::valid_managed_identifier(value, max_len) {
+    let valid = !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid {
         return Err(invalid(
             path,
             &format!("must contain 1–{max_len} ASCII letters, digits, underscores, or hyphens"),
         ));
-    }
-    Ok(())
-}
-
-fn graph_id(value: &str, served: bool, path: &str) -> Result<(), ConfigError> {
-    let result = if served {
-        crate::helpers::require_graph_segment(value)
-    } else {
-        omnigraph_server::GraphId::try_from(value).map(|_| ())
-    };
-    result.map_err(|error| invalid(path, &error.to_string()))
-}
-
-fn graph(value: &Option<String>, served: bool, path: &str) -> Result<(), ConfigError> {
-    if let Some(value) = value {
-        graph_id(value, served, &format!("{path}.default_graph"))?;
     }
     Ok(())
 }
@@ -219,29 +194,13 @@ fn auth_provider(
                 ));
             }
         }
-        AuthProfile::OauthClientCredentials {
-            token_endpoint,
-            client_id,
-            client_secret,
-            scope,
-        } => {
+        AuthProfile::OauthClientCredentials { client_secret, .. } => {
             if !managed {
                 return Err(invalid(
                     path,
                     "oauth_client_credentials requires a managed profile",
                 ));
             }
-            crate::credential_sources::validate_client_credentials(
-                token_endpoint,
-                client_id,
-                scope.as_deref(),
-            )
-            .map_err(|_| {
-                invalid(
-                    path,
-                    "invalid client-credentials endpoint, client ID or scope",
-                )
-            })?;
             match client_secret {
                 ClientSecretSource::Env { env } => {
                     let mut bytes = env.bytes();

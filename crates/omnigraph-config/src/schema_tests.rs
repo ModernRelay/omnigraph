@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const SCHEMA: &str = include_str!("../../../../docs/user/cli/operator-config.schema.json");
+const SCHEMA: &str = include_str!("../../../docs/user/cli/operator-config.schema.json");
 
 fn schema() -> Value {
     serde_json::from_str(SCHEMA).unwrap()
@@ -77,14 +77,18 @@ fn record<T: DeserializeOwned + Serialize>(name: &str, value: Value) {
             "required-field drift in {name}.{field}"
         );
     }
+    // `additionalProperties: false` is the strict check: a reading ignores
+    // the undeclared field and reports it, and the declared ones it keeps.
     let mut extra = value;
     extra
         .as_object_mut()
         .unwrap()
         .insert("undeclared".into(), json!(true));
-    assert!(
-        serde_json::from_value::<T>(extra).is_err(),
-        "unknown field accepted by {name}"
+    let read: T = serde_json::from_value(extra.clone()).unwrap();
+    assert_eq!(
+        ignored_fields(&extra, &read),
+        ["undeclared"],
+        "unknown field not reported by {name}"
     );
 }
 

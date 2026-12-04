@@ -62,7 +62,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "channel": channel,
             "commit": commit,
             "http_contract": HTTP_API_CONTRACT,
-            "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
+            "protocols": {"studio": 2, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
@@ -1404,6 +1404,70 @@ fn operator_config_clean_slate_refuses_legacy_and_ambiguous_documents() {
             .arg("--operator-config")
             .arg(home.path().join("missing.yaml"))
             .args(["config", "validate"]),
+    );
+}
+
+/// `version` is the operator file's contract. Commands read a file with
+/// fields this CLI does not know and ignore them; `config validate` refuses
+/// them, and so does every edit, which would otherwise drop them, leaving the
+/// file as it was. A file of another version refuses, naming the one read.
+#[test]
+fn operator_file_fields_this_cli_does_not_know_are_read_but_never_validated_or_edited() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    let source = "version: 1\nstudio: {theme: dark}\ntargets:\n  s:\n    kind: server\n    \
+                  endpoint: https://graph.example\n    auth: {provider: anonymous}\n    \
+                  colour: blue\n    default_graph: kb\n";
+    fs::write(&config, source).unwrap();
+    let invoke = |args: &[&str]| {
+        let mut command = cli();
+        command.env("OMNIGRAPH_HOME", home.path()).args(args);
+        command
+    };
+    let listed = parse_stdout_json(&output_success(&mut invoke(&["target", "list", "--json"])));
+    assert_eq!(
+        listed,
+        serde_json::json!({"s": {"kind": "server", "endpoint": "https://graph.example/",
+            "auth": {"provider": "anonymous"}, "default_graph": "kb"}})
+    );
+    let target =
+        r#"{"kind":"server","endpoint":"https://other.example","auth":{"provider":"anonymous"}}"#;
+    for (args, stdin) in [
+        (vec!["config", "validate"], None),
+        (vec!["config", "rename-target", "s", "t"], None),
+        (vec!["target", "add", "t"], Some(target)),
+    ] {
+        let output = invoke(&args)
+            .write_stdin(stdin.unwrap_or_default())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("studio, targets.s.colour"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Update omnigraph"), "{args:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source, "{args:?}");
+    }
+
+    // A target piped to `target add` is written as read, so one with a field
+    // this CLI does not know refuses too.
+    fs::write(&config, "version: 1\n").unwrap();
+    let output = invoke(&["target", "add", "t"])
+        .write_stdin(target.replace(r#""kind""#, r#""colour":"blue","kind""#))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("colour"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+
+    fs::write(&config, "version: 2\ntargets: {s: {kind: satellite}}\n").unwrap();
+    let output = output_failure(&mut invoke(&["target", "list"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the operator file is version 2, and this omnigraph reads version 1"),
+        "{stderr}"
     );
 }
 

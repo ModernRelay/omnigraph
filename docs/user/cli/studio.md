@@ -1,66 +1,65 @@
 # Open Studio
 
 `omnigraph studio` opens [Omnigraph Studio](https://github.com/ModernRelay/omnigraph-studio)
-on a configured server target, prints the link it opened, and exits:
+on a graph of a configured server or managed target, prints the link it opened,
+and exits:
 
 ```bash
 omnigraph studio --target staging
-omnigraph studio --target staging --graph knowledge --json
+omnigraph studio --target production --graph knowledge --json
 ```
 
 The command reads the operator configuration and nothing else: it sends no
 request to the server, reads no credential and starts no process that serves
-a graph. Studio connects to the server itself and obtains the target's
-credential through the CLI when the target has one.
+a graph. Studio connects to the graph itself and obtains its own credential.
 
 ## Targets
 
 | Target | Result |
 |---|---|
-| Server with a token or helper `auth` provider | Opens Studio on that server |
-| Server with `auth: {provider: anonymous}` | Opens Studio on that server |
+| Server | Opens Studio on the graph at the server's endpoint |
+| Managed, with an `endpoint` | Opens Studio on the graph in the target's cluster |
+| Managed without an `endpoint` (control-only) | Refuses with `target_incompatible`; `target refresh NAME` adds the endpoint once the cluster serves data |
 | Direct graph or root, or an inline path | Refuses with `target_kind_unsupported` |
-| Managed | Refuses with `target_kind_unsupported` |
 
-Select the target with `--target NAME` or `defaults.target`. `--graph ID` asks
-Studio to open that graph; without it Studio opens the target's
-`default_graph`, or lets you choose one when the server lists its graphs.
-`--profile` and `--as` are refused: Studio acts as the actor its credential
-resolves to.
+Select the target with `--target NAME` or `defaults.target`. The graph is
+`--graph ID`, else the target's `default_graph`; with neither, the command
+refuses with `graph_required` and asks for `--graph`. `--profile` and `--as`
+are refused: Studio acts as the identity it signs in with.
 
 ## The link
 
+The link names the graph by its address, so it opens the same graph in any
+Studio that can reach it, on any computer:
+
 ```text
-omnigraph-studio://open?target=NAME&binding=sha256:HEX&home=sha256:HEX[&graph=ID]
+omnigraph-studio://graph?server=URL&graph=ID
+omnigraph-studio://graph?cloud=URL&organization=ORG&cluster=ID&incarnation=ID&graph=ID
 ```
 
 | Parameter | Meaning |
 |---|---|
-| `target` | The registered target name |
-| `binding` | A digest of what the target resolves to: its kind, endpoint, `auth` provider with its source (the store, an environment variable's name, a file's path or a helper's command), and `transport`. A token's value never enters it, so a rotated token keeps the binding; `default_graph` does not enter it either |
-| `home` | A digest of the operator file the command read, at its canonical location: `--operator-config FILE`, else `config.yaml` under `OMNIGRAPH_HOME` or `~/.omnigraph` |
-| `graph` | The graph `--graph` named, only when given |
+| `server` | A server target's `endpoint` |
+| `cloud` | A managed target's control plane: its profile's `api` |
+| `organization` | The profile's `organization_id` |
+| `cluster`, `incarnation` | The target's `cluster_id` and `cluster_incarnation` |
+| `graph` | `--graph`, else the target's `default_graph` |
 
-Equivalent spellings of one endpoint or path give the same digest. A link
-carries no secret, never names a path or an executable, and opening one runs
-no write.
+A URL is given without a trailing slash, and every value is percent-encoded.
+A managed target's link names its cluster, not its endpoint: Studio finds the
+cluster's endpoint through the control plane. A link carries no secret,
+never names a path, an executable or a target name, and opening one runs no
+write.
 
-Studio resolves the target itself, through the CLI in its own operator home,
-and compares. `omnigraph target inspect NAME --json` reports the same `home`
-digest and, for a server target, the same `binding` digest. Studio refuses a
-link made in another operator home, for example under a one-off
-`OMNIGRAPH_HOME`, and a link whose binding no longer matches because the
-target changed since the link was made.
-
-With `--json` the command prints the link and the facts it was built from:
+With `--json` the command prints the link and what it names:
 
 ```json
-{"protocol":1,"target":"staging","binding":"sha256:…","home":"sha256:…","link":"omnigraph-studio://open?target=staging&binding=sha256:…&home=sha256:…&graph=knowledge"}
+{"protocol":2,"target":"staging","graph":"knowledge","link":"omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com&graph=knowledge"}
 ```
 
 `protocol` is `protocols.studio` in [`omnigraph version --json`](../install.md#verify).
-It versions the link, this report, and the digests `target inspect` reports.
-Without `--json` the link is the only line on stdout.
+It versions the link and this report. Without `--json` the link is the only
+line on stdout.
 
 ## Platforms
 
