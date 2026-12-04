@@ -253,7 +253,6 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
 /// and a success carries none.
 #[test]
 fn a_failure_ends_with_the_skill_hint() {
-    const HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     init_graph(&graph);
@@ -274,10 +273,14 @@ fn a_failure_ends_with_the_skill_hint() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if hinted {
             assert!(!output.status.success(), "{args:?}: {output:?}");
-            assert_eq!(stderr.lines().last(), Some(HINT), "{args:?}: {stderr}");
-            assert_eq!(stderr.matches(HINT).count(), 1, "{args:?}: {stderr}");
+            assert_eq!(
+                stderr.lines().last(),
+                Some(SKILL_HINT),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.matches(SKILL_HINT).count(), 1, "{args:?}: {stderr}");
         } else {
-            assert!(!stderr.contains(HINT), "{args:?}: {stderr}");
+            assert!(!stderr.contains(SKILL_HINT), "{args:?}: {stderr}");
         }
     }
 }
