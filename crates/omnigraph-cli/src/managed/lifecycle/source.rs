@@ -70,7 +70,7 @@ pub(super) async fn pull(
                 // Preserve the immutable source bytes. They are written privately and
                 // removed from output; unsuccessful responses are still scrubbed.
                 preserved: Some("files"),
-                auth_verification_status: false,
+                observe_status: false,
             },
         )
         .await?;

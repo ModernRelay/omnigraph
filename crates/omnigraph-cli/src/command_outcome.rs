@@ -196,6 +196,18 @@ pub(crate) fn dispatched(method: &reqwest::Method) {
     });
 }
 
+/// A verified refusal settled the last write attempt without effects. It
+/// cannot make a later request's failure look like a compound write.
+pub(crate) fn settle_refused_retry() {
+    update(|state| {
+        debug_assert!(state.last_request_effectful && state.dispatched > 0);
+        state.dispatched -= 1;
+        state.last_request_effectful = false;
+        state.http_status = None;
+        state.retry_after = None;
+    });
+}
+
 pub(crate) fn response(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,

@@ -267,7 +267,7 @@ async fn send_preserving(
                 timeout: TEAM_TIMEOUT,
                 max_body: MAX_BODY,
                 preserved,
-                auth_verification_status: false,
+                observe_status: false,
             },
         )
         .await?;

@@ -79,8 +79,10 @@ command waits for initial bootstrap and serving readiness. `data.state` is the
 operation outcome; `data.lifecycle.phase` reports provisioning progress.
 
 `--no-wait` returns as soon as the operation is accepted. `--timeout SECONDS`
-sets a local 1–3600-second deadline; the default is 300. A timeout does not
-cancel creation. Follow the saved operation explicitly:
+sets a local 1–3600-second deadline; the default is 300. Use `--timeout 900`
+to wait up to 15 minutes for provisioning. While waiting, the CLI retries
+temporary status-read failures for the same operation. When the deadline
+expires, creation can continue. Resume with the operation ID:
 
 ```sh
 omnigraph cluster operation OPERATION_ID --profile work --json

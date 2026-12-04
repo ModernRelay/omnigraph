@@ -2048,6 +2048,11 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
             IntentReply::json(500, json!({"error":"load failed"})),
             IntentReply::json(429, json!({"error":"busy"})),
             IntentReply::json(503, json!({"error":"recover first"})),
+            IntentReply::json(408, json!({"error":"timeout","code":"request_timeout"})),
+            IntentReply::json(408, json!({"error":"timeout","code":"request_timeout","disposition":{"effects":"partial","action":"retry"}})),
+            IntentReply::json(408, json!({"error":"timeout","code":"request_timeout","disposition":{"effects":"none","action":"reconcile"}})),
+            IntentReply::json(408, json!({"error":"timeout","code":"bad_request","disposition":{"effects":"none","action":"retry"}})),
+            IntentReply::json(504, json!({"error":"timeout","code":"request_timeout","disposition":{"effects":"none","action":"retry"}})),
             IntentReply {
                 status: 200,
                 headers: vec![("Content-Length".into(), "1000".into())],
@@ -2085,6 +2090,110 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
 }
 
 #[tokio::test]
+async fn managed_load_retries_only_settled_uploads_with_the_captured_request_issue_1669() {
+    use crate::command_outcome::{CommandKind, Failure as CommandFailure, observe};
+    use omnigraph_api_types::{DispositionAction, DispositionEffects};
+    let refusal = IntentReply::json(
+        408,
+        json!({
+            "error":"request body deadline exceeded before operation admission",
+            "code":"request_timeout","disposition":{"effects":"none","action":"retry"}
+        }),
+    );
+    let success = IntentReply::json(
+        200,
+        json!({
+            "branch":"review","base_branch":"main","branch_created":false,"mode":"merge",
+            "nodes":[],"edges":[],"total_entities":0,"embedding_generation":null,
+            "status":"nothing_published","commit":null
+        }),
+    );
+    let mut conflicting_hints = refusal.clone();
+    conflicting_hints.headers = vec![
+        ("Retry-After".into(), "0".into()),
+        ("Retry-After".into(), "60".into()),
+    ];
+    let data = b"{\"type\":\"Person\",\"data\":{\"name\":\"Ada\"}}\n";
+    let truncated = IntentReply {
+        status: 200,
+        headers: vec![("Content-Length".into(), "1000".into())],
+        body: b"{}".to_vec(),
+    };
+    for (replies, expected_failure) in [
+        (
+            vec![conflicting_hints],
+            Some((408, DispositionEffects::None, DispositionAction::Retry)),
+        ),
+        (vec![refusal.clone(), success], None),
+        (
+            vec![refusal.clone(); 3],
+            Some((408, DispositionEffects::None, DispositionAction::Retry)),
+        ),
+        (
+            vec![refusal, truncated],
+            Some((
+                200,
+                DispositionEffects::Unknown,
+                DispositionAction::Reconcile,
+            )),
+        ),
+    ] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), data).unwrap();
+        let path = file.path().to_owned();
+        let attempts = replies.len();
+        let server = IntentApiFixture::graph_with_discovery_hook(replies, move || {
+            // Changing the source after capture must not change a retried write.
+            std::fs::write(path, "changed\n").unwrap();
+        });
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, DATA_TOKEN),
+            )
+            .unwrap();
+            let (result, evidence) = observe(
+                CommandKind::Write,
+                client.load(
+                    "review",
+                    Some("main"),
+                    file.path().to_str().unwrap(),
+                    crate::cli::CliLoadMode::Merge,
+                    &[],
+                    &mut Vec::new(),
+                ),
+            )
+            .await;
+            if let Some((status, effects, action)) = expected_failure {
+                let failure = CommandFailure::classify(result.unwrap_err(), evidence);
+                assert_eq!(failure.http_status, Some(status));
+                assert_eq!(failure.disposition().effects, effects);
+                assert_eq!(failure.disposition().action, action);
+            } else {
+                assert_eq!(result.unwrap().branch, "review");
+            }
+            let requests = server.workflow_requests();
+            assert_eq!(requests.len(), attempts);
+            for request in requests {
+                assert_eq!(request.method, "POST");
+                assert_eq!(
+                    request.path,
+                    "/graphs/knowledge/load/ndjson?branch=review&mode=merge&from=main"
+                );
+                assert_eq!(
+                    request.headers["authorization"],
+                    format!("Bearer {DATA_TOKEN}")
+                );
+                assert_eq!(request.raw_body.as_slice(), data.as_slice());
+            }
+            server.assert_complete();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn target_preflight_precedes_credentials_and_missing_data_endpoint_never_comes_from_cache() {
     let mut context = context();
     let cli = Cli::try_parse_from(["omnigraph", "query", "q", "--graph", "knowledge"]).unwrap();
@@ -2100,6 +2209,12 @@ async fn target_preflight_precedes_credentials_and_missing_data_endpoint_never_c
     .err()
     .unwrap();
     assert_eq!(error.body["type"], "data_endpoint_required");
+    assert!(
+        error.body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("omnigraph target refresh")
+    );
     context.endpoint = Some("https://data.example".into());
     let store = MemoryStore::default();
     save(
