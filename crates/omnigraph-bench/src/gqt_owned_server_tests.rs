@@ -1,6 +1,7 @@
-//! The measured block against a server the run starts per repetition
-//! (`reset: rebuild`): the worker's run over HTTP against a stand-in server,
-//! the route's planning, options and record, and the server's start and stop.
+//! The measured block against a server the run starts per repetition (a
+//! server point under `reset: clone`, over the frozen cluster root): the
+//! worker's run over HTTP against a stand-in server, the route's planning,
+//! options and record, and the server's start and stop.
 use super::*;
 use crate::case::{NetworkPosition, ResetMode};
 use crate::gqt_evidence::{OWNED_SERVER_GRAPH, OwnedServerInput};
@@ -79,8 +80,26 @@ fn server_point(workload: &str, reset: Option<ResetMode>) -> Result<PlannedGqt, 
         .map_err(|diagnostics| format!("{diagnostics:?}"))
 }
 
-fn rebuild_point() -> PlannedGqt {
-    server_point(SERVED_WORKLOAD, Some(ResetMode::Rebuild)).unwrap()
+/// The `writers` scenario as a server point the run starts: `reset: clone`.
+fn clone_point() -> PlannedGqt {
+    server_point(SERVED_WORKLOAD, Some(ResetMode::Clone)).unwrap()
+}
+
+/// The sixteen seeded rows of the fixture, as the frozen cluster root holds
+/// them before a repetition: `seed-00` to `seed-15` with `n` their ordinal.
+fn seed_chunks(graph: &mut Graph) {
+    let rows = graph.rows.entry("Chunk".to_string()).or_default();
+    rows.extend((0..16).map(|n| json!({"slug": format!("seed-{n:02}"), "n": n})));
+}
+
+/// The fixture's node tables with their rows, as the frozen cluster root's
+/// build counts them.
+fn seeded_tables() -> Vec<SeededTable> {
+    vec![SeededTable {
+        branch: "main".into(),
+        table: "Chunk".into(),
+        rows: 16,
+    }]
 }
 
 /// One token for the steps and one per session of the measured block.
@@ -107,12 +126,6 @@ fn input(plan: &PlannedGqt, url: &str, tokens: &[String]) -> (BoundGqt, OwnedSer
         },
         session_tokens: tokens[1..].to_vec(),
         server_sha256: "d".repeat(64),
-        tables: vec![SeededTable {
-            branch: "main".into(),
-            table: "Chunk".into(),
-            rows: 16,
-        }],
-        edge_tables: Vec::new(),
     };
     RepetitionInputV2::OwnedServer {
         input: Box::new(input.clone()),
@@ -502,7 +515,8 @@ type Repetition = (
 );
 
 /// One repetition of `plan`, a block of `sessions` sessions, against a fresh
-/// stand-in, scripted by `script` before the worker's run starts.
+/// stand-in holding the fixture's seeded rows as a server on a clone root
+/// does, scripted by `script` before the worker's run starts.
 async fn repetition_of(
     plan: &PlannedGqt,
     sessions: usize,
@@ -510,6 +524,7 @@ async fn repetition_of(
 ) -> Repetition {
     let tokens = tokens(sessions);
     let server = GraphServer::start(&tokens);
+    seed_chunks(&mut server.graph());
     script(&mut server.graph());
     let (bound, input) = input(plan, &server.url, &tokens);
     let mut signals = Signals::default();
@@ -517,9 +532,9 @@ async fn repetition_of(
     (server, bound, input, outcome, signals)
 }
 
-/// [`repetition_of`] the rebuild point of the two-writer, one-reader block.
+/// [`repetition_of`] the clone point of the two-writer, one-reader block.
 async fn repetition(script: impl FnOnce(&mut Graph)) -> Repetition {
-    repetition_of(&rebuild_point(), 3, script).await
+    repetition_of(&clone_point(), 3, script).await
 }
 
 /// A mutation that leaves the seeded row it names as the fixture wrote it.
@@ -571,7 +586,7 @@ fn assert_block(sample: &GqtRepObservation) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rebuild_repetition_provisions_drives_and_reads_back_over_http() {
+async fn a_clone_repetition_drives_the_seeded_server_and_reads_back_over_http() {
     let (server, bound, input, outcome, signals) = repetition(|_| {}).await;
     let sample = outcome.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(signals.events, vec!["ready", "settled"]);
@@ -594,10 +609,9 @@ async fn a_rebuild_repetition_provisions_drives_and_reads_back_over_http() {
     assert_eq!(graph.unauthorized, 0, "every request carried a known token");
     assert_eq!(
         graph.loads.keys().copied().collect::<Vec<_>>(),
-        [STEPS, 1, 2],
-        "the steps' actor seeds and each writer loads as its own actor"
+        [1, 2],
+        "the graph is the frozen cluster root's: the steps' actor loads nothing and each writer loads as its own actor"
     );
-    assert_eq!(graph.loads[&STEPS], 1, "the fixture is one batch");
     assert_eq!(graph.loads[&1] + graph.loads[&2], written);
     assert_eq!(graph.rows["Chunk"].len() as u64, 16 + written);
     assert!(
@@ -606,8 +620,8 @@ async fn a_rebuild_repetition_provisions_drives_and_reads_back_over_http() {
         graph.queries
     );
     assert!(
-        graph.queries[&STEPS] >= 3,
-        "the count, the readback and the step after the block are the steps' actor's"
+        graph.queries[&STEPS] >= 2,
+        "the readback and the step after the block are the steps' actor's"
     );
     drop(graph);
 
@@ -643,13 +657,65 @@ async fn a_rebuild_repetition_provisions_drives_and_reads_back_over_http() {
     };
     assert!(
         validate_sample(&sample, &bound, 1, &provisioned, sample.elapsed_us, false).is_err(),
-        "a provisioned server's proof does not pair with a rebuild point"
+        "a provisioned server's proof does not pair with a server point the run starts"
+    );
+}
+
+/// A `rebuild` point still plans and its records still validate, but the
+/// worker runs no repetition of it: the level is the past records' alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_point_plans_for_its_records_and_runs_no_repetition() {
+    let plan = server_point(SERVED_WORKLOAD, Some(ResetMode::Rebuild)).unwrap();
+    assert_eq!(plan.definition.protocol.reset, ResetMode::Rebuild);
+    let tokens = tokens(3);
+    let bound = plan
+        .bind(
+            &"c".repeat(64),
+            crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+        )
+        .unwrap();
+    let input = OwnedServerInput {
+        target: ServerTarget {
+            url: "http://127.0.0.1:1".into(),
+            graph: OWNED_SERVER_GRAPH.into(),
+            token: Some(tokens[STEPS].clone()),
+        },
+        session_tokens: tokens[1..].to_vec(),
+        server_sha256: "d".repeat(64),
+    };
+    let refusal = RepetitionInputV2::OwnedServer {
+        input: Box::new(input.clone()),
+    }
+    .validate(&bound)
+    .unwrap_err();
+    assert!(refusal.contains("disagrees"), "{refusal}");
+    let mut signals = Signals::default();
+    let refusal = execute_owned_server_rep_signaled(1, &bound, &input, &mut signals)
+        .await
+        .unwrap_err()
+        .message;
+    assert!(refusal.contains("reset: clone"), "{refusal}");
+    let refusal = validate_run_options(
+        &plan,
+        &RunOptions {
+            store: Some("/tmp/bench-store".into()),
+            server_product: Some(ServerProduct::Beside),
+            ..RunOptions::default()
+        },
+    )
+    .unwrap_err()
+    .message;
+    assert!(refusal.contains("no run plans it"), "{refusal}");
+    assert_ne!(
+        plan.planned_sha256,
+        clone_point().planned_sha256,
+        "the rebuild point and the clone point of one scenario are two points"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_statement_kind_of_a_block_runs_over_http_as_its_own_actor() {
-    let plan = server_point(&every_kind_workload(), Some(ResetMode::Rebuild)).unwrap();
+    let plan = server_point(&every_kind_workload(), Some(ResetMode::Clone)).unwrap();
     let (server, _, _, outcome, signals) = repetition_of(&plan, 5, |_| {}).await;
     let sample = outcome.unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(signals.events, vec!["ready", "settled"]);
@@ -856,66 +922,70 @@ async fn a_refusal_that_repeats_a_token_reaches_the_parent_redacted() {
     }
 }
 
+/// The load the frozen cluster root's build sends through a server at `url`,
+/// as the steps' actor: the fixture of the clone point, and the target.
+fn build_load(url: &str, tokens: &[String]) -> (ServerTarget, omnigraph_gqt_core::Case) {
+    let crate::gqt_case::DatasetRecipe::Gqt { source } = clone_point().dataset else {
+        panic!("an authored dataset");
+    };
+    let target = ServerTarget {
+        url: url.into(),
+        graph: OWNED_SERVER_GRAPH.into(),
+        token: Some(tokens[STEPS].clone()),
+    };
+    (target, source.parse().unwrap())
+}
+
+/// The frozen cluster root's build loads the fixture through the server once
+/// and counts every node table against the base; a count that differs refuses
+/// the build, so no repetition starts on a graph that is not the fixture's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn provisioning_refuses_a_graph_whose_rows_differ_from_the_base() {
-    let tokens = tokens(3);
+async fn the_frozen_cluster_roots_build_refuses_a_graph_whose_rows_differ_from_the_base() {
+    let tokens = tokens(0);
     let server = GraphServer::start(&tokens);
-    let (bound, mut input) = input(&rebuild_point(), &server.url, &tokens);
-    input.tables[0].rows = 17;
-    let mut signals = Signals::default();
-    let error = execute_owned_server_rep_signaled(1, &bound, &input, &mut signals)
+    let (target, dataset) = build_load(&server.url, &tokens);
+    let mut tables = seeded_tables();
+    tables[0].rows = 17;
+    let error = omnigraph_gqt_core::provision_served(&target, &dataset, &tables, &[])
         .await
         .unwrap_err();
     assert!(
-        error
-            .message
-            .contains("the seeded graph holds 16 rows of Chunk on main and the fixture holds 17"),
+        error.contains("the seeded graph holds 16 rows of Chunk on main and the fixture holds 17"),
         "{error}"
     );
-    assert!(
-        signals.events.is_empty(),
-        "the workload never starts on a graph that is not the fixture's"
-    );
-    assert!(
-        !server.graph().loads.contains_key(&1),
-        "no session of the block ran"
+    let graph = server.graph();
+    assert_eq!(graph.loads[&STEPS], 1, "the fixture is one batch");
+    assert_eq!(
+        graph.rows["Chunk"].len(),
+        16,
+        "the load landed before the count refused it"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn provisioning_counts_the_edge_tables_of_the_base_too() {
-    /// A repetition whose base holds five `Knows` edges on `main`, against a
-    /// stand-in whose snapshot counts `held`.
-    async fn against(held: u64) -> (RunnerResult<GqtRepObservation>, Signals) {
-        let tokens = tokens(3);
+async fn the_frozen_cluster_roots_build_counts_the_edge_tables_of_the_base_too() {
+    /// The build's load of a base that holds five `Knows` edges on `main`,
+    /// against a stand-in whose snapshot counts `held`.
+    async fn against(held: u64) -> Result<(), String> {
+        let tokens = tokens(0);
         let server = GraphServer::start(&tokens);
         server.graph().edges.insert("Knows".into(), held);
-        let (bound, mut input) = input(&rebuild_point(), &server.url, &tokens);
-        input.edge_tables = vec![SeededTable {
+        let (target, dataset) = build_load(&server.url, &tokens);
+        let edges = vec![SeededTable {
             branch: "main".into(),
             table: "Knows".into(),
             rows: 5,
         }];
-        let mut signals = Signals::default();
-        let outcome = execute_owned_server_rep_signaled(1, &bound, &input, &mut signals).await;
-        (outcome, signals)
+        omnigraph_gqt_core::provision_served(&target, &dataset, &seeded_tables(), &edges).await
     }
-    let (outcome, signals) = against(4).await;
-    let error = outcome.unwrap_err();
+    let error = against(4).await.unwrap_err();
     assert!(
-        error.message.contains(
+        error.contains(
             "the seeded graph holds 4 rows of edge Knows on main and the fixture holds 5"
         ),
         "{error}"
     );
-    assert!(
-        signals.events.is_empty(),
-        "the workload never starts on a graph that is not the fixture's"
-    );
-    let (outcome, signals) = against(5).await;
-    let sample = outcome.unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(sample.outcome, "expectations-passed");
-    assert_eq!(signals.events, vec!["ready", "settled"]);
+    against(5).await.unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test]
@@ -944,9 +1014,9 @@ async fn a_host_that_does_not_measure_refuses_a_measured_block_against_a_server(
 }
 
 #[test]
-fn a_block_plans_against_a_server_only_under_rebuild_and_within_its_session_bound() {
-    let plan = rebuild_point();
-    assert_eq!(plan.definition.protocol.reset, ResetMode::Rebuild);
+fn a_block_plans_against_a_server_only_when_the_run_starts_it_and_within_its_session_bound() {
+    let plan = clone_point();
+    assert_eq!(plan.definition.protocol.reset, ResetMode::Clone);
     assert_eq!(
         plan.definition.protocol.attribution,
         crate::case::Attribution::Off
@@ -957,22 +1027,19 @@ fn a_block_plans_against_a_server_only_under_rebuild_and_within_its_session_boun
         "the server is the repetition's own"
     );
     assert!(plan.block.is_some(), "the block's run is planned");
-    for reset in [None, Some(ResetMode::Clone)] {
-        let refusal = server_point(SERVED_WORKLOAD, reset).unwrap_err();
-        assert!(
-            refusal.contains("a server started per repetition")
-                && refusal.contains("reset: rebuild"),
-            "{reset:?}: a refused server point names the level that runs a block: {refusal}"
-        );
-    }
+    let refusal = server_point(SERVED_WORKLOAD, None).unwrap_err();
+    assert!(
+        refusal.contains("a server started per repetition") && refusal.contains("reset: clone"),
+        "a refused provisioned-server point names the level that runs a block: {refusal}"
+    );
     let crowded = SERVED_WORKLOAD.replace("writer x2", "writer x64");
-    let refusal = server_point(&crowded, Some(ResetMode::Rebuild)).unwrap_err();
+    let refusal = server_point(&crowded, Some(ResetMode::Clone)).unwrap_err();
     assert!(
         refusal.contains("runs at most 64 sessions") && refusal.contains("declares 65"),
         "{refusal}"
     );
     let full = SERVED_WORKLOAD.replace("writer x2", "writer x63");
-    let admitted = server_point(&full, Some(ResetMode::Rebuild)).unwrap();
+    let admitted = server_point(&full, Some(ResetMode::Clone)).unwrap();
     let sessions = admitted
         .queries
         .parse()
@@ -988,21 +1055,19 @@ fn a_block_plans_against_a_server_only_under_rebuild_and_within_its_session_boun
 }
 
 #[test]
-fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
+fn a_clone_server_point_over_an_s3_store_plans_with_the_declared_backend() {
     let directory = tempfile::tempdir().unwrap();
     let environment = crate::catalog::served_environment(s3_backend(), NetworkPosition::SameHost);
     let plan = catalog_of(directory.path(), SERVED_WORKLOAD)
-        .plan_with("writers", &environment, Some(ResetMode::Rebuild))
+        .plan_with("writers", &environment, Some(ResetMode::Clone))
         .unwrap_or_else(|diagnostics| {
-            panic!(
-                "a declared S3 backend plans a server point under reset: rebuild: {diagnostics:?}"
-            )
+            panic!("a declared S3 backend plans a server point under reset: clone: {diagnostics:?}")
         });
     assert_eq!(
         plan.definition.environment.target,
         crate::gqt_case::Target::Server
     );
-    assert_eq!(plan.definition.protocol.reset, ResetMode::Rebuild);
+    assert_eq!(plan.definition.protocol.reset, ResetMode::Clone);
     assert_eq!(plan.definition.environment.backend, s3_backend());
     let accepted = RunOptions {
         store: Some("s3://bucket/prefix".into()),
@@ -1042,7 +1107,7 @@ fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
         backend: None,
         ..accepted
     };
-    let refusal = validate_run_options(&rebuild_point(), &s3_store)
+    let refusal = validate_run_options(&clone_point(), &s3_store)
         .unwrap_err()
         .message;
     assert!(
@@ -1052,8 +1117,8 @@ fn a_rebuild_point_over_an_s3_store_plans_with_the_declared_backend() {
 }
 
 #[test]
-fn a_rebuild_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else() {
-    let plan = rebuild_point();
+fn a_clone_server_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else() {
+    let plan = clone_point();
     let accepted = RunOptions {
         store: Some("/tmp/bench-store".into()),
         server_product: Some(ServerProduct::Beside),
@@ -1067,11 +1132,7 @@ fn a_rebuild_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else(
     validate_run_options(&plan, &local_bases).unwrap();
     type Change = fn(&mut RunOptions);
     let refused: &[(&str, Change, &str)] = &[
-        (
-            "no store",
-            |o| o.store = None,
-            "--store with --server-product",
-        ),
+        ("no store", |o| o.store = None, "--store with --server"),
         (
             "an s3 bases location",
             |o| o.bases = vec!["s3://bucket/fixtures".into()],
@@ -1080,7 +1141,7 @@ fn a_rebuild_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else(
         (
             "no server binary",
             |o| o.server_product = None,
-            "requires --server-product",
+            "requires --server without a URL",
         ),
         (
             "an s3 store",
@@ -1109,17 +1170,18 @@ fn a_rebuild_point_runs_with_a_local_store_and_a_server_binary_and_nothing_else(
     assert!(refusal.contains("this point runs embedded"), "{refusal}");
 }
 
-/// The record a run of the rebuild point publishes around `sample`: the
-/// product's build with its server binary, the base it bound, and the
-/// server's peak on the sample, on the legacy fixture's machine and backend.
+/// The record a run of the clone point publishes around `sample`: the
+/// product's build with its server binary, the base it bound with its frozen
+/// cluster root, and the server's peak, on the legacy fixture's machine.
 async fn owned_server_record(
     bound: BoundGqt,
     input: &OwnedServerInput,
     mut sample: GqtRepObservation,
 ) -> crate::gqt_record::ConcurrentRunRecordV1 {
     use crate::gqt_record::{
-        BaseEvidenceV1, ConcurrentRunRecordV1, GqtMeasurementsV1, GqtRunIdentityV1, GqtRunRecordV1,
-        GqtSutIdentityV1, ProductSutIdentityV1, ProductSutKind, layer_presence,
+        BaseEvidenceV1, ClusterEvidenceV1, ConcurrentRunRecordV1, GqtMeasurementsV1,
+        GqtRunIdentityV1, GqtRunRecordV1, GqtSutIdentityV1, ProductSutIdentityV1, ProductSutKind,
+        layer_presence,
     };
     use crate::record::{
         AcquisitionStatusV1, AcquisitionV1, EvidenceStrengthV1, WallClockSummaryV1,
@@ -1192,6 +1254,18 @@ async fn owned_server_record(
                 object_bytes: 1,
                 manifest_sha256: "b".repeat(64),
                 built_at_unix_ms: 1,
+                cluster: Some(ClusterEvidenceV1 {
+                    format_version: 1,
+                    key: crate::store::cluster_key(&"a".repeat(64), &"2".repeat(64)).unwrap(),
+                    declaration_sha256: "2".repeat(64),
+                    builder_commit: None,
+                    builder_product_sha256: "e".repeat(64),
+                    builder_server_sha256: input.server_sha256.clone(),
+                    object_count: 2,
+                    object_bytes: 2,
+                    manifest_sha256: "3".repeat(64),
+                    built_at_unix_ms: 2,
+                }),
             }),
             acquisition: AcquisitionV1 {
                 status: AcquisitionStatusV1::Complete,
@@ -1268,6 +1342,11 @@ async fn an_owned_server_record_round_trips_projects_and_refuses_what_it_does_no
             |r| r.record.base = None,
             "target and evidence tuple disagree",
         ),
+        (
+            "a clone point without its frozen cluster root",
+            |r| r.record.base.as_mut().unwrap().cluster = None,
+            "names its frozen cluster root",
+        ),
     ];
     for (name, change, needle) in refused {
         let mut changed = record.clone();
@@ -1275,6 +1354,34 @@ async fn an_owned_server_record_round_trips_projects_and_refuses_what_it_does_no
         let refusal = validate_concurrent(&changed).unwrap_err().message;
         assert!(refusal.contains(needle), "{name}: {refusal}");
     }
+    let mut older = record.clone();
+    older.record.run.run_spec.protocol.reset = ResetMode::Rebuild;
+    older.record.base.as_mut().unwrap().cluster = None;
+    rehash_record(&mut older.record);
+    validate_concurrent(&older).unwrap_or_else(|error| {
+        panic!("a record of the older rebuild level, with no frozen cluster root, still validates: {error}")
+    });
+    let older_text = String::from_utf8(canonical_bytes(&older).unwrap()).unwrap();
+    assert!(
+        !older_text.contains("\"cluster\""),
+        "a record of the older level keeps its bytes, with no cluster key: {older_text}"
+    );
+    let mut rekeyed = record.clone();
+    rekeyed
+        .record
+        .base
+        .as_mut()
+        .unwrap()
+        .cluster
+        .as_mut()
+        .unwrap()
+        .key = "4".repeat(64);
+    rehash_record(&mut rekeyed.record);
+    let refusal = validate_concurrent(&rekeyed).unwrap_err().message;
+    assert!(
+        refusal.contains("not the base's key under its declaration"),
+        "a cluster key that is not the base's under the declaration: {refusal}"
+    );
 
     let directory = tempfile::tempdir().unwrap();
     let (archive, projection) = (
@@ -1363,6 +1470,19 @@ mod process {
         ready: &GraphServer,
         deadline: Duration,
     ) -> Started {
+        start_over_base(root, None, product, body, ready, deadline)
+    }
+
+    /// [`start_over`] with `base` as the frozen cluster root the server reads
+    /// the clone root `root` through.
+    fn start_over_base(
+        root: Option<ServerRoot>,
+        base: Option<ServerRoot>,
+        product: Option<&str>,
+        body: &str,
+        ready: &GraphServer,
+        deadline: Duration,
+    ) -> Started {
         let (guard, directory, script) = worker_script(body);
         let logs = directory.path().join("logs");
         std::fs::create_dir(&logs).unwrap();
@@ -1377,12 +1497,64 @@ mod process {
             &script,
             product,
             &root,
+            base.as_ref(),
             &tokens,
             &environment,
             &logs,
             deadline,
         );
         (guard, directory, script, started)
+    }
+
+    #[test]
+    fn a_server_on_a_clone_root_is_started_with_its_base_as_a_storage_uri() {
+        let ready = GraphServer::start(&[]);
+        let frozen = tempfile::tempdir().unwrap();
+        let base = frozen.path().join("format-1/key/root");
+        std::fs::create_dir_all(&base).unwrap();
+        let (_guard, directory, script, started) = start_over_base(
+            None,
+            Some(ServerRoot::Local(base.clone())),
+            None,
+            &listening("'exit 0'"),
+            &ready,
+            Duration::from_secs(20),
+        );
+        let server = started.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            sidecar(&script, "args"),
+            format!(
+                "--cluster\nfile://{}\n--base\nfile://{}\n--bind\n127.0.0.1:0\n",
+                directory.path().join("root").display(),
+                base.display()
+            ),
+            "the clone root as the cluster and the frozen cluster root as its base, both storage URIs"
+        );
+        server.stop(Duration::from_secs(20)).unwrap();
+    }
+
+    #[test]
+    fn a_server_on_a_clone_root_under_a_bucket_is_started_with_its_base_as_the_prefix() {
+        let ready = GraphServer::start(&[]);
+        let (_guard, _directory, script, started) = start_over_base(
+            Some(ServerRoot::S3(BUCKET_ROOT.into())),
+            Some(ServerRoot::S3(
+                "s3://bucket/AROA:i-0/format-1/key/root".into(),
+            )),
+            None,
+            &listening("'exit 0'"),
+            &ready,
+            Duration::from_secs(20),
+        );
+        let server = started.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            sidecar(&script, "args"),
+            format!(
+                "--cluster\n{BUCKET_ROOT}\n--base\ns3://bucket/AROA:i-0/format-1/key/root\n--bind\n127.0.0.1:0\n"
+            ),
+            "a base under a bucket reaches the server as the URI the store names"
+        );
+        server.stop(Duration::from_secs(20)).unwrap();
     }
 
     #[test]
@@ -1763,8 +1935,8 @@ mod process {
     }
 
     /// One repetition of `plan` against the product over the empty `root`:
-    /// the bench's cluster applied by `omnigraph`, `omnigraph-server` started
-    /// over it with one actor per session, the worker's run, and the stop.
+    /// the cluster applied, `omnigraph-server` started with one actor per
+    /// session, the fixture loaded through it, the worker's run, the stop.
     async fn against_the_product_over(
         root: &ServerRoot,
         plan: &PlannedGqt,
@@ -1809,6 +1981,7 @@ mod process {
             &Executable::at(&server),
             built.source_commit.as_deref(),
             root,
+            None,
             &actor_tokens,
             &environment,
             &logs,
@@ -1824,8 +1997,16 @@ mod process {
         );
         let url = crate::gqt_served::canonical_endpoint(process.url()).unwrap();
         let (bound, mut input) = input(plan, &url, &tokens);
-        input.tables.extend(branches);
-        input.edge_tables = edges;
+        let mut tables = seeded_tables();
+        tables.extend(branches);
+        omnigraph_gqt_core::provision_served(
+            &input.target,
+            &source.parse().unwrap(),
+            &tables,
+            &edges,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
         input.server_sha256 = crate::gqt_protocol::digest_worker_executable(&server).unwrap();
         let mut signals = Signals::default();
         let outcome = execute_owned_server_rep_signaled(1, &bound, &input, &mut signals).await;
@@ -1851,17 +2032,17 @@ mod process {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "nightly: a rebuild repetition against the built omnigraph and omnigraph-server binaries"]
-    async fn a_rebuild_repetition_runs_against_the_builds_own_server() {
-        let sample = against_the_product(&rebuild_point(), 3, Vec::new(), Vec::new()).await;
+    #[ignore = "nightly: a repetition against the built omnigraph and omnigraph-server binaries"]
+    async fn a_clone_repetition_runs_against_the_builds_own_server() {
+        let sample = against_the_product(&clone_point(), 3, Vec::new(), Vec::new()).await;
         assert_block(&sample);
     }
 
-    /// A rebuild repetition over a bucket: the cluster applied onto an empty
-    /// prefix by the build's `omnigraph`, its lock read from that binary's
-    /// status, and the build's server started on the prefix.
+    /// A repetition over a bucket: the cluster applied onto an empty prefix
+    /// by the build's `omnigraph`, its lock read from that binary's status,
+    /// and the build's server started on the prefix.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket()
+    async fn rustfs_integration_a_clone_repetition_runs_against_the_builds_own_server_over_a_bucket()
      {
         let Ok(bucket) = std::env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
             eprintln!("skipping s3 server root: OMNIGRAPH_S3_TEST_BUCKET is not set");
@@ -1882,7 +2063,7 @@ mod process {
         let environment =
             crate::catalog::served_environment(s3_backend(), NetworkPosition::SameHost);
         let plan = catalog_of(directory.path(), SERVED_WORKLOAD)
-            .plan_with("writers", &environment, Some(ResetMode::Rebuild))
+            .plan_with("writers", &environment, Some(ResetMode::Clone))
             .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
         let sample = against_the_product_over(&root, &plan, 3, Vec::new(), Vec::new()).await;
         assert_block(&sample);
@@ -1982,7 +2163,7 @@ c.n: I64
         let fixture = format!("{FIXTURE}{LINKS}{SIDE_BRANCH}")
             .replace(chunks, &format!("{chunks}edge Next: Chunk -> Chunk\n"));
         let plan = catalog_over(directory.path(), &fixture, EVERY_KIND)
-            .plan_with("writers", &served(), Some(ResetMode::Rebuild))
+            .plan_with("writers", &served(), Some(ResetMode::Clone))
             .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}"));
         let seeded = |branch: &str, table: &str, rows| SeededTable {
             branch: branch.into(),
