@@ -719,7 +719,7 @@ expand $d Knows $e: mode indexed_scan
 filter reads [d.rank, e.rank]
 sort tiebreak [$d, $e]
 hydrate $d: columns [body]
-decision access_path $e: hash_join
+decision access_path $e: hash_join, from 1 rows id_lookup
 pass projection_pushdown
 not pass aggregate_pushdown
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
@@ -745,7 +745,7 @@ exactly those columns of `$d` by row address above the root limit (pass
 `late_materialization`); the `scan` lines keep reading the logical plan, whose
 projection still lists them. `pass <name>` states that a named optimizer pass
 fired, `not pass <name>` that it did not. Projection/read lists are sets; identity keys and selection members
-are ordered lists. A mismatch prints the whole explain document.
+are ordered lists. A mismatch prints the run's profile rows, then the whole explain document.
 `aggregate <column>: <func>(<Type>) <accumulator> <overflow> -> <Type>`
 checks the named output's aggregate function, input type, accumulator,
 overflow rule and result type. Accumulators are `count`, `exact_integer`,
@@ -892,6 +892,14 @@ how a choice no cost rule made reads: a pinned traversal mode writes no
 record. `early` leaves no node of its own in the plan, so this line is its
 only claim; on a `correlated` block it tells a priced one from a block with
 no `key_set` form, which has no record.
+
+A trailing `, from <n> rows <choice>` on a `decision` line (its words
+separated by any whitespace, as every plan line's are) reads the
+`decision` rows of the same run's profile: the run counted `<n>` rows for the
+node the decision's row estimate stands for, read to its end, and from them
+the pass's rule chooses `<choice>`. It fails when the profile holds no such
+row (an `anti_join_strategy` decision, a node the run did not poll), when the
+node was not read to its end, or when the rows or the choice differ.
 
 Every successful inspected query also holds the document's `decisions` to its
 own physical plan, without a plan section: every `HashJoin`, every `Expand`
@@ -1110,6 +1118,20 @@ GQT operations, observations and assertion evidence, every decision seam
 crossing, plus available `omnigraph` tracing spans and events from all
 worker threads. This is a diagnostic stream, not a complete graph history or
 a lineage oracle.
+
+`--artifacts <dir>` also keeps, for every inspected query step of every
+attempt, the step's explain document and the same run's profile rows as one
+JSON file, `<dir>/documents/<stem>/attempt-<n>/<seq>-step-<ordinal>.json`,
+with the keys `step`, `query`, `explain` and `profile`; the sequence counts
+the attempt's documents in run order, so a looped step's generations stay
+apart. The file is written before the step's expectations are read, so a
+failing step leaves one too, and the attempt names its directory in the
+invocation report (`documents`). Without `--artifacts` no document is
+written. A document the worker could not write is a `documents_failed` line,
+`<file>: <reason>`, of that attempt's worker report, outside the replay
+comparison as the measurements are, so a directory the file system refuses
+fails no step and leaves the two runs of a seed agreeing; `--replay` writes no
+documents and carries no such line.
 
 Every line is one flat JSON object: `idx`, `kind`, the columns of that kind,
 and from the first `operation` on the step the runner began last as `step`,

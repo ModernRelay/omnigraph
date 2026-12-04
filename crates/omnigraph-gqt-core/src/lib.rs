@@ -4484,6 +4484,8 @@ fn check_planned_results(bound: &BoundPlan, result: &QueryResult) -> Result<(), 
 struct Inspection {
     plan: BoundPlan,
     explain: Value,
+    /// The run's profile rows, printed beside the explain document.
+    profile: Result<Vec<Value>, String>,
     report: Result<report::Report, String>,
 }
 
@@ -4538,19 +4540,36 @@ async fn run_query_step(
         match outcome {
             Ok(run) => {
                 let explain = run.explain.to_value();
-                let report = report::read_report(&run.report).and_then(|report| {
-                    let profile = run
-                        .profile()
-                        .map_err(|error| format!("profile failed: {error}"))?;
-                    report.validate_ann(&explain, &profile)?;
+                let profile = run
+                    .profile()
+                    .map_err(|error| format!("profile failed: {error}"));
+                let rows = profile
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(report::profile_rows);
+                let report = report::read_report(&run.report).and_then(|mut report| {
+                    report.validate_ann(&explain, profile.as_ref().map_err(String::clone)?)?;
                     plan::validate_decisions(&explain, &report)?;
+                    report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });
                 let inspection = Inspection {
                     plan: run.plan,
                     explain,
+                    profile: rows,
                     report,
                 };
+                observer.document(step.ordinal, || {
+                    serde_json::json!({
+                        "step": step.ordinal,
+                        "query": step.name,
+                        "explain": &inspection.explain,
+                        "profile": match &inspection.profile {
+                            Ok(rows) => Value::Array(rows.clone()),
+                            Err(error) => serde_json::json!({"error": error}),
+                        },
+                    })
+                });
                 (Ok(run.result), counts, Some(inspection))
             }
             Err(error) => (Err(error), counts, None),
@@ -4588,15 +4607,26 @@ async fn run_query_step(
             if let (
                 Some(plan),
                 Some(Inspection {
-                    explain, report, ..
+                    explain,
+                    profile,
+                    report,
+                    ..
                 }),
             ) = (&step.plan, &inspection)
             {
                 validate_plan_columns(&plan.lines, &session.catalog()).map_err(&fail)?;
                 let report = report.as_ref().ok();
                 if let Some(mismatch) = plan_mismatch(&plan.lines, explain, report) {
+                    let profile = match profile {
+                        Ok(rows) => rows
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(error) => error.clone(),
+                    };
                     return Err(fail(format!(
-                        "{mismatch}\nexplain document:\n{}",
+                        "{mismatch}\nprofile:\n{profile}\nexplain document:\n{}",
                         serde_json::to_string_pretty(explain).unwrap_or_default()
                     )));
                 }
