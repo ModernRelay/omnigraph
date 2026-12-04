@@ -1040,7 +1040,7 @@ refused before any worker, naming the step and what the route offers.
 query add() { insert Person { name: "carol" } }
 --- expect affected: nodes=1 edges=0
 --- expect requests
-total <= 13
+total <= 15
 table_data.put = 1
 manifest_* <= 8
 ```

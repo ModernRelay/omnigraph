@@ -1,8 +1,9 @@
 # issue: none
-# notes: One insert on main after a first write warmed the process makes thirteen store requests: the
-# notes: table's own commit (three puts, two gets) and the catalog's publication (three puts and five
-# notes: probes of `__manifest`). The total and the catalog's share are bounds, so a write that starts costing
-# notes: more fails here; the one data file put is exact, so a write that stops making it fails too.
+# notes: One insert on main after a first write warmed the process makes fifteen store requests: the
+# notes: table's own commit (three puts, two gets, two probes that its staged objects are still on the
+# notes: store) and the catalog's publication (three puts and five probes of `__manifest`). The total and
+# notes: the catalog's share are bounds, so a write that starts costing more fails here; the one data file
+# notes: put is exact, so a write that stops making it fails too.
 
 --- runner
 timeout_ms: 10000
@@ -27,7 +28,7 @@ query warm() { insert Person { name: "bob" } }
 query add() { insert Person { name: "carol" } }
 --- expect affected: nodes=1 edges=0
 --- expect requests
-total <= 13
+total <= 15
 table_data.put = 1
 manifest_* <= 8
 
