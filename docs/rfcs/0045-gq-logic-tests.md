@@ -2334,7 +2334,9 @@ historical command and configuration descriptions are not migration aliases.
   knobs, local files; the server none beyond the statements it serves), each
   section, header pin and runner flag needs one, and the runner refuses a
   case on a route with one message naming every need the route has no door
-  for and what it offers. The served route's by-name list, the DST-only
+  for and what it offers; a section's need must be offered by every selected
+  environment, a flag's by any one of them, so a mixed case runs `--measure`
+  and `--trace` where it can. The served route's by-name list, the DST-only
   checks of `--measure`, `--trace` and `--- expect requests` and the
   seams-and-gates rule of the direct engine become rows of that table;
   `--grammar` prints the table and the golden pins it. Refusal texts change,

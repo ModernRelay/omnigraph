@@ -165,7 +165,9 @@ impl Need {
         }
     }
 
-    /// A runner flag's need, `--measure` and `--trace`.
+    /// A runner flag's need, `--measure` and `--trace`: met when any selected
+    /// environment offers it, where a section's need must be offered by every
+    /// selected environment (a mixed case runs the flag where it can).
     pub fn flag(flag: &str, capability: Capability) -> Self {
         Self::case(flag, capability)
     }

@@ -1404,7 +1404,9 @@ Each worker verifies those identities. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace
-`target/gqt-artifacts/` and prints its path and replay command. Reports include
+`target/gqt-artifacts/` and prints its path and replay command; the corpus
+test prints them, and a DST seed's `replay matched` line, for a failing case
+alone, so a green run of the corpus is one line per case. Reports include
 frozen inputs, environment/seed/attempt attribution, assertion evidence,
 executed Arrow column types and rows, mutation counts, fault delivery, lifetime
 events and DST main snapshots. Failed assertions retain actual evidence too.
