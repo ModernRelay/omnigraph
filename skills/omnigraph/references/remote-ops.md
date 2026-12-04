@@ -99,6 +99,11 @@ route.
 - `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
   retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
+- A managed NDJSON `load` automatically retries a native HTTP `408`
+  `request_timeout` up to twice when the server confirms `effects: none`,
+  `action: retry`. If uploads routinely exceed the server's 30-second default
+  body deadline, use smaller append or merge batches. After a lost response,
+  inspect the target branch before resubmitting a batch.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A
   write merely overtaken by another write, an update or delete included,

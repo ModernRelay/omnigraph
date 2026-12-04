@@ -20,6 +20,9 @@ mod coordination;
 mod provider;
 mod renewal;
 
+pub(super) use crate::command_outcome::retry_delay;
+pub(super) use renewal::verification_unavailable;
+
 pub(crate) use coordination::LockGuard;
 
 const MAX_SECRET: usize = 16 * 1024;

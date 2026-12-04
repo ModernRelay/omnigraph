@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - andrew
 created: 2026-09-05
-updated: 2026-10-20
+updated: 2026-12-04
 discussion: https://github.com/ModernRelay/omnigraph/pull/633
 supersedes: []
 superseded_by: []
@@ -270,9 +270,12 @@ authenticated NDJSON endpoint with `change` authority, additionally requiring
 authorization, branch creation and graph publication. One managed load accepts at most
 32 MiB of UTF-8 input, retains the 8 MiB response bound, and uses a 300-second
 request deadline with a 10-second connection bound. The existing engine's keyed
-table row and parsed-byte limits remain unchanged. No load request is retried by
-the CLI: a timeout, interrupted response, or unverified receipt requires
-reconciliation of the target branch before a caller decides whether to retry.
+table row and parsed-byte limits remain unchanged. A complete native HTTP 408
+with code `request_timeout` and disposition `none/retry` proves that the
+server refused the body before admission. Within the original deadline the
+CLI may resend the same captured request twice, with backoff and any valid
+`Retry-After`. An interrupted response, ambiguous refusal or unverified
+receipt requires reconciliation of the target branch before another write.
 Ordinary direct and profile-based loading keep their existing transport.
 Cluster control dispatch and token issuance retain their existing scope
 requirements. New named managed connections are a separate change.
@@ -362,6 +365,11 @@ None for the bounded wire and authorization contract. Implementation and
 qualification remain separate from acceptance.
 
 ## Decision log
+
+2026-12-04: The managed CLI data-access rule that every load timeout requires
+reconciliation now permits two retries within the original deadline when an
+unambiguous native HTTP 408 confirms that admission never ran. A lost or
+ambiguous reply still requires the caller to reconcile the branch.
 
 2026-10-05: The maintainer requested removal of compatibility interfaces.
 Native verification and CLI issuance now accept only version-2 identities;
