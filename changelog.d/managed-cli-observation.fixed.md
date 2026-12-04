@@ -1,4 +1,3 @@
-- Managed cluster waits retry temporary status-read failures until the specified
-  timeout. A failed session check now identifies the sign-in step. Managed
-  loads retry the same bytes when the server confirms an upload timed out
-  before admission and explicitly asks for a retry.
+- Managed cluster waits retry temporary status-read failures. Managed loads
+  retry an upload when the server confirms it timed out before admission
+  and asks the client to retry.
