@@ -603,6 +603,99 @@ fn engine_equals_reference_on_generated_reads_at_nightly_breadth() {
     run_law(NIGHTLY);
 }
 
+/// `min` and `max` over floats take the least and greatest value in the
+/// fixed value order (the GQ 3 RFC, section 2), where `-0.0` sorts before
+/// `0.0`: `min` is the first value of an ascending sort, `max` the last,
+/// for `F32` and `F64`, over a group, over the whole read, in a correlated
+/// block and in a `let`. Each group holds both zeros, the two groups in
+/// opposite arrival orders, so an extremum that compares the zeros as equal
+/// keeps whichever it met first and fails one of them. The engine's rows are
+/// held bit for bit against the expected ones and against the reference
+/// interpreter's.
+// contract: read:10
+#[test]
+fn min_and_max_over_both_zeros_follow_the_fixed_value_order() {
+    let schema = "node P { k: String @key g: String? s: F64? t: F32? }";
+    let seed = r#"{"type":"P","data":{"k":"a","g":"x","s":0.0,"t":0.0}}
+{"type":"P","data":{"k":"b","g":"x","s":-0.0,"t":-0.0}}
+{"type":"P","data":{"k":"c","g":"y","s":-0.0,"t":-0.0}}
+{"type":"P","data":{"k":"d","g":"y","s":0.0,"t":0.0}}"#;
+    let zeros = serde_json::json!({"mn": -0.0, "mx": 0.0, "tn": -0.0, "tx": 0.0});
+    let with = |extra: serde_json::Value| {
+        let mut row = zeros.clone();
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        row
+    };
+    let reads = [
+        (
+            "query q() { match { $p: P } return { $p.g, min($p.s) as mn, max($p.s) as mx, min($p.t) as tn, max($p.t) as tx } }",
+            vec![
+                with(serde_json::json!({"p.g": "x"})),
+                with(serde_json::json!({"p.g": "y"})),
+            ],
+        ),
+        (
+            "query q() { match { $p: P } return { min($p.s) as mn, max($p.s) as mx, min($p.t) as tn, max($p.t) as tx } }",
+            vec![zeros.clone()],
+        ),
+        (
+            "query q() { match { $p: P } where $p.k = \"a\" or $p.k = \"c\" return { $p.k, min($o.s) { $o: P where $o.g = $p.g } as mn, max($o.s) { $o: P where $o.g = $p.g } as mx, min($o.t) { $o: P where $o.g = $p.g } as tn, max($o.t) { $o: P where $o.g = $p.g } as tx } }",
+            vec![
+                with(serde_json::json!({"p.k": "a"})),
+                with(serde_json::json!({"p.k": "c"})),
+            ],
+        ),
+        (
+            "query q() { match { $p: P, let $m = min($o.s) { $o: P where $o.g = $p.g }, let $n = max($o.t) { $o: P where $o.g = $p.g } } where $p.k = \"a\" or $p.k = \"c\" return { $p.k, $m as mn, $n as tx } }",
+            vec![
+                serde_json::json!({"p.k": "a", "mn": -0.0, "tx": 0.0}),
+                serde_json::json!({"p.k": "c", "mn": -0.0, "tx": 0.0}),
+            ],
+        ),
+    ];
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(dir.path().to_str().unwrap(), schema)
+            .await
+            .unwrap();
+        let session = Session::from_defaults(Arc::new(db), SessionSettings::default());
+        session.load_jsonl(seed, LoadMode::Overwrite).await.unwrap();
+        let exact = |rows: &[serde_json::Value]| -> Vec<String> {
+            let mut rows: Vec<String> = rows.iter().map(omnigraph_gqt_core::exact_row).collect();
+            rows.sort();
+            rows
+        };
+        let mut failures = Vec::new();
+        for (source, expected) in reads {
+            let judgment = omnigraph_gqt::judge_read_against_reference(
+                &session,
+                source,
+                "q",
+                &ParamMap::new(),
+                false,
+            )
+            .await
+            .unwrap();
+            if let Err(e) = judgment.verdict {
+                failures.push(format!("{source}\n{e}"));
+                continue;
+            }
+            let engine: Vec<serde_json::Value> = serde_json::from_str(&judgment.engine)
+                .unwrap_or_else(|e| panic!("{source}: {e}: {}", judgment.engine));
+            if exact(&engine) != exact(&expected) {
+                failures.push(format!(
+                    "{source}\nthe engine and the reference agree on {}, not the expected {}",
+                    judgment.engine,
+                    serde_json::Value::Array(expected)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    });
+}
+
 /// The shrunk case of a defect law 1 found: the return items are computed
 /// beside every row before the cut (`Project(Cut(Order(Extend(R, items),
 /// keys), k), items)`, the RFC's derived forms), so a zero divisor in a

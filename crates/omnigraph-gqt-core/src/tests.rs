@@ -1611,6 +1611,36 @@ fn the_reference_comparison_judges_rows_and_refusals() {
         missing.contains("reference: [") && missing.contains("engine: [{\"p.name\":\"alice\"}]"),
         "{missing}"
     );
+    // Rows compare bit for bit: a float's sign of zero and every digit
+    // count, as a NaN's bits do, and an integer is not a float.
+    for (reference, engine) in [
+        (
+            serde_json::json!({"n": -0.0}),
+            serde_json::json!({"n": 0.0}),
+        ),
+        (
+            serde_json::json!({"n": 0.1}),
+            serde_json::json!({"n": 0.1 + 1e-13}),
+        ),
+        (serde_json::json!({"n": 2}), serde_json::json!({"n": 2.0})),
+        (
+            serde_json::json!({"l": [1.0, -0.0]}),
+            serde_json::json!({"l": [1.0, 0.0]}),
+        ),
+    ] {
+        let differ =
+            judge_reference(&Ok(vec![reference.clone()]), &rows(&[engine], false)).unwrap_err();
+        assert!(differ.contains("compared bit for bit"), "{differ}");
+        judge_reference(
+            &Ok(vec![reference.clone()]),
+            &rows(std::slice::from_ref(&reference), false),
+        )
+        .unwrap();
+    }
+    assert_ne!(
+        exact_row(&serde_json::json!({"n": -0.0})),
+        exact_row(&serde_json::json!({"n": 0.0}))
+    );
     // An `E` refusal needs the same code; an input refusal an input
     // refusal; a resource bound the reference's rows.
     let coded = Err(EngineRefusal::Coded("E2"));

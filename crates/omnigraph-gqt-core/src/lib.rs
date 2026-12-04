@@ -4238,6 +4238,33 @@ fn normalize_number(n: &serde_json::Number) -> String {
     if s == "-0" { "0".to_string() } else { s }
 }
 
+/// One row as a string that two rows share exactly when they hold the same
+/// values: object keys sorted, an integer as its digits and a float as its
+/// bit pattern, so `-0.0` is not `0.0`, no digit is rounded away and a NaN
+/// is its own bits. The reference comparison ([`judge_reference`]) keys rows
+/// by it: the engine's rows and the reference interpreter's are both
+/// computed, so they must agree bit for bit, where an expect body written
+/// by hand is read through [`canonical_json`].
+pub fn exact_row(row: &Value) -> String {
+    fn exact(value: &Value) -> Value {
+        match value {
+            Value::Number(number) => Value::String(match number.as_f64() {
+                Some(float) if number.is_f64() => format!("float {:016x}", float.to_bits()),
+                _ => format!("integer {number}"),
+            }),
+            Value::Array(items) => Value::Array(items.iter().map(exact).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), exact(value)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    canonical_json(&exact(row))
+}
+
 /// One canonical string per row: object keys sorted, every number rewritten to
 /// a scale-12 decimal with trailing zeros trimmed (integer-shaped numbers
 /// never route through f64), null cells explicit.
@@ -5018,7 +5045,9 @@ async fn compare_with_reference(
 }
 
 /// The rule of the comparison. Rows against rows compare ordered or as
-/// bags, as the step's expect does. An `E`-coded engine refusal needs the
+/// bags, as the step's expect does, and bit for bit ([`exact_row`]): a
+/// float is its bit pattern, so `-0.0` is not `0.0` and nothing is rounded.
+/// An `E`-coded engine refusal needs the
 /// reference to refuse with the same code; a refusal of input the query
 /// cannot read (a parameter value, a read target) needs the reference to
 /// refuse its input; a resource bound, which the reference does not have,
@@ -5030,14 +5059,29 @@ pub fn judge_reference(
 ) -> Result<(), String> {
     const PREFIX: &str = "reference comparison: the engine and the reference disagree";
     match (reference, engine) {
-        (Ok(reference), Ok((engine, ordered))) => compare_rows(reference, engine, *ordered)
-            .map_err(|(message, _)| {
-                format!(
-                    "{PREFIX} (expected = reference, actual = engine): {message}\nreference: {}\nengine: {}",
+        (Ok(reference), Ok((engine, ordered))) => {
+            let keys = |rows: &[Value]| {
+                let mut keys: Vec<String> = rows.iter().map(exact_row).collect();
+                if !ordered {
+                    keys.sort();
+                }
+                keys
+            };
+            if keys(reference) == keys(engine) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{PREFIX} (expected = reference, actual = engine): the rows differ, compared \
+                     bit for bit ({} and {} rows)\nreference: {}\nengine: {}\nreference exactly: {:?}\nengine exactly: {:?}",
+                    reference.len(),
+                    engine.len(),
                     Value::Array(reference.to_vec()),
-                    Value::Array(engine.to_vec())
-                )
-            }),
+                    Value::Array(engine.to_vec()),
+                    keys(reference),
+                    keys(engine)
+                ))
+            }
+        }
         (Err(refusal), Ok(_)) => Err(format!(
             "{PREFIX}: the engine returned rows, the reference refused: {refusal}"
         )),

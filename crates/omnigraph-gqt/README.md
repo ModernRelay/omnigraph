@@ -1065,12 +1065,15 @@ comparison is added to it, and the rule depends on what the engine answered:
 
 | The engine | The reference must |
 |---|---|
-| returns rows | return the same rows, ordered or as bags as the step's `--- expect` compares them |
+| returns rows | return the same rows, ordered or as bags as the step's `--- expect` compares them, and bit for bit: a float by its bit pattern, so `-0.0` is not `0.0` and nothing is rounded |
 | refuses a row with an `E` code (`E1` overflow, `E2` a zero divisor, `E3` a non-finite float) | refuse with the same code |
 | refuses input the query cannot read: a parameter value (an omitted required parameter, a null or out-of-range value, a window or constant outside its range), or a read target that does not resolve | refuse its input |
 | stops at one of its resource bounds (`query_memory_bytes`, `traversal_work_limit`, `read_work_limit`) | return rows, since it has no such bound |
 
 Any other pairing fails the step, and the failure prints both answers. A
+step's own expect body, written by hand, compares numbers to twelve decimals
+and reads `-0` as `0`; the sign of a zero a step returns is held by this
+comparison, which the engine's and the reference's rows meet exactly. A
 step the engine refuses at compile time (a `Q`, `T` or `P` diagnostic) has no
 core term and is not compared. Writes, `show` and the branch statements are
 not read steps, and the DST runner, the served runner and the benchmark
