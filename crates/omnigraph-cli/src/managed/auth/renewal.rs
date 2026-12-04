@@ -773,7 +773,7 @@ async fn refresh_tokens(
 pub(in crate::managed) fn verification_unavailable() -> Failure {
     Failure::new(
         "identity_verification_unavailable",
-        "could not verify the session with the managed API; try the command again",
+        "could not verify the session with the managed API",
         1,
     )
 }
