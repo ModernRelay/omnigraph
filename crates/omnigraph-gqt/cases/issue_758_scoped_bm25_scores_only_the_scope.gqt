@@ -8,7 +8,10 @@
 # notes: 8 passages 7, 257, 507, 757, 1007, 1257, 1507, 1757. Every passage holds 'contract'; lengths
 # notes: vary by ordinal band so the scores are not one plateau (3, 2, 4 and 6 tokens).
 # notes: The own-property spelling scans the 8 and is the shape the first step pins as the bound;
-# notes: the traversal spelling returns the same 8 rows and must do no more work than that.
+# notes: the traversal spelling returns the same 8 rows. In GQ 3 a bm25 is an exact score over its
+# notes: population, which reads no full-text index and, until stage L, the type's whole field
+# notes: corpus on every call (the GQ 3 RFC's Cost bullet), so the scoped population's scan of
+# notes: every Passage is that design's cost, and only the own-property step pins a work bound.
 
 --- runner
 timeout_ms: 10000
@@ -19,7 +22,7 @@ environments:
 --- schema
 node Passage {
     slug: String @key
-    text: String @index
+    text: String @index(fulltext)
     matter_number: I64 @index
 }
 node SourceRevision {
@@ -62,9 +65,9 @@ tables:
 
 --- query
 query own_property($q: String, $m: I64) {
-    match { $p: Passage { matter_number: $m } }
+    match { let $pop = { match { $p: Passage } where $p.matter_number = $m return { $p } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug }
-    order { bm25($p.text, $q) }
+    order { $score desc }
     limit 10
 }
 --- params
@@ -81,18 +84,14 @@ query own_property($q: String, $m: I64) {
 --- expect shape
 p.slug: String
 --- expect plan
-scan Passage as $p: ranked bm25
+score $p: bm25
 scan Passage as $p: sent <= 8
 
 --- query
 query scoped($q: String, $m: I64) {
-    match {
-        $p: Passage
-        $p passageOfRevision $r
-        $r: SourceRevision { matter_number: $m }
-    }
+    match { let $pop = { match { $p: Passage, $p passageOfRevision $r, $r: SourceRevision } where $r.matter_number = $m return { $p, $r } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug }
-    order { bm25($p.text, $q) }
+    order { $score desc }
     limit 10
 }
 --- params
@@ -109,6 +108,5 @@ query scoped($q: String, $m: I64) {
 --- expect shape
 p.slug: String
 --- expect plan
-scan Passage as $p: ranked bm25
+score $p: bm25
 scan SourceRevision as $r: access index_probe matter_number
-scan Passage as $p: sent <= 8

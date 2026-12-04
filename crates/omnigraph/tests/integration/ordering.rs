@@ -123,17 +123,15 @@ async fn ordering_parallel_edge_tie_breaks_by_physical_edge_id() {
     .unwrap();
     db.load_jsonl(
         r#"{"edge":"Knows","id":"edge-a","from":"Alice","to":"Bob","data":{"label":"id-first"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
 
     let q = r#"
 query q() {
-    match {
-        $p: Person { name: "Alice" }
-        $p $w:knows $f
-    }
+    match { $p: Person, $p $w:knows $f }
+    where $p.name = "Alice"
     return { $w.label }
     order { $p.age asc }
 }
@@ -163,8 +161,8 @@ query q() {
 }
 "#;
     let got_asc = names_in_order(&query_main(&db, asc, "q", &ParamMap::new()).await.unwrap());
-    // ASC: nulls_first -> Bob(null), then 25, 30.
-    assert_eq!(got_asc, vec!["Bob", "Charlie", "Alice"]);
+    // Null follows every value: ascending puts 25, 30, then Bob (null).
+    assert_eq!(got_asc, vec!["Charlie", "Alice", "Bob"]);
 
     let desc = r#"
 query q() {
@@ -174,6 +172,6 @@ query q() {
 }
 "#;
     let got_desc = names_in_order(&query_main(&db, desc, "q", &ParamMap::new()).await.unwrap());
-    // DESC: nulls last -> 30, 25, then Bob(null).
-    assert_eq!(got_desc, vec!["Alice", "Charlie", "Bob"]);
+    // Descending reverses the fixed order: Bob (null), then 30, 25.
+    assert_eq!(got_desc, vec!["Bob", "Alice", "Charlie"]);
 }

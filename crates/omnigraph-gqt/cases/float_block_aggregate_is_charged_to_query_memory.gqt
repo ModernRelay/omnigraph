@@ -1,0 +1,66 @@
+# issue: none
+# notes: A block aggregate charges what its accumulators hold to the query's memory, heap
+# notes: included. A float `sum` keeps an exact total per outer row: inline while it is a
+# notes: window, the common case, and a 560-byte long accumulator on the heap once a group's
+# notes: values span too many bits for the window. 1,024 groups of two rows: `x` holds
+# notes: ordinary values, and each group's `y` pairs 1e300 with 1e-300, so every `y` total
+# notes: is promoted. Under 2 MiB the `x` read answers; the `y` read, charged its long
+# notes: accumulators, is refused (it needs about 2.6 MiB). Charged by the entry alone, it
+# notes: answered.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Item {
+    id: String @key
+    g: I64
+    x: F64
+    y: F64
+}
+
+--- seed
+{"type":"Item","data":{"id":"seed","g":-1,"x":0,"y":0}}
+
+--- load generate: v1 seed: 3 mode: insert
+tables:
+  - kind: node
+    name: Item
+    rows: 2048
+    commits: 1
+    batch_rows: 2048
+    columns:
+      id: {kind: key, prefix: k, width: 5}
+      g: {kind: modulo, modulus: 1024}
+      x: {kind: ordinal, start: 0, step: 1}
+      y: {kind: ranges, ranges: [{end: 1024, value: 1e300}], fallback: 1e-300}
+--- expect ok
+
+
+--- query
+set query_memory_bytes = 2097152;
+query summed_x() {
+    match { $i: Item }
+    where sum($o.x) { $o: Item where $o.g = $i.g } >= 0
+    return { count($i) as n }
+}
+--- expect unordered
+{"n":2049}
+--- expect shape
+n: I64
+
+--- reference skipped: scale: the reference's nested loops over 2,049 outer and inner rows outrun the case's budget, and it holds no memory budget to refuse with; the case holds the engine's charge
+
+--- query
+set query_memory_bytes = 2097152;
+query summed_y() {
+    match { $i: Item }
+    where sum($o.y) { $o: Item where $o.g = $i.g } >= 0
+    return { count($i) as n }
+}
+--- expect error: resource limit exceeded for query_memory_bytes
+
+--- reference skipped: scale: the reference's nested loops over 2,049 outer and inner rows outrun the case's budget, and it holds no memory budget to refuse with; the case holds the engine's charge

@@ -86,6 +86,28 @@ a state-set change only by amendment):
   full-text rebuild, or for a BTREE or vector index until that repair exists). The reasons that need no new probe (`composite_unsupported`,
   `type_unindexable`, `no_trainable_vectors`) are reported, plus `edge_index_unsupported` for an `@index` on an edge property. Identity and endpoint indexes are named `@id`, `@src`, `@dst`; every row carries a `remedy` token. The composite entry a multi-property `@key` implies is not a declared index.
 
+## Amendment 2026-12-02: GQ 3's index kinds
+
+On GQ 3, which reads no full-text index and builds several index kinds per
+property, the first implementation changes in three ways (rule 3):
+
+- **No `incompatible` state.** It was decided by the search gate's verifier,
+  and GQ 3 has no such gate: the exact lexical scan answers every
+  `match_terms` and `bm25`, so a full-text index whose certificate no longer
+  qualifies refuses nothing and is reported by coverage like any other. The
+  state set is `current`, `missing`, `lagging`, `unbuildable`, `unsupported`,
+  and `upgrade --check` reports no index section, since an engine upgrade
+  makes no index refuse.
+- **One row per kind.** A declaration has one row for each kind GQ 3 builds
+  for it (`NodeType::property_index_kinds`): `btree`, `bitmap`, `label_list`,
+  `ngram`, `full_text` or `vector`. A vector index counts as built only for
+  its property's declared distance; one built for another is `missing` with
+  reason `other_distance`, which `index build` replaces.
+- **No `type_unindexable`.** Every type a single-property `@index` may name
+  builds a kind (a list a LABEL_LIST), and the schema refuses `@index` on a
+  `Blob`, so `unsupported` is a multi-property `@index` or an `@index` on an
+  edge property.
+
 ## Motivation
 
 The only structured index readout today is `pending_indexes` in

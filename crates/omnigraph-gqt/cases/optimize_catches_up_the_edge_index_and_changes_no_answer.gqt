@@ -26,10 +26,7 @@ edge Knows: Person -> Person
 
 --- query
 query two_hops() {
-    match {
-        $a: Person { name: "start" }
-        $a knows{1,2} $b
-    }
+    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
     return { $b.name }
 }
 --- expect unordered
@@ -49,16 +46,13 @@ query add_side() {
 
 --- mutate
 query link_side() {
-    insert Knows { from: "start", to: "side" }
+    insert Knows { @src: "start", @dst: "side" }
 }
 --- expect affected: nodes=0 edges=1
 
 --- query
 query two_hops() {
-    match {
-        $a: Person { name: "start" }
-        $a knows{1,2} $b
-    }
+    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
     return { $b.name }
 }
 --- expect unordered
@@ -75,10 +69,7 @@ pass expand_mode
 
 --- query
 query two_hops() {
-    match {
-        $a: Person { name: "start" }
-        $a knows{1,2} $b
-    }
+    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
     return { $b.name }
 }
 --- expect unordered
@@ -95,10 +86,7 @@ pass expand_mode
 
 --- query
 query two_hops() {
-    match {
-        $a: Person { name: "start" }
-        $a knows{1,2} $b
-    }
+    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
     return { $b.name }
 }
 --- expect unordered
@@ -113,16 +101,13 @@ pass expand_mode
 
 --- mutate
 query link_end() {
-    insert Knows { from: "side", to: "end" }
+    insert Knows { @src: "side", @dst: "end" }
 }
 --- expect affected: nodes=0 edges=1
 
 --- query
 query from_side() {
-    match {
-        $a: Person { name: "side" }
-        $a knows $b
-    }
+    match { $a: Person, $a knows $b } where $a.name = "side"
     return { $b.name }
 }
 --- expect unordered

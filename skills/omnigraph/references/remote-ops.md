@@ -65,9 +65,9 @@ omnigraph export --target production --graph knowledge \
 For `load --from <base> --branch <review>`, inspect the review branch rather
 than assuming branch creation means the load landed. Strict inserts of unkeyed
 nodes and edges can duplicate on a blind retry. Mutation `insert` and
-`load --mode merge` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
+`load --mode replace` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
 by their derived logical IDs;
-`load --mode append` remains strict and reports an ID collision. Verification
+`load --mode insert` remains strict and reports an ID collision. Verification
 is still safer when the requested value matters.
 
 ## Conditional mutations
@@ -112,9 +112,9 @@ route.
   `/load`, `/load/ndjson` and `/mutate` alike: correct the input. After a
   `from` fork of a missing branch the same refusal is `effects: partial`: the
   fork stands.
-- `key_conflict`: an append or strict insert found an existing id. Decide
-  whether that entity is the intended one; do not silently turn the operation
-  into an upsert.
+- `key_conflict`: an `insert` statement or load found an existing id. Decide
+  whether that entity is the intended one; a retried job should have used
+  `upsert` or `replace`, but do not switch silently.
 - `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
   write that stalled between staging and publishing for about seven days, or
   whose staged file the store no longer holds, was refused before it published.

@@ -1,0 +1,88 @@
+# issue: none
+# traversal: auto
+# notes: A `nearest` constrained by an exact single hop to a filtered destination takes the
+# notes: pre-pass with that filter: it ranks only the entities with a neighbor the destination's
+# notes: filter keeps, not every entity with a neighbor. 40 passages; p01, p02 and p04 cite another,
+# notes: and only p02's and p04's neighbor (p03) has mat 3, so the ranked scan sends those two.
+# notes: Without the destination's filter it sent three.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Passage {
+    slug: String @key
+    text: String @index(fulltext)
+    mat: I64 @index
+    v: Vector(2) @index
+}
+edge Cites: Passage -> Passage
+
+--- seed
+{"type":"Passage","data":{"slug":"p01","text":"contract clause","mat":0,"v":[0.025,0.975]}}
+{"type":"Passage","data":{"slug":"p02","text":"contract clause filler","mat":0,"v":[0.050,0.950]}}
+{"type":"Passage","data":{"slug":"p03","text":"contract clause filler filler","mat":3,"v":[0.075,0.925]}}
+{"type":"Passage","data":{"slug":"p04","text":"contract clause filler filler filler","mat":0,"v":[0.100,0.900]}}
+{"type":"Passage","data":{"slug":"p05","text":"contract filler","mat":0,"v":[0.125,0.875]}}
+{"type":"Passage","data":{"slug":"p06","text":"contract filler","mat":0,"v":[0.150,0.850]}}
+{"type":"Passage","data":{"slug":"p07","text":"contract filler","mat":0,"v":[0.175,0.825]}}
+{"type":"Passage","data":{"slug":"p08","text":"contract filler","mat":0,"v":[0.200,0.800]}}
+{"type":"Passage","data":{"slug":"p09","text":"contract filler","mat":0,"v":[0.225,0.775]}}
+{"type":"Passage","data":{"slug":"p10","text":"contract filler","mat":0,"v":[0.250,0.750]}}
+{"type":"Passage","data":{"slug":"p11","text":"contract filler","mat":0,"v":[0.275,0.725]}}
+{"type":"Passage","data":{"slug":"p12","text":"contract filler","mat":0,"v":[0.300,0.700]}}
+{"type":"Passage","data":{"slug":"p13","text":"contract filler","mat":0,"v":[0.325,0.675]}}
+{"type":"Passage","data":{"slug":"p14","text":"contract filler","mat":0,"v":[0.350,0.650]}}
+{"type":"Passage","data":{"slug":"p15","text":"contract filler","mat":0,"v":[0.375,0.625]}}
+{"type":"Passage","data":{"slug":"p16","text":"contract filler","mat":0,"v":[0.400,0.600]}}
+{"type":"Passage","data":{"slug":"p17","text":"contract filler","mat":0,"v":[0.425,0.575]}}
+{"type":"Passage","data":{"slug":"p18","text":"contract filler","mat":0,"v":[0.450,0.550]}}
+{"type":"Passage","data":{"slug":"p19","text":"contract filler","mat":0,"v":[0.475,0.525]}}
+{"type":"Passage","data":{"slug":"p20","text":"contract filler","mat":0,"v":[0.500,0.500]}}
+{"type":"Passage","data":{"slug":"p21","text":"contract filler","mat":0,"v":[0.525,0.475]}}
+{"type":"Passage","data":{"slug":"p22","text":"contract filler","mat":0,"v":[0.550,0.450]}}
+{"type":"Passage","data":{"slug":"p23","text":"contract filler","mat":0,"v":[0.575,0.425]}}
+{"type":"Passage","data":{"slug":"p24","text":"contract filler","mat":0,"v":[0.600,0.400]}}
+{"type":"Passage","data":{"slug":"p25","text":"contract filler","mat":0,"v":[0.625,0.375]}}
+{"type":"Passage","data":{"slug":"p26","text":"contract filler","mat":0,"v":[0.650,0.350]}}
+{"type":"Passage","data":{"slug":"p27","text":"contract filler","mat":0,"v":[0.675,0.325]}}
+{"type":"Passage","data":{"slug":"p28","text":"contract filler","mat":0,"v":[0.700,0.300]}}
+{"type":"Passage","data":{"slug":"p29","text":"contract filler","mat":0,"v":[0.725,0.275]}}
+{"type":"Passage","data":{"slug":"p30","text":"contract filler","mat":0,"v":[0.750,0.250]}}
+{"type":"Passage","data":{"slug":"p31","text":"contract filler","mat":0,"v":[0.775,0.225]}}
+{"type":"Passage","data":{"slug":"p32","text":"contract filler","mat":0,"v":[0.800,0.200]}}
+{"type":"Passage","data":{"slug":"p33","text":"contract filler","mat":0,"v":[0.825,0.175]}}
+{"type":"Passage","data":{"slug":"p34","text":"contract filler","mat":0,"v":[0.850,0.150]}}
+{"type":"Passage","data":{"slug":"p35","text":"contract filler","mat":0,"v":[0.875,0.125]}}
+{"type":"Passage","data":{"slug":"p36","text":"contract filler","mat":0,"v":[0.900,0.100]}}
+{"type":"Passage","data":{"slug":"p37","text":"contract filler","mat":0,"v":[0.925,0.075]}}
+{"type":"Passage","data":{"slug":"p38","text":"contract filler","mat":0,"v":[0.950,0.050]}}
+{"type":"Passage","data":{"slug":"p39","text":"contract filler","mat":0,"v":[0.975,0.025]}}
+{"type":"Passage","data":{"slug":"p40","text":"contract filler","mat":0,"v":[1.000,0.000]}}
+{"edge":"Cites","from":"p01","to":"p02"}
+{"edge":"Cites","from":"p02","to":"p03"}
+{"edge":"Cites","from":"p04","to":"p03"}
+
+--- query
+query one_hop_nearest($q: Vector(2)) {
+    match {
+      let $pop = { match { $p: Passage, $p cites $c, $c: Passage } where $c.mat = 3 return { $p, $c } },
+      from nearest($pop, $p.v, $q, k: 10) as $distance,
+    }
+    return { $p.slug, $c.slug }
+    order { $distance }
+    limit 10
+}
+--- params
+{"q": [0.0, 1.0]}
+--- expect unordered
+{"p.slug":"p02","c.slug":"p03"}
+{"p.slug":"p04","c.slug":"p03"}
+--- expect shape
+p.slug: String
+c.slug: String
+--- expect plan
+scan Passage as $p: sent <= 2

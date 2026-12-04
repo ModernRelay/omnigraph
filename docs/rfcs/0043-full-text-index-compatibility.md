@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - Andrew
 created: 2026-08-31
-updated: 2026-10-18
+updated: 2026-11-15
 discussion: null
 supersedes: []
 superseded_by: []
@@ -228,8 +228,19 @@ None for this slice. Incremental full-text proof propagation is out of scope.
   UUIDs and certificate bytes, and verify indexed and uncovered rows. This
   does not relax refusal of uncertified Lance 10 artifacts or qualify arbitrary
   rollback across a different analyzer generation.
-- 2026-12-02: Lance 15.0.0 replaces the English stop-word list. A search for
-  `not` now matches “not once seen”, which an index built with the previous
-  analyzer discarded. The generation `lance15.0.0-frostem1.20260821.3-v1`
-  covers fresh and explicitly rebuilt postings and untrained declarations.
-  The native guard checks both indexed and uncovered rows.
+- 2026-11-15: A property may declare an analyzer profile
+  (docs/rfcs/2026-11-07-gq-3.md, section 4). Its segments are built with the
+  profile's explicit parameters, and a format-2 certificate records the
+  field's analyzer fingerprint beside the generation; verification compares it
+  with the accepted schema's, so a certificate of another analysis refuses.
+  Edition 2's analysis keeps format 1. Declaring or changing a profile
+  replaces the column's segments in the schema apply's publication by an
+  untrained segment of the new analysis; the explicit rebuild and the
+  reconciler build postings with the declared profile.
+- 2026-12-02: Lance 15.0.0 replaces its default English stop-word list with
+  one that keeps negation (`not`, `no`, `nor`). No analyzer profile takes
+  Lance's default list: `english_v1` passes its own list explicitly, so it
+  still removes those words, and the measured fingerprints of every profile
+  are unchanged under Lance 15, so existing format-2 certificates still
+  qualify and no rebuild is required. Edition 2's format-1 generation is not
+  bumped: those certificates already never qualify an index for a profile.

@@ -82,21 +82,19 @@ const DATA: &str = r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}
 
 const QUERIES: &str = r#"
 query get_person($name: String) {
-    match { $p: Person { name: $name } }
+    match { $p: Person } where $p.name = $name
     return { $p.name, $p.age }
 }
 query friends_of($name: String) {
-    match {
-        $p: Person { name: $name }
-        $p knows $f
-    }
+    match { $p: Person, $p knows $f }
+    where $p.name = $name
     return { $f.name }
 }
 query insert_person($name: String, $age: I32) {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 query employ($person: String, $company: String) {
-    insert WorksAt { from: $person, to: $company }
+    insert WorksAt { @src: $person, @dst: $company }
 }
 "#;
 
@@ -331,9 +329,17 @@ async fn bound_handle_workload_child() {
     assert_eq!(rows.num_rows(), 1);
 
     // Exact-ID recovery reads both immutable versions through this binding,
-    // including a successor claim that displaced the prepared schema.
+    // including a successor claim that displaced the prepared schema. The
+    // prepared schema adds a property: a text-only change plans no step and
+    // publishes nothing, so no claim could displace it.
     let intent = reopened
-        .prepare_schema_apply_as(&format!("{SCHEMA}\n// new source\n"), None)
+        .prepare_schema_apply_as(
+            &SCHEMA.replace(
+                "node Company {\n    name: String @key\n}",
+                "node Company {\n    name: String @key\n    city: String?\n}",
+            ),
+            None,
+        )
         .await
         .unwrap();
     let settlement = reopened

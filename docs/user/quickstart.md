@@ -53,7 +53,7 @@ Data is newline-delimited JSON, one node or edge per line. Save this as
 The keyed `slug` values become node IDs, so the edges can refer to
 `load-test`, `production-metrics`, and `lower-latency`. One load can contain
 several node and edge types and publishes them as one graph commit. `--mode` is
-required (`overwrite | append | merge`):
+required (`insert | upsert | replace | overwrite`):
 
 ```bash
 omnigraph load --data evidence.jsonl --mode overwrite --target ./graph.omni
@@ -68,13 +68,10 @@ Write a query (`.gq`) — save as `queries.gq`:
 
 ```gq
 query sources_for_claim($claim: String) {
-  match {
-    $source: Source
-    $claim_node: Claim { slug: $claim }
-    $source supports $claim_node
-  }
+  match { $source: Source, $claim_node: Claim, $source supports $claim_node }
+  where $claim_node.slug = $claim
   return { $source.title as source }
-  order { source asc }
+  order { source }
 }
 ```
 
@@ -108,7 +105,7 @@ they address the graph with `--target` (the same flag `query` uses above):
 
 ```bash
 omnigraph branch create review/add-benchmark --target ./graph.omni
-omnigraph load --data benchmark.jsonl --mode append \
+omnigraph load --data benchmark.jsonl --mode insert \
   --branch review/add-benchmark --target ./graph.omni
 omnigraph query sources_for_claim --query queries.gq \
   --params '{"claim":"lower-latency"}' \
