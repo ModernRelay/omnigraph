@@ -341,6 +341,8 @@ pub enum NodeMirror {
         predicate: SubqueryPredicateMirror,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
+        #[serde(default)]
+        fallback: Option<AccessPath>,
     },
     OptionalJoin {
         input: NodeId,
@@ -595,6 +597,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input: *input,
                 inner: *inner,
@@ -602,6 +605,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate: SubqueryPredicateMirror::from(predicate),
                 aggregate: *aggregate,
                 strategy: *strategy,
+                fallback: *fallback,
             },
             PhysicalNode::Correlate {
                 input,
@@ -893,6 +897,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input,
                 inner,
@@ -900,6 +905,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate: SubqueryPredicate::from(predicate),
                 aggregate,
                 strategy,
+                fallback,
             },
             NodeMirror::Correlate {
                 input,

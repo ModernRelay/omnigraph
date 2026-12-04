@@ -13,6 +13,7 @@
 //! hash join $d ran id_lookup
 //! score $d: bm25 fallback two_pass ran two_pass
 //! anti join $x: key_set
+//! anti join $p: key_set ran id_lookup
 //! scan Doc as $d: ranked nearest fetch 10
 //! scan Doc as $d: ranked nearest fetch 10 nprobes 20
 //! scan Doc as $d: ranked nearest diagnostics present
@@ -43,7 +44,7 @@ use serde_json::Value;
 use crate::load_plan::PipelineClaim;
 use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -51,6 +52,9 @@ const SCORE_KINDS: [&str; 2] = ["bm25", "distance"];
 const SCORE_SIDES: [&str; 2] = ["one_pass", "two_pass"];
 const EXPAND_MODES: [&str; 2] = ["csr", "indexed_scan"];
 const ANTI_JOIN_STRATEGIES: [&str; 2] = ["correlated", "key_set"];
+/// The sides of a block's declared switch: its outer scan read whole, or
+/// the inner tree's keys fetched by id.
+const ANTI_JOIN_SIDES: [&str; 2] = ["sequential", "id_lookup"];
 
 /// The passes whose cost rule records its decision: the record's keys that
 /// hold the bindings a `decision` line names, and the rule's choices.
@@ -153,10 +157,12 @@ pub(crate) enum PlanLine {
         ran: Option<String>,
     },
     /// Every physical `AntiJoin` correlated on `$outer_var` reaches its
-    /// block's matches by `strategy` (`correlated` or `key_set`).
+    /// block's matches by `strategy` (`correlated` or `key_set`); `ran`
+    /// claims the side of its declared switch (`sequential` or `id_lookup`).
     AntiJoin {
         outer_var: String,
         strategy: String,
+        ran: Option<String>,
     },
     /// One of the selected physical scans is ranked by the named index,
     /// asking it for `fetch` candidates and under the probe cap `nprobes`
@@ -627,17 +633,28 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     .trim()
                     .strip_prefix('$')
                     .filter(|v| identifier(v))?;
-                let strategy = strategy.trim();
-                ANTI_JOIN_STRATEGIES
-                    .contains(&strategy)
-                    .then(|| (outer_var.to_string(), strategy.to_string()))
+                let mut words = strategy.split_whitespace();
+                let strategy = words
+                    .next()
+                    .filter(|word| ANTI_JOIN_STRATEGIES.contains(word))?;
+                let ran = match (words.next(), words.next(), words.next()) {
+                    (None, _, _) => None,
+                    (Some("ran"), Some(side), None) if ANTI_JOIN_SIDES.contains(&side) => {
+                        Some(side.to_string())
+                    }
+                    _ => return None,
+                };
+                Some((outer_var.to_string(), strategy.to_string(), ran))
             });
-            let Some((outer_var, strategy)) = claim else {
-                return Err(refused("claims `anti join $var: <correlated|key_set>`"));
+            let Some((outer_var, strategy, ran)) = claim else {
+                return Err(refused(
+                    "claims `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`",
+                ));
             };
             lines.push(PlanLine::AntiJoin {
                 outer_var,
                 strategy,
+                ran,
             });
             continue;
         }
@@ -1124,6 +1141,16 @@ struct PlannedScore {
     fallback: Option<String>,
 }
 
+/// One `AntiJoin` of the explain document's physical plan: the binding it
+/// correlates on and the strategy it declares, with the node's `id` for a
+/// `ran` claim.
+#[derive(Debug)]
+struct PlannedAntiJoin {
+    id: Option<u64>,
+    outer_var: String,
+    strategy: String,
+}
+
 /// One `ContainsJoin` of the explain document's physical plan: the two
 /// columns it pairs by, each `binding.property`.
 #[derive(Debug)]
@@ -1193,8 +1220,8 @@ struct PlannedNodes {
     accesses: Vec<PlannedAccess>,
     joins: Vec<PlannedJoin>,
     scores: Vec<PlannedScore>,
-    /// `(outer_var, strategy)` of every physical `AntiJoin`.
-    anti_joins: Vec<(String, String)>,
+    /// Every physical `AntiJoin`.
+    anti_joins: Vec<PlannedAntiJoin>,
     contains_joins: Vec<PlannedContainsJoin>,
     cross_joins: Vec<Vec<String>>,
     sorts: Vec<Result<Vec<String>, String>>,
@@ -1483,7 +1510,11 @@ fn planned_physical(node: &Value, out: &mut PlannedNodes) {
             )),
         },
         Some("AntiJoin") => {
-            out.anti_joins.push((text("outer_var"), text("strategy")));
+            out.anti_joins.push(PlannedAntiJoin {
+                id,
+                outer_var: text("outer_var"),
+                strategy: text("strategy"),
+            });
             match node.get("aggregate") {
                 Some(Value::Null) => {}
                 Some(entry) => {
@@ -2488,27 +2519,43 @@ pub(crate) fn plan_mismatch(
             PlanLine::AntiJoin {
                 outer_var,
                 strategy,
+                ran,
             } => {
-                let selected: Vec<&str> = nodes
+                let selected: Vec<&PlannedAntiJoin> = nodes
                     .anti_joins
                     .iter()
-                    .filter(|(var, _)| var == outer_var)
-                    .map(|(_, planned)| planned.as_str())
+                    .filter(|block| block.outer_var == *outer_var)
                     .collect();
                 if selected.is_empty() {
                     let known: Vec<String> = nodes
                         .anti_joins
                         .iter()
-                        .map(|(var, _)| format!("${var}"))
+                        .map(|block| format!("${}", block.outer_var))
                         .collect();
                     return Some(format!(
                         "expect plan: no anti join correlated on `${outer_var}` in the physical plan; it correlates {known:?}"
                     ));
                 }
-                if let Some(planned) = selected.iter().find(|planned| **planned != strategy) {
+                if let Some(block) = selected.iter().find(|block| block.strategy != *strategy) {
                     return Some(format!(
-                        "expect plan: the anti join on `${outer_var}` is `{planned}`, expected `{strategy}`"
+                        "expect plan: the anti join on `${outer_var}` is `{}`, expected `{strategy}`",
+                        block.strategy
                     ));
+                }
+                for block in selected {
+                    let Some(ran) = ran else {
+                        continue;
+                    };
+                    let what = format!("the anti join on `${outer_var}`");
+                    match ran_side(report, block.id, &what) {
+                        Err(mismatch) => return Some(mismatch),
+                        Ok(side) if side != *ran => {
+                            return Some(format!(
+                                "expect plan: {what} ran `{side}`, expected `ran {ran}`"
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
                 }
             }
             PlanLine::NoScan { type_name, binding } => {
@@ -3774,6 +3821,7 @@ mod tests {
             PlanLine::AntiJoin {
                 outer_var: "x".to_string(),
                 strategy: "key_set".to_string(),
+                ran: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -3793,9 +3841,56 @@ mod tests {
             "anti join $x key_set",
             "anti join $x: hash_join",
             "anti join $x:",
+            "anti join $x: key_set ran",
+            "anti join $x: key_set ran csr",
+            "anti join $x: key_set took id_lookup",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
+    }
+
+    /// A block's `ran` claim reads the side of its declared switch from the
+    /// report row of the same node, as the hash join's does.
+    #[test]
+    fn anti_join_ran_claims_read_the_report_by_node_id() {
+        let explain = json!({
+            "physical_plan": {"node": "Projection", "id": 3, "inputs": [
+                {"node": "AntiJoin", "id": 2, "outer_var": "p", "strategy": "key_set", "fallback": "id_lookup", "aggregate": null, "inputs": [
+                    {"node": "Scan", "id": 0, "table": "node:Person", "binding": "p"},
+                    {"node": "Scan", "id": 1, "table": "node:Tag", "binding": "t"}
+                ]}
+            ]},
+        });
+        let report: Report = serde_json::from_value(json!({"rows": [
+            {"id": 2, "operator": "AntiJoinMaskExec", "status": "executed",
+             "attempts": [{"rung": 0, "ran": "id_lookup", "actual_rows": 2}]},
+            {"id": 0, "operator": "ScanExec", "status": "skipped",
+             "attempts": [{"rung": 0, "ran": false, "actual_rows": 0}]},
+            {"id": 1, "operator": "ScanExec", "status": "executed",
+             "attempts": [{"rung": 0, "ran": true, "actual_rows": 1}]}
+        ]}))
+        .unwrap();
+        let lines = parse_plan_body(&[(0, "anti join $p: key_set ran id_lookup")]).unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::AntiJoin {
+                outer_var: "p".to_string(),
+                strategy: "key_set".to_string(),
+                ran: Some("id_lookup".to_string()),
+            }
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
+        let lines = parse_plan_body(&[(0, "anti join $p: key_set ran sequential")]).unwrap();
+        let mismatch = plan_mismatch(&lines, &explain, Some(&report)).unwrap();
+        assert!(
+            mismatch.contains("ran `id_lookup`, expected `ran sequential`"),
+            "{mismatch}"
+        );
+        assert!(
+            plan_mismatch(&lines, &explain, None)
+                .unwrap()
+                .contains("needs the execution report")
+        );
     }
 
     #[test]

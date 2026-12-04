@@ -14,7 +14,6 @@ pub mod catalogue;
 pub mod changes;
 #[cfg(test)]
 mod core_tests;
-pub mod cpu_budget;
 pub mod db;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
@@ -48,6 +47,8 @@ pub(crate) use omnigraph_core::lance_commit;
 pub(crate) use omnigraph_core::{dataset_index, staging};
 pub mod loader;
 pub(crate) mod ordered_cursor;
+#[cfg(feature = "dst")]
+pub mod publisher_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;

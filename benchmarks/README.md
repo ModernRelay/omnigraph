@@ -124,7 +124,9 @@ A minimal config inherits five repetitions, per-phase attribution, manual
 scheduling and a monotonic timer; its budget is each workload's `timeout_ms`. The environment is the
 run's: `--server` names a server, `--store` a fixture store (a directory or an
 `s3://` prefix, the latter with `--backend`) at the `clone` reset level, whose
-completed records the store keeps and `report` reads back as a series, and
+completed records the store keeps and `report` reads back as a series,
+`--bases` beside it names where its bases are looked up when that is not the
+store, and
 `--at <ref>` beside it measures a commit's `omnigraph` from the store's
 `builds/`, and `--server-product` beside a store of either kind starts the
 build's `omnigraph-server` for every repetition, at the `rebuild` reset level

@@ -174,6 +174,11 @@ struct RunArgs {
     /// `omnigraph` over an empty clone of the scenario's base.
     #[arg(long, conflicts_with = "server")]
     store: Option<String>,
+    /// Where a `--store` run looks its frozen base up, repeatable and in
+    /// order: a directory or an `s3://` prefix that holds bases alone. A
+    /// base in none is built in the last; unset, in the store's `bases/`.
+    #[arg(long, value_name = "DIR|S3", requires = "store")]
+    bases: Vec<String>,
     /// The declared S3 backend of an `s3://` store: a JSON object or the
     /// path of a file holding one (`implementation`, `implementation_version`,
     /// `region`, `storage_class`, `versioning`, `image_digest`).
@@ -743,6 +748,7 @@ async fn main() -> ExitCode {
                 archive,
                 local_route,
                 store,
+                bases,
                 backend,
                 product,
                 at,
@@ -877,6 +883,7 @@ async fn main() -> ExitCode {
                         suite,
                         at,
                         store,
+                        bases,
                         backend,
                         server_product,
                         dataset_cache,
@@ -897,6 +904,7 @@ async fn main() -> ExitCode {
                         worker_executable: std::env::current_exe().ok(),
                         local_route,
                         store,
+                        bases,
                         backend,
                         product,
                         server_product,
@@ -983,6 +991,7 @@ async fn main() -> ExitCode {
                     worker_executable: std::env::current_exe().ok(),
                     local_route,
                     store,
+                    bases,
                     backend,
                     product,
                     server_product,
@@ -1716,6 +1725,7 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 worker_executable: std::env::current_exe().ok(),
                 local_route: Default::default(),
                 store: None,
+                bases: Vec::new(),
                 backend: None,
                 product: None,
                 product_commit: None,
@@ -2428,6 +2438,7 @@ async fn run_at(
     suite: ResolvedSuite,
     at: Vec<String>,
     store: String,
+    bases: Vec<String>,
     backend: Option<omnigraph_bench::case::Backend>,
     server_product: Option<omnigraph_bench::gqt_runner::ServerProduct>,
     dataset_cache: PathBuf,
@@ -2572,6 +2583,7 @@ async fn run_at(
         fixture_bindings: fixtures.clone(),
         worker_executable: std::env::current_exe().ok(),
         store: Some(store.clone()),
+        bases: bases.clone(),
         backend: backend.clone(),
         product: Some(target.product.path.clone()),
         product_commit: Some(target.commit.clone()),

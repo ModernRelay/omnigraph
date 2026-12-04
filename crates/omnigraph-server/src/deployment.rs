@@ -190,6 +190,17 @@ fn admission(state: &AppState) -> Result<&omnigraph_cluster::ClusterAdmission, A
         .ok_or_else(|| ApiError::conflict("online deployment requires cluster serving admission"))
 }
 
+/// A cluster root read through a base serves the cluster its base holds, so
+/// a deployment is refused before it is planned or applied.
+fn refuse_on_a_clone_root(owner: &omnigraph_cluster::ClusterAdmission) -> Result<(), ApiError> {
+    if owner.reads_through_base() {
+        return Err(ApiError::conflict(
+            "this server serves a graph shallow clone of a base cluster root; a clone root takes no deployment",
+        ));
+    }
+    Ok(())
+}
+
 fn refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
     if let Some(answer) = ApiError::failed_control_read(&error) {
         return answer;
@@ -363,9 +374,12 @@ pub(crate) async fn lookup(
     let ((deployment, revision), in_progress) = state
         .deployments
         .observe(Some(&id), || async {
-            omnigraph_cluster::deployment_receipt(owner.canonical_root(), &id, &identity)
-                .await
-                .map_err(refusal)
+            let receipt = if owner.reads_through_base() {
+                omnigraph_cluster::deployment_receipt_under_admission(owner, &id, &identity).await
+            } else {
+                omnigraph_cluster::deployment_receipt(owner.canonical_root(), &id, &identity).await
+            };
+            receipt.map_err(refusal)
         })
         .await?;
     Ok(Json(DeploymentOutput {
@@ -383,6 +397,9 @@ async fn observe_status(
     caller: &DeploymentCaller,
 ) -> Result<(DeploymentStatus, Option<ApiError>), ApiError> {
     let status = match owner.storage_binding() {
+        _ if owner.reads_through_base() => {
+            omnigraph_cluster::deployment_status_under_admission(owner, id, caller).await
+        }
         Some(binding) => {
             omnigraph_cluster::deployment_status_with_binding(binding, id, caller).await
         }
@@ -441,6 +458,7 @@ pub(crate) async fn plan(
     let caller = caller(&state, &authenticated(actor)?)?;
     let ApiJson(request) = request?;
     let owner = admission(&state)?;
+    refuse_on_a_clone_root(owner)?;
     let _gate = state.deployments.gate.try_lock().map_err(|_| {
         ApiError::conflict("deployment planning or apply is already running; observe submitted work by its original identity")
     })?;
@@ -483,6 +501,7 @@ pub(crate) async fn apply(
     let caller = caller(&state, &actor)?;
     let ApiJson(request) = request?;
     let owner = admission(&state)?.clone();
+    refuse_on_a_clone_root(&owner)?;
     if owner.canonical_root() != request.deployment.canonical_root() {
         return Err(ApiError::conflict(
             "deployment root differs from the serving cluster",

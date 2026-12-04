@@ -44,7 +44,8 @@ pub(crate) struct Attempt {
     /// 0 for the first pass, then one per rerun of the overfetch ladder.
     pub(crate) rung: usize,
     /// Whether the operator polled, or on a node with a declared switch,
-    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`).
+    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`,
+    /// `sequential` / `id_lookup` on a block with a declared fallback).
     pub(crate) ran: Ran,
     /// The rows the operator's consumer received: complete when `drained` is
     /// `Some(true)`, a lower bound otherwise.

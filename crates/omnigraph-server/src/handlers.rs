@@ -9,9 +9,7 @@ use crate::operations::OwnedResult;
 use crate::redacted_cause::RedactedCause;
 use crate::registry::{GraphEntry, StartupFailure};
 use crate::serving::{GraphRequest, ServingView};
-use crate::workload::{
-    self, AdmissionGuard, COMPUTE_WEIGHT_OPERATION, ComputeWeight, IngressLease, WorkloadController,
-};
+use crate::workload::{AdmissionGuard, IngressLease};
 use futures::StreamExt;
 use omnigraph::Session;
 use omnigraph::db::{BranchCreated, MergeResult, SnapshotId};
@@ -138,8 +136,6 @@ pub(crate) async fn server_ready(
             .collect::<Vec<_>>();
         tokio::spawn(ticket.run(engines));
     }
-    // One snapshot, so the three held figures describe the same instant.
-    let compute = state.workload.snapshot();
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -164,17 +160,6 @@ pub(crate) async fn server_ready(
         unavailable_query_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
         index_counts: coverage,
-        compute_inflight_max: state.workload.limits().compute_inflight_max.map(u64::from),
-        bulk_compute_max: state
-            .workload
-            .limits()
-            .class_cap(workload::ComputeClass::Bulk)
-            .map(u64::from),
-        compute_held: compute.compute_count,
-        bulk_compute_held: compute.bulk_compute_count,
-        bulk_compute_waiting: compute.bulk_waiting as u64,
-        cpu_budget: omnigraph::cpu_budget::installed()
-            .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
     };
     let status = if ready {
         StatusCode::OK
@@ -1184,7 +1169,6 @@ pub(crate) async fn server_query(
         request.params.as_ref(),
         request.branch,
         request.snapshot,
-        &state.workload,
     )
     .await?
     .into_read_output()?;
@@ -1755,15 +1739,6 @@ pub(crate) async fn server_export(
             target_branch: None,
         },
     )?;
-    // Bulk compute weight comes first and is held for the whole stream: an
-    // export is long, so a few must not take the capacity reads need. It waits
-    // a bounded time for its turn and is then refused with 429, before it
-    // holds graph authority or transport memory.
-    let compute = state
-        .workload
-        .compute(ComputeWeight::EXPORT)
-        .await
-        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the root cut so
     // a saturated client population can never hold graph authority while it
     // waits for process memory. Both operations finish before the 200 headers.
@@ -1784,7 +1759,6 @@ pub(crate) async fn server_export(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
-            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             // The producer half prevents disconnect from recycling queue bytes
@@ -2016,7 +1990,7 @@ pub(crate) async fn run_mutate(
         query.len() as u64 + params_json.map(|p| p.to_string().len() as u64).unwrap_or(0);
     let admission = state
         .workload
-        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
+        .try_admit(&actor_arc, est_bytes)
         .map_err(ApiError::from_workload_reject)?;
 
     let query = query.to_owned();
@@ -2122,7 +2096,6 @@ pub(crate) async fn run_query(
     params_json: Option<&Value>,
     branch: Option<String>,
     snapshot: Option<String>,
-    workload: &WorkloadController,
 ) -> std::result::Result<ReadDispatch, ApiError> {
     let file = classify(query)?;
     refuse_process_settings(&file.settings, session.baseline())?;
@@ -2221,10 +2194,6 @@ pub(crate) async fn run_query(
     let params = query_params_from_json(&query_decl.params, params_json)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
-    // The one read-execution door: a read holds a compute permit while it runs.
-    let _compute = workload
-        .try_compute(COMPUTE_WEIGHT_OPERATION)
-        .map_err(ApiError::from_workload_reject)?;
     let (result, graph_commit_id) = session
         .query_with_head(target.clone(), query, &selected_name, &params)
         .await
@@ -2643,7 +2612,6 @@ async fn invoke_stored_query(
             req.params.as_ref(),
             req.branch,
             req.snapshot,
-            &state.workload,
         )
         .await?
         .into_read_output()?;
@@ -2795,14 +2763,14 @@ async fn authorize_load_scope(
 
 /// JSON `POST /load`:
 /// branch-exists / fork-if-`from` check, Cedar authorization, admission, the
-/// bulk `load_as`, and the `IngestOutput` mapping.
+/// bulk `load_as`, and the `LoadReportOutput` mapping.
 async fn run_json_load(
     state: AppState,
     handle: GraphRequest,
     ingress: IngressLease,
     actor: Option<&AuthenticatedActor>,
     request: IngestRequest,
-) -> std::result::Result<IngestOutput, ApiError> {
+) -> std::result::Result<LoadReportOutput, ApiError> {
     let branch = request.branch.unwrap_or_else(|| "main".to_string());
     let from = request.from;
     let mode = request.mode.unwrap_or(omnigraph::loader::LoadMode::Replace);
@@ -2823,24 +2791,29 @@ async fn run_json_load(
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
-        .try_admit_weighted(&actor_arc, est_bytes, COMPUTE_WEIGHT_OPERATION)
+        .try_admit(&actor_arc, est_bytes)
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
+    let options = omnigraph::loader::LoadOptions {
+        check: request.check.unwrap_or(false),
+        on_error: omnigraph::loader::OnError::Fail,
+    };
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_as_with_receipt(
+        let outcome = session
+            .load_with_options_as(
                 &branch,
                 from.as_deref(),
                 &request.data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
 
-        Ok(ingest_receipt_output(
-            handle.uri.as_str(),
-            &receipt,
+        Ok(api::load_report(
+            Some(handle.uri.as_str()),
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,
@@ -2855,7 +2828,7 @@ async fn run_json_load(
     tag = "mutations",
     request_body = IngestRequest,
     responses(
-        (status = 200, description = "Load results", body = IngestOutput),
+        (status = 200, description = "Load results", body = LoadReportOutput),
         (status = 400, description = "Bad request", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2885,7 +2858,7 @@ pub(crate) async fn server_load(
     Extension(ingress): Extension<IngressLease>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiJson(request): ApiJson<IngestRequest>,
-) -> std::result::Result<Json<IngestOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
             state,
@@ -2941,7 +2914,7 @@ async fn collect_graph_batch_body(
         description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
-        (status = 200, description = "One committed graph-batch result", body = GraphBatchLoadOutput),
+        (status = 200, description = "One committed graph-batch result", body = LoadReportOutput),
         (status = 400, description = "Malformed query or graph batch", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2968,7 +2941,7 @@ pub(crate) async fn server_load_ndjson(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiQuery(query): ApiQuery<GraphBatchLoadQuery>,
     request: Request,
-) -> std::result::Result<Json<GraphBatchLoadOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     let ingress = request
         .extensions()
         .get::<IngressLease>()
@@ -2978,6 +2951,15 @@ pub(crate) async fn server_load_ndjson(
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
     let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Replace);
+    let options = omnigraph::loader::LoadOptions {
+        check: query.check.unwrap_or(false),
+        on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
+            api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
+            api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {
+                max_rejected: query.max_rejected.unwrap_or(api::DEFAULT_MAX_REJECTED),
+            },
+        },
+    };
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
 
@@ -3045,23 +3027,25 @@ pub(crate) async fn server_load_ndjson(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     let admission = state
         .workload
-        .try_admit_weighted(&actor_arc, data.len() as u64, COMPUTE_WEIGHT_OPERATION)
+        .try_admit(&actor_arc, data.len() as u64)
         .map_err(ApiError::from_workload_reject)?;
 
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_graph_batch_as_with_receipt(
+        let outcome = session
+            .load_graph_batch_with_options_as(
                 &branch,
                 from.as_deref(),
                 &data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
-        Ok(Json(graph_batch_load_receipt_output(
-            &receipt,
+        Ok(Json(api::load_report(
+            None,
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,
@@ -3687,7 +3671,7 @@ fn admit_branch_merge(
     // estimate suffices for the actor in-flight count.
     state
         .workload
-        .try_admit_weighted(&actor_arc, 256, COMPUTE_WEIGHT_OPERATION)
+        .try_admit(&actor_arc, 256)
         .map_err(ApiError::from_workload_reject)
 }
 
@@ -5270,15 +5254,6 @@ pub(crate) async fn server_changes_baseline(
             target_branch: None,
         },
     )?;
-    // Bulk compute weight comes first and is held for the whole stream: an
-    // export is long, so a few must not take the capacity reads need. It waits
-    // a bounded time for its turn and is then refused with 429, before it
-    // holds graph authority or transport memory.
-    let compute = state
-        .workload
-        .compute(ComputeWeight::EXPORT)
-        .await
-        .map_err(ApiError::from_workload_reject)?;
     // Reserve the bounded response transport before capturing the cut so a
     // saturated client population can never hold graph authority while it
     // waits for process memory (the served-export ordering).
@@ -5300,7 +5275,6 @@ pub(crate) async fn server_changes_baseline(
             // Declared first so wrapped producer/input resources drop before
             // the final graph request owner on every exit path.
             let _producer_graph = handle;
-            let _producer_compute = compute;
             let _producer_observer = observer;
             let _producer_input = input;
             let _producer_queue_lease = producer_queue_lease;

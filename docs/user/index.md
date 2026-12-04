@@ -16,7 +16,7 @@ deployment.
 - [Query language](queries/index.md), [functions and operators](queries/functions.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), [lint](queries/lint.md), and the [engine catalogue](queries/catalogue.md)
 - [Traversal patterns and edge selections](queries/traversal.md)
 - [Diagnostics](queries/diagnostics.md) and [upgrading queries to GQ 3](queries/upgrading-to-gq3.md)
-- [Mutations and loading](mutations/index.md) and [conditional mutations](mutations/conditional.md)
+- [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md) and [load check, skip and report](mutations/load-check-and-report.md)
 - [Search](search/index.md), [fusion](search/fusion.md), [full-text analyzers](search/analyzers.md), [vector distances](search/distances.md) and [embeddings](search/embeddings.md)
 - [Blob values](blobs.md)
 - [Storage and durability](concepts/storage.md)
@@ -53,12 +53,11 @@ deployment.
 - [Authorization and actors](operations/policy.md)
 - [Maintenance](operations/maintenance.md)
 - [Index status](operations/index-status.md)
-- [CPU budget](operations/cpu-budget.md)
-- [Compute admission](operations/compute-admission.md)
 - [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
+- [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
 - [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements
 - [Storage-format upgrades](operations/upgrade.md)
 

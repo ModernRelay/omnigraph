@@ -107,6 +107,7 @@ async fn run_with_access(
             catalog,
             graph_index: Arc::new(GraphIndexHandle::none()),
             load: None,
+            planned: Default::default(),
         };
         // The edited access is a cost choice acceptance admits: the plan
         // reaches execution through the replay door, like any saved plan.

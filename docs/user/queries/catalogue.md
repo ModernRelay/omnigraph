@@ -163,10 +163,7 @@ binary's rows.
 | name | kind | default | scope |
 |---|---|---|---|
 | ann_nprobes | integer(0..) | 20 | request |
-| bulk_compute_max | integer(0..=4096) | 0 | process |
 | change_lineage | enum(off, on, verify) | on | request |
-| compute_inflight_max | integer(0..=4096) | 0 | process |
-| cpu_threads | integer(0..=1024) | 0 | process |
 | explain_dump_dir | text |  | process |
 | history_release_bytes | integer(1024..=262144) | 262144 | request |
 | load_source_max_bytes | integer(1..) | 33554432 | request |

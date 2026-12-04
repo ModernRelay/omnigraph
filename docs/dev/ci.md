@@ -180,7 +180,7 @@ The complete current-version live-apply CLI journey runs in `Tests slow nightly`
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 
 `GQ Logic Tests` (`gq-logic-tests.yml`) owns the complete `.gqt` corpus as a
-required context aggregating four qualification jobs. `GQT (ordinary)` checks
+required context aggregating five qualification jobs. `GQT (ordinary)` checks
 unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
@@ -198,6 +198,13 @@ Automatic corpus runs supply no `--store`, so schema-less query files are
 refused there; schema-and-seed datasets with zero steps are admitted.
 `--measure` refuses a selection with no DST environment.
 `GQT (dst)` runs the whole package. `GQT (dst-clippy)` checks all package targets with Clippy.
+`GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
+time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
+worker installs a second publisher on the publisher seam before it opens a
+graph: the forwarder, which hands each call to the `__manifest` publisher. A
+worker whose seed loaded rows and that counts no publication through it fails
+its case, so the job cannot pass with the variable unread. It selects the
+packages `GQT (dst)` selects.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`:
 every corpus case that declares the `omnigraph-server` target runs again
 through an in-process server, its in-process verdict must be green and its
@@ -215,7 +222,7 @@ same dev-dependency feature world (`cargo build --bins` would compile
 `omnigraph-cluster` again without `failpoints` and `test-util`).
 This is the one job that builds the tests-only `omnigraph-gqt-served` crate,
 so `Test Workspace` excludes it beside `omnigraph-gqt`. All
-four run from the repository root. `dst` and `dst-clippy` build under the
+five run from the repository root. `dst`, `dst-clippy` and `second` build under the
 workspace Cargo configuration, which enables the seeded Tokio runtime; every
 `ordinary` and `served` step clears `RUSTFLAGS`.
 Each job has its own 60-minute budget and cache key. The budget is at least
@@ -224,9 +231,9 @@ twice the observed 27-minute cold `ordinary` build. See the cache rule under
 Matrix fail-fast cancels the remaining jobs when one fails; Cargo retains
 its default fail-fast between test targets.
 The required context fails if classification or any qualification fails,
-is cancelled, or is skipped. A successful run still requires all four jobs
+is cancelled, or is skipped. A successful run still requires all five jobs
 to pass; fail-fast never turns incomplete qualification into success.
-Test jobs upload invocation reports, and all four jobs upload available
+Test jobs upload invocation reports, and all five jobs upload available
 Cargo build timings separately, including on failure.
 Every corpus case is enrolled, including cases whose required graph
 behavior currently fails. `Test Workspace` excludes this separately tested
@@ -600,7 +607,7 @@ list):
   the concurrent fleet's `wild` mode makes no replay claim.
 
 `gq-logic-tests.yml` separately owns authored GQT execution through DST. Every
-step runs from the repo root; the `dst` and `dst-clippy` cells build under
+step runs from the repo root; the `dst`, `dst-clippy` and `second` cells build under
 the workspace Cargo configuration, the refusal step clears `RUSTFLAGS` to
 build the one flagless shape, and the seam guard step runs under the same
 empty `RUSTFLAGS` to share its artifacts. An

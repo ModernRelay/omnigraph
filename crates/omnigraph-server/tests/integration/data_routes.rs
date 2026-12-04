@@ -21,7 +21,7 @@ use omnigraph::{
 };
 use omnigraph_server::api::{
     BranchCreateRequest, BranchMergeRequest, ChangeRequest, ErrorCode, ErrorOutput, ExportRequest,
-    GraphBatchLoadOutput, IngestRequest, QueryRequest,
+    IngestRequest, LoadReportOutput, QueryRequest,
 };
 use omnigraph_server::{AppState, ProcessDefaults, build_app};
 use serde_json::{Value, json};
@@ -877,237 +877,6 @@ async fn assert_admission_open(
     );
 }
 
-/// With `compute_inflight_max` spent, a read, a mutation and a load are each
-/// refused at once with 429 and a message saying the operation did not start,
-/// nothing is charged, and a cheap statement is still served; when the weight
-/// frees, the same requests run. Issue 1608.
-#[tokio::test(flavor = "multi_thread")]
-async fn compute_inflight_max_refuses_reads_mutations_and_loads_when_spent_issue_1608() {
-    let temp = init_loaded_graph().await;
-    let graph = graph_path(temp.path());
-    let workload = omnigraph_server::workload::WorkloadController::with_limits(
-        omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(1),
-            ..Default::default()
-        },
-    );
-    let state = AppState::new_with_workload(
-        graph.to_string_lossy().to_string(),
-        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
-        Vec::new(),
-        workload.clone(),
-    );
-    let operations = state.operation_runtime().clone();
-    let app = build_app(state);
-    let read =
-        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
-    let write = json!({
-        "query": MUTATION_QUERIES, "name": "insert_person",
-        "params": {"name": "Cpu", "age": 3}
-    });
-    let load = json!({
-        "branch": "main", "mode": "insert",
-        "data": r#"{"type":"Person","data":{"name":"CpuLoad","age":4}}"#
-    });
-
-    let held = workload
-        .try_compute(omnigraph_server::workload::COMPUTE_WEIGHT_OPERATION)
-        .unwrap();
-    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
-        let (status, refused) = json_response(&app, json_post(route, body)).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{route}: {refused}");
-        let message = refused["error"].as_str().unwrap();
-        assert!(
-            message.contains("compute operations in flight") && message.contains("did not start"),
-            "{route}: {refused}"
-        );
-    }
-    // The refusal is typed: its class, capacity and when to come back, with a
-    // `Retry-After` from the class's estimate and not the global default.
-    let response = app
-        .clone()
-        .oneshot(json_post("/query", &read))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
-    let typed: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(
-        typed["compute_refusal"],
-        json!({"class": "serving", "cap": 1, "waited_ms": 0, "retry_after_ms": 1000}),
-        "{typed}"
-    );
-    let (status, _) =
-        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a cheap statement needs no compute weight"
-    );
-    assert_eq!(
-        workload.snapshot().compute_count,
-        1,
-        "refusals charged nothing"
-    );
-
-    drop(held);
-    for (route, body) in [("/query", &read), ("/mutate", &write), ("/load", &load)] {
-        let (status, answered) = json_response(&app, json_post(route, body)).await;
-        assert_eq!(status, StatusCode::OK, "{route}: {answered}");
-    }
-    assert_admission_open(&operations, &workload, "weight released").await;
-}
-
-/// Bulk work (an export, a change baseline) takes compute weight from its own
-/// class: with `bulk_compute_max` spent it waits its bounded time and is then
-/// refused with 429 before it starts, reads keep the rest of the capacity, and
-/// when the weight frees the export streams.
-#[tokio::test(flavor = "multi_thread")]
-async fn bulk_compute_max_refuses_an_export_after_its_wait_and_leaves_reads_their_share() {
-    let temp = init_loaded_graph().await;
-    let graph = graph_path(temp.path());
-    let workload = omnigraph_server::workload::WorkloadController::with_limits(
-        omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(2),
-            bulk_compute_max: Some(1),
-            bulk_admission_wait: Duration::from_millis(300),
-            ..Default::default()
-        },
-    );
-    let state = AppState::new_with_workload(
-        graph.to_string_lossy().to_string(),
-        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
-        Vec::new(),
-        workload.clone(),
-    );
-    let operations = state.operation_runtime().clone();
-    let app = build_app(state);
-    let read =
-        json!({"query": "query q() { match { $p: Person } return { $p.name } }", "name": "q"});
-
-    let held = workload
-        .try_compute(omnigraph_server::workload::ComputeWeight::EXPORT)
-        .unwrap();
-    let started = std::time::Instant::now();
-    let response = app
-        .clone()
-        .oneshot(export_request(Vec::new()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(response.headers().get("retry-after").unwrap(), "1");
-    let refused: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(300),
-        "the export waited its bound before it was refused"
-    );
-    let message = refused["error"].as_str().unwrap();
-    assert!(
-        message.contains("bulk compute operations in flight") && message.contains("did not start"),
-        "{refused}"
-    );
-    // Typed as the bulk class, with the time it waited, so a client need not
-    // parse the text to tell it from a serving refusal.
-    let typed = &refused["compute_refusal"];
-    assert_eq!(typed["class"], "bulk", "{refused}");
-    assert_eq!(typed["cap"], 1, "{refused}");
-    assert!(typed["waited_ms"].as_u64().unwrap() >= 300, "{refused}");
-    assert_eq!(typed["retry_after_ms"], 1000, "{refused}");
-    // The read class keeps its share: a read runs while bulk is spent.
-    let (status, answered) = json_response(&app, json_post("/query", &read)).await;
-    assert_eq!(status, StatusCode::OK, "{answered}");
-    let snapshot = workload.snapshot();
-    assert_eq!(
-        (
-            snapshot.compute_count,
-            snapshot.bulk_compute_count,
-            snapshot.bulk_waiting
-        ),
-        (1, 1, 0),
-        "the refused export charged nothing and left the queue"
-    );
-
-    // A waiting export is served when the weight is released in time.
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(held);
-    });
-    let response = app
-        .clone()
-        .oneshot(export_request(Vec::new()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let streamed = consume_export(response.into_body()).await;
-    assert!(!streamed.is_empty());
-    release.await.unwrap();
-    // The producer task drops its weight when it ends, just after the last
-    // chunk is read: wait for it, as for the logical owners.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while workload.snapshot().compute_count != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the export's compute weight is released when its stream ends");
-    assert_admission_open(&operations, &workload, "export finished").await;
-}
-
-/// A budget of one admits no bulk work, and no retry can change that until the
-/// operator sets `bulk_compute_max`: the 429 says `cap: 0`, carries no retry
-/// estimate and no `Retry-After`, so a client that follows the header cannot
-/// loop; and it comes at once, with no wait.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_budget_of_one_refuses_bulk_work_with_no_retry_estimate() {
-    let temp = init_loaded_graph().await;
-    let graph = graph_path(temp.path());
-    let workload = omnigraph_server::workload::WorkloadController::with_limits(
-        omnigraph_server::workload::WorkloadLimits {
-            compute_inflight_max: Some(1),
-            bulk_admission_wait: Duration::from_secs(30),
-            ..Default::default()
-        },
-    );
-    let state = AppState::new_with_workload(
-        graph.to_string_lossy().to_string(),
-        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
-        Vec::new(),
-        workload,
-    );
-    let app = build_app(state);
-    let started = std::time::Instant::now();
-    let response = app
-        .clone()
-        .oneshot(export_request(Vec::new()))
-        .await
-        .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "no wait can help"
-    );
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(
-        response.headers().get("retry-after").is_none(),
-        "a retry cannot succeed, so there is nothing to follow"
-    );
-    let refused: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(
-        refused["compute_refusal"],
-        json!({"class": "bulk", "cap": 0, "waited_ms": 0}),
-        "{refused}"
-    );
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("`bulk_compute_max`"),
-        "{refused}"
-    );
-}
-
 /// The raw PUT body: a wrong media type and a declared length over 32 MiB are
 /// refused before any body byte is polled, exactly 32 MiB is stored and one
 /// more byte is refused, and an expired body deadline is a 408. Every
@@ -1896,6 +1665,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let (temp, app) = app_for_loaded_graph_with_auth_tokens(&[("act-andrew", "token-one")]).await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Replace),
@@ -1951,6 +1721,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // The fork publishes before the rows, so a typed refusal of the rows
     // follows effects: the body says so, and the branch is there.
     let refused = IngestRequest {
+        check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Insert),
@@ -1986,6 +1757,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // Onto a branch that exists, `from` forks nothing: the refused rows were
     // the load's one publication, and it did not happen.
     let unforked = IngestRequest {
+        check: None,
         branch: Some("feature-ingest".to_string()),
         ..refused
     };
@@ -2190,6 +1962,7 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     .unwrap();
     let app = build_app(state);
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
         mode: Some(LoadMode::Replace),
@@ -2219,6 +1992,7 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
         mode: Some(LoadMode::Replace),
@@ -2261,6 +2035,7 @@ async fn ingest_without_from_loads_into_existing_branch() {
             .unwrap();
     }
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: None,
         mode: Some(LoadMode::Replace),
@@ -2292,6 +2067,7 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     )
     .await;
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Replace),
@@ -2326,6 +2102,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     )
     .await;
     let ingest = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Replace),
@@ -2356,6 +2133,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
 async fn ingest_rejects_payloads_over_32_mib() {
     let (_temp, app) = app_for_loaded_graph().await;
     let oversize = IngestRequest {
+        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: Some(LoadMode::Replace),
@@ -4950,9 +4728,6 @@ async fn settings_show_all_lists_the_definition_in_order() {
                 "request"
             ),
             show_row("ann_nprobes", "20", "20", "default", "request"),
-            show_row("cpu_threads", "0", "0", "default", "process"),
-            show_row("compute_inflight_max", "0", "0", "default", "process"),
-            show_row("bulk_compute_max", "0", "0", "default", "process"),
             show_row("stage_write_concurrency", "8", "8", "default", "process"),
             show_row(
                 "traversal_work_limit",
@@ -5437,6 +5212,139 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
             "{what}: nothing published"
         );
     }
+}
+
+/// Every JSONL door answers one load report: counts per type, the status and the commit (null for
+/// a check or a load that rejected everything), index states, rejected records and stage timings.
+/// `check` runs the load's validations and writes nothing (the head does not move) at both doors;
+/// `on_error=skip` at the strict door rejects record faults by line and commits the rest, or
+/// publishes no commit when it rejected them all; the ordinary JSON door refuses `skip`'s premise
+/// by not offering it. The two doors' reports have the same keys (one type), so a field dropped
+/// at one is seen. Rust: the property is the wire shape and the unmoved head.
+// contract: write:8, E2
+#[tokio::test(flavor = "multi_thread")]
+async fn load_doors_answer_one_report_with_check_and_skip() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let ndjson = |query: &str, body: &str| {
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(&format!("/load/ndjson?{query}")))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
+
+    // Strict door, check: no commit, the would-be counts, the report fields.
+    let (status, report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 1);
+    assert_eq!(report["rejected_count"], 0);
+    assert!(report["timings"]["total_ms"].is_u64(), "{report}");
+    assert_eq!(report["timings"]["commit_ms"], 0);
+    assert_eq!(
+        main_head_commit_id(&app).await,
+        head,
+        "a check publishes nothing"
+    );
+
+    // JSON door, check: the same shape.
+    let (status, report) = json_response(
+        &app,
+        json_post(
+            "/load",
+            &json!({"mode": "replace", "data": valid, "check": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+    // One report type: the same keys at both doors (the JSON door also echoes the graph's `uri`).
+    let keys = |report: &Value| {
+        let mut keys: Vec<String> = report.as_object().unwrap().keys().cloned().collect();
+        keys.retain(|key| key != "uri");
+        keys.sort();
+        keys
+    };
+    let (_, strict_report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
+    assert_eq!(keys(&report), keys(&strict_report));
+    assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
+    for field in [
+        "status",
+        "rejected_count",
+        "timings",
+        "total_entities",
+        "nodes",
+    ] {
+        assert!(report.get(field).is_some(), "the JSON door reports {field}");
+    }
+
+    // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
+    let source = format!(
+        "{valid}\nnot json\n{}\n{}",
+        r#"{"type":"Nope","data":{"name":"x"}}"#,
+        r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+    );
+    let (status, report) = json_response(
+        &app,
+        ndjson("mode=replace&on_error=skip&max_rejected=5", &source),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "published", "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    let lines: Vec<u64> = report["rejected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3]);
+    assert!(report["commit"].is_object(), "{report}");
+    assert_ne!(main_head_commit_id(&app).await, head);
+
+    // Every record rejected: no commit, and the report says so.
+    let head = main_head_commit_id(&app).await;
+    let (status, report) = json_response(
+        &app,
+        ndjson(
+            "mode=replace&on_error=skip&max_rejected=5",
+            "not json\n{\"type\":\"Nope\",\"data\":{}}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "nothing_published", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head, "no commit was made");
+
+    // Past the bound: nothing is published.
+    let (status, refused) = json_response(
+        &app,
+        ndjson("mode=replace&on_error=skip&max_rejected=1", &source),
+    )
+    .await;
+    assert!(!status.is_success(), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("more than 1 records were rejected"),
+        "{refused}"
+    );
+    assert_eq!(main_head_commit_id(&app).await, head);
+    // skip is refused with overwrite.
+    let (status, refused) =
+        json_response(&app, ndjson("mode=overwrite&on_error=skip", &source)).await;
+    assert!(!status.is_success(), "{refused}");
+    assert_eq!(main_head_commit_id(&app).await, head);
 }
 
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
@@ -5996,6 +5904,7 @@ async fn load_endpoint_loads_into_existing_branch() {
     // /load, no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
+        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: Some(LoadMode::Replace),
@@ -6278,7 +6187,7 @@ async fn raw_graph_batch_load_publishes_mixed_declarations_in_one_commit() {
         !text.contains("table_key"),
         "graph-batch responses must not expose physical table identity: {text}"
     );
-    let output: GraphBatchLoadOutput = serde_json::from_slice(&body).unwrap();
+    let output: LoadReportOutput = serde_json::from_slice(&body).unwrap();
     assert_eq!(output.branch, "main");
     assert_eq!(output.total_entities, 3);
     let receipt = output
@@ -8005,6 +7914,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             barrier.wait().await;
 
             let body = serde_json::to_vec(&IngestRequest {
+                check: None,
                 data: format!(
                     "{{\"type\":\"Person\",\"data\":{{\"name\":\"flooder-{i}\",\"age\":{i}}}}}\n"
                 ),
@@ -8829,6 +8739,7 @@ async fn merge_dry_run_conflict_matches_the_merge_409() {
 
 async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
+        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: Some(LoadMode::Replace),

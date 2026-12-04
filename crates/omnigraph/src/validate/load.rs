@@ -1379,7 +1379,7 @@ fn keep_orphans(orphans: &mut Vec<(Position, Violation)>, report: Report) {
 /// constraint with its declaration index and first violating row, `@range`
 /// and `@check`, enum membership, then a zero vector in a `cosine` field on a
 /// node; enum membership then a zero vector in a `cosine` field on an edge.
-fn value_check(
+pub(crate) fn value_check(
     table: &str,
     type_name: &str,
     catalog: &Catalog,

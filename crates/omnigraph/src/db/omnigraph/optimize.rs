@@ -39,7 +39,7 @@ use crate::seams::{decide_seam, fail};
 /// How many datasets to optimize/cleanup concurrently. Each has separate
 /// Lance dataset so there is no shared state; the bound is there to avoid
 /// flooding the runtime and the S3 connection pool.
-const DEFAULT_MAINT_CONCURRENCY: usize = crate::cpu_budget::DEFAULT_MAINTENANCE_WIDTH;
+const DEFAULT_MAINT_CONCURRENCY: usize = 8;
 
 fn maint_concurrency() -> usize {
     std::env::var("OMNIGRAPH_MAINTENANCE_CONCURRENCY")
@@ -501,8 +501,7 @@ impl OptimizeCancellation {
         self.0.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Resolves once the run is cancelled.
-    pub async fn cancelled(&self) {
+    async fn cancelled(&self) {
         loop {
             let notified = self.0.notify.notified();
             tokio::pin!(notified);

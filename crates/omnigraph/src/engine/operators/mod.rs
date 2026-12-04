@@ -79,7 +79,7 @@ mod union;
 mod validate;
 
 pub(super) use anti_join::{
-    AntiJoinMaskExec, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
+    AntiJoinMaskExec, KeptByKeys, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
 };
 pub(super) use catalogue::CatalogueExec;
 pub(super) use contains_join::ContainsJoinExec;
@@ -101,6 +101,7 @@ pub(super) use limit::LimitExec;
 pub(super) use metadata_count::MetadataCountExec;
 pub(super) use optional_join::OptionalJoinExec;
 pub(super) use projection::ProjectionExec;
+pub(super) use scan::lance_batch;
 use scan::{Filled, Needles};
 pub(super) use scan::{RuntimeFilterSlot, ScanExec, ScanSource};
 pub(super) use score::ScoreExec;
@@ -116,7 +117,9 @@ const SWITCH: &str = "switch";
 
 /// One side of a switch the plan declares on a node: the access path a
 /// `HashJoin` ran through, the mode an `Expand` ended on, the pass an exact
-/// `bm25` `Score` scored by.
+/// `bm25` `Score` scored by, the way an `AntiJoin` with a declared fallback
+/// reached its kept rows (`Sequential`, its outer scan read whole, or
+/// `IdLookup`, the inner tree's keys fetched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Switch {
@@ -126,16 +129,18 @@ pub(crate) enum Switch {
     IndexedScan,
     OnePass,
     TwoPass,
+    Sequential,
 }
 
 impl Switch {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::HashJoin,
         Self::IdLookup,
         Self::Csr,
         Self::IndexedScan,
         Self::OnePass,
         Self::TwoPass,
+        Self::Sequential,
     ];
 
     fn from_slot(slot: usize) -> Option<Self> {

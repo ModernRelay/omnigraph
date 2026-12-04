@@ -29,10 +29,20 @@ with one rename-only `Operation::Project` commit per table
 (`TableStore::renamed_schema`), staged detached and published as a pin (RFC
 0067, detached-only), which must keep every fragment, field id, the primary-key
 marker and index attachments. Strict insert/upsert uses the sealed
-filter-bearing adapter; raw keyed Append is forbidden.
+filter-bearing adapter; raw keyed Append is forbidden. Both of Lance 15's
+merge routes, the full-table join and the indexed probe, record the
+inserted-key Bloom filter (lance-format/lance#10606), so route choice is a
+cost decision. The filter is a fixed 16 KiB split-block Bloom filter sized for
+8,192 keys: it has no false negatives at any batch size, but above that size
+its false-positive rate rises and concurrent writers to one table conflict
+without sharing a key. That conflict is retryable and never a missed one, and
+is why the 8,192-row keyed bound stays at the engine's retained-memory and
+probe bounds rather than at the filter.
 
-**Owners:** `lance_surface_guards.rs`, staged-table tests, `forbidden_apis.rs`,
-`system_column_upgrade.rs`
+**Owners:** `lance_surface_guards.rs`
+(`indexed_route_concurrent_same_key_insert_conflicts`,
+`inserted_key_filter_has_no_false_negatives_above_its_sizing_point`),
+staged-table tests, `forbidden_apis.rs`, `system_column_upgrade.rs`
 
 ### Stable row IDs
 

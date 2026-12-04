@@ -192,6 +192,17 @@ pub async fn deployment_status_with_binding(
     deployment_status_in_store(ClusterStore::for_storage_binding(binding)?, id, caller).await
 }
 
+/// [`deployment_status`] through an admission's own store. A cluster root
+/// read through a base keeps its catalog payloads in the base, which a store
+/// rebuilt from the root's URI does not read.
+pub async fn deployment_status_under_admission(
+    admission: &ClusterAdmission,
+    id: Option<&str>,
+    caller: &DeploymentCaller,
+) -> Result<DeploymentStatus, Diagnostic> {
+    deployment_status_in_store(admission.store(), id, caller).await
+}
+
 async fn deployment_status_in_store(
     store: ClusterStore,
     id: Option<&str>,
@@ -229,7 +240,24 @@ pub async fn deployment_receipt(
     id: &str,
     identity: &IdentityAuthorization,
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
-    let store = ClusterStore::for_storage_root(root)?;
+    deployment_receipt_in_store(ClusterStore::for_storage_root(root)?, id, identity).await
+}
+
+/// [`deployment_receipt`] through an admission's own store, for a cluster
+/// root read through a base.
+pub async fn deployment_receipt_under_admission(
+    admission: &ClusterAdmission,
+    id: &str,
+    identity: &IdentityAuthorization,
+) -> Result<(DeploymentLookup, u64), Diagnostic> {
+    deployment_receipt_in_store(admission.store(), id, identity).await
+}
+
+async fn deployment_receipt_in_store(
+    store: ClusterStore,
+    id: &str,
+    identity: &IdentityAuthorization,
+) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
     let authority = state
@@ -340,10 +368,10 @@ async fn capture_applied_graph_contracts(
     let mut contracts = BTreeMap::new();
     for graph in graph_ids(state) {
         let uri = store.legacy_graph_root(&graph)?;
-        Omnigraph::ensure_no_pending_recovery_with_storage(&uri, store.graph_storage(&uri)?)
+        Omnigraph::ensure_no_pending_recovery_with_storage(&uri, store.graph_storage(&uri).await?)
             .await
             .map_err(|e| refusal("graph_recovery_required", e.to_string()))?;
-        let db = Omnigraph::open_read_only_with_storage(&uri, store.graph_storage(&uri)?)
+        let db = Omnigraph::open_read_only_with_storage(&uri, store.graph_storage(&uri).await?)
             .await
             .map_err(|e| refusal("graph_unavailable", e.to_string()))?;
         if state
@@ -1086,7 +1114,7 @@ async fn open_graph_engine(
     uri: &str,
     read_only: bool,
 ) -> Result<Omnigraph, Diagnostic> {
-    let storage = store.graph_storage(uri)?;
+    let storage = store.graph_storage(uri).await?;
     Omnigraph::ensure_no_pending_recovery_with_storage(uri, storage.clone())
         .await
         .map_err(|error| refusal("graph_recovery_required", error.to_string()))?;
@@ -2167,7 +2195,7 @@ async fn execute_prepared_deployment(
             cas = replace(store, &mut state, &cas).await?;
             seams::fail(&DEPLOYMENT_AFTER_STARTED)?;
             store.validate_managed_graph_root(&graph, create.root())?;
-            let db = Omnigraph::apply_prepared_graph_create_with_storage(create, store.graph_storage(create.root())?).await
+            let db = Omnigraph::apply_prepared_graph_create_with_storage(create, store.graph_storage(create.root()).await?).await
                 .map_err(|error| refusal("deployment_outcome_unknown", format!("deployment {id} graph creation remains outstanding under admission {}: {error}", admission.lock_id())))?;
             let snapshot = db
                 .snapshot_of(ReadTarget::branch("main"))
@@ -2476,7 +2504,7 @@ async fn prepare_graphs(
             let create = Omnigraph::prepare_graph_create_with_storage(
                 &uri,
                 source_for(bundle, &schema_address)?,
-                store.graph_storage(&uri)?,
+                store.graph_storage(&uri).await?,
             )
             .await
             .map_err(|error| refusal("graph_create_preflight_failed", error.to_string()))?;
@@ -2745,7 +2773,7 @@ pub(super) async fn settle_graph_operations(
     if root_readable {
         let mut released = record.clone();
         released.orphan_lifetime(graph, schema_identity_domain);
-        let opened = match store.graph_storage(root) {
+        let opened = match store.graph_storage(root).await {
             Ok(storage) => Omnigraph::open_read_only_with_storage(root, storage)
                 .await
                 .ok(),
@@ -3403,7 +3431,7 @@ async fn reconcile_deployment_in_store(
                     // Still reject a readable foreign manifest before deleting it.
                     Omnigraph::open_read_only_with_storage(
                         &delete.root,
-                        store.graph_storage(&delete.root)?,
+                        store.graph_storage(&delete.root).await?,
                     )
                     .await
                     .map_err(|error| refusal("graph_unavailable", error.to_string()))
@@ -3489,7 +3517,9 @@ async fn reconcile_deployment_in_store(
                     cas = replace(&store, &mut state, &cas).await?;
                     match Omnigraph::settle_prepared_graph_create_after_quiescence_with_storage(
                         entry.create.as_ref().unwrap(),
-                        store.graph_storage(entry.create.as_ref().unwrap().root())?,
+                        store
+                            .graph_storage(entry.create.as_ref().unwrap().root())
+                            .await?,
                     )
                     .await
                     .map_err(|error| refusal("deployment_outcome_unknown", error.to_string()))?

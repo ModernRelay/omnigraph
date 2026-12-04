@@ -28,7 +28,7 @@ use crate::runner::{
     BuildEvidence, ControlCallObservation, ControlSnapshot, LogicalStoreCallObservation,
     MeasurementSignals, RunnerError, RunnerResult, WallClockSummary,
 };
-use crate::store::{BaseManifestV1, ContentVerified, FixtureStore, StorageFormatV1, StoreLocation};
+use crate::store::{BaseManifestV1, ContentVerified, RunStores, StorageFormatV1, StoreLocation};
 use futures::{FutureExt, future::BoxFuture};
 use lance::io::WrappingObjectStore;
 use omnigraph::db::Omnigraph;
@@ -188,6 +188,10 @@ pub struct RunOptions {
     /// `s3://` prefix holding the frozen bases; each repetition runs the
     /// product's `omnigraph` over an empty clone of the point's base.
     pub store: Option<String>,
+    /// Where a `--store` run looks its frozen base up, in order, each a local
+    /// directory or an `s3://` prefix holding bases alone; a base in none is
+    /// built in the last. Empty: the store's own `bases/`.
+    pub bases: Vec<String>,
     /// The declared S3 backend of an `s3://` store; the record carries it
     /// as declared, nothing probes it.
     pub backend: Option<Backend>,
@@ -1956,6 +1960,20 @@ fn execute_owned(
     }
 }
 
+/// Every `--bases` location is of the store's kind, as the declared backend is.
+fn bases_of_the_stores_kind(options: &RunOptions, s3: bool) -> RunnerResult<()> {
+    if options
+        .bases
+        .iter()
+        .any(|location| location.starts_with("s3://") != s3)
+    {
+        return Err(failure(
+            "every --bases location is of the store's kind: all local paths or all s3:// prefixes, under the one declared backend",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerResult<()> {
     plan.revalidate().map_err(failure)?;
     match (plan.definition.environment.target, &options.served) {
@@ -1979,11 +1997,16 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
                             "an s3:// store declares an S3 backend (--backend) and a local store a local one",
                         ));
                     }
-                    Ok(())
+                    bases_of_the_stores_kind(options, s3)
                 }
                 (None, false) => {
-                    if options.backend.is_some() || options.product.is_some() {
-                        return Err(failure("--backend and --product describe a --store run"));
+                    if options.backend.is_some()
+                        || options.product.is_some()
+                        || !options.bases.is_empty()
+                    {
+                        return Err(failure(
+                            "--backend, --product and --bases describe a --store run",
+                        ));
                     }
                     Ok(())
                 }
@@ -2011,6 +2034,7 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
                     "an s3:// store declares an S3 backend (--backend) and a local store a local one",
                 ));
             }
+            bases_of_the_stores_kind(options, s3)?;
             if options.local_route != LocalRouteKind::Direct {
                 return Err(failure(
                     "a server the run starts is reached over HTTP; a local route applies to engine-target scenarios only",
@@ -2428,19 +2452,33 @@ fn execute_clone_owned(
         )?,
         workspace.path(),
     )?;
-    let store = FixtureStore::open_with(store_text, options.content_verified.clone())?;
+    let stores = RunStores::open(store_text, &options.bases, options.content_verified.clone())?;
+    let store = stores.store();
     let (environment, observed_backend) =
         store_evidence(&plan.definition.environment.backend, store.location())?;
     let child_environment = child_environment();
     let product = resolve_product(options, &child_environment)?;
     let binding = binding(&plan.dataset, &options.fixture_bindings)?;
     let build_plan = plan.dataset_build_plan().map_err(failure)?;
-    let base = block_on_own_thread(store.acquire_base(
+    let base = block_on_own_thread(stores.acquire_base(
         &build_plan,
         workspace.path(),
         binding,
         options.no_build,
     ))??;
+    if let (
+        Backend::LocalFs {
+            filesystem,
+            storage_class,
+        },
+        StoreLocation::Local { path },
+    ) = (
+        &plan.definition.environment.backend,
+        stores.home_of(&base)?.location(),
+    ) {
+        crate::environment::verify_local_environment(path, *filesystem, *storage_class)
+            .map_err(failure)?;
+    }
     let base_manifest_sha256 = crate::model::typed_sha256(&base.manifest).map_err(failure)?;
     let bound = plan
         .bind(
@@ -2553,7 +2591,7 @@ fn execute_clone_owned(
                 }
             }
         }
-        block_on_own_thread(store.verify_base_once(&base))??;
+        block_on_own_thread(stores.verify_base_once(&base))??;
         Ok(())
     })();
     if !contained {

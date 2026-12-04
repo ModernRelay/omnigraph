@@ -39,7 +39,7 @@ use crate::passes::{PassId, PassStage};
 use crate::physical::{
     Assumptions, Estimate, FuseArm, Hop, HydratedBinding, HydratedColumn, NearestPolicy, NodeId,
     OrderKey, OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, Properties, RankScope,
-    RankedAccess, ScanInput, StatisticSource, TextContains,
+    RankedAccess, ScanInput, StatisticSource, TextContains, outer_scan_of,
 };
 use crate::source::{NodeTypeSpec, PlanSource, SideId, charge_pass};
 use crate::validate::subset::{Role, Rule, Tracer};
@@ -2046,6 +2046,7 @@ pub(crate) fn physical_plan_with(
             &mut records,
             tracer,
         )?;
+    settle_block_fallbacks(&mut physical);
     let contains_join = physical
         .live()
         .any(|(_, node)| matches!(node, PhysicalNode::ContainsJoin { .. }));
@@ -2700,6 +2701,29 @@ fn predicate_reads(predicate: &Predicate, out: &mut Vec<ColumnRef>) {
         }
         Predicate::IdAfter { .. } | Predicate::VersionWindow { .. } => {}
     })
+}
+
+/// A block declares its `id_lookup` fallback when it is lowered, before a search
+/// order or late materialization changes the scan beneath it; a fallback whose
+/// scan `outer_scan_of` no longer admits comes off, and the block reads the scan.
+fn settle_block_fallbacks(physical: &mut PhysicalPlan) {
+    let stale: Vec<NodeId> = physical
+        .live()
+        .filter_map(|(id, node)| match node {
+            PhysicalNode::AntiJoin {
+                input,
+                outer_var,
+                fallback: Some(_),
+                ..
+            } if outer_scan_of(physical, *input, outer_var).is_none() => Some(id),
+            _ => None,
+        })
+        .collect();
+    for id in stale {
+        if let Some(PhysicalNode::AntiJoin { fallback, .. }) = physical.node_mut(id) {
+            *fallback = None;
+        }
+    }
 }
 
 /// Pass 6: a return column only the output reads leaves its binding's scan
@@ -3640,6 +3664,7 @@ impl Lowering<'_> {
                         lowered
                     }
                 };
+                let fallback = self.exists_lookup_fallback(lowered, outer_var, predicate, strategy);
                 Ok(self.physical.add(PhysicalNode::AntiJoin {
                     input: lowered,
                     inner: inner_lowered,
@@ -3647,6 +3672,7 @@ impl Lowering<'_> {
                     predicate: predicate.clone(),
                     aggregate: crate::plan_block_aggregate(&predicate.left)?,
                     strategy,
+                    fallback,
                 }))
             }
             LogicalNode::Union {
@@ -4362,6 +4388,30 @@ impl Lowering<'_> {
             key_set_rows: key_set,
         });
         chosen
+    }
+
+    /// The `id_lookup` fallback of an `exists` block under `KeySet` whose input
+    /// is the table scan `outer_scan_of` admits, over a table whose id column a
+    /// BTREE covers (without one the id read is a scan); any other declares none.
+    fn exists_lookup_fallback(
+        &self,
+        input: NodeId,
+        outer_var: &str,
+        predicate: &omnigraph_compiler::ir::SubqueryPredicate,
+        strategy: AntiJoinStrategy,
+    ) -> Option<AccessPath> {
+        if strategy != AntiJoinStrategy::KeySet || predicate.existence() != Some(true) {
+            return None;
+        }
+        let spec = outer_scan_of(&self.physical, input, outer_var)?;
+        let id = self
+            .source
+            .node_type(spec.table.node_type_name()?)
+            .ok()?
+            .columns
+            .id;
+        let facts = self.source.index_facts(&spec.table.type_key);
+        crate::source::btree_covers_column(&facts, id).then_some(AccessPath::IdLookup)
     }
 
     fn set_ordered(&mut self, id: NodeId, value: bool) {

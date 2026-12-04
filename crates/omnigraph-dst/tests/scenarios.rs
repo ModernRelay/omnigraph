@@ -3758,6 +3758,127 @@ query matching() {
     )
 }
 
+/// An `exists` block over a 64-row table, each read on a freshly opened handle:
+/// one matching key before the id BTREE exists (the block reads its outer scan),
+/// then one key and six keys after it (few keys are fetched by id, many scanned).
+fn exists_block_cost_rows(replay: &str) -> String {
+    const SCHEMA: &str = "node Person {\n slug: String @key\n}\nnode Post {\n slug: String @key\n}\nnode Tag {\n slug: String @key\n}\nedge Authored: Person -> Post\nedge Tagged: Post -> Tag\n";
+    const QUERIES: &str = r#"
+query few() {
+    match { $p: Person }
+    where exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = "rare" }
+    return { $p.slug }
+}
+query many() {
+    match { $p: Person }
+    where exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = "common" }
+    return { $p.slug }
+}
+"#;
+    const LABELS: [&str; 3] = [
+        "ExistsBlockFewKeysNoIdIndex",
+        "ExistsBlockFewKeys",
+        "ExistsBlockManyKeys",
+    ];
+
+    struct ExistsBlockCost;
+
+    impl ExistsBlockCost {
+        async fn authors(
+            resources: &omnigraph_dst::memory::MemoryStorage,
+            label: &str,
+            query: &str,
+        ) -> Vec<String> {
+            omnigraph_dst::cost::set_label("_exists_block_open");
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(label);
+            let rows = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERIES,
+                    query,
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            omnigraph_dst::cost::set_label("_exists_block_verify");
+            let mut slugs: Vec<String> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["p.slug"].as_str().unwrap().to_string())
+                .collect();
+            slugs.sort();
+            slugs
+        }
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ExistsBlockCost {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_exists_block_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut seed: Vec<String> = (0..64)
+                .map(|row| format!(r#"{{"type":"Person","data":{{"slug":"p{row:02}"}}}}"#))
+                .collect();
+            seed.push(r#"{"type":"Tag","data":{"slug":"rare"}}"#.to_string());
+            seed.push(r#"{"type":"Tag","data":{"slug":"common"}}"#.to_string());
+            for (post, author, tag) in [
+                ("r0", "p01", "rare"),
+                ("c0", "p10", "common"),
+                ("c1", "p11", "common"),
+                ("c2", "p12", "common"),
+                ("c3", "p13", "common"),
+                ("c4", "p14", "common"),
+                ("c5", "p15", "common"),
+            ] {
+                seed.push(format!(r#"{{"type":"Post","data":{{"slug":"{post}"}}}}"#));
+                seed.push(format!(
+                    r#"{{"edge":"Authored","from":"{author}","to":"{post}"}}"#
+                ));
+                seed.push(format!(
+                    r#"{{"edge":"Tagged","from":"{post}","to":"{tag}"}}"#
+                ));
+            }
+            writer
+                .load_jsonl(&seed.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+            let unindexed = Self::authors(resources, LABELS[0], "few").await;
+            omnigraph_dst::cost::set_label("_exists_block_index");
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            let few = Self::authors(resources, LABELS[1], "few").await;
+            let many = Self::authors(resources, LABELS[2], "many").await;
+            assert_eq!(unindexed, ["p01"]);
+            assert_eq!(few, ["p01"]);
+            assert_eq!(many, ["p10", "p11", "p12", "p13", "p14", "p15"]);
+        }
+    }
+
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-exists-block-cost-{replay}"),
+        &ExistsBlockCost,
+        &LABELS,
+    )
+}
+
 /// A `nearest` read over the vector index the engine builds, on a freshly
 /// opened handle and again on the warm one. Before it uses the index, the scan
 /// reads the column's vector index details (issue #1297, through
@@ -5805,6 +5926,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&boolean_text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
     table.push_str(&ranking_read_cost_rows("a"));
+    table.push_str(&exists_block_cost_rows("a"));
     table.push_str(&vector_index_recovery_cost_rows("a"));
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
@@ -5830,6 +5952,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&boolean_text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
     table2.push_str(&ranking_read_cost_rows("b"));
+    table2.push_str(&exists_block_cost_rows("b"));
     table2.push_str(&vector_index_recovery_cost_rows("b"));
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));

@@ -753,6 +753,64 @@ pub struct ValidateCostInputs {
     pub index_coverage: ValidateIndexCoverage,
 }
 
+/// Rows one BTREE page holds: Lance's `DEFAULT_BTREE_BATCH_SIZE`
+/// (`lance-index` `scalar/btree.rs`, pinned by a surface guard). An index
+/// lookup reads whole pages, so keys scattered through a table cost a page
+/// each until the pages are all read.
+pub const BTREE_PAGE_ROWS: u64 = 4_096;
+
+/// Estimated row work of finding `input` keys among `table` rows: the probe
+/// builds its key list, one entry per input row, then an indexed lookup pays
+/// `rows_per_key` rows for each key and an unindexed one reads the table once
+/// per call; the scan reads the table once. The one price every
+/// committed-key lookup shares: a load validation's probe
+/// (`HASH_JOIN_RATIO` rows per key, its dependent-scan factor), and a keyed
+/// upsert's choice between the id index and the full-table join
+/// (`BTREE_PAGE_ROWS` rows per key, the page read measured on object storage).
+pub fn lookup_costs(
+    input: u64,
+    table: u64,
+    coverage: ValidateIndexCoverage,
+    calls: u64,
+    rows_per_key: u64,
+) -> (u64, u64) {
+    let lookup = if coverage != ValidateIndexCoverage::Absent {
+        input.saturating_mul(rows_per_key)
+    } else {
+        table.saturating_mul(calls).saturating_add(input)
+    };
+    (lookup.saturating_add(input), table.saturating_add(input))
+}
+
+/// How a keyed upsert of rows that are partly new and partly present finds
+/// its present ids: through the id BTREE, or by joining against the id
+/// column of the whole table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyedMergeRoute {
+    Indexed,
+    Join,
+}
+
+/// The cheaper route under [`lookup_costs`] with the BTREE covering the
+/// table (the caller admits only a bounded uncovered tail). Keys of unknown
+/// spread each read a page, so the index wins while the batch's keys times
+/// `BTREE_PAGE_ROWS` stay below the table's rows; a tie keeps the join.
+pub fn choose_keyed_merge_route(input_rows: u64, table_rows: u64) -> KeyedMergeRoute {
+    let (probe, scan) = lookup_costs(
+        input_rows,
+        table_rows,
+        ValidateIndexCoverage::Full,
+        1,
+        BTREE_PAGE_ROWS,
+    );
+    if probe < scan {
+        KeyedMergeRoute::Indexed
+    } else {
+        KeyedMergeRoute::Join
+    }
+}
+
 impl ValidateCostInputs {
     /// Estimated row work: probe, scan and filtered-scan calls. A probe first
     /// builds its key list, one entry per input row, then an indexed lookup
@@ -768,13 +826,7 @@ impl ValidateCostInputs {
         } else {
             u64::from(input > 0)
         };
-        let lookup = if self.index_coverage != ValidateIndexCoverage::Absent {
-            input.saturating_mul(HASH_JOIN_RATIO)
-        } else {
-            table.saturating_mul(calls).saturating_add(input)
-        };
-        let probe = lookup.saturating_add(input);
-        let scan = table.saturating_add(input);
+        let (probe, scan) = lookup_costs(input, table, self.index_coverage, calls, HASH_JOIN_RATIO);
         Some((probe, scan, calls))
     }
 }
@@ -904,6 +956,38 @@ mod tests {
             choose_validate_access(&unique, empty),
             ValidateAccess::Probe
         );
+    }
+
+    /// Cases as data: (rows in the batch, rows in the table, route). The
+    /// crossover is `input * BTREE_PAGE_ROWS < table`, so a batch of 8,192
+    /// keys takes the index once the table passes 33,554,432 rows, and a
+    /// batch of 256 once it passes 1,048,576.
+    #[test]
+    fn keyed_merge_route_prices_per_key_lookups_against_the_id_scan() {
+        use KeyedMergeRoute::{Indexed, Join};
+        for (input, table, expected) in [
+            (1, 0, Join),
+            (1, 4_096, Join),
+            (1, 4_097, Indexed),
+            (2, 8_192, Join),
+            (2, 8_193, Indexed),
+            (256, 1_048_576, Join),
+            (256, 1_048_577, Indexed),
+            (256, 10_000_000, Indexed),
+            (100, 1_000_000, Indexed),
+            (8_192, 1_000_000, Join),
+            (8_192, 10_000_000, Join),
+            (8_192, 33_554_432, Join),
+            (8_192, 33_554_433, Indexed),
+            (0, 0, Join),
+            (u64::MAX, u64::MAX, Join),
+        ] {
+            assert_eq!(
+                choose_keyed_merge_route(input, table),
+                expected,
+                "{input} keys over {table} rows"
+            );
+        }
     }
 
     #[test]

@@ -861,7 +861,9 @@ async fn keyed_upsert_stamps_no_by_source_delete_marker_and_persists_it() {
 /// Issue #1248: with an id BTREE, an upsert whose rows are all new stages the
 /// join-free absence-proven insert and one whose rows are all present stages a
 /// known-present update; neither pays Lance's full-table merge join. A mixed
-/// batch, or a table without the BTREE, keeps the join.
+/// batch takes Lance's indexed merge route when the planner's lookup price
+/// favors it (`mixed_upsert_route_follows_the_lookup_price`); a table without
+/// the BTREE keeps the join.
 #[tokio::test]
 async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_1248() {
     use lance::index::DatasetIndexExt;
@@ -928,7 +930,21 @@ async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_12
     );
 
     let (_, mixed) = upsert(ds.clone(), &[("alice", Some(32)), ("dave", Some(50))]).await;
-    assert_eq!(routes(&mixed), (1, 0, 0), "a mixed batch keeps the join");
+    assert_eq!(
+        routes(&mixed),
+        (1, 0, 0),
+        "a mixed batch is one merge-insert"
+    );
+    assert_eq!(
+        mixed.stage_indexed_merge_insert_calls(),
+        0,
+        "a table this small prices the join below the per-key index reads"
+    );
+    assert_eq!(
+        unindexed.stage_indexed_merge_insert_calls(),
+        0,
+        "without the BTREE the join stays"
+    );
 }
 
 /// Issue #1248: Lance's indexed merge route scans each fragment the id BTREE
@@ -949,12 +965,14 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
     let table = |name: &'static str, tail: Vec<String>| {
         let uri = format!("{}/{name}.lance", dir.path().to_str().unwrap());
         async move {
-            let ds = TableStore::write_dataset(
-                &uri,
-                person_pk_batch(&[("alice", Some(30)), ("bob", Some(25))]),
-            )
-            .await
-            .unwrap();
+            let mut seed = vec![
+                ("alice".to_string(), Some(30)),
+                ("bob".to_string(), Some(25)),
+            ];
+            seed.extend(filler_rows(8_200));
+            let ds = TableStore::write_dataset(&uri, person_rows(&seed))
+                .await
+                .unwrap();
             let mut ds = TableStore::append_or_create_batch(
                 &uri,
                 Some(ds),
@@ -1013,6 +1031,7 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         .collect();
 
     let narrow = table("narrow", vec!["frank".to_string()]).await;
+    let narrow_for_mixed = narrow.clone();
     let tail = crate::dataset_index::key_column_uncovered_tail(&narrow, "id")
         .await
         .unwrap()
@@ -1025,7 +1044,39 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         "a narrow tail: the known-present update"
     );
 
+    let mixed_route = |ds: Dataset| {
+        let probes = MergeWriteProbes::default();
+        let staged = with_merge_write_probes(
+            probes.clone(),
+            store.stage_keyed_write(
+                ds,
+                "Person",
+                person_pk_batch(&[("alice", Some(31)), ("zed", Some(1))]),
+                KeyedWriteSemantics::Upsert,
+                SYSTEM_COLUMNS_LEGACY,
+                WriteBudget::default(),
+            ),
+        );
+        async move {
+            staged.await.unwrap();
+            (
+                probes.stage_merge_insert_calls(),
+                probes.stage_indexed_merge_insert_calls(),
+            )
+        }
+    };
+    assert_eq!(
+        mixed_route(narrow_for_mixed).await,
+        (1, 1),
+        "a mixed batch over a narrow tail: the indexed merge"
+    );
+
     let wide = table("wide", wide).await;
+    assert_eq!(
+        mixed_route(wide.clone()).await,
+        (1, 0),
+        "a mixed batch over a tail above the byte budget keeps the join"
+    );
     let tail = crate::dataset_index::key_column_uncovered_tail(&wide, "id")
         .await
         .unwrap()
@@ -1041,6 +1092,160 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         (1, 0, 0),
         "a tail above the byte budget keeps the join"
     );
+}
+
+/// `count` filler rows `fill-<i>`, to give a table the size the lookup price
+/// needs before it favors the id index.
+fn filler_rows(count: usize) -> Vec<(String, Option<i32>)> {
+    (0..count)
+        .map(|i| (format!("fill-{i:05}"), Some(1)))
+        .collect()
+}
+
+fn person_rows(rows: &[(String, Option<i32>)]) -> RecordBatch {
+    let borrowed: Vec<(&str, Option<i32>)> =
+        rows.iter().map(|(id, age)| (id.as_str(), *age)).collect();
+    person_pk_batch(&borrowed)
+}
+
+/// A mixed upsert takes the id index exactly when the planner's lookup price
+/// says per-key page reads beat the join: its keys times the BTREE page's
+/// rows below the table's rows. Two keys over 8,193 rows go indexed, over
+/// 8,192 rows they join; the transaction carries the inserted-key filter
+/// either way.
+#[tokio::test]
+async fn mixed_upsert_route_follows_the_lookup_price() {
+    use lance::index::DatasetIndexExt;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    for (table_rows, indexed) in [(8_192usize, false), (8_193, true), (20_000, true)] {
+        let uri = format!("{}/price_{table_rows}.lance", dir.path().to_str().unwrap());
+        let mut rows = vec![("alice".to_string(), Some(30))];
+        rows.extend(filler_rows(table_rows - 1));
+        let mut ds = TableStore::write_dataset(&uri, person_rows(&rows))
+            .await
+            .unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), table_rows);
+        ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("id_idx".to_string())
+            .await
+            .unwrap();
+        let ds = Dataset::open(&uri).await.unwrap();
+        let probes = MergeWriteProbes::default();
+        let staged = with_merge_write_probes(
+            probes.clone(),
+            store.stage_keyed_write(
+                ds,
+                "Person",
+                person_pk_batch(&[("alice", Some(31)), ("dave", Some(2))]),
+                KeyedWriteSemantics::Upsert,
+                SYSTEM_COLUMNS_LEGACY,
+                WriteBudget::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probes.stage_merge_insert_calls(), 1, "{table_rows} rows");
+        assert_eq!(
+            probes.stage_indexed_merge_insert_calls(),
+            u64::from(indexed),
+            "2 keys over {table_rows} rows"
+        );
+        assert!(
+            matches!(
+                &staged.transaction.operation,
+                Operation::Update {
+                    inserted_rows_filter: Some(_),
+                    ..
+                }
+            ),
+            "{table_rows} rows: the route still carries the inserted-key filter"
+        );
+    }
+}
+
+/// Two writers that stage a mixed upsert from one base through the indexed
+/// merge route and insert the same new key must conflict at commit, and two
+/// that insert different keys must both commit. The indexed route's
+/// inserted-key filter is what Lance's conflict check reads, so a route that
+/// dropped it would let the second writer overwrite the first's insert.
+#[tokio::test]
+async fn indexed_mixed_upserts_inserting_the_same_key_conflict_at_commit() {
+    use lance::index::DatasetIndexExt;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    for (case, second_new_key, second_commits) in [
+        ("same key", "dave", false),
+        ("disjoint keys", "frank", true),
+    ] {
+        let uri = format!(
+            "{}/{}.lance",
+            dir.path().to_str().unwrap(),
+            case.replace(' ', "_")
+        );
+        // Two fragments, fully covered by the id BTREE, so each writer's
+        // present row lives in a different fragment and only the inserted key
+        // can make them conflict.
+        let mut first = vec![("alice".to_string(), Some(30))];
+        first.extend(filler_rows(8_200));
+        let ds = TableStore::write_dataset(&uri, person_rows(&first))
+            .await
+            .unwrap();
+        let mut ds = TableStore::append_or_create_batch(
+            &uri,
+            Some(ds),
+            person_pk_batch(&[("erin", Some(20))]),
+        )
+        .await
+        .unwrap();
+        ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("id_idx".to_string())
+            .await
+            .unwrap();
+        let ds = Dataset::open(&uri).await.unwrap();
+
+        let stage = |rows: &'static [(&'static str, Option<i32>)]| {
+            let probes = MergeWriteProbes::default();
+            let staged = with_merge_write_probes(
+                probes.clone(),
+                store.stage_keyed_write(
+                    ds.clone(),
+                    "Person",
+                    person_pk_batch(rows),
+                    KeyedWriteSemantics::Upsert,
+                    SYSTEM_COLUMNS_LEGACY,
+                    WriteBudget::default(),
+                ),
+            );
+            async move {
+                let staged = staged.await.unwrap();
+                assert_eq!(probes.stage_indexed_merge_insert_calls(), 1, "{case}");
+                staged
+            }
+        };
+        let first = stage(&[("alice", Some(31)), ("dave", Some(1))]).await;
+        let second = match second_new_key {
+            "dave" => stage(&[("erin", Some(21)), ("dave", Some(2))]).await,
+            _ => stage(&[("erin", Some(21)), ("frank", Some(2))]).await,
+        };
+        store
+            .commit_staged(Arc::new(ds.clone()), first)
+            .await
+            .unwrap();
+        let outcome = store.commit_staged(Arc::new(ds.clone()), second).await;
+        assert_eq!(
+            outcome.is_ok(),
+            second_commits,
+            "{case}: second writer outcome was {:?}",
+            outcome.as_ref().err()
+        );
+    }
 }
 
 /// Issue #1225: Lance plans the upsert probe's `IN` list once per fragment
@@ -1218,6 +1423,7 @@ async fn keyed_strict_insert_preflights_typed_conflict_without_changing_mode_iss
             stream,
             1,
             KeyedWriteSemantics::StrictInsert,
+            false,
             committed.schema().field("id").unwrap().id,
             SYSTEM_COLUMNS_LEGACY,
             "issue_1261",

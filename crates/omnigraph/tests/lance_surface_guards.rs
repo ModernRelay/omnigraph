@@ -6330,6 +6330,224 @@ async fn unenforced_pk_conflict_matrix_is_directional() {
     }
 }
 
+/// Lance 15 builds the inserted-key conflict filter on the indexed merge route
+/// too (lance-format/lance#10606, fix(merge-insert): track indexed primary key
+/// inserts). The engine routes a mixed upsert through it, so two writers that
+/// stage the same new key from one base must still conflict whichever route
+/// each took, and disjoint keys must still both commit. A Lance change that
+/// drops the filter from either route turns this red.
+#[tokio::test]
+async fn indexed_route_concurrent_same_key_insert_conflicts() {
+    #[derive(Clone, Copy)]
+    enum Route {
+        Indexed,
+        Join,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut case_index = 0;
+    for (name, committed_route, current_route, committed_key, current_key, conflicts) in [
+        (
+            "indexed/indexed same key",
+            Route::Indexed,
+            Route::Indexed,
+            "k",
+            "k",
+            true,
+        ),
+        (
+            "indexed/indexed disjoint keys",
+            Route::Indexed,
+            Route::Indexed,
+            "l",
+            "r",
+            false,
+        ),
+        (
+            "join committed, indexed current, same key",
+            Route::Join,
+            Route::Indexed,
+            "k",
+            "k",
+            true,
+        ),
+        (
+            "indexed committed, join current, same key",
+            Route::Indexed,
+            Route::Join,
+            "k",
+            "k",
+            true,
+        ),
+    ] {
+        case_index += 1;
+        let uri = dir
+            .path()
+            .join(format!("indexed_conflict_{case_index}.lance"));
+        let mut base = fresh_pk_dataset(uri.to_str().unwrap()).await;
+        base.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .replace(true)
+            .await
+            .unwrap();
+        let base = Arc::new(base);
+        let id_field_id = base.schema().field("id").unwrap().id;
+        let stage = |route: Route, key: &'static str, value: i32| {
+            let base = base.clone();
+            async move {
+                // One new key per writer. Updating rows of the one base
+                // fragment would conflict at fragment level whatever the
+                // keys, so a conflict here comes only from the inserted-key
+                // filter.
+                let schema = Arc::new(Schema::from(base.schema()));
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from(vec![key])),
+                        Arc::new(Int32Array::from(vec![value])),
+                        Arc::new(StringArray::from(vec![Some("guard")])),
+                    ],
+                )
+                .unwrap();
+                let staged = stage_pk_merge(
+                    base,
+                    batch,
+                    "id",
+                    WhenMatched::UpdateAll,
+                    WhenNotMatched::InsertAll,
+                    match route {
+                        Route::Indexed => None,
+                        Route::Join => Some(false),
+                    },
+                )
+                .await;
+                assert_eq!(staged.stats.num_inserted_rows, 1, "{name}");
+                assert_eq!(staged.stats.num_updated_rows, 0, "{name}");
+                let filter = staged_inserted_rows_filter(&staged)
+                    .unwrap_or_else(|| panic!("{name}: a staged insert must carry its key filter"));
+                assert_eq!(filter.field_ids, vec![id_field_id], "{name}");
+                assert_bloom_empty(filter, false, name);
+                staged.transaction
+            }
+        };
+        let committed_tx = stage(committed_route, committed_key, 10).await;
+        let current_tx = stage(current_route, current_key, 11).await;
+        CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(committed_tx)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: first commit failed: {error}"));
+        let current = CommitBuilder::new(base)
+            .with_max_retries(0)
+            .execute(current_tx)
+            .await;
+        if conflicts {
+            assert!(
+                matches!(&current, Err(lance::Error::RetryableCommitConflict { .. })),
+                "{name}: two writers inserting the same key must conflict, got {current:?}"
+            );
+        } else {
+            assert!(
+                current.is_ok(),
+                "{name}: disjoint inserted keys must both commit, got {current:?}"
+            );
+        }
+    }
+}
+
+/// The planner prices an index lookup at one BTREE page of rows per key
+/// (`BTREE_PAGE_ROWS`), which is Lance's default BTREE batch size.
+#[test]
+fn btree_page_rows_matches_lance_default_batch_size() {
+    assert_eq!(
+        omnigraph_planner::cost::BTREE_PAGE_ROWS,
+        lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE,
+        "Lance changed its BTREE page size; re-price `choose_keyed_merge_route`"
+    );
+}
+
+/// The key-existence filter is a fixed 16 KiB split-block Bloom filter sized
+/// for 8,192 keys (`BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS`) whatever the batch.
+/// A Bloom filter has no false negatives at any load, so conflict detection
+/// stays complete above that size; only its false-positive rate, which makes
+/// disjoint writers conflict, grows. This guard pins the completeness the
+/// engine relies on above the sizing point, on both routes.
+#[tokio::test]
+async fn inserted_key_filter_has_no_false_negatives_above_its_sizing_point() {
+    const KEYS: usize = 40_000;
+    let dir = tempfile::tempdir().unwrap();
+    let batch = |base: &Dataset, ids: Vec<String>| {
+        let schema = Arc::new(Schema::from(base.schema()));
+        let rows = ids.len();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Int32Array::from(vec![1; rows])),
+                Arc::new(StringArray::from(vec![Some("guard"); rows])),
+            ],
+        )
+        .unwrap()
+    };
+    let ids = |prefix: &str| -> Vec<String> {
+        (0..KEYS).map(|row| format!("{prefix}-{row:06}")).collect()
+    };
+    for (name, use_index) in [("indexed", None), ("join", Some(false))] {
+        let uri = dir.path().join(format!("large_filter_{name}.lance"));
+        let mut base = fresh_pk_dataset(uri.to_str().unwrap()).await;
+        base.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .replace(true)
+            .await
+            .unwrap();
+        let base = Arc::new(base);
+        let left = ids("left");
+        let staged = stage_pk_merge(
+            base.clone(),
+            batch(&base, left.clone()),
+            "id",
+            WhenMatched::UpdateAll,
+            WhenNotMatched::InsertAll,
+            use_index,
+        )
+        .await;
+        assert_eq!(staged.stats.num_inserted_rows, KEYS as u64, "{name}");
+        let filter = staged_inserted_rows_filter(&staged).expect("filter");
+        let present = filter
+            .might_contain_columns(&[Arc::new(StringArray::from(left)) as _])
+            .unwrap();
+        assert!(
+            present.iter().all(|hit| *hit),
+            "{name}: a Bloom filter must report every inserted key at {KEYS} keys"
+        );
+
+        // Two large writers sharing exactly one key conflict.
+        let mut right = ids("right");
+        right[KEYS / 2] = "left-000007".to_string();
+        let committed = staged.transaction;
+        let current = stage_pk_merge(
+            base.clone(),
+            batch(&base, right),
+            "id",
+            WhenMatched::UpdateAll,
+            WhenNotMatched::InsertAll,
+            use_index,
+        )
+        .await
+        .transaction;
+        CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(committed)
+            .await
+            .unwrap();
+        let outcome = CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(current)
+            .await;
+        assert!(
+            matches!(&outcome, Err(lance::Error::RetryableCommitConflict { .. })),
+            "{name}: one shared key among {KEYS} must still conflict, got {outcome:?}"
+        );
+    }
+}
+
 // --- Guard 20: camelCase @index equality routes to the scalar index (#283) ----
 //
 // The #283 read-pushdown fix builds the filter column with datafusion `ident()`

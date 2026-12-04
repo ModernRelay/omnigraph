@@ -87,6 +87,68 @@ fn listed_names(output: &std::process::Output) -> Vec<String> {
 
 const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person } where $x.name = $name  update $x set { age: $age } }";
 
+const AGE_OF: &str =
+    "query age_of($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }";
+
+/// The age the served graph holds for `name`.
+fn served_age(server: &TestServer, name: &str) -> Value {
+    let result = parse_stdout_json(&output_success(
+        served("query", server)
+            .arg("-e")
+            .arg(AGE_OF)
+            .arg("--params")
+            .arg(serde_json::json!({ "name": name }).to_string())
+            .arg("--json"),
+    ));
+    assert_eq!(result["row_count"], 1, "{result}");
+    result["rows"][0]["p.age"].clone()
+}
+
+/// A server started on an empty root with `--base` serves the base's graph,
+/// keeps a head-moving write under its own root, and leaves every file of the
+/// base as it was; a second root over the same base starts from the base again.
+#[test]
+fn a_server_over_a_clone_root_writes_nothing_into_its_base() {
+    let base = converged_loaded_cluster(STATEMENT_GRAPH_ID, None);
+    let before = tree_bytes(base.path());
+
+    let first = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(first.path(), base.path());
+    let seeded = served_age(&server, "Alice");
+    assert_ne!(
+        seeded, 77,
+        "the fixture's own age is not the one written below"
+    );
+    output_success(
+        served("mutate", &server)
+            .arg("-e")
+            .arg(SET_AGE)
+            .arg("--params")
+            .arg(r#"{"name":"Alice","age":77}"#),
+    );
+    assert_eq!(served_age(&server, "Alice"), 77);
+    server.stop();
+
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    for written in ["__clone/created", "__cluster/state.json"] {
+        assert!(
+            first.path().join(written).exists(),
+            "the clone root holds `{written}`"
+        );
+    }
+
+    let second = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(second.path(), base.path());
+    assert_eq!(
+        served_age(&server, "Alice"),
+        seeded,
+        "a second clone root starts from the base"
+    );
+}
+
 #[test]
 fn branch_statements_embedded_print_the_verb_lines() {
     let (_temp, graph) = loaded_graph();
@@ -847,22 +909,6 @@ fn set_flag_refusals_happen_before_any_open_or_round_trip() {
         (
             "merge_lineage=fast",
             "unknown value `fast` for setting `merge_lineage`",
-        ),
-        // A setting read only when the process starts cannot be given per
-        // command, even by a direct run, which is the process: the value would
-        // show without being in force. Issue 1608.
-        (
-            "cpu_threads=2",
-            "setting `cpu_threads` is read once when the process starts; set \
-             `OMNIGRAPH_CPU_THREADS` in its environment",
-        ),
-        (
-            "compute_inflight_max=2",
-            "setting `compute_inflight_max` is read once when the process starts",
-        ),
-        (
-            "bulk_compute_max=2",
-            "setting `bulk_compute_max` is read once when the process starts",
         ),
     ];
     for (flag, expected) in definition_cases {
@@ -1859,42 +1905,4 @@ fn a_query_without_its_parameter_list_reports_q002_in_every_output_format() {
     let stderr = stderr_string(&served_human);
     assert!(stderr.contains("error[Q002]:"), "{stderr}");
     assert!(stderr.contains("fix: query name()"), "{stderr}");
-}
-
-/// A `set` line of a start-only setting is refused at parse time, with the
-/// same message as the flag, while `show` still reports the environment's
-/// value, which is the one in force. Issue 1608.
-#[test]
-fn a_start_only_setting_is_refused_in_a_set_line_and_shown_from_the_environment_issue_1608() {
-    let temp = tempdir().unwrap();
-    let graph = temp.path().join("g.omni");
-    let schema = temp.path().join("s.pg");
-    fs::write(&schema, "node P { name: String @key }\n").unwrap();
-    output_success(cli().args(["init", "--schema"]).arg(&schema).arg(&graph));
-    for name in ["cpu_threads", "compute_inflight_max", "bulk_compute_max"] {
-        let stderr = stderr_string(&output_failure(
-            embedded("query", &graph)
-                .arg("-e")
-                .arg(format!("set {name} = 3;\nshow {name};")),
-        ));
-        assert!(
-            stderr.contains(&format!(
-                "setting `{name}` is read once when the process starts"
-            )),
-            "{name}: {stderr}"
-        );
-    }
-    // `show` reports the process's value and where it came from.
-    let row = shown_row(&output_success(
-        embedded("query", &graph)
-            .arg("-e")
-            .arg("show cpu_threads;")
-            .arg("--json")
-            .env("OMNIGRAPH_CPU_THREADS", "3"),
-    ));
-    assert_eq!(
-        (&row["value"], &row["source"]),
-        (&serde_json::json!("3"), &serde_json::json!("env"))
-    );
-    assert_eq!(row["scope"], "process");
 }

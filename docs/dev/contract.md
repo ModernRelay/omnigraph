@@ -275,11 +275,7 @@ in [Boundary](#boundary).
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
-to try again (or that only a configuration change helps); a bulk operation (`optimize`, `export`) first waits a bounded
-time for its turn and is kept from starvation, and a compute refusal names
-the class that refused (`serving` or `bulk`) and an estimate of when to come
-back taken from that class's recent hold times. Compute weight is a claim of
-cores, not a measure of them. When the store cannot be reached, every operation is refused:
+to try again. When the store cannot be reached, every operation is refused:
 none is served stale or queued.
 *Why:* nobody is watching to notice a hung or shortened answer.
 *Kept by:* invariant 11.
@@ -511,6 +507,24 @@ Full rules: [queries](../user/queries/index.md),
    disconnects or stops waiting. A caller cannot cancel it, and nothing
    bounds how much later it lands. A caller that stopped waiting holds an
    unknown outcome (`E4`).
+8. `write:8` A `load` can be checked: it runs every validation and every key
+   and edge resolution the load would run, writes nothing, moves no head and
+   creates no branch, and reports what it would load and no commit. A check
+   refuses with the error the load would for everything it runs; the errors of
+   staging and publication, and a commit that lands between the check and the
+   load, are outside it. A load can set aside the faults one record carries
+   (a line that does not parse; an unknown type or property; a missing
+   required property or key, except that under `upsert` an omitted property
+   of a new key refuses the load, since whether the stored entity keeps it
+   depends on the stored row; a value its type, `@range`, `@check` or an enum
+   refuses), and each edge to a node it set aside, up to a bound, and still
+   publish one commit of the accepted records; a load that sets aside every
+   record publishes none and says so. With more rejects than the bound, or with
+   any fault of the set as a whole (a duplicate key, an edge whose endpoint
+   exists nowhere, a cardinality), it refuses and publishes nothing. It is
+   refused with `overwrite`. Every JSONL door answers one report: how the load
+   ended, counts per type, the commit, the rejected records by line, the
+   index states and stage timings.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 
@@ -685,7 +699,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G3` | `E7`, `maintain.changes`, `read:4` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7; [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft: `bm25` exact under every index state |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
-| `G6` | `write.changes` | A write that selects nothing publishes nothing, but a write that changes no value still publishes a commit, and so does a load with no rows. After GQ 3 only a repeated `upsert`, `replace` or load row, or an `update` assigning a Blob, does: proving one unchanged costs reads on every run | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G6` | `write.changes` | A write that selects nothing publishes nothing, but a write that changes no value still publishes a commit, and so does a load with no rows. After GQ 3 only a repeated `upsert`, `replace` or load row, or an `update` assigning a Blob, does: proving one unchanged costs reads on every run. A `skip` load that rejected every record publishes none (`write:8`) | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
 | `G8` | `write:4` | There is no revert. Undo is a hand-written inverse commit, or a branch started at the earlier commit | No design yet |
 | `G9` | Definitions, Commit | A commit records its actor only | No design yet |

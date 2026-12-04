@@ -11,20 +11,54 @@ const STORAGE_MESSAGE_PREFIX: &str = "storage: ";
 /// CSV door's own name is `csv_source_bytes`; both share one origin note.
 pub const LOAD_SOURCE_BYTES_RESOURCE: &str = "load_source_bytes";
 
-/// Where a named limit comes from, appended to a refusal of that resource:
-/// the setting that holds it, how it is raised, and the way around it. Empty
-/// for a resource whose limit is not a setting. One table, so every door that
-/// refuses a load source says the same thing.
-pub fn resource_limit_origin(resource: &str) -> &'static str {
-    match resource {
-        LOAD_SOURCE_BYTES_RESOURCE | "csv_source_bytes" => {
-            "; the limit is the `load_source_max_bytes` setting (default 32 MiB; set it with \
-             OMNIGRAPH_LOAD_SOURCE_MAX_BYTES or `--set load_source_max_bytes=<bytes>`, a served \
-             load only up to its server's ceiling); to load more, split the input, or load a \
-             CSV object with `load csv \"<uri>\" into <type> mode overwrite`"
-        }
-        _ => "",
+/// A byte count the way an operator writes it: whole MiB as `N MiB`.
+fn bytes_spelling(spelling: &str) -> String {
+    match spelling.parse::<u64>() {
+        Ok(bytes) if bytes % (1024 * 1024) == 0 => format!("{} MiB", bytes / (1024 * 1024)),
+        _ => format!("{spelling} bytes"),
     }
+}
+
+/// Where a named limit comes from, appended to a refusal of that resource: the
+/// setting that holds it, its environment variable and `--set` spelling, and a
+/// value that would admit this request. The setting is the row of the settings
+/// table that lists the resource in its `limits`
+/// ([`omnigraph_compiler::settings::SettingSpec::limits`]); name, environment
+/// variable and default are read from that row, so no second table can drift.
+/// Empty for a resource whose limit is not a setting.
+///
+/// The `actual` a refusal reports is the demand when it was refused: a floor. A
+/// load shares its memory allowance across its parse partitions, and a running
+/// total stops at the refusing step. So the value to set leaves half again as
+/// headroom for the memory pool (a run that still refuses names the next
+/// value), and is the reported figure itself for a size.
+pub fn resource_limit_origin(resource: &str, actual: &u64) -> String {
+    use omnigraph_compiler::settings::DEFINITIONS;
+    let Some(spec) = DEFINITIONS
+        .iter()
+        .find(|spec| spec.limits.contains(&resource))
+    else {
+        return String::new();
+    };
+    let (setting, env) = (spec.name, spec.env);
+    let value = if setting == "query_memory_bytes" {
+        actual.saturating_add(actual / 2)
+    } else {
+        *actual
+    };
+    let mut note = format!(
+        "; the limit is the `{setting}` setting (default {}): the figure above is a floor, set it \
+         to at least {value} with {env} or `--set {setting}={value}` (a served request only up \
+         to its server's ceiling)",
+        bytes_spelling(spec.default)
+    );
+    if resource == LOAD_SOURCE_BYTES_RESOURCE || resource == "csv_source_bytes" {
+        note.push_str(
+            "; to load more, split the input, or load a CSV object with \
+             `load csv \"<uri>\" into <type> mode overwrite`",
+        );
+    }
+    note
 }
 
 /// Evidence supplied by the operation that owns its effect boundary, independent
@@ -391,7 +425,7 @@ pub enum OmniError {
     /// A write was rejected before publication because its bounded
     /// physical plan would exceed an explicit safety ceiling. This is a
     /// retryable input-shaping error, not a partial-success signal.
-    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource))]
+    #[error("resource limit exceeded for {resource}: actual {actual}, limit {limit}{}", resource_limit_origin(.resource, .actual))]
     ResourceLimitExceeded {
         resource: String,
         limit: u64,

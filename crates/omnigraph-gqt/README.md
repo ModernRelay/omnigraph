@@ -897,12 +897,15 @@ the outer rows, `key_set` runs it once from the block's own bounded binding
 plan or one took the other strategy. A `score $var: <bm25|distance>[ fallback
 <two_pass|none>]` line claims the kind of every physical exact `Score` of
 `$var` and the fallback it declares; it fails when no such score is in the
-physical plan. The `hash join`, `expand` and `score` lines take a
+physical plan. The `hash join`, `expand`, `score` and `anti join` lines take a
 trailing `ran <side>` (`hash join $e ran id_lookup`, `mode indexed_scan ran
-csr`, `score $d: bm25 ran two_pass`): the side of the node's declared switch the run took, read from the
-execution report of the same run (the last attempt of the node's row, joined
-to the explain row by the node's `id`); it fails when the run recorded no
-side on that node or another side. A `scan <Type>[ as $var]: sent <=
+csr`, `score $d: bm25 ran two_pass`, `anti join $p: key_set ran id_lookup`,
+whose sides are `sequential`, the block's outer scan read whole, and
+`id_lookup`, the rows of the block's keys fetched by id): the side of the
+node's declared switch the run took, read from the execution report of the
+same run (the last attempt of the node's row, joined to the explain row by the
+node's `id`); it fails when the run recorded no side on that node or another
+side. A `scan <Type>[ as $var]: sent <=
 <n>` line claims the work the selected scans did: the rows each sent in the
 run, summed over its attempts, read from the same execution report by the
 node's `id`, at most `n` (an attempt that never polled the scan sent no
@@ -1455,6 +1458,24 @@ For case invocations, `OMNIGRAPH_GQ_BLESS` accepts `1` to enable rewriting;
 unset, empty, or `0` leaves it disabled. Other values, including non-UTF-8
 values, produce an `invalid_case` report before execution or rewriting.
 Replay ignores this variable and refuses saved blessing invocations.
+
+`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
+worker installs on the engine's publisher seam before it opens a graph: `off`,
+empty or unset for none, so every coordinator holds the `__manifest` publisher
+alone; `forwarder` for a publisher in front of it that hands every call on, so
+the store is written exactly as under `off`. It is an input of the runner and
+not a setting: a case cannot `set` it.
+
+Invocation reports freeze a value other than `off` in the worker input, and
+replay uses the recorded value; an input without the field means `off`, so the
+input digest of an `off` run is unchanged. Under `forwarder` each worker report
+carries one `second_publisher` evidence row with the value and the count of
+graph publications made through the forwarder, and a case whose inline seed
+loaded rows fails with `environment_changed` when that count is zero. A served
+case is refused: its executions reach the engine through a server's routes,
+and no count is defined for them. So is a case run in process. Any other
+value, non-UTF-8 values included, produces an `invalid_case` report before
+workers start, including on replay.
 
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine
 environment. A subset selection cannot bless a multi-environment case. It rewrites a failing row or shape expectation and still returns

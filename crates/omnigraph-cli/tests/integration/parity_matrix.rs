@@ -913,7 +913,7 @@ fn parity_load() {
             Some(&serde_json::Value::Null),
             "{arm}"
         );
-        let body: omnigraph_api_types::GraphBatchLoadOutput =
+        let body: omnigraph_api_types::LoadReportOutput =
             serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(serde_json::to_value(&body).unwrap(), payload, "{arm}");
     }

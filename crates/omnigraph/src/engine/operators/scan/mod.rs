@@ -19,6 +19,7 @@ use omnigraph_compiler::ir::{IRExpr, ParamMap};
 use super::shape::{Breaker, Source, Streaming, work};
 use super::{conform, external};
 use crate::db::Snapshot;
+use crate::engine::planned_scans::PlannedScans;
 use crate::engine::scan::{execute_node_scan, prefix_batch, scan_output_schema};
 use crate::engine::search::{NeededColumns, ScanReport, ScanReports, SearchMode};
 use crate::error::Result;
@@ -27,9 +28,9 @@ mod input;
 mod pipelined;
 mod runtime_filter;
 
-pub(super) use input::Lookup;
-pub(in crate::engine) use runtime_filter::RuntimeFilterSlot;
+pub(super) use input::{Lookup, lookup_rows};
 pub(super) use runtime_filter::{Filled, Needles};
+pub(in crate::engine) use runtime_filter::{RuntimeFilterSlot, lance_batch};
 
 /// The shape a scan holds, decided with its source: a dependent scan streams
 /// its input through the id lookup, an unranked table read sends each Lance
@@ -75,6 +76,9 @@ pub(crate) struct ScanExec {
     /// The rows after which a streamed read sends what it gathered, below the
     /// session's batch rows when a `Limit` sits over the scan's projection.
     gather_rows: Option<usize>,
+    /// The Lance plans this query's planning built, which an unranked read
+    /// takes in place of building its own.
+    planned: PlannedScans,
     shape: ScanShape,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -84,6 +88,12 @@ impl ScanExec {
     /// marked one.
     pub(crate) fn with_runtime_filter(mut self, filter: Option<Arc<RuntimeFilterSlot>>) -> Self {
         self.runtime_filter = filter;
+        self
+    }
+
+    /// This scan taking its Lance plan from `planned` when planning built it.
+    pub(crate) fn with_planned_scans(mut self, planned: PlannedScans) -> Self {
+        self.planned = planned;
         self
     }
 
@@ -135,6 +145,7 @@ impl ScanExec {
             catalog,
             runtime_filter: None,
             gather_rows: None,
+            planned: PlannedScans::default(),
             shape,
             metrics: ExecutionPlanMetricsSet::new(),
         })

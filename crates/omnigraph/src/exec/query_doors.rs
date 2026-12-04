@@ -330,6 +330,7 @@ impl Session {
             catalog: &catalog,
             graph_index: Arc::new(graph_index),
             load: None,
+            planned: Default::default(),
         };
         engine::execute(accepted, &context).await
     }

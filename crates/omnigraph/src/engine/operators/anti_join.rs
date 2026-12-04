@@ -8,8 +8,15 @@
 //! Under `KeySet` the inner tree reads no outer rows and ends on the
 //! correlation binding: its rows fold into one aggregate per outer key as
 //! they stream, and each outer row takes its key's verdict (`key_set_mask`).
+//! The switch an `exists` block declares (`fallback: id_lookup`, its outer
+//! side the unranked table scan of the binding) is a branch here: the inner
+//! tree runs first, and when its distinct keys are few against the table the
+//! kept rows are fetched by id and the table is never read (`ran
+//! id_lookup`); otherwise the scan runs and its rows are kept by the key set
+//! (`ran sequential`).
 
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge, MetricsSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -24,15 +31,90 @@ use futures::StreamExt;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{ParamMap, SubqueryPredicate};
 use omnigraph_compiler::types::Direction;
-use omnigraph_planner::{AggregateSpec, AntiJoinStrategy};
+use omnigraph_planner::{AccessPath, AggregateSpec, AntiJoinStrategy, HASH_JOIN_RATIO};
 
 use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
+use super::scan::lookup_rows;
 use super::shape::{Breaker, work};
 use super::subquery_aggregate::{RowCountPredicate, SubqueryAggregate};
-use super::{drain_one, external};
+use super::{LookupSpec, ScanExec, Switch, drain_one, external};
 use crate::engine::graph::{GraphIndexHandle, bulk_anti_join_mask};
 use crate::error::{OmniError, Result};
+
+/// The `id_lookup` side of an `exists` block's declared switch: what fetching
+/// the kept rows by id takes (the outer scan's type, binding, pushed filters
+/// and projection) and the rows of that table at the snapshot, the count the
+/// inner tree's distinct keys are weighed against.
+#[derive(Clone)]
+pub(crate) struct KeptByKeys {
+    pub(crate) spec: LookupSpec,
+    pub(crate) table_rows: u64,
+}
+
+impl KeptByKeys {
+    /// The lookup for a block whose plan declares `fallback` over `outer`,
+    /// the lowered outer scan; `None` when it declares none. A declared
+    /// `id_lookup` needs an `exists` predicate under `KeySet` and an outer
+    /// whose columns one id read yields, else the plan is refused.
+    pub(crate) fn declared(
+        fallback: Option<AccessPath>,
+        strategy: AntiJoinStrategy,
+        predicate: &SubqueryPredicate,
+        outer: &Arc<dyn ExecutionPlan>,
+        outer_var: &str,
+        spec: Option<LookupSpec>,
+        table_rows: Option<u64>,
+    ) -> Result<Option<Self>> {
+        match fallback {
+            None => return Ok(None),
+            Some(AccessPath::IdLookup) => {}
+            Some(AccessPath::HashJoin) => {
+                return Err(OmniError::manifest_internal(
+                    "a block declares id_lookup or no fallback",
+                ));
+            }
+        }
+        let (Some(spec), Some(table_rows)) = (spec, table_rows) else {
+            return Err(OmniError::manifest_internal(format!(
+                "the block over `${outer_var}` declares id_lookup over an outer that is not the table scan of `${outer_var}`"
+            )));
+        };
+        if strategy != AntiJoinStrategy::KeySet || predicate.existence() != Some(true) {
+            return Err(OmniError::manifest_internal(format!(
+                "the block over `${outer_var}` declares id_lookup, which only an exists block under key_set may take"
+            )));
+        }
+        let key_column = format!("{outer_var}.{}", spec.catalog.system_columns.id);
+        let keys = Schema::new(vec![Field::new(&key_column, DataType::Utf8, false)]);
+        let looked_up = ScanExec::input_schema(
+            &keys,
+            &spec.type_name,
+            &spec.binding,
+            spec.projection.as_ref(),
+            &spec.catalog,
+        )?;
+        let declared = outer.schema();
+        let same_columns = looked_up.fields().len() == declared.fields().len()
+            && declared
+                .fields()
+                .iter()
+                .all(|field| looked_up.column_with_name(field.name()).is_some());
+        if !same_columns {
+            return Err(OmniError::manifest_internal(format!(
+                "the block over `${outer_var}` declares id_lookup, whose rows would not have its outer scan's columns"
+            )));
+        }
+        Ok(Some(Self { spec, table_rows }))
+    }
+
+    /// Whether `keys` distinct keys are few enough against the table to fetch
+    /// by id: the access-path rule (`HASH_JOIN_RATIO`) asked of the observed
+    /// keys in place of an estimated frontier.
+    fn fetches(&self, keys: usize) -> bool {
+        (keys as u64).saturating_mul(HASH_JOIN_RATIO) < self.table_rows
+    }
+}
 
 /// The outer batch handed from `AntiJoinMaskExec` to the `OuterReferenceExec`
 /// leaf of its inner plan, tagged with the outer row index.
@@ -157,6 +239,8 @@ pub(crate) struct AntiJoinMaskExec {
     strategy: AntiJoinStrategy,
     /// The edge the bulk CSR check answers (`Lowering::bulk_row_count`).
     bulk: Option<(String, Direction)>,
+    /// The declared `id_lookup` fallback, the switch this block may take.
+    kept_by_keys: Option<KeptByKeys>,
     catalog: Arc<Catalog>,
     graph_index: Arc<GraphIndexHandle>,
     shape: Breaker,
@@ -176,6 +260,7 @@ impl AntiJoinMaskExec {
         slot: Arc<OuterSlot>,
         strategy: AntiJoinStrategy,
         bulk: Option<(String, Direction)>,
+        kept_by_keys: Option<KeptByKeys>,
         catalog: Arc<Catalog>,
         graph_index: Arc<GraphIndexHandle>,
     ) -> Self {
@@ -191,12 +276,73 @@ impl AntiJoinMaskExec {
             slot,
             strategy,
             bulk,
+            kept_by_keys,
             catalog,
             graph_index,
             shape: Breaker::new(schema),
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
+}
+
+/// The distinct non-null keys the block's inner tree yields in `key_column`,
+/// in the order they are first seen, each charged once.
+async fn distinct_keys(
+    mut inner: SendableRecordBatchStream,
+    key_column: &str,
+    reservation: &WorkMemory,
+) -> DfResult<Vec<String>> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    while let Some(batch) = inner.next().await {
+        let batch = batch?;
+        reservation.metric("input_rows", batch.num_rows());
+        let column = key_array(&batch, key_column).map_err(external)?;
+        for key in column.iter().flatten() {
+            if seen.contains(key) {
+                continue;
+            }
+            reservation.entries::<(String, String)>(1)?;
+            reservation.string(key.len().saturating_mul(2))?;
+            seen.insert(key.to_string());
+            keys.push(key.to_string());
+        }
+    }
+    Ok(keys)
+}
+
+/// The kept rows of an `exists` block whose switch is declared: the inner
+/// tree's distinct keys fetched by id when they are few against the table
+/// (`id_lookup`), else the outer scan drained and kept by them (`sequential`).
+async fn kept_rows(
+    kept: &KeptByKeys,
+    outer: Arc<dyn ExecutionPlan>,
+    inner: Arc<dyn ExecutionPlan>,
+    ctx: Arc<TaskContext>,
+    key_column: &str,
+    declared: &SchemaRef,
+    switch: &Gauge,
+    reservation: &Arc<WorkMemory>,
+) -> DfResult<RecordBatch> {
+    let keys = distinct_keys(inner.execute(0, Arc::clone(&ctx))?, key_column, reservation).await?;
+    if kept.fetches(keys.len()) {
+        Switch::IdLookup.record(switch);
+        if keys.is_empty() {
+            return Ok(RecordBatch::new_empty(Arc::clone(declared)));
+        }
+        return lookup_rows(&kept.spec, &keys, declared, reservation)
+            .await
+            .map_err(external);
+    }
+    Switch::Sequential.record(switch);
+    let wide = drain_one(outer.execute(0, ctx)?, declared, reservation).await?;
+    let held: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let outer_keys = key_array(&wide, key_column).map_err(external)?;
+    let keep: BooleanArray = outer_keys
+        .iter()
+        .map(|key| Some(key.is_some_and(|key| held.contains(key))))
+        .collect();
+    reservation.filter(&wide, &keep)
 }
 
 /// The synthetic index each outer row carries through an inner tree, under
@@ -234,6 +380,10 @@ impl fmt::Debug for AntiJoinMaskExec {
             .field("predicate", &self.predicate.to_string())
             .field("strategy", &self.strategy)
             .field("bulk", &self.bulk)
+            .field(
+                "fallback",
+                &self.kept_by_keys.as_ref().map(|_| AccessPath::IdLookup),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -250,6 +400,9 @@ impl DisplayAs for AntiJoinMaskExec {
         }
         if let Some((edge_type, direction)) = &self.bulk {
             write!(f, ", bulk={edge_type} {direction:?}")?;
+        }
+        if self.kept_by_keys.is_some() {
+            write!(f, ", fallback=id_lookup")?;
         }
         Ok(())
     }
@@ -296,6 +449,7 @@ impl ExecutionPlan for AntiJoinMaskExec {
             Arc::clone(&self.slot),
             self.strategy,
             self.bulk.clone(),
+            self.kept_by_keys.clone(),
             Arc::clone(&self.catalog),
             Arc::clone(&self.graph_index),
         )))
@@ -308,7 +462,7 @@ impl ExecutionPlan for AntiJoinMaskExec {
     ) -> DfResult<SendableRecordBatchStream> {
         assert_eq!(partition, 0, "AntiJoinMaskExec has one partition");
         let schema: SchemaRef = self.schema();
-        let outer = self.outer.execute(0, Arc::clone(&ctx))?;
+        let outer_plan = Arc::clone(&self.outer);
         let inner = Arc::clone(&self.inner);
         let inner_ctx = Arc::clone(&ctx);
         let outer_var = self.outer_var.clone();
@@ -320,13 +474,34 @@ impl ExecutionPlan for AntiJoinMaskExec {
         let slot = Arc::clone(&self.slot);
         let strategy = self.strategy;
         let bulk = self.bulk.clone();
+        let kept_by_keys = self.kept_by_keys.clone();
+        let switch = Switch::gauge(&self.metrics);
         let catalog = Arc::clone(&self.catalog);
         let graph_index = Arc::clone(&self.graph_index);
         let declared = Arc::clone(&schema);
-        let memory = work(ctx, "AntiJoinMaskExec", &self.metrics)?;
+        let memory = work(Arc::clone(&ctx), "AntiJoinMaskExec", &self.metrics)?;
         Ok(self
             .shape
             .stream(memory, &self.metrics, move |reservation| async move {
+                if let Some(kept) = kept_by_keys {
+                    let key_column = format!("{outer_var}.{}", catalog.system_columns.id);
+                    return reservation
+                        .blocking(move |reservation| async move {
+                            kept_rows(
+                                &kept,
+                                outer_plan,
+                                inner,
+                                inner_ctx,
+                                &key_column,
+                                &declared,
+                                &switch,
+                                &reservation,
+                            )
+                            .await
+                        })
+                        .await;
+                }
+                let outer = outer_plan.execute(0, ctx)?;
                 let wide = drain_one(outer, &declared, &reservation).await?;
                 reservation
                     .blocking(move |reservation| async move {

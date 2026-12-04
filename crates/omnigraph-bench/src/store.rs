@@ -5,10 +5,15 @@
 //! with `Omnigraph::open_clone`; a record is one immutable object; a binary is
 //! keyed by the commit it was built from and its target triple.
 //!
-//! Layout under the store root: `bases/<key>/root/` with `base-manifest.json`
-//! beside it (`building.json` while a build holds the entry), `clones/<run>-<rep>/`,
-//! `records/<sha256>.json`, `builds/<commit>/<triple>/<product>` with
-//! `<product>.sha256` beside it.
+//! Layout under the store root: `bases/format-<n>/<key>/root/` with
+//! `base-manifest.json` beside it (`building.json` while a build holds the
+//! entry), `clones/<run>-<rep>/`, `records/<sha256>.json`,
+//! `builds/<commit>/<triple>/<product>` with `<product>.sha256` beside it.
+//! `<n>` is the internal schema version the base was written in.
+//!
+//! A run may look its bases up elsewhere ([`RunStores`]): a bases location
+//! holds `format-<n>/<key>/` straight under its root. The clone roots, the
+//! records and the builds stay in the store.
 use crate::dataset_cache::GQT_ENGINE_DIGEST;
 use crate::dataset_identity::DatasetLogicalV1;
 use crate::gqt_case::{DatasetBuildPlan, DatasetRecipe};
@@ -352,19 +357,33 @@ pub struct FixtureStore {
     location: StoreLocation,
     storage: Arc<dyn StorageAdapter>,
     content_verified: ContentVerified,
+    /// The directory of the bases under the root; none where bases lie straight under it.
+    bases_dir: Option<&'static str>,
 }
 
 impl std::fmt::Debug for FixtureStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FixtureStore")
             .field("location", &self.location)
+            .field("bases_dir", &self.bases_dir)
             .finish()
     }
 }
 
+/// The entry of one base in one location: its key there and the objects of its entry.
+struct BaseEntry {
+    key: String,
+    format: StorageFormatV1,
+    entry: String,
+    root_uri: String,
+    manifest_uri: String,
+    lease_uri: String,
+}
+
 impl FixtureStore {
-    /// The store with a content-verified set of its own: every base it
-    /// acquires is digested once by this store.
+    /// A whole store: bases under `bases/`, clone roots under `clones/`,
+    /// records under `records/`, binaries under `builds/`. Its content-verified
+    /// set is its own: every base it acquires is digested once by this store.
     pub fn open(text: &str) -> RunnerResult<Self> {
         Self::open_with(text, ContentVerified::default())
     }
@@ -372,6 +391,20 @@ impl FixtureStore {
     /// The store sharing `content_verified` with the run's other stores: a base
     /// digested by any of them is listed, not re-read, by this one.
     pub fn open_with(text: &str, content_verified: ContentVerified) -> RunnerResult<Self> {
+        Self::open_at(text, Some("bases"), content_verified)
+    }
+
+    /// A location that holds bases alone, straight under its root (`run
+    /// --bases`), sharing `content_verified` as [`Self::open_with`] does.
+    pub fn open_bases(text: &str, content_verified: ContentVerified) -> RunnerResult<Self> {
+        Self::open_at(text, None, content_verified)
+    }
+
+    fn open_at(
+        text: &str,
+        bases_dir: Option<&'static str>,
+        content_verified: ContentVerified,
+    ) -> RunnerResult<Self> {
         let location = StoreLocation::parse(text)?;
         let storage = storage_for_uri(&location.uri()).map_err(|e| {
             RunnerError::new(
@@ -383,6 +416,7 @@ impl FixtureStore {
             location,
             storage,
             content_verified,
+            bases_dir,
         })
     }
 
@@ -407,8 +441,38 @@ impl FixtureStore {
         &self.storage
     }
 
-    fn entry_uri(&self, key: &str) -> String {
-        self.location.join(&["bases", key])
+    /// The entry of a base: its key under the storage format it was written in,
+    /// so a listing and a lifecycle rule tell formats apart.
+    fn entry_uri(&self, key: &str, format: &StorageFormatV1) -> String {
+        let format = format!("format-{}", format.internal_schema_version);
+        let under: Vec<&str> = self.bases_dir.into_iter().chain([&*format, key]).collect();
+        self.location.join(&under)
+    }
+
+    fn base_entry(
+        &self,
+        plan: &DatasetBuildPlan,
+        binding: Option<&str>,
+    ) -> RunnerResult<BaseEntry> {
+        plan.revalidate()
+            .map_err(|e| RunnerError::new("invalid_case", e))?;
+        let registered = crate::dataset_cache::registered_physical(plan, binding)?;
+        let format = StorageFormatV1::current();
+        let key = base_key(
+            plan,
+            &self.location,
+            &format,
+            registered.as_ref().map(|tree| tree.tree_sha256.as_str()),
+        )?;
+        let entry = self.entry_uri(&key, &format);
+        Ok(BaseEntry {
+            root_uri: format!("{entry}/root"),
+            manifest_uri: format!("{entry}/{BASE_MANIFEST}"),
+            lease_uri: format!("{entry}/{BASE_LEASE}"),
+            key,
+            format,
+            entry,
+        })
     }
 
     /// The base for `plan`: the published one when its manifest is up and the
@@ -424,49 +488,76 @@ impl FixtureStore {
         binding: Option<&str>,
         no_build: bool,
     ) -> RunnerResult<FrozenBase> {
-        plan.revalidate()
-            .map_err(|e| RunnerError::new("invalid_case", e))?;
-        let registered = crate::dataset_cache::registered_physical(plan, binding)?;
-        let format = StorageFormatV1::current();
-        let key = base_key(
-            plan,
-            &self.location,
-            &format,
-            registered.as_ref().map(|tree| tree.tree_sha256.as_str()),
-        )?;
-        let entry = self.entry_uri(&key);
-        let root_uri = format!("{entry}/root");
-        let manifest_uri = format!("{entry}/{BASE_MANIFEST}");
-        let lease_uri = format!("{entry}/{BASE_LEASE}");
-        if let Some(text) = self
-            .storage
-            .read_text_if_exists_bounded(&manifest_uri, MAX_MANIFEST_BYTES)
-            .await
-            .map_err(|e| storage_error(&manifest_uri, e))?
-        {
-            let manifest: BaseManifestV1 =
-                serde_json::from_str(&text).map_err(|e| corrupt(format!("{manifest_uri}: {e}")))?;
-            if manifest.format_version != 1 || manifest.key != key {
-                return Err(corrupt(format!(
-                    "{manifest_uri} describes key {} under entry {key}",
-                    manifest.key
-                )));
-            }
-            let base = FrozenBase {
-                key,
-                root_uri,
-                manifest,
-                cache_hit: true,
-            };
-            self.verify_base_once(&base).await?;
+        if let Some(base) = self.published_base(plan, binding).await? {
             return Ok(base);
         }
         if no_build {
             return Err(RunnerError::new(
                 "dataset_store_miss",
-                format!("--no-build requires a published base under {entry}"),
+                format!(
+                    "--no-build requires a published base under {}",
+                    self.base_entry(plan, binding)?.entry
+                ),
             ));
         }
+        self.build_base(plan, scratch, binding).await
+    }
+
+    /// The published base for `plan` in this location, verified as
+    /// [`Self::acquire_base`] verifies it; none when no manifest is up.
+    pub async fn published_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        binding: Option<&str>,
+    ) -> RunnerResult<Option<FrozenBase>> {
+        let BaseEntry {
+            key,
+            root_uri,
+            manifest_uri,
+            ..
+        } = self.base_entry(plan, binding)?;
+        let Some(text) = self
+            .storage
+            .read_text_if_exists_bounded(&manifest_uri, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| storage_error(&manifest_uri, e))?
+        else {
+            return Ok(None);
+        };
+        let manifest: BaseManifestV1 =
+            serde_json::from_str(&text).map_err(|e| corrupt(format!("{manifest_uri}: {e}")))?;
+        if manifest.format_version != 1 || manifest.key != key {
+            return Err(corrupt(format!(
+                "{manifest_uri} describes key {} under entry {key}",
+                manifest.key
+            )));
+        }
+        let base = FrozenBase {
+            key,
+            root_uri,
+            manifest,
+            cache_hit: true,
+        };
+        self.verify_base_once(&base).await?;
+        Ok(Some(base))
+    }
+
+    /// Build the base for `plan` in this location under a lease and publish
+    /// it, with the refusals [`Self::acquire_base`] names.
+    pub async fn build_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        scratch: &Path,
+        binding: Option<&str>,
+    ) -> RunnerResult<FrozenBase> {
+        let BaseEntry {
+            key,
+            format,
+            entry,
+            root_uri,
+            manifest_uri,
+            lease_uri,
+        } = self.base_entry(plan, binding)?;
         if self
             .storage
             .read_text_if_exists_bounded(&lease_uri, MAX_LEASE_BYTES)
@@ -987,6 +1078,108 @@ impl FixtureStore {
     }
 }
 
+/// The places one run addresses. Its clone roots, records and binaries live
+/// in the store. A base is looked up in every bases location in the order
+/// named, and one that is in none is built in the last. A run that names no
+/// bases location keeps its bases in the store too.
+#[derive(Debug)]
+pub struct RunStores {
+    store: FixtureStore,
+    bases: Vec<FixtureStore>,
+}
+
+impl RunStores {
+    /// The store with its bases locations, in order, all sharing
+    /// `content_verified`. All are of one kind, local paths or `s3://`
+    /// prefixes: a run declares one backend.
+    pub fn open(
+        store: &str,
+        bases: &[String],
+        content_verified: ContentVerified,
+    ) -> RunnerResult<Self> {
+        let s3 = store.starts_with("s3://");
+        if let Some(other) = bases.iter().find(|other| other.starts_with("s3://") != s3) {
+            return Err(invalid(format!(
+                "`{other}` and the store `{store}` are not of one kind: a run's store and its bases locations are all local paths or all s3:// prefixes"
+            )));
+        }
+        Ok(Self {
+            store: FixtureStore::open_with(store, content_verified.clone())?,
+            bases: bases
+                .iter()
+                .map(|text| FixtureStore::open_bases(text, content_verified.clone()))
+                .collect::<RunnerResult<_>>()?,
+        })
+    }
+
+    /// The store of the run's clone roots, records and binaries.
+    pub fn store(&self) -> &FixtureStore {
+        &self.store
+    }
+
+    /// Where a base is looked up, in order: the bases locations, else the store.
+    pub fn homes(&self) -> Vec<&FixtureStore> {
+        if self.bases.is_empty() {
+            vec![&self.store]
+        } else {
+            self.bases.iter().collect()
+        }
+    }
+
+    /// The base for `plan` from the first location that publishes it, else
+    /// built in the last one named, as [`FixtureStore::acquire_base`] builds.
+    pub async fn acquire_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        scratch: &Path,
+        binding: Option<&str>,
+        no_build: bool,
+    ) -> RunnerResult<FrozenBase> {
+        let homes = self.homes();
+        for home in &homes {
+            if let Some(base) = home.published_base(plan, binding).await? {
+                return Ok(base);
+            }
+        }
+        if no_build {
+            let looked: Vec<String> = homes.iter().map(|home| home.uri()).collect();
+            return Err(RunnerError::new(
+                "dataset_store_miss",
+                format!(
+                    "--no-build requires a published base; none under {}",
+                    looked.join(", ")
+                ),
+            ));
+        }
+        self.bases
+            .last()
+            .unwrap_or(&self.store)
+            .build_base(plan, scratch, binding)
+            .await
+    }
+
+    /// The location `base` lies in: the one its root is under, the deepest
+    /// where one location lies inside another.
+    pub fn home_of(&self, base: &FrozenBase) -> RunnerResult<&FixtureStore> {
+        self.homes()
+            .into_iter()
+            .filter(|home| base.root_uri.starts_with(&format!("{}/", home.uri())))
+            .max_by_key(|home| home.uri().len())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{} lies under no location of this run",
+                    base.root_uri
+                ))
+            })
+    }
+
+    /// The check after a scenario's last repetition, in the location that
+    /// holds `base`, as [`FixtureStore::verify_base_once`] checks it.
+    pub async fn verify_base_once(&self, base: &FrozenBase) -> RunnerResult<()> {
+        self.home_of(base)?.verify_base_once(base).await
+    }
+}
+
 fn walk_local(
     root: &Path,
     directory: &Path,
@@ -1273,9 +1466,23 @@ mod tests {
         assert!(!base.manifest.objects.is_empty());
         assert_eq!(base.manifest.engine_digest, GQT_ENGINE_DIGEST);
         assert_eq!(base.manifest.storage_format, StorageFormatV1::current());
+        let format = &base.manifest.storage_format;
+        assert_eq!(
+            base.root_uri,
+            format!(
+                "{}/bases/format-{}/{}/root",
+                store.uri(),
+                format.internal_schema_version,
+                base.key
+            ),
+            "a base lies under the format it was written in"
+        );
         assert!(
             runtime
-                .block_on(store.witness(&format!("{}/{BASE_LEASE}", store.entry_uri(&base.key))))
+                .block_on(store.witness(&format!(
+                    "{}/{BASE_LEASE}",
+                    store.entry_uri(&base.key, format)
+                )))
                 .unwrap()
                 .is_empty(),
             "the lease is gone once the manifest is up"
@@ -1408,7 +1615,7 @@ mod tests {
             "no repetition's branch reached the base"
         );
 
-        let entry = store.entry_uri(&base.key);
+        let entry = store.entry_uri(&base.key, format);
         let manifest_uri = format!("{entry}/{BASE_MANIFEST}");
         let mut other_harness = base.manifest.clone();
         other_harness.engine_digest = "b".repeat(64);
@@ -1617,7 +1824,10 @@ mod tests {
             .unwrap();
         let held = store.content_verified();
         assert_eq!(held.len(), 1);
-        let manifest_uri = format!("{}/{BASE_MANIFEST}", store.entry_uri(&base.key));
+        let manifest_uri = format!(
+            "{}/{BASE_MANIFEST}",
+            store.entry_uri(&base.key, &base.manifest.storage_format)
+        );
         let published = serde_json::to_string(&base.manifest).unwrap();
         let mut lying = base.manifest.clone();
         lying.summary.logical_content_sha256 = "0".repeat(64);
@@ -1665,6 +1875,153 @@ mod tests {
         exercise(directory.path().join("store").to_str().unwrap());
     }
 
+    /// A run that names where its bases live, over locations under `root`: a
+    /// base is built in the one named, found there from another store, and
+    /// built in the last location named when it is in none.
+    fn exercise_locations(root: &str) {
+        let runtime = runtime();
+        let scratch = tempfile::tempdir().unwrap();
+        let plan = tiny_plan();
+        let at = |name: &str| format!("{root}/{name}");
+        let nothing_under = |store: &FixtureStore, uri: String| {
+            assert!(
+                runtime.block_on(store.witness(&uri)).unwrap().is_empty(),
+                "{uri}"
+            );
+        };
+
+        let first =
+            RunStores::open(&at("store-a"), &[at("shared")], ContentVerified::default()).unwrap();
+        let base = runtime
+            .block_on(first.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        let shared = first.home_of(&base).unwrap();
+        assert!(!base.cache_hit);
+        assert_eq!(
+            shared.uri(),
+            FixtureStore::open(&at("shared")).unwrap().uri()
+        );
+        assert_eq!(
+            base.root_uri,
+            format!(
+                "{}/format-{}/{}/root",
+                shared.uri(),
+                base.manifest.storage_format.internal_schema_version,
+                base.key
+            ),
+            "a bases location holds bases alone, straight under its root"
+        );
+        let store_a = first.store();
+        let clone = runtime.block_on(store_a.empty_clone("01JRUN", 1)).unwrap();
+        assert_eq!(
+            clone.uri,
+            format!("{}/clones/01JRUN-00000001", store_a.uri()),
+            "the store keeps the clone roots of a base that lies elsewhere"
+        );
+        runtime.block_on(async {
+            let db = Omnigraph::open_clone(&base.root_uri, &clone.uri)
+                .await
+                .unwrap();
+            db.branch_create("rep").await.unwrap();
+        });
+        assert!(
+            !runtime
+                .block_on(store_a.witness(&clone.uri))
+                .unwrap()
+                .is_empty(),
+            "the write landed under the clone, in the store"
+        );
+        runtime.block_on(store_a.delete_clone(&clone)).unwrap();
+        runtime.block_on(first.verify_base_once(&base)).unwrap();
+        assert_eq!(
+            store_a.content_verified().len(),
+            1,
+            "the run's locations share one set: the store holds the digest taken in the bases location"
+        );
+        nothing_under(store_a, format!("{}/bases", store_a.uri()));
+
+        let second = RunStores::open(
+            &at("store-b"),
+            &[at("shared"), at("own")],
+            ContentVerified::default(),
+        )
+        .unwrap();
+        let found = runtime
+            .block_on(second.acquire_base(&plan, scratch.path(), None, true))
+            .unwrap();
+        assert!(
+            found.cache_hit,
+            "a run of another store finds the shared base"
+        );
+        assert_eq!(
+            (&found.root_uri, &found.key, &found.manifest),
+            (&base.root_uri, &base.key, &base.manifest)
+        );
+        let own = second.homes()[1];
+        nothing_under(own, own.uri());
+
+        let third = RunStores::open(
+            &at("store-b"),
+            &[at("empty"), at("own")],
+            ContentVerified::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(third.acquire_base(&plan, scratch.path(), None, true))
+                .unwrap_err()
+                .code,
+            "dataset_store_miss"
+        );
+        let built = runtime
+            .block_on(third.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        assert!(!built.cache_hit);
+        assert!(
+            built
+                .root_uri
+                .starts_with(&format!("{}/format-", third.homes()[1].uri())),
+            "a base in no location is built in the last one named: {}",
+            built.root_uri
+        );
+        assert_ne!(
+            built.key, base.key,
+            "the key names the location a base lies in"
+        );
+        nothing_under(third.homes()[0], third.homes()[0].uri());
+        assert!(
+            runtime
+                .block_on(third.acquire_base(&plan, scratch.path(), None, true))
+                .unwrap()
+                .cache_hit
+        );
+    }
+
+    #[test]
+    fn a_run_looks_its_base_up_in_each_bases_location_and_builds_it_in_the_last() {
+        let directory = tempfile::tempdir().unwrap();
+        exercise_locations(directory.path().to_str().unwrap());
+    }
+
+    #[test]
+    fn the_locations_of_a_run_are_all_local_or_all_s3() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        for (store, bases) in [
+            (local("store"), vec!["s3://bucket-1/fixtures".to_owned()]),
+            ("s3://bucket-1/store".to_owned(), vec![local("bases")]),
+        ] {
+            let refused = RunStores::open(&store, &bases, ContentVerified::default()).unwrap_err();
+            assert_eq!(refused.code, "invalid_store", "{}", refused.message);
+        }
+        for name in ["store", "bases"] {
+            assert!(
+                !directory.path().join(name).exists(),
+                "a refused run opens nothing: `{name}` was created"
+            );
+        }
+    }
+
     #[test]
     fn rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds() {
         let Ok(bucket) = std::env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
@@ -1681,12 +2038,16 @@ mod tests {
             .as_nanos();
         let location = format!("s3://{bucket}/{prefix}/bench-store/AROA:i-{unique}");
         exercise(&location);
+        let locations = format!("s3://{bucket}/{prefix}/bench-locations/AROA:i-{unique}");
+        exercise_locations(&locations);
         runtime().block_on(async {
-            storage_for_uri(&location)
-                .unwrap()
-                .delete_prefix(&location)
-                .await
-                .unwrap();
+            for root in [&location, &locations] {
+                storage_for_uri(root)
+                    .unwrap()
+                    .delete_prefix(root)
+                    .await
+                    .unwrap();
+            }
         });
     }
 }

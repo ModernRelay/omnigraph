@@ -30,9 +30,6 @@ query settings_with_defaults() {
 {"s.name":"merge_lineage","s.kind":"enum(off, on, verify)","s.default":"on","s.scope":"request"}
 {"s.name":"change_lineage","s.kind":"enum(off, on, verify)","s.default":"on","s.scope":"request"}
 {"s.name":"ann_nprobes","s.kind":"integer(0..)","s.default":"20","s.scope":"request"}
-{"s.name":"cpu_threads","s.kind":"integer(0..=1024)","s.default":"0","s.scope":"process"}
-{"s.name":"compute_inflight_max","s.kind":"integer(0..=4096)","s.default":"0","s.scope":"process"}
-{"s.name":"bulk_compute_max","s.kind":"integer(0..=4096)","s.default":"0","s.scope":"process"}
 {"s.name":"stage_write_concurrency","s.kind":"integer(1..=64)","s.default":"8","s.scope":"process"}
 {"s.name":"traversal_work_limit","s.kind":"integer(1..=9223372036854775807)","s.default":"1000000","s.scope":"request"}
 {"s.name":"read_work_limit","s.kind":"integer(1..=9223372036854775807)","s.default":"100000000","s.scope":"request"}
@@ -110,9 +107,6 @@ query process_settings() {
 }
 
 --- expect ordered
-{"s.name":"bulk_compute_max"}
-{"s.name":"compute_inflight_max"}
-{"s.name":"cpu_threads"}
 {"s.name":"explain_dump_dir"}
 {"s.name":"rrf_plan"}
 {"s.name":"stage_write_concurrency"}

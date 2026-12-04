@@ -174,11 +174,7 @@ pub(super) async fn run_load_statement(
         (source_len as u64).saturating_add(session.settings().load_source_max_bytes());
     let admission = state
         .workload
-        .try_admit_weighted(
-            &actor_arc,
-            retained_input_bytes,
-            crate::workload::COMPUTE_WEIGHT_OPERATION,
-        )
+        .try_admit(&actor_arc, retained_input_bytes)
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor.map(|actor| actor.actor_id.as_ref().to_string());
     let query_name = stmt.statement_name().to_string();
