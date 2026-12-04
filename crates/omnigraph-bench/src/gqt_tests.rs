@@ -1496,6 +1496,7 @@ async fn completed_gqt_prefix_has_one_owner_and_failed_repetition_is_retained() 
         dataset_cache_hit: Some(true),
         server_receipt: None,
         base: None,
+        cluster: None,
         product: None,
         observed_backend: None,
         samples: vec![sample.clone()],
@@ -1688,6 +1689,7 @@ async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
         dataset_cache_hit: record.dataset_cache_hit,
         server_receipt: None,
         base: None,
+        cluster: None,
         product: None,
         observed_backend: None,
         samples: record.measurements.raw_samples.clone(),
@@ -1702,6 +1704,27 @@ async fn gqt_record_build_rejects_receipts_outside_the_frozen_program() {
         durable_record: false,
     };
     crate::gqt_record::build(&execution, record.invocation.clone(), None).unwrap();
+    execution.cluster = Some(crate::store::ClusterManifestV1 {
+        format_version: 1,
+        key: "1".repeat(64),
+        base_key: "a".repeat(64),
+        base_manifest_sha256: "b".repeat(64),
+        declaration_sha256: "2".repeat(64),
+        storage_format: crate::store::StorageFormatV1::current(),
+        builder_commit: None,
+        builder_product_sha256: "e".repeat(64),
+        builder_server_sha256: "f".repeat(64),
+        objects: Vec::new(),
+        built_at_unix_ms: 1,
+    });
+    let error = crate::gqt_record::build(&execution, record.invocation.clone(), None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("inconsistent execution evidence"),
+        "an embedded execution naming a frozen cluster root is refused, not published without it: {error}"
+    );
+    execution.cluster = None;
     let suffix = execution.samples[0].steps.last_mut().unwrap();
     assert!(suffix.ordinal > execution.bound.identity.measured_step.ordinal);
     suffix.ordinal = 999;

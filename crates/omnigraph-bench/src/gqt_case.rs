@@ -460,16 +460,15 @@ impl PlannedGqt {
         }
     }
 
-    /// The build of the frozen base a `reset: rebuild` server point binds its
-    /// dataset identity to and counts its seeded tables against: the base an
+    /// The build of the frozen base a server point the run starts binds its
+    /// dataset identity to and loads its frozen cluster root from: the base an
     /// embedded clone point of the same scenario and backend reads.
     pub fn base_build_plan(&self) -> Result<DatasetBuildPlan, String> {
         let environment = &self.definition.environment;
-        if environment.target != Target::Server
-            || self.definition.protocol.reset != ResetMode::Rebuild
-        {
+        if !started_server(environment.target, self.definition.protocol.reset) {
             return Err(
-                "only a server point under reset: rebuild binds a base it does not read".into(),
+                "only a server point the run starts (reset: clone) binds a base it does not read"
+                    .into(),
             );
         }
         Ok(self.build_plan_in(
@@ -665,13 +664,11 @@ fn validate_run(
         return Err("gqt-v1 requires a manual local reset and a 1..=3600 second budget".into());
     }
     if matches!(environment.backend, Backend::S3 { .. })
-        && !matches!(
-            (environment.target, protocol.reset),
-            (Target::Engine, ResetMode::Clone) | (Target::Server, ResetMode::Rebuild)
-        )
+        && protocol.reset != ResetMode::Clone
+        && !started_server(environment.target, protocol.reset)
     {
         return Err(
-            "gqt-v1 reaches an S3 store embedded under reset: clone, or through a server started per repetition under reset: rebuild".into(),
+            "gqt-v1 reaches an S3 store under reset: clone, embedded or through a server started per repetition".into(),
         );
     }
     match environment.target {
@@ -682,23 +679,32 @@ fn validate_run(
             }
         }
         Target::Server => {
-            if !matches!(protocol.reset, ResetMode::None | ResetMode::Rebuild)
+            if !(protocol.reset == ResetMode::None
+                || started_server(environment.target, protocol.reset))
                 || protocol.attribution != crate::case::Attribution::Off
             {
                 return Err(
-                    "served execution requires reset: none (a provisioned graph) or reset: rebuild (a server started per repetition), and attribution: off".into(),
+                    "served execution requires reset: none (a provisioned graph) or reset: clone (a server started per repetition over the frozen cluster root), and attribution: off".into(),
                 );
             }
-            if protocol.reset == ResetMode::Rebuild
+            if started_server(environment.target, protocol.reset)
                 && environment.network_position != NetworkPosition::SameHost
             {
                 return Err(
-                    "reset: rebuild starts the server beside the bench and requires network_position: same-host".into(),
+                    "a server started per repetition runs beside the bench and requires network_position: same-host".into(),
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Whether a point of `target` under `reset` runs against a server the run
+/// starts per repetition: `clone`, over the frozen cluster root, and
+/// `rebuild`, the level of records written before the clone level, which no
+/// run plans anymore.
+pub fn started_server(target: Target, reset: ResetMode) -> bool {
+    target == Target::Server && matches!(reset, ResetMode::Clone | ResetMode::Rebuild)
 }
 
 fn validate_step(step: &MeasuredStep) -> Result<(), String> {
@@ -942,8 +948,9 @@ pub(crate) fn admit_point_queries(
     reset: ResetMode,
 ) -> Result<CacheCondition, String> {
     admit_target_environment(case, target)?;
+    let started = started_server(target, reset);
     let process = match (target, reset) {
-        (Target::Server, ResetMode::Rebuild) => ProcessLifecycle::FreshPerRepetition,
+        (Target::Server, _) if started => ProcessLifecycle::FreshPerRepetition,
         (Target::Server, _) => ProcessLifecycle::LongRunningServer,
         (Target::Engine, ResetMode::Clone) => ProcessLifecycle::FreshPerStep,
         (Target::Engine, _) => ProcessLifecycle::FreshPerRepetition,
@@ -959,9 +966,7 @@ pub(crate) fn admit_point_queries(
             Item::Loop { steps, .. } => steps.as_slice(),
         }) {
             let ordinal = step.ordinal();
-            if reset != ResetMode::Rebuild
-                && let Some(refusal) = served_step_refusal(step, selected.ordinal)
-            {
+            if !started && let Some(refusal) = served_step_refusal(step, selected.ordinal) {
                 return Err(format!(
                     "step {ordinal} ({}) {refusal}",
                     served_step_label(step)
@@ -999,11 +1004,11 @@ pub(crate) fn admit_point_queries(
         Some(_)
             if match target {
                 Target::Engine => reset == ResetMode::Clone,
-                Target::Server => reset != ResetMode::Rebuild,
+                Target::Server => !started,
             } =>
         {
             return Err(
-                "a `--- concurrent measured` block runs embedded on a restored store, or against a server started per repetition (reset: rebuild); a provisioned server and the clone reset level do not run it"
+                "a `--- concurrent measured` block runs embedded on a restored store, or against a server started per repetition (a server point under reset: clone); a provisioned server and an embedded clone point do not run it"
                     .into(),
             );
         }
@@ -1189,7 +1194,7 @@ pub(crate) fn served_step_refusal(step: &Step, measured: usize) -> Option<String
             "drops a commit this workload did not bind; a served drop names a `--- bind commit $name` of this workload".into(),
         ),
         StepKind::Concurrent => Some(
-            "writes the graph every repetition shares; a measured block runs against a server started per repetition (reset: rebuild)".into(),
+            "writes the graph every repetition shares; a measured block runs against a server started per repetition (a server point under reset: clone)".into(),
         ),
         StepKind::Optimize => Some(
             "compacts and republishes the graph every repetition shares; an optimized state is a fixture of its own (a recipe ending in `--- optimize`)".into(),
@@ -1269,7 +1274,7 @@ pub fn validate_point_spec(spec: &GqtPointIdentityV1) -> Result<(), String> {
     validate_definition(&synthetic)?;
     let c = &spec.cache_condition;
     let server = spec.environment.target == Target::Server;
-    let valid = if server && spec.protocol.reset == ResetMode::Rebuild {
+    let valid = if started_server(spec.environment.target, spec.protocol.reset) {
         c.process == ProcessLifecycle::FreshPerRepetition
             && c.page_cache == PageCacheCondition::Uncontrolled
             && matches!(

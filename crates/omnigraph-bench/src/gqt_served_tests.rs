@@ -618,8 +618,18 @@ async fn a_deployment_receipt_does_not_validate_under_reset_rebuild() {
     rehash_record(&mut r);
     let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
     assert!(
-        refusal.contains("a deployment receipt") && refusal.contains("reset: rebuild"),
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
         "{refusal}"
+    );
+    let mut r = served_record().await;
+    r.run.run_spec.protocol.reset = ResetMode::Clone;
+    r.run.run_spec.cache_condition.process = ProcessLifecycle::FreshPerRepetition;
+    r.run.run_spec.cache_condition.engine = EnginePreparation::PreparationOnly;
+    rehash_record(&mut r);
+    let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
+    assert!(
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
+        "a clone-level server point names a server the run starts: {refusal}"
     );
 }
 
