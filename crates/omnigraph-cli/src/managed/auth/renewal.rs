@@ -680,34 +680,6 @@ pub(super) fn unknown() -> Failure {
     )
 }
 
-pub(in crate::managed) fn retry_delay(
-    retry_after: &[reqwest::header::HeaderValue],
-    mut delay: Duration,
-) -> Option<Duration> {
-    match retry_after {
-        [] => {}
-        [value] => {
-            let Ok(value) = value.to_str() else {
-                return None;
-            };
-            let provider_delay = if let Ok(seconds) = value.trim().parse::<u64>() {
-                Duration::from_secs(seconds)
-            } else if let Ok(date) =
-                OffsetDateTime::parse(value.trim(), &time::format_description::well_known::Rfc2822)
-            {
-                (date - OffsetDateTime::now_utc())
-                    .max(time::Duration::ZERO)
-                    .unsigned_abs()
-            } else {
-                return None;
-            };
-            delay = delay.max(provider_delay);
-        }
-        _ => return None,
-    }
-    Some(delay)
-}
-
 async fn retry_pause(
     attempt: usize,
     retry_after: &[reqwest::header::HeaderValue],

@@ -20,7 +20,8 @@ mod coordination;
 mod provider;
 mod renewal;
 
-pub(super) use renewal::{retry_delay, verification_unavailable};
+pub(super) use crate::command_outcome::retry_delay;
+pub(super) use renewal::verification_unavailable;
 
 pub(crate) use coordination::LockGuard;
 

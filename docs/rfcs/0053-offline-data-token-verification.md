@@ -270,9 +270,12 @@ authenticated NDJSON endpoint with `change` authority, additionally requiring
 authorization, branch creation and graph publication. One managed load accepts at most
 32 MiB of UTF-8 input, retains the 8 MiB response bound, and uses a 300-second
 request deadline with a 10-second connection bound. The existing engine's keyed
-table row and parsed-byte limits remain unchanged. No load request is retried by
-the CLI: a timeout, interrupted response, or unverified receipt requires
-reconciliation of the target branch before a caller decides whether to retry.
+table row and parsed-byte limits remain unchanged. A complete native HTTP 408
+with code `request_timeout` and disposition `none/retry` proves that the
+server refused the body before admission. Within the original deadline the
+CLI may resend the same captured request twice, with backoff and any valid
+`Retry-After`. An interrupted response, ambiguous refusal or unverified
+receipt requires reconciliation of the target branch before another write.
 Ordinary direct and profile-based loading keep their existing transport.
 Cluster control dispatch and token issuance retain their existing scope
 requirements. New named managed connections are a separate change.

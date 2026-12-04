@@ -2108,6 +2108,12 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
             "status":"nothing_published","commit":null
         }),
     );
+    let ambiguous = IntentReply {
+        body: br#"{"error":"timeout","code":"request_timeout","disposition":{"effects":"unknown","effects":"none","action":"retry"}}"#.to_vec(),
+        ..refusal.clone()
+    };
+    let mut dated = refusal.clone();
+    dated.headers = vec![("Retry-After".into(), "Sun, 06 Nov 1994 08:49:37 GMT".into())];
     let mut conflicting_hints = refusal.clone();
     conflicting_hints.headers = vec![
         ("Retry-After".into(), "0".into()),
@@ -2124,6 +2130,15 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
             vec![conflicting_hints],
             Some((408, DispositionEffects::None, DispositionAction::Retry)),
         ),
+        (
+            vec![ambiguous],
+            Some((
+                408,
+                DispositionEffects::Unknown,
+                DispositionAction::Reconcile,
+            )),
+        ),
+        (vec![dated, success.clone()], None),
         (vec![refusal.clone(), success], None),
         (
             vec![refusal.clone(); 3],

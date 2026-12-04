@@ -1105,31 +1105,50 @@ fn managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity() {
     api.assert_complete();
     assert_no_core_effects(temp.path());
 
-    let temp = tempdir().unwrap();
-    let api = lifecycle_fixture(vec![unavailable]);
-    write_managed_target(temp.path(), &api.origin);
-    let output = managed_account_cli(temp.path(), &api.origin)
-        .args([
-            "operation",
-            "operation-one",
-            "--wait",
-            "--timeout",
-            "1",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(5));
-    let expired = parse_stdout_json(&output);
-    assert_eq!(expired["type"], "wait_timeout");
-    assert_eq!(expired["operation_id"], "operation-one");
-    assert!(
-        expired["detail"]
-            .as_str()
-            .unwrap()
-            .contains("cluster operation operation-one --wait")
-    );
-    api.assert_complete();
+    for (api, last_path) in [
+        (
+            lifecycle_fixture(vec![unavailable]),
+            "/v1/operations/operation-one",
+        ),
+        // An auth response that arrives after the wait deadline must not
+        // replace the timeout or send an operation request.
+        (
+            IntentApiFixture::with_response_delay(
+                vec![IntentReply::json(
+                    401,
+                    serde_json::json!({"type":"unauthenticated"}),
+                )],
+                std::time::Duration::from_secs(3),
+            ),
+            "/v1/auth/session",
+        ),
+    ] {
+        let temp = tempdir().unwrap();
+        write_managed_target(temp.path(), &api.origin);
+        let output = managed_account_cli(temp.path(), &api.origin)
+            .args([
+                "operation",
+                "operation-one",
+                "--wait",
+                "--timeout",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let expired = parse_stdout_json(&output);
+        assert_eq!(expired["type"], "wait_timeout");
+        assert_eq!(expired["operation_id"], "operation-one");
+        assert!(
+            expired["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cluster operation operation-one --wait")
+        );
+        assert_eq!(api.requests().last().unwrap().path, last_path);
+        api.assert_complete();
+    }
 }
 
 #[test]

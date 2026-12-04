@@ -148,10 +148,29 @@ pub(super) async fn dispatch(
                 .as_ref()
                 .map(|_| binding.context())
                 .transpose()?;
-            let api = if let Some(context) = &context {
-                context.client().await?
+            let client = async {
+                match &context {
+                    Some(context) => context.client().await,
+                    None => binding.client().await,
+                }
+            };
+            let wait_timeout = || {
+                let mut error = Failure::new(
+                    "wait_timeout",
+                    &format!(
+                        "wait deadline reached before reading operation {id}; run cluster operation {id} --wait with the same profile or target"
+                    ),
+                    5,
+                );
+                error.body["operation_id"] = json!(id);
+                error
+            };
+            let api = if *wait {
+                tokio::time::timeout_at(deadline, client)
+                    .await
+                    .map_err(|_| wait_timeout())??
             } else {
-                binding.client().await?
+                client.await?
             };
             let options = ClusterRunArgs {
                 no_wait: !wait,
@@ -159,16 +178,9 @@ pub(super) async fn dispatch(
                 idempotency_key: None,
             };
             let body = if *wait {
-                let status = observe_operation(&api, id, deadline, Duration::ZERO).await?;
-                status.ok_or_else(|| {
-                    let mut error = Failure::new(
-                        "wait_timeout",
-                        &format!("wait deadline reached before reading operation {id}; run cluster operation {id} --wait with the same profile or target"),
-                        5,
-                    );
-                    error.body["operation_id"] = json!(id);
-                    error
-                })?
+                observe_operation(&api, id, deadline, Duration::ZERO)
+                    .await?
+                    .ok_or_else(wait_timeout)?
             } else {
                 api.request(Method::GET, &format!("/v1/operations/{id}"), None, None)
                     .await?

@@ -89,6 +89,10 @@ omnigraph cluster operation OPERATION_ID --profile work --json
 omnigraph cluster operation OPERATION_ID --profile work --wait --timeout 600 --json
 ```
 
+For `cluster operation --wait`, the timeout includes session verification
+and the first status read. If time expires before that read succeeds, the
+CLI returns the operation ID so you can resume the wait.
+
 Profiles can observe creation before a cluster target exists. A cluster
 target can observe only an operation for its pinned cluster and incarnation.
 A `ready` cluster does not imply a reachable endpoint. The selected service must

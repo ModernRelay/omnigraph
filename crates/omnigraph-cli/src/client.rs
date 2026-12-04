@@ -220,9 +220,12 @@ async fn send_load(
             .try_clone()
             .ok_or_else(|| eyre!("load request body could not be retained"))?;
         let response = timeout_at(deadline, http.send(attempt)).await??;
-        let has_retry_after = response
+        let retry_after: Vec<_> = response
             .headers()
-            .contains_key(reqwest::header::RETRY_AFTER);
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
         let result = timeout_at(
             deadline,
             remote_response_json_bounded(response, token, response_limit),
@@ -244,22 +247,12 @@ async fn send_load(
         {
             return result;
         }
-        let Some(mut delay) = backoffs.next() else {
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
             return result;
         };
-        if has_retry_after {
-            // The response decoder exposes only a single readable header.
-            // Multiple, unreadable or nonnumeric hints cannot schedule a retry.
-            let Some(seconds) = refusal
-                .retry_after
-                .as_deref()
-                .filter(|hint| hint.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|hint| hint.parse::<u64>().ok())
-            else {
-                return result;
-            };
-            delay = delay.max(Duration::from_secs(seconds));
-        }
         let now = Instant::now();
         if delay >= deadline.saturating_duration_since(now) {
             return result;
