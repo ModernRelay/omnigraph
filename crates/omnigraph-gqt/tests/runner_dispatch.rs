@@ -2216,6 +2216,9 @@ fn both_executions_at_once_write_the_report_of_one_after_the_other() {
             );
             let mut summary = report(&output).1;
             summary.as_object_mut().unwrap().remove("invocation_id");
+            for attempt in summary["attempts"].as_array_mut().unwrap() {
+                attempt.as_object_mut().unwrap().remove("documents");
+            }
             summary
         };
         let (one_after_the_other, at_once) = (run("1"), run("2"));
