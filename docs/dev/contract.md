@@ -453,7 +453,10 @@ the guide has the full rules and this page keeps the promise.
     `min` is the first value of an ascending sort and `max` the last. An order key can place nulls with `nulls first` or `nulls last`.
     `= null` and `!= null` are type errors whose fix is `is null`. Integer
     overflow, a zero divisor and a float result that is not finite are
-    typed errors, never a wrapped value, a null or NaN `G16`.
+    typed errors, never a wrapped value, a null or NaN, and whether a read
+    raises one is decided by its text, never by its plan: a term that can
+    fail is evaluated on exactly the rows the tests written before it keep
+    `G16`.
 11. `read:11` A read at a named commit returns the same rows every time,
     whatever maintenance ran in between `G14`, except the order of ties
     `read:1` leaves unpromised across a change of identity scheme. Two values come
@@ -472,8 +475,8 @@ Full rules: [queries](../user/queries/index.md),
 
 ### write
 
-1. `write:1` A write is a series of groups. Each group selects with `match`
-   and `where` on the write's one starting commit, and its statements run
+1. `write:1` A write is a series of groups. Each group selects with its
+   `match`, tests included, on the write's one starting commit, and its statements run
    once per selected row, each seeing the rows the statements before it
    wrote. A group whose selection reads a type that an earlier group of the
    same write changed is refused (`T91`). An assigned value is an
