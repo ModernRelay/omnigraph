@@ -85,7 +85,7 @@ self-loop or through a cycle back to it. The single hop returns the start
 node through its own self-loop; a range such as `{1,3}` never returns it.
 
 An unbound traversal has set semantics for endpoint pairs. Binding the edge
-returns one result per matching edge, so parallel edges remain distinct. An
+returns one result per matching edge, so parallel edges remain distinct. Two triples of one pattern can match the same edge, so in `$a worksAt $c, $b worksAt $c` `$b` can be `$a`: write `$a != $b` when two different ends are meant. An
 edge-type binding, `$k: Knows`, binds every edge of the type, one row per edge
 with neither end named: `match { $k: Knows } where $k.since > 2020 return {
 $k.@src, $k.@dst }`. Edge bindings are available only for a single hop.

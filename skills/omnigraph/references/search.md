@@ -78,8 +78,9 @@ replacement vectors; no load mode does that automatically.
 A ranking is a relation drawn into `match` with `from`, which names its score
 with `as`: `from nearest(rel, $c.embedding, $q, k: n) as $distance` (add
 `recall: 1` for an exhaustive search with no probe cap),
-`from bm25(rel, $d.title, $q) as $score` (any term of the String `$q`; `terms($q)`
-asks for every term, `terms($q, max_edits: n)` an edit budget),
+`from bm25(rel, $d.title, $q) as $score` (any term of the String `$q`;
+`terms($q, mode: all)` asks for every term, `terms($q, mode: any, max_edits: n)`
+an edit budget; `terms` always names its `mode`, which has no default),
 `from rrf(arm, arm, …, k: 60, weights: [1.0, 1.0, …]) as $score`. `rel` is the population, a relation
 named with `let` before the ranking, `let $pop = { match { … } where … return { $c } }`,
 whose `return` lists every binding the rest of the query reads (an inline read
@@ -233,7 +234,7 @@ draws from no ranking has no `ranking`.
 match { $d: Doc }
 where match_terms($d.title, terms($q, mode: any))                 // any analyzed term of $q
   and match_terms($d.title, terms($q, mode: any, max_edits: 2))   // within 2 edits
-  and match_terms($d.body, terms($q))                             // every analyzed term (mode: all)
+  and match_terms($d.body, terms($q, mode: all))                  // every analyzed term
 ```
 
 `match_terms` is the one lexical predicate. `search`, `match_text` and `fuzzy`

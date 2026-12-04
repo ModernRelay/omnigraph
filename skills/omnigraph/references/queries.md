@@ -254,7 +254,9 @@ query asserted_links($slug: String) {
 Rules: composes with the undirected form (`$a $w:<related> $b`) and inside
 `not exists { }`. A bound traversal returns **one row per matching edge**, so
 parallel edges between the same endpoints appear individually (unbound
-traversals keep set-of-pairs semantics). Rejected with `T23`: binding a
+traversals keep set-of-pairs semantics). Two triples of one pattern can match
+the same edge: in `$a worksAt $c, $b worksAt $c`, `$b` can be `$a`, so add
+`$a != $b` when two different people are meant. Rejected with `T23`: binding a
 `{min,max}` multi-hop, or rebinding a taken variable name (inside a block, an
 `optional` or an inline read that is `T68`). Returning bare `$w` gives its
 edge object (below).
@@ -349,7 +351,9 @@ in `return`: a bare name there is not a value (`Q018`). On ungrouped rows any ex
 or not; a node or edge reference sorts by its identity (`order { $p }` by
 `$p.@id`, an edge over several types by its type, then `@id`; the type by its
 stable type id, which a rename keeps, not by its name, which
-`order { $e.@type }` orders as a `String`). Over grouped rows (an aggregate or `return distinct`) an order key must
+`order { $e.@type }` orders as a `String`; tie order can change after export
+and load or a change of identity scheme, so order explicitly when that
+matters). Over grouped rows (an aggregate or `return distinct`) an order key must
 be a `return` item or its alias, such as `order { count($f) desc }` after
 `count($f)` in `return` (`T42`).
 
@@ -801,7 +805,9 @@ is `T7`; a bare edge binding returned (`T23`) runs as its edge object, and a ful
 in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9`;
 `T59` is `T75`; a bare name (`T45`, `T36`) is `Q018`; `lint` parse refusals
 carry their own `Q…` code instead of `Q000`. A read named after a function
-(`lower`, `length`, `round`, …) or an element keyword is `T74`; over grouped rows every order key must be returned
+(`lower`, `length`, `round`, …) or an element keyword is `T74`; the list is
+GQ 3's functions and never grows, so a function added later never refuses an
+existing read's name; over grouped rows every order key must be returned
 (`T42`). With no edit for `lint --fix` to apply (`T91` and `Q017` print a
 prose fix): a later `update`/`delete … where` reading a type an
 earlier statement of the write changed (`T91`: split the write), including

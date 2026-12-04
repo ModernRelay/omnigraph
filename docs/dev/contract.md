@@ -163,7 +163,9 @@ A mark after a statement says how far to trust it.
   properties and its own id; unkeyed edges of one type may join the same two
   nodes more than once, and a `@key` over the pair makes it one entity. An
   entity with no `@key` gets a new id unless its writer gives one, so the
-  same unkeyed row written twice is two entities.
+  same unkeyed row written twice is two entities. A stored entity's id,
+  its `@id` text, never changes, under any later identity scheme; this
+  promises the value, not the order of ties (`read:1`).
 - **Value:** a property holds a value of its declared type, or null. A value
   reads back as it was written: an integer exactly, at every door, and a
   `DateTime` to the millisecond in UTC. A float that is not finite is refused
@@ -375,14 +377,23 @@ the guide has the full rules and this page keeps the promise.
    sort is a total order: its keys, then the identity (type and id) of every
    node and edge column in column order, then every other column's value in
    column order, nulls last, so rows that still tie are equal in every
-   column. A `limit` without `order` takes the first rows of that order
-   without the keys (`read:11`). A triple's written order is its edge's
-   declared direction, source first. A hop range is bounded and returns each
-   pair of start and end once, however many paths join them, for every end
-   whose shortest distance from the start lies in the range, so a range
-   above one hop never returns the start, through a self-loop or a cycle. A
-   single hop is the edge relation: a self-loop returns its start, and an
-   edge binding returns one row for each edge, parallel edges included `G16`.
+   column. The order of tied rows, within one type or across types, is
+   the same on the same data and release, and is not promised across
+   export and load, which numbers types afresh, or across a later change
+   of identity scheme. A `limit` without `order` takes the first rows of
+   that order without the keys (`read:11`), so which tied rows it keeps is
+   promised the same way. A triple's written order is its edge's declared
+   direction, source first. A triple returns one row for each distinct
+   pair of ends, however many edges join them; binding its edge makes the
+   unit the edge, one row for each edge, parallel edges included, and
+   never changes which pairs match. The
+   triples of one pattern match independently, so two of them can match
+   the same edge, and a read that means two different ends says so with
+   `!=`. A hop range is bounded and returns each pair of start and end
+   once, however many paths join them, for every end whose shortest
+   distance from the start lies in the range, so a range above one hop
+   never returns the start, through a self-loop or a cycle. A single hop
+   is the edge relation, so a self-loop returns its start `G16`.
 2. `read:2` On one branch, a read sees every commit acknowledged before the
    read began, whichever process answers and however the caller learned of
    the commit. So a client's requests see its own writes and never go back
@@ -444,8 +455,9 @@ the guide has the full rules and this page keeps the promise.
     overflow, a zero divisor and a float result that is not finite are
     typed errors, never a wrapped value, a null or NaN `G16`.
 11. `read:11` A read at a named commit returns the same rows every time,
-    whatever maintenance ran in between `G14`. Two values come from outside
-    the commit: `now()`, which is one clock reading for the whole request,
+    whatever maintenance ran in between `G14`, except the order of ties
+    `read:1` leaves unpromised across a change of identity scheme. Two values come
+    from outside the commit: `now()`, which is one clock reading for the whole request,
     and the vector of a `nearest` given text, which the embedding provider
     computes during the read.
 12. `read:12` A listing or comparison returned in pages answers every page

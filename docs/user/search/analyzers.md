@@ -116,8 +116,9 @@ fallback, and its profile says which side ran. Keep such calls to node
 types whose text fits the latency you need.
 
 `match_terms($d.f, terms($q, mode: all | any, max_edits: n))` is true where
-every (`all`, the default) or some (`any`) distinct analyzed term of `$q` has
-a term in the value within `n` edits, `n` from 0 to 2, default 0. An edit
+every (`all`) or some (`any`) distinct analyzed term of `$q` has
+a term in the value within `n` edits, `n` from 0 to 2, default 0. `mode`
+has no default and is always written. An edit
 inserts, deletes or substitutes one character (a Unicode scalar value), so a
 swap of two neighboring characters costs two edits and `cafe` is one edit
 from `café`. There is no prefix rule and no tolerance by length. Repeating or

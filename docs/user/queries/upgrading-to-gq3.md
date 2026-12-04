@@ -191,7 +191,10 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   function and aggregate on [Functions and operators](functions.md)
   (`contains`, `starts_with`, `match_terms`, `terms`, `now`, `lower`,
   `length`, `left`, `round`, `size`, `cast`, …), `let`, `from`, `optional`,
-  `exists` and `not`. A write's name is not checked.
+  `exists` and `not`. A write's name is not checked. The list is fixed: a
+  function a later release adds never refuses a read named after it. In that
+  read's file the name stays the read's, and lint warns that it hides the
+  function.
 - Keywords and function names are read in any letter case, and `case … end`,
   `||`, `<>` and single-quoted strings are accepted as other spellings of
   `if`, `concat`, `!=` and double-quoted strings
