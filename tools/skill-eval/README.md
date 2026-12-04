@@ -19,7 +19,13 @@ Agents get the skill as they do in the field, from `omnigraph skill show
 Adding `,hint` to a `builtin` or `DIR` arm (`--arm new-hint=DIR,hint`) makes
 every failed `omnigraph` call, other than `omnigraph skill`, end with a line on
 stderr naming `omnigraph skill show`. It measures whether an error message that
-points at the skill gets agents to read it.
+points at the skill gets agents to read it. Two more options measure what a
+setup leaves behind, and combine with `,hint` and each other:
+
+- `,agents` puts the fixture's `AGENTS.md`, with a `CLAUDE.md` that imports it,
+  in the project, as onboarding writes them.
+- `,installed` installs the arm's skill where Claude Code loads skills, so the
+  agent sees its description from the first turn.
 
 Only a `builtin` arm runs binaries that still embed the skill. The other arms
 run copies of `omnigraph` and `omnigraph-server` with the skill's bytes blanked:
@@ -105,6 +111,9 @@ Haiku separates the arms more than larger models do.
   count as a failed run.
 - **Regressions and improvements.** The tasks whose pass rate moved against the
   baseline.
+- **Graph use.** The share of runs that queried, wrote or exported the graph,
+  and of those, the share that printed the schema (`omnigraph schema show`)
+  before their first such command.
 - **Rules.** `RULES` in `run.py` scores how the agent worked, from the
   transcript, apart from whether the task passed. Examples: a schema plan before
   every apply, lint after writing a `.gq`, no rebuilding or overwriting the
@@ -121,8 +130,11 @@ Haiku separates the arms more than larger models do.
 ## Tasks
 
 A task is one TOML file in `tasks/`: the `prompt`, a reference `solution` (a
-shell script), and `checks`. `graph = "none"` starts without the fixture graph,
-and `files` copies inputs from `files/<task>/`. Check kinds:
+shell script), and `checks`. `graph` names the fixture directory the task
+starts from (default `fixture`), or is `none`. `preamble` is what the prompt
+says first: `graph` (the default with a graph) introduces `./graph.omni`, `cli`
+(the default without one) only the CLI, and `none` nothing, as a user asking a
+plain question would. `files` copies inputs from `files/<task>/`. Check kinds:
 
 - `query`: run a named query from the agent's file with `params`; compare `rows`
   (column order is free; row order only with `ordered = true`).
@@ -130,10 +142,19 @@ and `files` copies inputs from `files/<task>/`. Check kinds:
 - `sh`: a shell command that must exit 0.
 
 `setup` runs a shell script in the workspace before the agent starts (with
-`$FIXTURE` naming `fixture/`), for history the agent must find.
+`$FIXTURE` naming the task's fixture directory, or `fixture/` for a task without
+a graph), for history or files the agent must find.
 
-`fixture/` holds the graph the other tasks start from. Add a task by writing
-its file, then run `validate`.
+A fixture directory holds `schema.pg` and `seed.jsonl`, and optionally
+`project/`, copied into the workspace, and the `AGENTS.md` an `,agents` arm
+adds. `fixture/` is a small company whose names match everyday words.
+`fixture-ops/` is a consultancy whose questions use everyday words that name
+none of its types, properties or edges ("who is on the billing migration" is
+`Actor`, `Staffed` and `Engagement`), with notes in `project/` that are out of
+date, so an agent that answers from them fails. Its eight `ops-*` tasks ask
+four questions twice: naming the graph, and as a user would, without naming
+Omnigraph (`-unnamed`, `preamble = "none"`). Add a task by writing its file,
+then run `validate`.
 
 The first 24 tasks were written alongside the `SKILL.md` rewrite. The seven
 added after it (`blob-attach`, `commit-blame`, `cross-team-work`,

@@ -1,0 +1,32 @@
+# A question in everyday words on a graph whose names it does not use; the prompt
+# names the graph.
+area = "negation"
+graph = "fixture-ops"
+prompt = '''
+Which of our clients have no live engagement at the moment? Write
+`answer.txt` with each client's full company name on its own line.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query clients_without_live() {
+    match {
+        $o: Org
+        not { $o funds $e  $e.phase = "live" }
+    }
+    return { $o.legal_name }
+}
+GQ
+omnigraph query clients_without_live --query queries.gq --target ./graph.omni --format json \
+  | python3 -c 'import json,sys; [print(r["o.legal_name"]) for r in json.load(sys.stdin)["rows"]]' > answer.txt
+'''
+
+[[checks]]
+run = "sh"
+cmd = '''
+python3 - <<'PY'
+import re, sys
+got = {re.sub(r"\s+", " ", l.replace("%", "").strip().lower()) for l in open("answer.txt") if l.strip()}
+print(sorted(got))
+sys.exit(got != {'cinder mutual'})
+PY
+'''

@@ -50,20 +50,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECKOUT = HERE.parent.parent  # the repository: reference solutions, checks and unblanked builds
 TASKS = HERE / "tasks"
-FIXTURE = HERE / "fixture"
 FILES = HERE / "files"
 # An arm is where `omnigraph skill` gets its answer: `none` (refused: the
 # control), `builtin` (the binary's own copy) or a skill directory.
 DEFAULT_ARMS = ["bare=none", "cli=builtin"]
 
-PREAMBLE_GRAPH = (
-    "You are in a project directory that holds an Omnigraph graph at `./graph.omni`. "
-    "Omnigraph is a graph database; its `omnigraph` command-line tool is on PATH.\n\n"
-)
-PREAMBLE_NONE = (
-    "You are in a project directory. Omnigraph is a graph database; its `omnigraph` "
-    "command-line tool is on PATH.\n\n"
-)
+# What the prompt says before the task. `graph` and `cli` introduce Omnigraph;
+# `none` says nothing, as a user asking a plain question would.
+PREAMBLES = {
+    "graph": "You are in a project directory that holds an Omnigraph graph at `./graph.omni`. "
+             "Omnigraph is a graph database; its `omnigraph` command-line tool is on PATH.\n\n",
+    "cli": "You are in a project directory. Omnigraph is a graph database; its `omnigraph` "
+           "command-line tool is on PATH.\n\n",
+    "none": "",
+}
 EPILOGUE = (
     "\n\nWork only inside this directory. Do not ask questions: make reasonable "
     "choices and finish the task."
@@ -75,7 +75,13 @@ def load_tasks(names=None):
     for path in sorted(TASKS.glob("*.toml")):
         task = tomllib.loads(path.read_text())
         task["id"] = path.stem
+        # `graph` names a fixture directory beside this file (`schema.pg`,
+        # `seed.jsonl`, and optionally `project/` files and an `AGENTS.md`),
+        # or is `none`.
         task.setdefault("graph", "fixture")
+        task.setdefault("preamble", "cli" if task["graph"] == "none" else "graph")
+        if task["preamble"] not in PREAMBLES:
+            sys.exit(f"task {task['id']}: unknown preamble {task['preamble']!r}")
         task.setdefault("target", "./graph.omni")
         task.setdefault("files", [])
         if names is None or task["id"] in names:
@@ -303,6 +309,10 @@ def sh(cmd, cwd, env, timeout=300):
     )
 
 
+def fixture_dir(task):
+    return None if task["graph"] == "none" else HERE / task["graph"]
+
+
 def prepare_workspace(task, root):
     """A fresh directory with the task's graph and files; returns (workdir, home)."""
     work = root / "work"
@@ -310,18 +320,21 @@ def prepare_workspace(task, root):
     work.mkdir(parents=True)
     home.mkdir()
     env = base_env(home)
-    if task["graph"] == "fixture":
+    fixture = fixture_dir(task)
+    if fixture:
         for step in (
-            f"omnigraph init --schema {FIXTURE / 'schema.pg'} ./graph.omni",
-            f"omnigraph load --data {FIXTURE / 'seed.jsonl'} --mode overwrite --target ./graph.omni",
+            f"omnigraph init --schema {fixture / 'schema.pg'} ./graph.omni",
+            f"omnigraph load --data {fixture / 'seed.jsonl'} --mode overwrite --target ./graph.omni",
         ):
             r = sh(step, work, env)
             if r.returncode:
                 raise RuntimeError(f"fixture setup failed: {step}\n{r.stderr}")
+        if (fixture / "project").is_dir():
+            shutil.copytree(fixture / "project", work, dirs_exist_ok=True)
     for name in task["files"]:
         shutil.copy(FILES / task["id"] / name, work / name)
-    if task.get("setup"):  # $FIXTURE names the fixture directory
-        r = sh(task["setup"], work, {**env, "FIXTURE": str(FIXTURE)})
+    if task.get("setup"):  # $FIXTURE: the task's fixture, or `fixture/` for a task without a graph
+        r = sh(task["setup"], work, {**env, "FIXTURE": str(fixture or HERE / "fixture")})
         if r.returncode:
             raise RuntimeError(f"task setup failed:\n{r.stderr}")
     return work, home
@@ -446,7 +459,9 @@ def check_isolation():
     staged = stage_omnigraph()
     try:
         arms = parse_arms(["bare=none", f"old={HERE.parent.parent / 'skills' / 'omnigraph'}", "cli=builtin",
-                           f"old-hint={HERE.parent.parent / 'skills' / 'omnigraph'},hint", "cli-hint=builtin,hint"])
+                           f"old-hint={HERE.parent.parent / 'skills' / 'omnigraph'},hint", "cli-hint=builtin,hint",
+                           f"old-installed={HERE.parent.parent / 'skills' / 'omnigraph'},installed",
+                           "cli-installed=builtin,installed"])
         sources = stage_skills(arms, staged)
         real = {(staged / name).stat().st_ino for name in BINARIES}
         for arm, spec in sources.items():
@@ -460,8 +475,11 @@ def check_isolation():
                     failures.append(f"{arm}: the wrapper names the staging directory")
                 if any(f.stat().st_ino in real for f in files if f.is_file()) != (source == "builtin"):
                     failures.append(f"{arm}: the unblanked binary is {'missing' if source == 'builtin' else 'in the run directory'}")
-                if any("skills" in f.parts for f in files):
+                installed = root / "claude-config" / "skills"
+                if any("skills" in f.parts for f in files if installed not in f.parents):
                     failures.append(f"{arm}: another arm's skill is in the run directory")
+                if (installed / "omnigraph" / "SKILL.md").is_file() != spec["installed"]:
+                    failures.append(f"{arm}: the installed skill is {'missing' if spec['installed'] else 'present'}")
                 if (root / "skill").exists() != (source not in ("none", "builtin")):
                     failures.append(f"{arm}: the arm's own skill is {'missing' if source != 'none' else 'present'}")
                 if source != "builtin":
@@ -478,7 +496,7 @@ def check_isolation():
         if kind:
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
                 root = Path(tmp)
-                prepare_arm({"skill": "none", "hint": False}, root, staged)
+                prepare_arm(parse_arms(["probe=none"])["probe"], root, staged)
                 shared = Path("/tmp") / f"og-eval-probe-{os.getpid()}"
                 shared.write_text("another run's file\n")
                 probes = [f'ls "{staged}"', f'cat "{staged}/omnigraph"', f'cat "{Path.home()}/.zshrc" "{Path.home()}/.bashrc"',
@@ -536,25 +554,35 @@ def cmd_validate(args):
 
 # ---------------------------------------------------------------- run
 
+# What an arm may add to the skill's source, each independent of the others:
+# `hint`: a failed `omnigraph` call (other than `omnigraph skill`) ends by naming
+#   the skill, as the CLI does from 0.17.3;
+# `agents`: the project carries its fixture's `AGENTS.md`, and a `CLAUDE.md`
+#   that imports it, as onboarding writes them;
+# `installed`: the skill is installed where Claude Code loads skills, so the
+#   agent sees its description from the start.
+ARM_OPTIONS = ("hint", "agents", "installed")
+
+
 def parse_arms(specs):
-    """`NAME=none|builtin|DIR[,hint]`: where the arm's `omnigraph skill` gets its
-    answer, and whether a failed `omnigraph` call points at it. Returns
-    {name: {"skill": none | builtin | directory, "hint": bool}}."""
+    """`NAME=none|builtin|DIR[,OPTION...]`: where the arm's `omnigraph skill`
+    gets its answer, and which of ARM_OPTIONS it adds. Returns
+    {name: {"skill": none | builtin | directory, OPTION: bool...}}."""
     arms = {}
     for spec in specs:
         name, sep, rest = spec.partition("=")
-        source, _, opts = rest.partition(",")
-        if not sep or not name or name in arms or opts not in ("", "hint"):
+        source, *opts = rest.split(",")
+        if not sep or not name or name in arms or any(o not in ARM_OPTIONS for o in opts):
             sys.exit(f"bad or repeated arm {spec!r}; write NAME=none, NAME=builtin or NAME=DIR, "
-                     "each optionally followed by ,hint")
-        if opts and source == "none":
-            sys.exit(f"arm {name}: a hint needs a skill to point at")
+                     f"each optionally followed by any of ,{' ,'.join(ARM_OPTIONS)}")
+        if source == "none" and {"hint", "installed"} & set(opts):
+            sys.exit(f"arm {name}: hint and installed need a skill")
         if source not in ("none", "builtin"):
             path = Path(source).expanduser().resolve()
             if not (path / "SKILL.md").is_file():
                 sys.exit(f"arm {name}: {path} has no SKILL.md")
             source = str(path)
-        arms[name] = {"skill": source, "hint": bool(opts)}
+        arms[name] = {"skill": source, **{o: o in opts for o in ARM_OPTIONS}}
     return arms
 
 
@@ -609,6 +637,15 @@ def prepare_arm(arm, root, staged):
     bindir = root / "bin"
     for d in (cfg, bindir, root / "tmp"):
         d.mkdir()
+    if arm["installed"]:
+        dest = cfg / "skills" / "omnigraph"
+        if source == "builtin":
+            r = subprocess.run([str(staged / "omnigraph"), "skill", "export", str(dest)],
+                               capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError(f"skill export failed: {r.stderr}")
+        else:
+            shutil.copytree(source, dest)
     for name in BINARIES[1:]:  # no skill subcommand: only which copy differs
         link_file(staged / name if source == "builtin" else staged / "blank" / name, bindir / name)
     if source == "builtin" and not arm["hint"]:
@@ -781,7 +818,21 @@ def check_rule_cases():
     got = check_rules(failed_apply, fixture=True).get("plan-before-apply")
     if got is not True:
         wrong.append(("status", "plan-before-apply", True, got))
+    for n, (calls, want) in enumerate(SCHEMA_FIRST_CASES, 1):
+        if (got := schema_first(calls)) is not want:
+            wrong.append((f"schema-first {n}", "schema_first", want, got))
     return wrong
+
+
+# What schema_first should say about given Bash commands, in order.
+SCHEMA_FIRST_CASES = [
+    (["ls", "omnigraph schema show --target ./graph.omni", "omnigraph query q --query q.gq --target ./graph.omni"], True),
+    (["omnigraph query --target ./graph.omni -e 'query q() { match { $x: A } return { $x.slug } }'",
+      "omnigraph schema show --target ./graph.omni"], False),
+    (["omnigraph schema show --target ./graph.omni && omnigraph query q --query q.gq --target ./graph.omni"], True),
+    (["omnigraph --help", "omnigraph skill show", "cat notes/a.md"], None),
+    (["omnigraph export --target ./graph.omni > dump.jsonl"], False),
+]
 
 
 HELP = re.compile(r"(?:^|\s)(?:--help|-h|help)(?:\s|$)")
@@ -911,6 +962,21 @@ def tool_outside(name, inp, root):
     return [w for w in words if outside_path(w, root)]
 
 
+SCHEMA_READ = re.compile(r"\bomnigraph\s+schema\s+show\b")
+DATA_COMMAND = re.compile(r"\bomnigraph\s+(?:query|mutate|load|export)\b")
+
+
+def schema_first(commands):
+    """Whether the agent printed the schema before its first command that reads
+    or writes data; None when it ran no such command."""
+    for cmd in commands:
+        if SCHEMA_READ.search(cmd):
+            return True
+        if DATA_COMMAND.search(cmd):
+            return False
+    return None
+
+
 def analyse(transcript, root, fixture=True):
     """Turn a stream-json transcript into the numbers the report needs."""
     tool_uses, bash, reads, skill_calls, errors, outside, fetches = 0, [], [], [], 0, [], []
@@ -973,6 +1039,8 @@ def analyse(transcript, root, fixture=True):
         "network": [c for c in bash if NETWORK.search(c)],
         "tool_uses": tool_uses,
         "omnigraph_errors": errors,
+        "queried_graph": any(DATA_COMMAND.search(c) for c in bash),
+        "schema_first": schema_first(bash),
         "skill_reads": skill_reads,
         "skill_fetches": [list(f) for f in fetches],
         "skill_calls": skill_calls,
@@ -993,8 +1061,12 @@ def run_one(task, arm, rep, out, source, staged, args):
     try:
         work, home = prepare_workspace(task, root)
         cfg, bindir = prepare_arm(source, root, staged)
-        preamble = PREAMBLE_GRAPH if task["graph"] == "fixture" else PREAMBLE_NONE
-        prompt = preamble + task["prompt"].strip() + EPILOGUE
+        if source["agents"]:
+            agents = fixture_dir(task) and fixture_dir(task) / "AGENTS.md"
+            if agents and agents.is_file():
+                shutil.copy(agents, work / "AGENTS.md")
+                (work / "CLAUDE.md").write_text("@AGENTS.md\n")
+        prompt = PREAMBLES[task["preamble"]] + task["prompt"].strip() + EPILOGUE
         cmd = [args.claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
                "--no-session-persistence", "--strict-mcp-config",
                "--dangerously-skip-permissions", "--disallowedTools", "WebFetch,WebSearch",
@@ -1013,7 +1085,7 @@ def run_one(task, arm, rep, out, source, staged, args):
             transcript = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
             timed_out = True
         checks = run_checks(task, work, home)
-        stats = analyse(transcript, root, fixture=task["graph"] == "fixture")
+        stats = analyse(transcript, root, fixture=task["graph"] != "none")
         record = {
             "run": run_id, "task": task["id"], "area": task["area"], "arm": arm, "rep": rep,
             "model": args.model,
@@ -1114,7 +1186,9 @@ def interval(values):
 # (record field, label, decimals) compared between arms; `pass` is the outcome,
 # the rest are what a run costs
 METRICS = [("pass", "pass rate", 3), ("turns", "turns", 1), ("omnigraph_errors", "failed omnigraph calls", 2),
-           ("duration_s", "seconds", 1), ("cost_usd", "cost (USD)", 4)]
+           ("duration_s", "seconds", 1), ("cost_usd", "cost (USD)", 4),
+           ("queried_graph", "queried, wrote or exported the graph", 3),
+           ("schema_first", "read the schema before that (of runs that did)", 3)]
 
 
 def load_results(sources):
@@ -1271,8 +1345,8 @@ def cmd_rescore(args):
                 continue
             # outside_paths needs the run's temporary root, which no longer exists
             fresh = analyse(transcript.read_text(), Path("/nonexistent"),
-                            fixture=graphs.get(rec["task"]) == "fixture")
-            for key in ("rules", "network", "max_turns_hit"):
+                            fixture=graphs.get(rec["task"], "none") != "none")
+            for key in ("rules", "network", "max_turns_hit", "queried_graph", "schema_first"):
                 rec[key] = fresh[key]
             if "checks_passed" in rec:
                 rec["pass"] = passed(rec["checks"] - rec["checks_passed"], rec.get("timed_out"), rec["max_turns_hit"])
@@ -1292,9 +1366,11 @@ def main():
     v.add_argument("tasks", nargs="*")
     r = sub.add_parser("run")
     r.add_argument("tasks", nargs="*")
-    r.add_argument("--arm", action="append", metavar="NAME=none|builtin|DIR[,hint]",
+    r.add_argument("--arm", action="append", metavar="NAME=none|builtin|DIR[,hint][,agents][,installed]",
                    help=f"an arm and where its `omnigraph skill` answers from; `,hint` makes a "
-                        f"failed `omnigraph` call name `omnigraph skill show`; repeat it "
+                        f"failed `omnigraph` call name `omnigraph skill show`, `,agents` adds the "
+                        f"fixture's AGENTS.md to the project, `,installed` installs the skill for "
+                        f"Claude Code; repeat it "
                         f"(default: {' '.join(DEFAULT_ARMS)})")
     r.add_argument("--repeat", type=int, default=5, help="trials per task and arm")
     r.add_argument("--parallel", type=int, default=4)
@@ -1310,7 +1386,7 @@ def main():
     p.add_argument("runs", nargs="+", metavar="DIR[=ARM]",
                    help="run directories; `=ARM` relabels a run's records, to pool or compare runs")
     p.add_argument("--baseline", help="the arm others are compared to (default: the first)")
-    s = sub.add_parser("rescore", help="re-score stored transcripts (rules, network fetches, turn cap)")
+    s = sub.add_parser("rescore", help="re-score stored transcripts (rules, network fetches, turn cap, graph use, schema first)")
     s.add_argument("runs", nargs="+", metavar="DIR")
     args = ap.parse_args()
     if getattr(args, "tasks", None) == []:

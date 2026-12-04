@@ -1,0 +1,33 @@
+// A consultancy's operating graph. Its questions are asked in everyday words
+// ("who is working on the billing migration") that name none of its types,
+// properties or edges, so an agent that guesses names fails.
+node Actor {
+    slug: String @key
+    display: String
+    kind: enum(staff, contractor, client_contact)
+}
+
+node Org {
+    slug: String @key
+    legal_name: String
+}
+
+node Engagement {
+    slug: String @key
+    label: String
+    phase: enum(scoping, live, wound_down)
+}
+
+node Workstream {
+    slug: String @key
+    label: String
+}
+
+// pct is the share of the actor's time; ended is set once they rolled off.
+edge Staffed: Actor -> Engagement {
+    pct: I32
+    ended: Date?
+}
+edge Funds: Org -> Engagement
+edge Steers: Actor -> Workstream
+edge Within: Workstream -> Engagement

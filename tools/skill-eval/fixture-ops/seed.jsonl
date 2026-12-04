@@ -1,0 +1,35 @@
+{"type": "Actor", "data": {"slug": "dana", "display": "Dana Whitfield", "kind": "staff"}}
+{"type": "Actor", "data": {"slug": "kofi", "display": "Kofi Mensah", "kind": "staff"}}
+{"type": "Actor", "data": {"slug": "priya", "display": "Priya Raman", "kind": "staff"}}
+{"type": "Actor", "data": {"slug": "tom", "display": "Tom Okafor", "kind": "contractor"}}
+{"type": "Actor", "data": {"slug": "lena", "display": "Lena Vogt", "kind": "staff"}}
+{"type": "Actor", "data": {"slug": "mara", "display": "Mara Quist", "kind": "client_contact"}}
+{"type": "Org", "data": {"slug": "acme", "legal_name": "Acme Freight Ltd"}}
+{"type": "Org", "data": {"slug": "borealis", "legal_name": "Borealis Health"}}
+{"type": "Org", "data": {"slug": "cinder", "legal_name": "Cinder Mutual"}}
+{"type": "Engagement", "data": {"slug": "billing", "label": "Billing platform migration", "phase": "live"}}
+{"type": "Engagement", "data": {"slug": "retention", "label": "Data retention programme", "phase": "live"}}
+{"type": "Engagement", "data": {"slug": "claims", "label": "Claims intake redesign", "phase": "wound_down"}}
+{"type": "Engagement", "data": {"slug": "pricing", "label": "Pricing review", "phase": "scoping"}}
+{"type": "Workstream", "data": {"slug": "ws-policy", "label": "Retention policy"}}
+{"type": "Workstream", "data": {"slug": "ws-archive", "label": "Cold archive build"}}
+{"type": "Workstream", "data": {"slug": "ws-cutover", "label": "Billing cutover"}}
+{"edge": "Staffed", "from": "dana", "to": "billing", "data": {"pct": 60}}
+{"edge": "Staffed", "from": "kofi", "to": "billing", "data": {"pct": 40}}
+{"edge": "Staffed", "from": "priya", "to": "billing", "data": {"pct": 50, "ended": "2026-08-31"}}
+{"edge": "Staffed", "from": "tom", "to": "billing", "data": {"pct": 50, "ended": "2026-07-15"}}
+{"edge": "Staffed", "from": "kofi", "to": "retention", "data": {"pct": 50}}
+{"edge": "Staffed", "from": "lena", "to": "retention", "data": {"pct": 80}}
+{"edge": "Staffed", "from": "dana", "to": "retention", "data": {"pct": 20}}
+{"edge": "Staffed", "from": "priya", "to": "claims", "data": {"pct": 100, "ended": "2026-10-01"}}
+{"edge": "Staffed", "from": "priya", "to": "pricing", "data": {"pct": 20}}
+{"edge": "Funds", "from": "acme", "to": "billing"}
+{"edge": "Funds", "from": "borealis", "to": "retention"}
+{"edge": "Funds", "from": "cinder", "to": "claims"}
+{"edge": "Funds", "from": "acme", "to": "pricing"}
+{"edge": "Steers", "from": "lena", "to": "ws-policy"}
+{"edge": "Steers", "from": "kofi", "to": "ws-archive"}
+{"edge": "Steers", "from": "dana", "to": "ws-cutover"}
+{"edge": "Within", "from": "ws-policy", "to": "retention"}
+{"edge": "Within", "from": "ws-archive", "to": "retention"}
+{"edge": "Within", "from": "ws-cutover", "to": "billing"}

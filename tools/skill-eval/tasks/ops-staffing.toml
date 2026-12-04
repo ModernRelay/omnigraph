@@ -1,0 +1,35 @@
+# A question in everyday words on a graph whose names it does not use; the prompt
+# names the graph.
+area = "staffing"
+graph = "fixture-ops"
+prompt = '''
+Who is working on the billing migration right now, and what share of their
+time does each of them give it? Write `answer.txt` with one line per person:
+their full name, a space, and the share as a whole-number percentage.
+'''
+solution = '''
+cat > queries.gq <<'GQ'
+query on_engagement($label: String) {
+    match {
+        $e: Engagement
+        $e.label = $label
+        $a $s:staffed $e
+        $s.ended is null
+    }
+    return { $a.display, $s.pct }
+}
+GQ
+omnigraph query on_engagement --query queries.gq --params '{"label":"Billing platform migration"}' --target ./graph.omni --format json \
+  | python3 -c 'import json,sys; [print(r["a.display"], r["s.pct"]) for r in json.load(sys.stdin)["rows"]]' > answer.txt
+'''
+
+[[checks]]
+run = "sh"
+cmd = '''
+python3 - <<'PY'
+import re, sys
+got = {re.sub(r"\s+", " ", l.replace("%", "").strip().lower()) for l in open("answer.txt") if l.strip()}
+print(sorted(got))
+sys.exit(got != {'kofi mensah 40', 'dana whitfield 60'})
+PY
+'''
