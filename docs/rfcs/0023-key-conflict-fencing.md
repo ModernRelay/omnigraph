@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - OmniGraph maintainers
 created: 2026-07-10
-updated: 2026-10-04
+updated: 2026-12-03
 discussion: null
 supersedes: []
 superseded_by: []
@@ -464,17 +464,19 @@ pending and unshadowed committed rows. Blob updates charge logical non-blob
 columns before fetching descriptor rows and use `BlobFile::size()` against the
 remaining budget before any payload read.
 
-Blob URI handling is deliberately mode-visible. The general keyed adapter's
-`MergeInsertBuilder` exposes no `WriteParams` hook, so keyed StrictInsert and
-Upsert cannot opt into `allow_external_blob_outside_bases`. The proven
-BranchMerge adapter does use `InsertBuilder`, but deliberately disables
-external references and rejects any descriptor that survived preparation so
-it has the same logical contract. Both paths sum declared external ranges (or
+Blob URI handling is deliberately mode-visible. Every keyed adapter, the
+general `MergeInsertBuilder` (through `with_params`, Lance 15) and the proven
+BranchMerge `InsertBuilder`, opts into `allow_external_blob_outside_bases` for
+one purpose: to store back a stored external reference the write carries
+without assigning it, unread (RFC 0033 §4.3). A URI the write supplies never
+reaches Lance as a reference; the proven adapter rejects any prepared
+descriptor that survived preparation. Both paths sum declared external ranges (or
 object sizes) across the input before reading payload bytes, reject an
 aggregate above 32 MiB, and materialize accepted URI cells into the staged blob
 data. Overwrite still accepts `WriteParams` and retains Lance's
-external-reference semantics. In short: keyed Append/Merge copy the referenced
-bytes; Overwrite keeps an external URI cell as a reference.
+external-reference semantics. In short: keyed Append/Merge copy the bytes of a
+URI the write supplies and keep a carried reference; Overwrite keeps an
+external URI cell as a reference.
 
 ### 5.2 Routing choice
 
@@ -830,9 +832,9 @@ boundary.
 
 The existing `blob_load_external_file_uri` cell proves Overwrite preserves an
 external URI reference.
-`branch_merge_with_external_blob_uri_materializes_payload` proves logical
-keyed load-Append accepts the same source by materializing its bytes and that
-the later proven filtered-insert merge preserves readable content. The
+`branch_merge_keeps_stored_external_references_unread_issue_1274` proves a
+merge carries the source branch's stored external references as they are
+stored, unread and under a denying policy. The
 oversized and multi-blob cells prove the descriptor-first size check occurs
 before payload reads; the blob interval reader's row-ID take/materialize path
 retains the same exact content and chunk limits as the ordinary-column path.
@@ -1253,6 +1255,12 @@ correctness cells are recorded in §11.2 and are green.
   chunks retain their exact v4 sidecar and return `RecoveryRequired` for any
   post-arm chunk conflict, even if it is the first chunk.
 - Read-set validation remains a separate required concurrency design.
+- 2026-12-03: keyed adapters store a carried stored external Blob reference
+  as it is (#1274). Superseded: §5.1's "`MergeInsertBuilder` exposes no
+  `WriteParams` hook, so keyed StrictInsert and Upsert cannot opt into
+  `allow_external_blob_outside_bases`" and "deliberately disables external
+  references"; §11.2's sentence on
+  `branch_merge_with_external_blob_uri_materializes_payload`.
 - Mutation/Load keyed tables stay single-transaction and fail pre-arm above
   8,192 rows or 32 MiB; BranchMerge alone may use a v4 chain, with the same
   per-chunk limits and at most 1,024 logical data transactions per table. Exact

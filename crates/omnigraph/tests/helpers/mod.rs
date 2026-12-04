@@ -858,8 +858,9 @@ pub fn s3_test_graph_uri(suite: &str) -> Option<String> {
 /// Append one `Document` row, id and title `ranged`, whose `content` is the
 /// external descriptor `s3://bucket/object` at offset 4, length 8, then
 /// publish that table head. No public write path creates a ranged descriptor,
-/// so the fixture writes it raw. The schema must be exactly
-/// `Document { title: String @key, content: Blob? }`. Returns the table URI.
+/// so the fixture writes it raw. The schema must be
+/// `Document { title: String @key, content: Blob? }`, plus any nullable
+/// properties, which the row leaves null. Returns the table URI.
 #[cfg(feature = "failpoints")]
 pub async fn seed_ranged_external_blob_row(db: &Omnigraph, uri: &str) -> String {
     write_ranged_external_blob_row(db, uri, 4, 8).await
@@ -924,24 +925,19 @@ async fn write_ranged_external_blob_row(
             .collect::<Vec<_>>(),
         logical_schema.metadata().clone(),
     ));
-    let mut field_names = schema
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str())
-        .collect::<Vec<_>>();
-    field_names.sort_unstable();
-    assert_eq!(
-        field_names,
-        ["__id", "content", "title"],
-        "ranged-descriptor fixture is physical-schema specific"
-    );
     let columns = schema
         .fields()
         .iter()
         .map(|field| match field.name().as_str() {
             "__id" | "title" => Arc::new(StringArray::from(vec!["ranged"])) as ArrayRef,
             "content" => descriptor.clone(),
-            other => panic!("unexpected ranged-descriptor fixture field {other}"),
+            other => {
+                assert!(
+                    field.is_nullable(),
+                    "the ranged-descriptor fixture leaves '{other}' null"
+                );
+                arrow_array::new_null_array(field.data_type(), 1)
+            }
         })
         .collect::<Vec<_>>();
     let batch = RecordBatch::try_new(schema, columns).unwrap();
