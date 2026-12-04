@@ -82,7 +82,7 @@ fn concurrent_block_refusals() {
         [
             "omnigraph-engine/local-filesystem without seams or scripted concurrent blocks",
             "finished without its entry 2 `put no_such_object_is_ever_written`",
-            "starved: neither an entry nor a request arrived for 2.0 s of wall time after entry 2 `start`",
+            "starved: neither an entry nor a request arrived for 4.0 s of wall time after entry 2 `start`",
         ]
     } else {
         [
@@ -984,7 +984,7 @@ fn prepared_store_under_dst_runs_a_concurrent_block_and_leaves_the_root_unchange
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
         .arg(&path)
-        .args(["--store", &uri, "--measure"])
+        .args(["--store", &uri, "--measure", "--jobs", "2"])
         .arg("--artifacts")
         .arg(dir.path())
         .output()
@@ -2152,5 +2152,128 @@ fn a_dealt_row_tampered_after_dealing_fails_the_block_naming_the_order() {
         "pass 0 of 2: step 1 ran its sessions in the order writer, tamper",
     ] {
         assert!(stderr.contains(needle), "missing `{needle}` in {stderr}");
+    }
+}
+
+/// `--jobs` is the worker processes in flight: a positive integer, given once.
+#[test]
+fn jobs_takes_a_positive_integer_once() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");
+    for (arguments, expected) in [
+        (vec!["--jobs"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "0"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "two"], "--jobs requires a positive integer"),
+        (
+            vec!["--jobs", "2", "--jobs", "2"],
+            "unknown or repeated option",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(&arguments)
+            .output()
+            .expect("run the runner with a --jobs spelling");
+        assert!(!output.status.success(), "accepted {arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+}
+
+/// A seed's two executions at once (`--jobs 2`) write the report that one
+/// after the other (`--jobs 1`) writes, for a passing case and for one whose
+/// assertion fails in every execution.
+#[cfg(tokio_unstable)]
+#[test]
+fn both_executions_at_once_write_the_report_of_one_after_the_other() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/two_seeds.gqt");
+    let text = std::fs::read_to_string(fixture).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, passes) in [("passing", true), ("failing", false)] {
+        let path = dir.path().join(format!("{name}.gqt"));
+        let bob = "{\"p.name\":\"bob\"}\n";
+        std::fs::write(
+            &path,
+            if passes {
+                text.clone()
+            } else {
+                text.replacen(bob, "", 1)
+            },
+        )
+        .unwrap();
+        let run = |jobs: &str| {
+            let artifacts = tempfile::tempdir().unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+                .arg(&path)
+                .args(["--jobs", jobs, "--artifacts"])
+                .arg(artifacts.path())
+                .output()
+                .expect("run the two-seed fixture");
+            assert_eq!(
+                output.status.success(),
+                passes,
+                "{name} at --jobs {jobs}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut summary = report(&output).1;
+            summary.as_object_mut().unwrap().remove("invocation_id");
+            summary
+        };
+        let (one_after_the_other, at_once) = (run("1"), run("2"));
+        assert_eq!(
+            one_after_the_other["attempts"].as_array().map(Vec::len),
+            Some(4),
+            "{name}: two seeds, two executions each: {one_after_the_other}"
+        );
+        assert_eq!(one_after_the_other, at_once, "{name}");
+    }
+}
+
+/// A seed whose executions outlast the file budget: the first is the timeout,
+/// and the second has no attempt and is reported not run, whether it was in
+/// flight beside the first or not.
+#[cfg(tokio_unstable)]
+#[test]
+fn file_deadline_ends_a_second_execution_in_flight() {
+    let case =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/outlasts_its_budget.gqt");
+    for jobs in ["1", "2"] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(["--jobs", jobs, "--artifacts"])
+            .arg(artifacts.path())
+            .output()
+            .expect("run the fixture that outlasts its budget");
+        let elapsed = started.elapsed();
+        assert!(
+            !output.status.success(),
+            "--jobs {jobs} finished 5000 commits in 5 s"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "--jobs {jobs}: the runner returned {elapsed:?} after a 5 s budget"
+        );
+        let summary = report(&output).1;
+        assert_eq!(summary["code"], "timeout", "--jobs {jobs}: {summary}");
+        let attempts = summary["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(attempts[0]["replay"], 0, "--jobs {jobs}: {summary}");
+        assert!(
+            attempts[0]["outcome"]["Err"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("timeout: worker exceeded wall-time budget")),
+            "--jobs {jobs}: {summary}"
+        );
+        let not_run = summary["not_run"].as_array().unwrap();
+        assert_eq!(not_run.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(
+            not_run[0]["execution"]["replay"], 1,
+            "--jobs {jobs}: {summary}"
+        );
+        assert_eq!(
+            not_run[0]["reason"]["kind"], "suppressed",
+            "--jobs {jobs}: {summary}"
+        );
     }
 }

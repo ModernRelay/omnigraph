@@ -1,0 +1,24 @@
+# issue: none
+--- runner
+timeout_ms: 5000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [7]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32?
+}
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+--- loop $i 1 5000
+--- mutate
+query bump_alice($n: I32) {
+    update Person set { age: $n } where name = "alice"
+}
+--- params
+{"n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
