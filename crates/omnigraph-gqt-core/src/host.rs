@@ -165,6 +165,10 @@ pub trait ExecutionHost: Sync {
 pub trait Observer: Sync {
     fn observe(&self, _value: impl FnOnce() -> String) {}
     fn record(&self, _kind: &str, _value: impl FnOnce() -> Value) {}
+    /// An inspected query step's explain document and the same run's profile
+    /// rows, once the run has them and before the step's expectations are
+    /// read; a writing observer keeps the pair beside its other artifacts.
+    fn document(&self, _ordinal: usize, _value: impl FnOnce() -> Value) {}
     fn begin_operation(&self, _value: impl FnOnce() -> Value) {}
     fn observe_query<E: Display>(&self, _result: &Result<QueryResult, E>, _ordered: bool) {}
     fn observe_fault(&self, _error: &OmniError) {}

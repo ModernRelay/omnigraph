@@ -2216,6 +2216,9 @@ fn both_executions_at_once_write_the_report_of_one_after_the_other() {
             );
             let mut summary = report(&output).1;
             summary.as_object_mut().unwrap().remove("invocation_id");
+            for attempt in summary["attempts"].as_array_mut().unwrap() {
+                attempt.as_object_mut().unwrap().remove("documents");
+            }
             summary
         };
         let (one_after_the_other, at_once) = (run("1"), run("2"));
@@ -2276,4 +2279,85 @@ fn file_deadline_ends_a_second_execution_in_flight() {
             "--jobs {jobs}: {summary}"
         );
     }
+}
+
+/// A case cannot read the runner's own output directory.
+#[test]
+fn artifacts_hold_a_document_per_inspected_query_step() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt");
+    let artifacts = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .arg("--artifacts")
+        .arg(artifacts.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, summary) = report(&output);
+    let attempts = summary["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let dir = Path::new(attempts[0]["documents"].as_str().unwrap());
+    assert_eq!(
+        dir,
+        artifacts
+            .path()
+            .join("documents/cost_decisions_made_again_from_counted_rows/attempt-1")
+    );
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "001-step-1.json",
+            "002-step-2.json",
+            "003-step-3.json",
+            "004-step-4.json"
+        ]
+    );
+    for (index, name) in names.iter().enumerate() {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(document["step"], index as u64 + 1, "{name}");
+        assert!(document["query"].is_string(), "{name}: {document}");
+        assert!(
+            document["explain"]["physical_plan"].is_object(),
+            "{name}: {document}"
+        );
+        assert!(
+            !document["explain"]["decisions"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{name}: {document}"
+        );
+        let profile = document["profile"].as_array().unwrap();
+        assert!(
+            profile.iter().any(|row| row["node"] == "Scan"),
+            "{name}: {document}"
+        );
+        if index < 3 {
+            assert!(
+                profile.iter().any(|row| row["node"] == "decision"),
+                "{name}: {document}"
+            );
+        }
+    }
+    let plain = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(report(&plain).1["attempts"][0].get("documents").is_none());
 }

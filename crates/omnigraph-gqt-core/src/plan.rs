@@ -27,7 +27,7 @@
 //! filter reads [a.state, b.state]
 //! hydrate $d: columns [body, title]
 //! decision access_path $d: hash_join
-//! decision expand_mode $s $d: csr
+//! decision expand_mode $s $d: csr, from 4 rows indexed_scan
 //! pass projection_pushdown
 //! not pass aggregate_pushdown
 //! validation scope exact_subset
@@ -35,7 +35,10 @@
 //!
 //! A `ran` claim names the side of the node's declared switch that ran,
 //! read from the execution report of the same run (the last attempt of the
-//! node's row), joined to the explain row by the node's `id`.
+//! node's row), joined to the explain row by the node's `id`. A `decision`
+//! line's `from <n> rows <choice>` reads the same run's profile: the rows it
+//! counted for the node the decision's row estimate stands for, and what the
+//! pass's rule chooses from them.
 
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_planner::ValidationScope;
@@ -45,7 +48,7 @@ use serde_json::Value;
 use crate::load_plan::PipelineClaim;
 use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -63,6 +66,17 @@ const DECISIONS: [(&str, &[&str], &[&str]); 4] = [
     ("anti_join_strategy", &["outer_var"], &ANTI_JOIN_STRATEGIES),
     ("late_materialization", &["binding"], &["early", "late"]),
 ];
+const DECISION_FORM: &str =
+    "claims `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`";
+
+/// What a `decision` line claims of the run: the rows it counted for the
+/// node the decision's row estimate stands for, and the choice of the pass's
+/// rule from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct FromActualRows {
+    rows: u64,
+    chosen: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AggregateClaim {
@@ -223,11 +237,13 @@ pub(crate) enum PlanLine {
         columns: Vec<String>,
     },
     /// Every record of the cost decision `pass` that holds each `keyed`
-    /// binding under its record key chose `chosen`.
+    /// binding under its record key chose `chosen`; with `again`, the run's
+    /// profile made each again from that many drained rows, with that choice.
     Decision {
         pass: String,
         keyed: Vec<(String, String)>,
         chosen: String,
+        again: Option<FromActualRows>,
     },
     /// The optimizer pass `name` fired, or did not when `negated`.
     Pass {
@@ -477,9 +493,7 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
             continue;
         }
         if let Some(rest) = line.strip_prefix("decision ") {
-            let (selector, chosen) = rest
-                .split_once(':')
-                .ok_or_else(|| refused("claims `decision <pass> $var[ $var]: <choice>`"))?;
+            let (selector, claim) = rest.split_once(':').ok_or_else(|| refused(DECISION_FORM))?;
             let mut words = selector.split_whitespace();
             let pass = words.next().unwrap_or_default();
             let Some((_, keys, choices)) = DECISIONS.iter().find(|(name, ..)| *name == pass) else {
@@ -498,14 +512,33 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 .zip(keys.iter())
                 .map(|(binding, key)| (key.to_string(), binding.to_string()))
                 .collect();
-            let chosen = chosen.trim();
-            if !choices.contains(&chosen) {
+            let (chosen, again) = match claim.split_once(',') {
+                None => (claim.trim(), None),
+                Some((chosen, again)) => {
+                    let again = match again.split_whitespace().collect::<Vec<_>>()[..] {
+                        ["from", rows, "rows", choice] => {
+                            rows.parse().ok().map(|rows| (rows, choice))
+                        }
+                        _ => None,
+                    };
+                    (
+                        chosen.trim(),
+                        Some(again.ok_or_else(|| refused(DECISION_FORM))?),
+                    )
+                }
+            };
+            let known = |choice: &str| choices.contains(&choice);
+            if !known(chosen) || again.is_some_and(|(_, choice)| !known(choice)) {
                 return Err(refused(&format!("names a choice of `{pass}`: {choices:?}")));
             }
             lines.push(PlanLine::Decision {
                 pass: pass.to_string(),
                 keyed,
                 chosen: chosen.to_string(),
+                again: again.map(|(rows, choice)| FromActualRows {
+                    rows,
+                    chosen: choice.to_string(),
+                }),
             });
             continue;
         }
@@ -1705,9 +1738,27 @@ pub(crate) fn validate_decisions(explain: &Value, report: &Report) -> Result<(),
     Ok(())
 }
 
+/// The records among `records` (an explain document's `decisions`, or the
+/// `decision` rows of a run's profile) that `pass` made for `keyed`.
+fn decisions_of<'r>(
+    records: &'r [Value],
+    pass: &str,
+    keyed: &[(String, String)],
+) -> Vec<&'r Value> {
+    records
+        .iter()
+        .filter(|record| record["pass"] == *pass)
+        .filter(|record| {
+            keyed
+                .iter()
+                .all(|(key, binding)| record[key.as_str()] == *binding)
+        })
+        .collect()
+}
+
 /// The first line the explain document contradicts, spelled with what the
-/// document holds instead; a `ran` claim reads `report`, the execution
-/// report of the run the document belongs to.
+/// document holds instead; a `ran` claim reads `report`, the same run's
+/// execution report, and a `from` its profile's `decision` rows, held there.
 pub(crate) fn plan_mismatch(
     lines: &[PlanLine],
     explain: &Value,
@@ -1902,21 +1953,13 @@ pub(crate) fn plan_mismatch(
                 pass,
                 keyed,
                 chosen,
+                again,
             } => {
                 let bindings: Vec<&str> =
                     keyed.iter().map(|(_, binding)| binding.as_str()).collect();
                 let what = format!("`{pass}` decision for `${}`", bindings.join(" $"));
-                let planned: Vec<&Value> = explain["decisions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|record| record["pass"] == *pass)
-                    .filter(|record| {
-                        keyed
-                            .iter()
-                            .all(|(key, binding)| record[key.as_str()] == *binding)
-                    })
-                    .collect();
+                let planned = explain["decisions"].as_array();
+                let planned = decisions_of(planned.map_or(&[][..], Vec::as_slice), pass, keyed);
                 if planned.is_empty() {
                     return Some(format!("expect plan: the document records no {what}"));
                 }
@@ -1925,6 +1968,34 @@ pub(crate) fn plan_mismatch(
                         "expect plan: the {what} chose {}, expected `{chosen}`",
                         other["chosen"]
                     ));
+                }
+                let Some(again) = again else {
+                    continue;
+                };
+                let Some(report) = report else {
+                    return Some(format!(
+                        "expect plan: `from` on the {what} needs the profile of the run"
+                    ));
+                };
+                let made_again = decisions_of(&report.decisions, pass, keyed);
+                if made_again.is_empty() {
+                    return Some(format!(
+                        "expect plan: the run's profile holds no {what}: no one node's rows made it, or the run did not poll that node"
+                    ));
+                }
+                for row in made_again {
+                    let (rows, choice) = (&row["actual_rows"], &row["chosen_from_actual_rows"]);
+                    if row["drained"] != true {
+                        return Some(format!(
+                            "expect plan: the run did not read the node of the {what} to its end: its {rows} rows are a lower bound, which no line claims"
+                        ));
+                    }
+                    if *rows != again.rows || *choice != again.chosen {
+                        return Some(format!(
+                            "expect plan: from {rows} rows the {what} is {choice}, expected `from {} rows {}`",
+                            again.rows, again.chosen
+                        ));
+                    }
                 }
             }
             PlanLine::Sort { tiebreak } => {
@@ -3377,6 +3448,7 @@ mod tests {
                 pass: "access_path".to_string(),
                 keyed: vec![("binding".to_string(), "d".to_string())],
                 chosen: "hash_join".to_string(),
+                again: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -3410,9 +3482,84 @@ mod tests {
             "decision expand_mode $s: csr",
             "decision access_path $d: csr",
             "decision access_path $d: hash_join csr",
+            "decision access_path $d: hash_join, from one rows id_lookup",
+            "decision access_path $d: hash_join, from 1 id_lookup",
+            "decision access_path $d: hash_join, from 1 rows csr",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
+    }
+
+    /// A `from` clause's failing directions are a step's failure, which no
+    /// `expect` form pins.
+    #[test]
+    fn decision_from_clauses_read_the_profile_rows() {
+        let record = json!({"pass": "access_path", "rows_of": 1, "binding": "d",
+            "table": "node:Doc", "chosen": "hash_join", "input_rows": 4, "table_rows": 40});
+        let explain = json!({"decisions": [
+            record.clone(),
+            {"pass": "expand_mode", "rows_of": 0, "src": "s", "dst": "d", "chosen": "indexed_scan"},
+        ]});
+        let mut made_again = record;
+        made_again["actual_rows"] = json!(1);
+        made_again["drained"] = json!(true);
+        made_again["chosen_from_actual_rows"] = json!("id_lookup");
+        let mut report = Report::default();
+        report.decisions = vec![made_again.clone()];
+        let claim = "decision access_path $d: hash_join, from 1 rows id_lookup";
+        let lines = parse_plan_body(&[(0, claim)]).unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::Decision {
+                pass: "access_path".to_string(),
+                keyed: vec![("binding".to_string(), "d".to_string())],
+                chosen: "hash_join".to_string(),
+                again: Some(FromActualRows {
+                    rows: 1,
+                    chosen: "id_lookup".to_string(),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_plan_body(&[(
+                0,
+                "decision access_path $d: hash_join,  from  1  rows  id_lookup"
+            )])
+            .unwrap(),
+            lines,
+            "the words of the clause are separated by any whitespace"
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
+        assert!(
+            check(&lines, &explain)
+                .unwrap()
+                .contains("needs the profile of the run")
+        );
+        for (claim, message) in [
+            (
+                "decision access_path $d: hash_join, from 2 rows id_lookup",
+                "from 1 rows the `access_path` decision for `$d` is \"id_lookup\"",
+            ),
+            (
+                "decision access_path $d: hash_join, from 1 rows hash_join",
+                "expected `from 1 rows hash_join`",
+            ),
+            (
+                "decision expand_mode $s $d: indexed_scan, from 4 rows csr",
+                "profile holds no `expand_mode` decision for `$s $d`",
+            ),
+        ] {
+            let lines = parse_plan_body(&[(0, claim)]).unwrap();
+            let mismatch = plan_mismatch(&lines, &explain, Some(&report)).unwrap();
+            assert!(mismatch.contains(message), "{claim}: {mismatch}");
+        }
+        made_again["drained"] = json!(false);
+        report.decisions = vec![made_again];
+        assert!(
+            plan_mismatch(&lines, &explain, Some(&report))
+                .unwrap()
+                .contains("its 1 rows are a lower bound")
+        );
     }
 
     #[test]
