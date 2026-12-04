@@ -1,0 +1,33 @@
+# issue: none
+# notes: Two steps each carry a request expectation and each is counted under its own label: the first
+# notes: insert's thirteen requests do not join the second's, so `total = 13` holds on both steps and
+# notes: the first step's one data file put is exact. A count carried from one step into the next
+# notes: would fail the second line.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice"}}
+
+--- mutate
+query first() { insert Person { name: "bob" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total = 13
+table_data.put = 1
+
+--- mutate
+query second() { insert Person { name: "carol" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total = 13

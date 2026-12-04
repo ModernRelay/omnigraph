@@ -179,6 +179,11 @@ pub trait Observer: Sync {
     }
     fn measure_step_begin(&self, _ordinal: u64, _line: Option<u64>, _kind: &'static str) {}
     fn measure_step_end(&self, _ordinal: u64) {}
+    /// The requests step `ordinal` made, by class as the ledger spells them
+    /// plus [`crate::TOTAL_REQUESTS`]; `None` where no ledger runs.
+    fn step_requests(&self, _ordinal: u64) -> Option<std::collections::BTreeMap<String, u64>> {
+        None
+    }
     /// Called immediately before polling the engine operation, after preparing its arguments.
     fn operation_started(&self, _ordinal: usize) -> Result<(), String> {
         Ok(())

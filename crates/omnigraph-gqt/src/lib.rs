@@ -173,6 +173,9 @@ impl Observer for GqtHost {
     fn measure_step_end(&self, ordinal: u64) {
         dst_runner::measure_step_end(ordinal);
     }
+    fn step_requests(&self, ordinal: u64) -> Option<std::collections::BTreeMap<String, u64>> {
+        measure::step_requests(ordinal)
+    }
 }
 
 #[derive(Debug)]

@@ -1721,25 +1721,21 @@ fn run_invocation(
             );
         }
     }
-    if selection.measure.is_some()
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --measure requires a selected DST environment".into());
+    let mut needs = case.needs();
+    if selection.measure.is_some() {
+        needs.push(omnigraph_gqt_core::Need::flag(
+            "--measure",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
     }
-    if selection.trace
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --trace requires a selected DST environment".into());
+    if selection.trace {
+        needs.push(omnigraph_gqt_core::Need::flag(
+            "--trace",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
+    }
+    for env in &selected_envs {
+        env.admit_needs(&needs)?;
     }
     for env in &selected_envs {
         if served {
@@ -1825,7 +1821,7 @@ fn run_invocation(
                     base: selection.base.map(str::to_owned),
                     server: selection.server.cloned(),
                     bless,
-                    measure: selection.measure.is_some(),
+                    measure: selection.measure.is_some() || !case.requests.is_empty(),
                     model: selection
                         .measure
                         .as_ref()

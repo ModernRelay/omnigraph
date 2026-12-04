@@ -1,0 +1,1 @@
+- The GQT runner admits a case by capabilities: each route offers a set, each section, pin and flag needs one, and one refusal names what a route has no door for. `--grammar` prints both tables.

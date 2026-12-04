@@ -1,0 +1,41 @@
+# issue: none
+# notes: One insert on main after a first write warmed the process makes thirteen store requests: the
+# notes: table's own commit (three puts, two gets) and the catalog's publication (three puts and five
+# notes: probes of `__manifest`). The total and the catalog's share are bounds, so a write that starts costing
+# notes: more fails here; the one data file put is exact, so a write that stops making it fails too.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice"}}
+
+--- mutate
+query warm() { insert Person { name: "bob" } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query add() { insert Person { name: "carol" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total <= 13
+table_data.put = 1
+manifest_* <= 8
+
+--- query
+query people() { match { $p: Person } return { $p.name } }
+--- expect unordered
+{"p.name":"alice"}
+{"p.name":"bob"}
+{"p.name":"carol"}
+--- expect shape
+p.name: String
