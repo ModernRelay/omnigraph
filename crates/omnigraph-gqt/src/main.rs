@@ -17,6 +17,7 @@ struct Selection {
     measure: Option<MeasureOptions>,
     artifacts: Option<PathBuf>,
     trace: bool,
+    jobs: Option<usize>,
 }
 
 enum Invocation {
@@ -32,7 +33,7 @@ enum Invocation {
     Case(Box<Selection>),
 }
 
-const USAGE: &str = "usage: omnigraph-gqt <case.gqt|dir>... [--store <URI> [--base <URI>] | --server <URL> --graph <ID> [--token <TOKEN>]] [--target <target>] [--storage <storage>] [--seed <u64>] [--artifacts <dir>] [--trace] [--measure [--model <name>] [--baseline <path>] [--write-baseline]] | --replay <report.json> | --check [--json] [--corpus] <case.gqt|dir>... | --explain <code> | --grammar | --version";
+const USAGE: &str = "usage: omnigraph-gqt <case.gqt|dir>... [--store <URI> [--base <URI>] | --server <URL> --graph <ID> [--token <TOKEN>]] [--target <target>] [--storage <storage>] [--seed <u64>] [--jobs <n>] [--artifacts <dir>] [--trace] [--measure [--model <name>] [--baseline <path>] [--write-baseline]] | --replay <report.json> | --check [--json] [--corpus] <case.gqt|dir>... | --explain <code> | --grammar | --version";
 
 fn parse(args: &[OsString]) -> Result<Invocation, String> {
     let mut args = args.iter().peekable();
@@ -109,6 +110,7 @@ fn parse(args: &[OsString]) -> Result<Invocation, String> {
         measure: None,
         artifacts: None,
         trace: false,
+        jobs: None,
     };
     let mut measure = false;
     let mut model: Option<String> = None;
@@ -195,6 +197,17 @@ fn parse(args: &[OsString]) -> Result<Invocation, String> {
                         .ok_or("--seed requires u64")?
                         .parse::<u64>()
                         .map_err(|e| format!("invalid seed: {e}"))?,
+                );
+            }
+            Some("--jobs") if selection.jobs.is_none() => {
+                selection.jobs = Some(
+                    args.next()
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|jobs| *jobs > 0)
+                        .ok_or(
+                            "--jobs requires a positive integer, the worker processes in flight",
+                        )?,
                 );
             }
             _ if !arg.to_string_lossy().starts_with("--") => {
@@ -345,6 +358,9 @@ fn run() -> Result<(), String> {
                 || selection.storage.is_some()
                 || selection.seed.is_some()
                 || selection.server.is_some();
+            if let Some(jobs) = selection.jobs {
+                omnigraph_gqt::set_worker_slots(jobs);
+            }
             let mut failures = Vec::new();
             for path in &files {
                 let outcome = omnigraph_gqt::run_selected(

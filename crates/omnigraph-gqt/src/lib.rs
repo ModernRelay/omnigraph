@@ -32,7 +32,7 @@ pub use check::{check_cases, explain};
 pub use discovery::list_cases;
 pub use dst_runner::{
     MeasureOptions, replay_report, report_cli_refusal, run_corpus_case, run_selected,
-    run_worker_if_requested,
+    run_worker_if_requested, set_worker_slots,
 };
 
 pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";

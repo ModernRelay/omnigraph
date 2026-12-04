@@ -17,6 +17,7 @@ use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case
 
 pub(crate) mod seams;
 mod settings;
+mod slots;
 
 #[cfg(tokio_unstable)]
 use seams::{DECORATION, DecideGuard};
@@ -805,6 +806,13 @@ pub fn run_selected(
     )
 }
 
+/// The worker processes this process keeps in flight; at 1 every execution
+/// runs on its own. False once a case has started, which keeps the limit it
+/// started under.
+pub fn set_worker_slots(limit: usize) -> bool {
+    slots::set_limit(limit)
+}
+
 struct Selection<'a> {
     target: Option<&'a str>,
     storage: Option<&'a str>,
@@ -834,6 +842,7 @@ fn run_with_selection(
     selection: Selection<'_>,
 ) -> CaseOutcome {
     let started = Instant::now();
+    let _in_flight = slots::process().hold();
     let mut summary = new_summary(Some(path.to_path_buf()));
     summary.result = run_invocation(path, executable, bless, &selection, started, &mut summary);
     (summary.scope, summary.not_run) = coverage(&summary);
@@ -1572,6 +1581,26 @@ pub fn report_cli_refusal(
     }
 }
 
+/// A completed report charged to the invocation's evidence budget. Past the
+/// budget the outcome becomes the error that ends dispatch, and the answer is
+/// true.
+fn charge_evidence(
+    outcome: &mut Result<WorkerReport, String>,
+    retained_bytes: &mut usize,
+) -> Result<bool, String> {
+    let Ok(report) = &*outcome else {
+        return Ok(false);
+    };
+    *retained_bytes = retained_bytes.saturating_add(json(report)?.len());
+    if *retained_bytes <= LIMIT / 2 {
+        return Ok(false);
+    }
+    *outcome = Err(
+        "report_failed: invocation evidence budget exhausted; remaining attempts not run".into(),
+    );
+    Ok(true)
+}
+
 fn run_invocation(
     path: &Path,
     executable: &Path,
@@ -1760,6 +1789,7 @@ fn run_invocation(
     let mut deadline_expired = false;
     let mut retained_bytes = 0usize;
     let mut evidence_exhausted = false;
+    let worker_slots = slots::process();
     for env in selected_envs {
         let mut worker_failed = false;
         for seed in env.seeds() {
@@ -1768,7 +1798,7 @@ fn run_invocation(
             }
             let repetitions = if seed.is_some() { 2 } else { 1 };
             let mut reports = Vec::new();
-            for replay in 0..repetitions {
+            {
                 if worker_failed || isolation_lost || evidence_exhausted || deadline_expired {
                     continue;
                 }
@@ -1801,72 +1831,127 @@ fn run_invocation(
                         .as_ref()
                         .map_or_else(String::new, |options| options.model.clone()),
                 };
-                let trace = match seed {
-                    Some(seed) if selection.trace => {
-                        let created = serde_json::to_value(env)
-                            .map_err(|e| format!("report_failed: encode environment: {e}"))
-                            .and_then(|environment| {
-                                crate::trace::create(
-                                    &artifacts_root(selection.artifacts.as_deref()),
-                                    &crate::trace::Start {
-                                        format: crate::trace::FORMAT,
-                                        version: crate::trace::VERSION,
-                                        invocation_id: &summary.invocation_id,
-                                        case_path: &input.case_path,
-                                        case_digest: &input.case_digest,
-                                        source_digest: &input.source_digest,
-                                        executable_digest: &input.executable_digest,
-                                        environment,
-                                        seed,
-                                        replay,
-                                    },
-                                )
-                            });
-                        match created {
-                            Ok(path) => Some(path),
+                let invocation_id = summary.invocation_id.clone();
+                let create_trace = |replay: usize| -> Result<Option<PathBuf>, String> {
+                    let Some(seed) = seed.filter(|_| selection.trace) else {
+                        return Ok(None);
+                    };
+                    let environment = serde_json::to_value(env)
+                        .map_err(|e| format!("report_failed: encode environment: {e}"))?;
+                    crate::trace::create(
+                        &artifacts_root(selection.artifacts.as_deref()),
+                        &crate::trace::Start {
+                            format: crate::trace::FORMAT,
+                            version: crate::trace::VERSION,
+                            invocation_id: &invocation_id,
+                            case_path: &input.case_path,
+                            case_digest: &input.case_digest,
+                            source_digest: &input.source_digest,
+                            executable_digest: &input.executable_digest,
+                            environment,
+                            seed,
+                            replay,
+                        },
+                    )
+                    .map(Some)
+                };
+                let first_trace = match create_trace(0) {
+                    Ok(trace) => trace,
+                    Err(error) => {
+                        failures.push(error);
+                        return Err(failures.join("\n"));
+                    }
+                };
+                let first = remaining()
+                    .and_then(|left| dispatch(&input, executable, left, first_trace.as_deref()));
+                let spare = (repetitions == 2 && !selection.trace)
+                    .then(|| worker_slots.spare())
+                    .flatten();
+                let mut second_trace = None;
+                let mut ended = None;
+                let mut start_second = || {
+                    if repetitions < 2 {
+                        return None;
+                    }
+                    ended = None;
+                    match remaining().and_then(|_| create_trace(1)) {
+                        Ok(trace) => second_trace = trace,
+                        Err(error) => {
+                            ended = Some(error);
+                            return None;
+                        }
+                    }
+                    Some(remaining().and_then(|left| {
+                        dispatch(&input, executable, left, second_trace.as_deref())
+                    }))
+                };
+                let mut unsized_report = None;
+                let mut goes_on = false;
+                let mut proceeds = |outcome: &mut Result<WorkerReport, String>| {
+                    match charge_evidence(outcome, &mut retained_bytes) {
+                        Ok(exhausted) => evidence_exhausted |= exhausted,
+                        Err(error) => {
+                            unsized_report = Some(error);
+                            return false;
+                        }
+                    }
+                    goes_on = outcome.is_ok();
+                    goes_on
+                };
+                let driven = drive(first, spare, &mut start_second, &mut proceeds);
+                if let Some(error) = unsized_report {
+                    return Err(match driven.lost {
+                        Some(lost) => format!("{error}\n{lost}"),
+                        None => error,
+                    });
+                }
+                let mut record =
+                    |replay: usize,
+                     input: Input,
+                     trace: Option<PathBuf>,
+                     outcome: Result<WorkerReport, String>| {
+                        match &outcome {
+                            Ok(report) => {
+                                if let Err(error) = &report.result {
+                                    failures.push(format!(
+                                        "{error}; environment={} seed={seed:?} replay={replay}",
+                                        env
+                                    ));
+                                }
+                                reports.push(comparable(report));
+                            }
                             Err(error) => {
-                                failures.push(error);
-                                return Err(failures.join("\n"));
+                                failures.push(error.clone());
+                                isolation_lost |= error.starts_with("fault_cleanup_failed:");
+                                deadline_expired |= error.starts_with("timeout:");
+                                worker_failed = true;
                             }
                         }
+                        summary.attempts.push(Attempt {
+                            environment: env.clone(),
+                            seed,
+                            replay,
+                            input: persisted(input),
+                            outcome,
+                            trace,
+                        });
+                    };
+                record(0, input.clone(), first_trace, driven.first);
+                match driven.second {
+                    Some(mut outcome) => {
+                        evidence_exhausted |= charge_evidence(&mut outcome, &mut retained_bytes)?;
+                        record(1, input, second_trace, outcome);
                     }
-                    _ => None,
-                };
-                let mut outcome = remaining()
-                    .and_then(|left| run_child(&input, executable, left, trace.as_deref()));
-                if let Ok(report) = &outcome {
-                    let size = json(report)?.len();
-                    retained_bytes = retained_bytes.saturating_add(size);
-                    if retained_bytes > LIMIT / 2 {
-                        evidence_exhausted = true;
-                        outcome = Err("report_failed: invocation evidence budget exhausted; remaining attempts not run".into());
+                    None if goes_on && ended.is_some() => {
+                        failures.extend(ended);
+                        return Err(failures.join("\n"));
                     }
+                    None => {}
                 }
-                match &outcome {
-                    Ok(report) => {
-                        if let Err(error) = &report.result {
-                            failures.push(format!(
-                                "{error}; environment={} seed={seed:?} replay={replay}",
-                                env
-                            ));
-                        }
-                        reports.push(comparable(report));
-                    }
-                    Err(error) => {
-                        failures.push(error.clone());
-                        isolation_lost |= error.starts_with("fault_cleanup_failed:");
-                        deadline_expired |= error.starts_with("timeout:");
-                        worker_failed = true;
-                    }
+                if let Some(error) = driven.lost {
+                    failures.push(error);
+                    isolation_lost = true;
                 }
-                summary.attempts.push(Attempt {
-                    environment: env.clone(),
-                    seed,
-                    replay,
-                    input: persisted(input),
-                    outcome,
-                    trace,
-                });
             }
             if reports.len() == 2 {
                 match replay_difference(&reports[0], &reports[1]) {
@@ -1907,12 +1992,22 @@ fn store_environment_variable(store: &str, key: &str) -> bool {
             ))
 }
 
+/// One worker to its outcome, alone.
 fn run_child(
     input: &Input,
     executable: &Path,
     budget: Duration,
     trace: Option<&Path>,
 ) -> Result<WorkerReport, String> {
+    wait(&mut dispatch(input, executable, budget, trace)?, None)
+}
+
+fn dispatch(
+    input: &Input,
+    executable: &Path,
+    budget: Duration,
+    trace: Option<&Path>,
+) -> Result<Running, String> {
     input.effective_settings.verify_expected(input.seed)?;
     let started = Instant::now();
     let dir =
@@ -1940,46 +2035,210 @@ fn run_child(
                 .is_some_and(|key| store_environment_variable(store, key))
         }));
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("worker_failed: spawn: {e}"))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(format!(
-                        "worker_failed: {} seed={:?} exited {status}",
-                        input.environment, input.seed
-                    ));
-                }
-                break;
+    Ok(Running {
+        child,
+        dir: Some(dir),
+        report_path,
+        input_digest: digest(&bytes),
+        execution: format!("{} seed={:?}", input.environment, input.seed),
+        started,
+        budget,
+        reap_by: None,
+    })
+}
+
+const CONTAINMENT: Duration = Duration::from_millis(250);
+
+/// One execution's worker as the supervisor drives it: `Running` is the
+/// process, and the tests script one.
+trait Worker: Sized {
+    fn poll(&mut self) -> Polled;
+    /// Ended after a look found it overdue and saw `seen`; reaped by `by`.
+    fn expire(&mut self, by: Instant, seen: String) -> String;
+    /// Killed now, to be reaped by `by`.
+    fn kill(&mut self, by: Instant);
+    /// Killed and reaped, for a worker the planned order never reaches.
+    fn contain(self) -> Result<(), String>;
+    /// The supervisor's pause between two polls.
+    fn rest(&self);
+}
+
+/// What one look at a worker finds. `Overdue` carries what the look saw: no
+/// exit, and the budget spent or the look failed. From then the worker's
+/// outcome is its expiry, whatever it does next.
+enum Polled {
+    Running,
+    Overdue(String),
+    Done(Result<WorkerReport, String>),
+}
+
+struct Running {
+    child: std::process::Child,
+    /// Taken when a failed containment retains the worker's context.
+    dir: Option<tempfile::TempDir>,
+    report_path: PathBuf,
+    input_digest: String,
+    execution: String,
+    started: Instant,
+    budget: Duration,
+    /// Set by a kill: the instant its reaping ends by.
+    reap_by: Option<Instant>,
+}
+
+impl Running {
+    fn report(&self) -> Result<WorkerReport, String> {
+        let report: WorkerReport = serde_json::from_slice(&read_bounded(&self.report_path)?)
+            .map_err(|e| format!("report_failed: decode worker report: {e}"))?;
+        if report.input_digest != self.input_digest {
+            return Err("environment_changed: worker input digest differs".into());
+        }
+        Ok(report)
+    }
+
+    fn reap(&mut self) -> Result<(), String> {
+        let deadline = self.reap_by.unwrap_or_else(|| Instant::now() + CONTAINMENT);
+        contain_child(&mut self.child, deadline)
+    }
+
+    fn retained(&mut self) -> PathBuf {
+        self.dir
+            .take()
+            .map(tempfile::TempDir::keep)
+            .unwrap_or_default()
+    }
+}
+
+impl Worker for Running {
+    fn poll(&mut self) -> Polled {
+        match self.child.try_wait() {
+            Ok(Some(status)) if status.success() => Polled::Done(self.report()),
+            Ok(Some(status)) => Polled::Done(Err(format!(
+                "worker_failed: {} exited {status}",
+                self.execution
+            ))),
+            Ok(None) if self.started.elapsed() < self.budget => Polled::Running,
+            other => Polled::Overdue(format!("{other:?}")),
+        }
+    }
+
+    fn expire(&mut self, by: Instant, seen: String) -> String {
+        self.kill(by);
+        let budget = self.budget;
+        match self.reap() {
+            Err(error) => {
+                let retained = self.retained();
+                format!(
+                    "fault_cleanup_failed: {error}; original poll={seen}; wall-time budget={budget:?}; retained context={retained:?}"
+                )
             }
-            Ok(None) if started.elapsed() < budget => std::thread::sleep(
-                budget
-                    .saturating_sub(started.elapsed())
-                    .min(Duration::from_millis(10)),
+            Ok(()) => format!(
+                "timeout: worker exceeded wall-time budget {budget:?}; original poll={seen}; contained=true"
             ),
-            other => {
-                let containment =
-                    contain_child(&mut child, Instant::now() + Duration::from_millis(250));
-                if let Err(error) = containment {
-                    let retained = dir.keep();
-                    return Err(format!(
-                        "fault_cleanup_failed: {error}; original poll={other:?}; wall-time budget={budget:?}; retained context={retained:?}"
-                    ));
+        }
+    }
+
+    fn kill(&mut self, by: Instant) {
+        if self.reap_by.is_none() {
+            let _ = self.child.kill();
+            self.reap_by = Some(by);
+        }
+    }
+
+    fn contain(mut self) -> Result<(), String> {
+        self.reap().map_err(|error| {
+            let retained = self.retained();
+            format!(
+                "fault_cleanup_failed: {error}; an execution dispatched beside the one before it, which ended in an error; retained context={retained:?}"
+            )
+        })
+    }
+
+    fn rest(&self) {
+        std::thread::sleep(
+            self.budget
+                .saturating_sub(self.started.elapsed())
+                .min(Duration::from_millis(10)),
+        );
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.reap();
+        }
+    }
+}
+
+/// `current`'s outcome. `ahead` is the seed's second execution when it is in
+/// flight too: the look that finds `current` overdue kills both under one
+/// deadline, so one containment allowance covers the pair.
+fn wait<W: Worker>(current: &mut W, mut ahead: Option<&mut W>) -> Result<WorkerReport, String> {
+    loop {
+        match current.poll() {
+            Polled::Done(outcome) => return outcome,
+            Polled::Running => current.rest(),
+            Polled::Overdue(seen) => {
+                let by = Instant::now() + CONTAINMENT;
+                if let Some(ahead) = ahead.as_deref_mut() {
+                    ahead.kill(by);
                 }
-                return Err(format!(
-                    "timeout: worker exceeded wall-time budget {budget:?}; original poll={other:?}; contained=true"
-                ));
+                return Err(current.expire(by, seen));
             }
         }
     }
-    let report: WorkerReport = serde_json::from_slice(&read_bounded(&report_path)?)
-        .map_err(|e| format!("report_failed: decode worker report: {e}"))?;
-    if report.input_digest != digest(&bytes) {
-        return Err("environment_changed: worker input digest differs".into());
+}
+
+struct Driven {
+    first: Result<WorkerReport, String>,
+    /// `None` when the planned order did not run the second execution.
+    second: Option<Result<WorkerReport, String>>,
+    /// A second execution in flight that could not be contained.
+    lost: Option<String>,
+}
+
+/// A seed's executions in planned order. `second` starts the other one: at
+/// once on a `spare` slot, else once `proceeds` accepts the first outcome. One
+/// in flight when it refuses is contained and has no outcome.
+fn drive<W: Worker, S>(
+    first: Result<W, String>,
+    spare: Option<S>,
+    second: &mut dyn FnMut() -> Option<Result<W, String>>,
+    proceeds: &mut dyn FnMut(&mut Result<WorkerReport, String>) -> bool,
+) -> Driven {
+    let mut ahead = if spare.is_some() && first.is_ok() {
+        second()
+    } else {
+        None
+    };
+    let spare = spare.filter(|_| matches!(ahead, Some(Ok(_))));
+    let mut outcome = first.and_then(|mut worker| {
+        let beside = ahead.as_mut().and_then(|worker| worker.as_mut().ok());
+        wait(&mut worker, beside)
+    });
+    if !proceeds(&mut outcome) {
+        let lost = match ahead {
+            Some(Ok(worker)) => worker.contain().err(),
+            _ => None,
+        };
+        return Driven {
+            first: outcome,
+            second: None,
+            lost,
+        };
     }
-    Ok(report)
+    drop(spare);
+    let second = ahead
+        .or_else(second)
+        .map(|worker| worker.and_then(|mut worker| wait(&mut worker, None)));
+    Driven {
+        first: outcome,
+        second,
+        lost: None,
+    }
 }
 
 fn contain_child(child: &mut std::process::Child, deadline: Instant) -> Result<(), String> {
@@ -2598,6 +2857,398 @@ fn replay_attempts(
         Ok(())
     } else {
         Err(failures.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use super::{Polled, Worker, WorkerReport, drive};
+
+    #[derive(Default)]
+    struct Notes {
+        lines: Vec<String>,
+        /// The instant each kill and each expiry was told to reap by.
+        deadlines: Vec<Instant>,
+    }
+
+    type Log = Rc<RefCell<Notes>>;
+
+    struct Scripted {
+        name: &'static str,
+        /// Looks answered `Running` before the outcome.
+        polls: usize,
+        outcome: Result<WorkerReport, String>,
+        /// The look after `polls` finds it overdue, once: a later look would
+        /// see `outcome`, an exit that came after the deadline.
+        overdue: bool,
+        containable: bool,
+        log: Log,
+    }
+
+    impl Scripted {
+        fn note(&self, what: &str) {
+            let line = format!("{} {what}", self.name);
+            self.log.borrow_mut().lines.push(line);
+        }
+    }
+
+    impl Worker for Scripted {
+        fn poll(&mut self) -> Polled {
+            if self.polls > 0 {
+                self.polls -= 1;
+                return Polled::Running;
+            }
+            if std::mem::take(&mut self.overdue) {
+                return Polled::Overdue("no exit".into());
+            }
+            self.note("ended");
+            Polled::Done(std::mem::replace(
+                &mut self.outcome,
+                Err("polled twice".into()),
+            ))
+        }
+
+        fn expire(&mut self, by: Instant, seen: String) -> String {
+            self.note("timed out");
+            self.log.borrow_mut().deadlines.push(by);
+            format!("timeout: {}; original poll={seen}", self.name)
+        }
+
+        fn kill(&mut self, by: Instant) {
+            self.note("killed");
+            self.log.borrow_mut().deadlines.push(by);
+        }
+
+        fn contain(self) -> Result<(), String> {
+            self.note("contained");
+            if self.containable {
+                Ok(())
+            } else {
+                Err(format!("fault_cleanup_failed: {}", self.name))
+            }
+        }
+
+        fn rest(&self) {}
+    }
+
+    fn report(result: Result<(), String>) -> WorkerReport {
+        WorkerReport {
+            code: if result.is_ok() {
+                "passed"
+            } else {
+                "assertion_failed"
+            }
+            .into(),
+            phase: "execution".into(),
+            input_digest: String::new(),
+            result,
+            observations: vec![],
+            evidence: vec![],
+            measurements: vec![],
+        }
+    }
+
+    fn worker(name: &'static str, polls: usize, log: &Log) -> Scripted {
+        Scripted {
+            name,
+            polls,
+            outcome: Ok(report(Ok(()))),
+            overdue: false,
+            containable: true,
+            log: log.clone(),
+        }
+    }
+
+    /// The seed's second execution as the supervisor starts it, noted in the log.
+    fn second(scripted: Scripted) -> impl FnMut() -> Option<Result<Scripted, String>> {
+        let mut scripted = Some(scripted);
+        move || {
+            let scripted = scripted.take()?;
+            scripted.note("started");
+            Some(Ok(scripted))
+        }
+    }
+
+    fn accepts(outcome: &mut Result<WorkerReport, String>) -> bool {
+        outcome.is_ok()
+    }
+
+    fn lines(log: &Log) -> Vec<String> {
+        log.borrow().lines.clone()
+    }
+
+    const SPARE: Option<()> = Some(());
+    const NO_SPARE: Option<()> = None;
+
+    /// A spare slot that notes its release.
+    struct Held(Log);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.borrow_mut().lines.push("spare released".into());
+        }
+    }
+
+    #[test]
+    fn on_a_spare_slot_the_second_execution_starts_before_the_first_ends() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second ended"]
+        );
+        assert!(driven.first.is_ok() && driven.second.is_some_and(|second| second.is_ok()));
+        assert!(driven.lost.is_none());
+    }
+
+    #[test]
+    fn the_spare_slot_is_held_only_while_two_executions_are_in_flight() {
+        let log = Log::default();
+        drive(
+            Ok(worker("first", 2, &log)),
+            Some(Held(log.clone())),
+            &mut second(worker("second", 3, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "first ended",
+                "spare released",
+                "second ended"
+            ]
+        );
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            Some(Held(log.clone())),
+            &mut || Some(Err("worker_failed: spawn: no such file".into())),
+            &mut accepts,
+        );
+        assert_eq!(lines(&log), ["spare released", "first ended"]);
+        assert!(driven.second.is_some_and(|second| second.is_err()));
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        drive(
+            Ok(first),
+            Some(Held(log.clone())),
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "first ended",
+                "second contained",
+                "spare released"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_spare_slot_the_second_starts_after_the_first_ends() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            NO_SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["first ended", "second started", "second ended"]
+        );
+        assert!(driven.second.is_some_and(|second| second.is_ok()));
+    }
+
+    #[test]
+    fn a_second_that_ends_first_is_still_the_second_outcome() {
+        let log = Log::default();
+        let mut early = worker("second", 0, &log);
+        early.outcome = Ok(report(Err("rows differ".into())));
+        let driven = drive(
+            Ok(worker("first", 3, &log)),
+            SPARE,
+            &mut second(early),
+            &mut accepts,
+        );
+        assert!(driven.first.is_ok_and(|report| report.result.is_ok()));
+        assert!(
+            driven
+                .second
+                .is_some_and(|second| second.is_ok_and(|report| report.result.is_err()))
+        );
+    }
+
+    #[test]
+    fn an_error_from_the_first_contains_a_second_in_flight_and_gives_it_no_outcome() {
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second contained"]
+        );
+        assert_eq!(driven.first.unwrap_err(), "worker_failed: first exited 1");
+        assert!(driven.second.is_none() && driven.lost.is_none());
+    }
+
+    #[test]
+    fn a_failed_assertion_in_the_first_keeps_the_second() {
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Ok(report(Err("rows differ".into())));
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 4, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second ended"]
+        );
+        assert!(driven.second.is_some_and(|second| second.is_ok()));
+    }
+
+    #[test]
+    fn a_first_outcome_the_planned_order_rewrites_ends_the_seed() {
+        let log = Log::default();
+        let mut exhausted = |outcome: &mut Result<WorkerReport, String>| {
+            *outcome = Err("report_failed: invocation evidence budget exhausted".into());
+            false
+        };
+        let driven = drive(
+            Ok(worker("first", 0, &log)),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut exhausted,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second contained"]
+        );
+        assert!(
+            driven
+                .first
+                .is_err_and(|error| error.starts_with("report_failed:"))
+        );
+        assert!(driven.second.is_none());
+    }
+
+    #[test]
+    fn an_overdue_first_kills_the_second_before_its_own_containment() {
+        let log = Log::default();
+        let mut first = worker("first", 0, &log);
+        first.overdue = true;
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "second killed",
+                "first timed out",
+                "second contained"
+            ]
+        );
+        assert!(
+            driven
+                .first
+                .is_err_and(|error| error.starts_with("timeout:"))
+        );
+        assert!(driven.second.is_none() && driven.lost.is_none());
+        let deadlines = log.borrow().deadlines.clone();
+        assert!(
+            matches!(deadlines[..], [killed, expired] if killed == expired),
+            "the pair is reaped by one instant: {deadlines:?}"
+        );
+    }
+
+    #[test]
+    fn an_overdue_first_ends_the_seed_alike_with_and_without_a_second_in_flight() {
+        let ends = [SPARE, NO_SPARE].map(|spare| {
+            let log = Log::default();
+            let mut first = worker("first", 1, &log);
+            first.overdue = true;
+            let driven = drive(
+                Ok(first),
+                spare,
+                &mut second(worker("second", 9, &log)),
+                &mut accepts,
+            );
+            assert!(
+                !lines(&log).contains(&"first ended".to_string()),
+                "an exit after the deadline is never looked at: {:?}",
+                lines(&log)
+            );
+            (driven.first.unwrap_err(), driven.second.is_none())
+        });
+        assert_eq!(ends[0], ends[1]);
+        assert_eq!(
+            ends[0],
+            ("timeout: first; original poll=no exit".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn a_second_that_cannot_be_contained_is_reported() {
+        let log = Log::default();
+        let mut first = worker("first", 0, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        let mut stuck = worker("second", 9, &log);
+        stuck.containable = false;
+        let driven = drive(Ok(first), SPARE, &mut second(stuck), &mut accepts);
+        assert_eq!(driven.lost.as_deref(), Some("fault_cleanup_failed: second"));
+        assert!(driven.second.is_none());
+    }
+
+    #[test]
+    fn a_first_that_never_started_starts_no_second() {
+        let log = Log::default();
+        let driven = drive(
+            Err("worker_failed: spawn: no such file".into()),
+            SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert!(lines(&log).is_empty(), "{:?}", lines(&log));
+        assert!(driven.first.is_err() && driven.second.is_none());
+    }
+
+    #[test]
+    fn an_execution_with_no_second_has_one_outcome() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("only", 1, &log)),
+            NO_SPARE,
+            &mut || None,
+            &mut accepts,
+        );
+        assert_eq!(lines(&log), ["only ended"]);
+        assert!(driven.first.is_ok() && driven.second.is_none());
     }
 }
 

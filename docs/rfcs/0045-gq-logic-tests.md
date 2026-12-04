@@ -811,7 +811,9 @@ listed order. The file budget is 1 to 600000 milliseconds of wall time,
 starting before case reading and preflight. It measures profile resolution,
 setup, every environment, both executions of every DST seed, and ordinary
 teardown through the supervisor's final execution check. The supervisor checks
-the remaining budget before each worker dispatch and after execution. Expiry
+the remaining budget before each worker dispatch and after execution. The two
+executions of a seed may run at the same time (Seeds and reproducibility);
+each then starts with the budget left at its own dispatch. Expiry
 fails the case; unstarted executions are reported as not run. Worker execution
 is interruptible through process containment, which has a separate bounded
 allowance and cannot extend the case into success. Synchronous host-file reads,
@@ -949,7 +951,14 @@ satisfy that contract. Unsupported combinations fail without substitution.
 Declaring seeds does not make an unsupported route admissible. Each seed
 executes twice in
 fresh child processes, with seeded scheduling, engine IDs, engine time,
-and in-memory storage setup. Process-global initialization happens after
+and in-memory storage setup. The supervisor starts the second execution
+beside the first when it has a spare worker slot, and after the first
+otherwise. The report follows the listed order either way: attempts are
+recorded in it, and a second execution in flight when the first ends in a
+worker error is killed, reaped and reported not run. What can differ
+between starting it beside the first and after it is how long the
+executions take, and with it an outcome that depends on wall time (the file
+budget, a block that fails as starved). Process-global initialization happens after
 the child receives its resolved configuration. Known ambient overrides
 of test semantics, including inherited `FAILPOINTS` and traversal pins,
 are refused rather than silently combined with the file.
@@ -1864,7 +1873,12 @@ Case concurrency is libtest-mimic's, not the target's: each case opens its
 own store and may build its indexes, so the number of cases in flight at
 once is set by libtest's `--test-threads=<n>` flag, which
 `datatest-stable` honors, independently of corpus size; that flag is a
-runner knob, not format contract.
+runner knob, not format contract. Worker processes in flight are bounded by
+worker slots, a second runner knob: a case in flight holds one, and a seed's
+second execution starts beside the first only on a spare one. The corpus
+test has as many slots as the machine has available parallelism; the
+command-line runner has the same count unless `--jobs <n>` gives another,
+and `--jobs 1` runs every execution on its own.
 The per-PR corpus is the ***fast tier***: a case is expected to finish
 in well under a second. Every file owns its explicit `timeout_ms` budget;
 there is no default and `OMNIGRAPH_GQ_CASE_TIMEOUT_SECS` is refused as an
@@ -2828,3 +2842,17 @@ historical command and configuration descriptions are not migration aliases.
   `branch list`" as the only branch statement a query step holds, and "`${`
   in a quoted statement name parses and is refused by the runner's `${`
   fence" for a bound commit name in a branch control read.
+- 2026-11-21, a seed's two executions at the same time: the supervisor
+  dispatches the second execution of a DST seed beside the first when it has
+  a spare worker slot (§Design, Seeds and reproducibility). The report keeps
+  the listed order: attempts are recorded in it, and a second execution
+  killed because the first ended in a worker error is reported not run. This
+  supersedes reading "The supervisor checks the remaining budget before each
+  worker dispatch" as one worker at a time: a seed's two executions may hold
+  the file budget together, so a case whose second execution started with
+  what the first had left can now finish inside it. Worker slots are a runner
+  knob beside `--test-threads`, the machine's available parallelism in the
+  corpus test and in the command-line runner alike, set by `--jobs <n>` on
+  the command-line runner. No environment variable sets them, as none has
+  bounded cases in flight since the 2026-09-03 entry removed
+  `OMNIGRAPH_GQ_JOBS`.

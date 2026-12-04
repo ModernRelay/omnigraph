@@ -227,7 +227,9 @@ silently merged with its quoted twin. A YAML section body is the file text up
 to the next header with every line newline-terminated, so a block scalar that
 ends a body keeps the final line break the file shows. Each DST seed runs twice
 in fresh worker processes; completed assertion failures also replay and later
-seeds still run within the file budget. Matching replay of a failing graph
+seeds still run within the file budget. The two executions of a seed start
+together when a worker slot is free (`--jobs`, Run and reproduce), and the
+report keeps the order of one after the other. Matching replay of a failing graph
 assertion remains a failure unless it meets the explicit known-failure contract below.
 
 ## CSV fixtures and the load statement
@@ -1044,6 +1046,7 @@ cargo test -p omnigraph-gqt --test gq_logic_tests v2/planner/
 cargo test -p omnigraph-gqt --test gq_logic_tests -- --test-threads=2
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --target omnigraph-engine-dst --storage in-memory-object-store --seed 42
+cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --jobs 1
 cargo run --bin omnigraph-gqt -- --replay ../../target/gqt-artifacts/invocation-EXAMPLE.json
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --trace
@@ -1310,6 +1313,31 @@ seeded Tokio refuses any selected DST environment. The required GQT CI context
 owns both this unavailable-build check and the entire configured corpus; Test
 Workspace explicitly excludes this separately tested package.
 
+`--jobs <n>` is the number of worker processes the runner keeps in flight, a
+positive integer given once; unless given it is the machine's available
+parallelism, the corpus test's count. At 1 every execution runs on its own,
+in declared order; from 2 a DST seed's two executions start together, and no
+value starts more, since the runner takes its cases one after another. A
+harness that already runs several runner processes at once passes `--jobs 1`,
+or each of them starts two workers on the shared machine. At every value the
+report follows the declared order: attempts are recorded in that order, and
+a second execution in flight when the first ends in a worker error is
+killed, reaped and reported not run. What can differ is how long the
+executions take, and with it an outcome that depends on wall time. Each
+worker starts with the file budget left at its own dispatch, so two
+executions that overlap spend the budget once: a case whose executions fit
+the budget only when they overlap times out at 1 and finishes from 2. Two
+executions at once also share the machine, so a case that depends on wall
+time (a concurrent block that ends as starved, a budget with little room)
+can end differently from 2, and `--jobs 1` is the run to compare against.
+Under `--trace` the
+executions run one after the other at any value, since a trace file is made
+when its worker starts. The corpus test takes no such flag: it has as many
+worker slots as the machine has available parallelism, a case in flight holds
+one, and a second execution starts beside the first only on a spare one, so
+`--test-threads` at the CPU count leaves no spare and at half of it runs
+every seed's two executions together.
+
 The supervisor freezes the case bytes and selection before graph setup. Workers
 consume that input rather than reopening the case. The executable digest and a
 build-time source revision/content digest bind reproduction to the tested build.
@@ -1329,7 +1357,8 @@ Case input, worker reports and the terminal summary each have a 16 MiB limit.
 Observation collection also has a 100000-event limit; exceeding a bound fails
 explicitly. Missing or unwritable reports fail the invocation. The file timeout
 covers preflight and all selected worker attempts; overdue workers are killed
-and reaped within a separate 250 ms containment allowance. Failure to confirm
+and reaped within a separate 250 ms containment allowance, one allowance for a
+seed's two executions when both are in flight. Failure to confirm
 containment stops further dispatch and retains the worker context. Remaining
 attempts are accounted for when execution cannot continue. The supervisor uses
 synchronous local-file reads and report writes; these host I/O operations are
