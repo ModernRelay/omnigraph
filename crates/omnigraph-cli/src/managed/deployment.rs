@@ -2,6 +2,7 @@
 use super::*;
 
 mod preview;
+pub(super) use preview::human_failure;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Identity {
