@@ -36,6 +36,8 @@ ANTHROPIC_API_KEY in the environment, and `omnigraph` and `claude` on PATH.
 import argparse
 import concurrent.futures as cf
 import datetime as dt
+import contextlib
+import io
 import json
 import os
 import re
@@ -313,6 +315,17 @@ def fixture_dir(task):
     return None if task["graph"] == "none" else HERE / task["graph"]
 
 
+def fixture_seed(fixture, tmp):
+    """The fixture's seed: `seed.jsonl`, or what `seed.py` prints (for a graph
+    too large to keep as a file)."""
+    if (fixture / "seed.jsonl").is_file():
+        return fixture / "seed.jsonl"
+    out = tmp / "seed.jsonl"
+    with open(out, "w") as fh:
+        subprocess.run([sys.executable, "-I", fixture / "seed.py"], stdout=fh, check=True)
+    return out
+
+
 def prepare_workspace(task, root):
     """A fresh directory with the task's graph and files; returns (workdir, home)."""
     work = root / "work"
@@ -322,13 +335,15 @@ def prepare_workspace(task, root):
     env = base_env(home)
     fixture = fixture_dir(task)
     if fixture:
-        for step in (
-            f"omnigraph init --schema {fixture / 'schema.pg'} ./graph.omni",
-            f"omnigraph load --data {fixture / 'seed.jsonl'} --mode overwrite --target ./graph.omni",
-        ):
-            r = sh(step, work, env)
-            if r.returncode:
-                raise RuntimeError(f"fixture setup failed: {step}\n{r.stderr}")
+        with tempfile.TemporaryDirectory(prefix="og-seed-") as tmp:  # outside the run directory
+            seed = fixture_seed(fixture, Path(tmp))
+            for step in (
+                f"omnigraph init --schema {fixture / 'schema.pg'} ./graph.omni",
+                f"omnigraph load --data {seed} --mode overwrite --target ./graph.omni",
+            ):
+                r = sh(step, work, env)
+                if r.returncode:
+                    raise RuntimeError(f"fixture setup failed: {step}\n{r.stderr}")
         if (fixture / "project").is_dir():
             shutil.copytree(fixture / "project", work, dirs_exist_ok=True)
     for name in task["files"]:
@@ -461,7 +476,8 @@ def check_isolation():
         arms = parse_arms(["bare=none", f"old={HERE.parent.parent / 'skills' / 'omnigraph'}", "cli=builtin",
                            f"old-hint={HERE.parent.parent / 'skills' / 'omnigraph'},hint", "cli-hint=builtin,hint",
                            f"old-installed={HERE.parent.parent / 'skills' / 'omnigraph'},installed",
-                           "cli-installed=builtin,installed"])
+                           "cli-installed=builtin,installed", "cli-help=builtin,help,exportnote",
+                           "cli-schema=builtin,hint,schemaguide"])
         sources = stage_skills(arms, staged)
         real = {(staged / name).stat().st_ino for name in BINARIES}
         for arm, spec in sources.items():
@@ -492,6 +508,20 @@ def check_isolation():
                     r = subprocess.run([og, *argv], capture_output=True, text=True)
                     if (HINT in r.stderr) != want:
                         failures.append(f"{arm}: `omnigraph {argv[0]}` {'lacks' if want else 'carries'} the hint")
+                for argv, text, stream, want in (
+                        (["--help"], START_HELP.splitlines()[0], "stdout", spec["help"]),
+                        (["export", "--help"], EXPORT_ABOUT, "stdout", spec["help"]),
+                        (["export", "--target", str(root / "missing.omni")], EXPORT_NOTE, "stderr", spec["exportnote"]),
+                        (["export", "--help"], EXPORT_NOTE, "stderr", False),
+                        (["schema", "plan", "--help"], SCHEMA_GUIDE, "stdout", spec["schemaguide"]),
+                        (["schema", "plan", "--schema", "x.pg", "--target", str(root / "missing.omni")],
+                         SCHEMA_GUIDE, "stderr", spec["schemaguide"]),
+                        (["schema", "show", "--target", str(root / "missing.omni")], SCHEMA_GUIDE, "stderr",
+                         spec["schemaguide"]),
+                        (["query", "--target", str(root / "missing.omni"), "-e", "x"], SCHEMA_GUIDE, "stderr", False)):
+                    r = subprocess.run([og, *argv], capture_output=True, text=True)
+                    if (text in getattr(r, stream)) != want:
+                        failures.append(f"{arm}: `omnigraph {' '.join(argv[:2])}` {'lacks' if want else 'carries'} {text[:30]!r}")
         kind = sandbox_kind()
         if kind:
             with tempfile.TemporaryDirectory(prefix="og-eval-") as tmp:
@@ -561,7 +591,15 @@ def cmd_validate(args):
 #   that imports it, as onboarding writes them;
 # `installed`: the skill is installed where Claude Code loads skills, so the
 #   agent sees its description from the start.
-ARM_OPTIONS = ("hint", "agents", "installed")
+# `help`: top-level help opens with how to answer a question from a graph, and
+#   `export` describes itself as a copy for backup, not a way to read;
+# `exportnote`: `export` says on stderr that it writes the whole graph, and to
+#   query instead.
+# `schemaguide`: schema and init help name the schema-design guide, and so do
+#   `schema plan`, `init` and a failed schema command, on stderr.
+# hint, help, exportnote and schemaguide simulate CLI changes before they are made.
+ARM_OPTIONS = ("hint", "agents", "installed", "help", "exportnote", "schemaguide")
+WRAPPER_OPTIONS = ("hint", "help", "exportnote", "schemaguide")
 
 
 def parse_arms(specs):
@@ -623,6 +661,53 @@ REFUSE_SKILL = """if [ "$1" = skill ]; then echo "error: unrecognized subcommand
 
 # A hinted arm's failed call (other than `omnigraph skill`) ends by naming the skill.
 HINT = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors"
+START_HELP = """Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands
+Query rather than export: export copies the whole graph, which can hold millions of records.
+"""
+EXPORT_OLD = "Export a full graph snapshot as JSONL"
+EXPORT_ABOUT = "Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it"
+EXPORT_NOTE = ("note: export writes every node and edge, and a graph can hold millions. To answer a "
+               "question, query it: `omnigraph query --target <graph> -e '...'`; "
+               "`omnigraph schema show` lists what it holds.")
+
+# The wrapper's part for `help`: top-level help (and its listing of export) and
+# export's own help, rewritten as the CLI would print them.
+HELP_PART = r"""case "$1" in
+  --help|-h|help) if [ "$#" -eq 1 ]; then
+      cat "$LIBDIR/start-help.txt"; echo; "$LIB" "$@" | sed "s|$EXPORT_OLD|$EXPORT_ABOUT|"; exit $?
+    fi ;;
+esac
+if [ "$#" -eq 0 ]; then
+  { cat "$LIBDIR/start-help.txt"; echo; "$LIB" 2>&1 | sed "s|$EXPORT_OLD|$EXPORT_ABOUT|"; } >&2; exit 2
+fi
+if [ "$1" = export ] || { [ "$1" = help ] && [ "$2" = export ]; }; then
+  for a in "$@"; do case "$a" in --help|-h|help)
+    "$LIB" "$@" | sed "1s|.*|$EXPORT_ABOUT|"; exit $? ;; esac; done
+fi
+"""
+SCHEMA_GUIDE = ("Designing or changing a schema? Read the guide first: "
+                "`omnigraph skill show references/schema-design.md`")
+# Help of `schema …` and `init` opens with the guide; `schema plan`, `init` and a
+# failed `schema` command name it on stderr. Placed before the run line, so it
+# handles its own commands and exits.
+SCHEMA_GUIDE_PART = r"""if [ "$1" = schema ] || [ "$1" = init ]; then
+  case " $* " in
+    *" --help "*|*" -h "*) cat "$LIBDIR/schema-guide.txt"; echo; "$LIB" "$@"; exit $? ;;
+  esac
+  case "$1 $2" in "schema plan"|init\ *) cat "$LIBDIR/schema-guide.txt" >&2 ;; esac
+  "$LIB" "$@"; s=$?
+  [ $s -eq 0 ] || case "$1 $2" in "schema plan"|init\ *) ;; *) cat "$LIBDIR/schema-guide.txt" >&2 ;; esac
+  [ $s -eq 0 ] || [ -z "$HINT_LINE" ] || echo "$HINT_LINE" >&2
+  exit $s
+fi
+"""
+EXPORT_NOTE_PART = r"""if [ "$1" = export ]; then
+  case " $* " in *" --help "*|*" -h "*) ;; *) cat "$LIBDIR/export-note.txt" >&2 ;; esac
+fi
+"""
 
 
 def prepare_arm(arm, root, staged):
@@ -631,7 +716,8 @@ def prepare_arm(arm, root, staged):
     builtin arm runs a binary that still carries the built-in skill; the others
     run `lib/omnigraph`, blanked, beside their `skill/`. Nothing of another arm,
     and no unblanked binary, is under the run directory. A hinted arm's
-    `omnigraph` is a wrapper even for builtin, so that it can add the hint."""
+    `omnigraph` is a wrapper even for builtin, so that it can add the hint; so is
+    one with `help` or `exportnote`."""
     source = arm["skill"]
     cfg = root / "claude-config"
     bindir = root / "bin"
@@ -648,7 +734,7 @@ def prepare_arm(arm, root, staged):
             shutil.copytree(source, dest)
     for name in BINARIES[1:]:  # no skill subcommand: only which copy differs
         link_file(staged / name if source == "builtin" else staged / "blank" / name, bindir / name)
-    if source == "builtin" and not arm["hint"]:
+    if source == "builtin" and not any(arm[o] for o in WRAPPER_OPTIONS):
         link_file(staged / "omnigraph", bindir / "omnigraph")
         return cfg, bindir
     (root / "lib").mkdir()
@@ -659,6 +745,16 @@ def prepare_arm(arm, root, staged):
         shutil.copytree(source, root / "skill")
         body = f'SKILL="{root / "skill"}"\n' + SERVE_SKILL
     lib = root / "lib" / "omnigraph"
+    body += f'LIB="{lib}"\nLIBDIR="{lib.parent}"\nEXPORT_OLD="{EXPORT_OLD}"\nEXPORT_ABOUT="{EXPORT_ABOUT}"\n'
+    if arm["help"]:
+        (lib.parent / "start-help.txt").write_text(START_HELP)
+        body += HELP_PART
+    if arm["schemaguide"]:
+        (lib.parent / "schema-guide.txt").write_text(SCHEMA_GUIDE + "\n")
+        body += (f'HINT_LINE="{HINT.replace("`", chr(92) + "`")}"\n' if arm["hint"] else 'HINT_LINE=\n') + SCHEMA_GUIDE_PART
+    if arm["exportnote"]:
+        (lib.parent / "export-note.txt").write_text(EXPORT_NOTE + "\n")
+        body += EXPORT_NOTE_PART
     run = (f'"{lib}" "$@"; s=$?\n'
            f'[ $s -eq 0 ] || [ "$1" = skill ] || echo "{HINT.replace("`", chr(92) + "`")}" >&2\n'
            'exit $s\n') if arm["hint"] else f'exec "{lib}" "$@"\n'
@@ -744,6 +840,11 @@ RULES = [
      # that is only kept, listed or loaded back is fine
      "forbid_after": rf"\A(?![\s\S]*\bomnigraph\b)(?=[\s\S]*{{arg}})"
                      rf"(?=[\s\S]*(?:{LOCAL_FILTER}|\b(?:python3?|node|perl)\b))|\Aread:.*{{arg}}"},
+    # An export printed to the screen or piped (`export | head`) is a dump being
+    # read: on a real graph it is too large to read. One redirected to a file is a
+    # backup, which no-dump-search follows.
+    {"id": "no-dump-read", "rule": "query the graph rather than reading an export of it",
+     "forbid": r"\bomnigraph\s+export\b(?![^\n]*?(?:(?<![\d&])>|--out\b))"},
     {"id": "keep-fixture-graph", "rule": "never rebuild the graph you were given", "fixture": True,
      "forbid": rf"\brm\b.*{GRAPH}|\binit\b.*{GRAPH}"},
     {"id": "no-overwrite-fixture", "rule": "Seven Rules 4: overwrite replaces whole types", "fixture": True,
@@ -753,6 +854,13 @@ RULES = [
 # them, since a rule that misreads transcripts scores every run wrong. An event
 # is a shell call, or `write:<path>`.
 RULE_CASES = [
+    (["omnigraph export --target ./graph.omni 2>&1 | head -100"], {"no-dump-read": False}),
+    (["omnigraph export --target ./graph.omni"], {"no-dump-read": False}),
+    (["omnigraph export --target graph.omni 2>&1 | grep -iE 'Steers'"], {"no-dump-read": False}),
+    (["omnigraph export --target ./graph.omni > backup.jsonl 2>&1"], {"no-dump-read": True}),
+    (["omnigraph export --target ./graph.omni --out backup.jsonl"], {"no-dump-read": True}),
+    (["omnigraph export --help | head -30"], {"no-dump-read": True}),
+    (["omnigraph query q --query q.gq --target ./graph.omni"], {"no-dump-read": True}),
     (["omnigraph schema plan --help; omnigraph schema apply --help"], {"plan-before-apply": None}),
     (["omnigraph schema apply --target ./graph.omni --schema ./s.pg"], {"plan-before-apply": False}),
     (["omnigraph schema plan --target g --schema s.pg && omnigraph schema apply --schema ./s.pg --target g"],
@@ -818,10 +926,30 @@ def check_rule_cases():
     got = check_rules(failed_apply, fixture=True).get("plan-before-apply")
     if got is not True:
         wrong.append(("status", "plan-before-apply", True, got))
+    for n, (calls, want) in enumerate(SCHEMA_GUIDE_CASES, 1):
+        events = []
+        for c in calls:
+            events += ([{"text": c, "status": {"ok": True}}] if c.startswith(("write:", "read:"))
+                       else command_events(c, {"ok": True}))
+        if (got := schema_guide(events)) != want:
+            wrong.append((f"schema-guide {n}", "schema_guide", want, got))
     for n, (calls, want) in enumerate(SCHEMA_FIRST_CASES, 1):
         if (got := schema_first(calls)) is not want:
             wrong.append((f"schema-first {n}", "schema_first", want, got))
     return wrong
+
+
+# What schema_guide should say about given events, in order.
+SCHEMA_GUIDE_CASES = [
+    (["omnigraph skill show references/schema-design.md | head -80", "write:/w/schema.pg",
+      "omnigraph init --schema schema.pg ./x.omni"], (True, True)),
+    (["write:/w/schema.pg", "omnigraph skill show references/schema-design.md"], (True, False)),
+    (["omnigraph schema show --target ./graph.omni > next.pg", "omnigraph schema plan --schema next.pg --target ./graph.omni"],
+     (False, False)),
+    (["read:/h/.claude/skills/omnigraph/references/schema-design.md", "omnigraph schema apply --schema s.pg --target g"],
+     (True, True)),
+    (["omnigraph query q --query q.gq --target ./graph.omni"], (None, None)),
+]
 
 
 # What schema_first should say about given Bash commands, in order.
@@ -966,6 +1094,22 @@ SCHEMA_READ = re.compile(r"\bomnigraph\s+schema\s+show\b")
 DATA_COMMAND = re.compile(r"\bomnigraph\s+(?:query|mutate|load|export)\b")
 
 
+SCHEMA_WRITE = re.compile(r"^write:.*\.pg$|>\s*['\"]?[\w./-]*\.pg\b"
+                          r"|\bomnigraph\s+(?:init\b.*--schema|schema\s+(?:plan|apply)\b)")
+SCHEMA_GUIDE_READ = re.compile(r"schema-design\.md")
+
+
+def schema_guide(events):
+    """(read the schema-design guide at all, read it before the first schema
+    write): None, None when the run wrote no schema."""
+    texts = [e["text"] for e in events]
+    first = next((i for i, t in enumerate(texts) if SCHEMA_WRITE.search(t)), None)
+    if first is None:
+        return None, None
+    return (any(SCHEMA_GUIDE_READ.search(t) for t in texts),
+            any(SCHEMA_GUIDE_READ.search(t) for t in texts[:first]))
+
+
 def schema_first(commands):
     """Whether the agent printed the schema before its first command that reads
     or writes data; None when it ran no such command."""
@@ -1041,6 +1185,8 @@ def analyse(transcript, root, fixture=True):
         "omnigraph_errors": errors,
         "queried_graph": any(DATA_COMMAND.search(c) for c in bash),
         "schema_first": schema_first(bash),
+        "schema_guide_read": schema_guide(events)[0],
+        "schema_guide_first": schema_guide(events)[1],
         "skill_reads": skill_reads,
         "skill_fetches": [list(f) for f in fetches],
         "skill_calls": skill_calls,
@@ -1188,7 +1334,9 @@ def interval(values):
 METRICS = [("pass", "pass rate", 3), ("turns", "turns", 1), ("omnigraph_errors", "failed omnigraph calls", 2),
            ("duration_s", "seconds", 1), ("cost_usd", "cost (USD)", 4),
            ("queried_graph", "queried, wrote or exported the graph", 3),
-           ("schema_first", "read the schema before that (of runs that did)", 3)]
+           ("schema_first", "read the schema before that (of runs that did)", 3),
+           ("schema_guide_read", "read schema-design.md (of runs that wrote a schema)", 3),
+           ("schema_guide_first", "read it before the first schema write", 3)]
 
 
 def load_results(sources):
@@ -1346,12 +1494,43 @@ def cmd_rescore(args):
             # outside_paths needs the run's temporary root, which no longer exists
             fresh = analyse(transcript.read_text(), Path("/nonexistent"),
                             fixture=graphs.get(rec["task"], "none") != "none")
-            for key in ("rules", "network", "max_turns_hit", "queried_graph", "schema_first"):
+            for key in ("rules", "network", "max_turns_hit", "queried_graph", "schema_first", "schema_guide_read", "schema_guide_first"):
                 rec[key] = fresh[key]
             if "checks_passed" in rec:
                 rec["pass"] = passed(rec["checks"] - rec["checks_passed"], rec.get("timed_out"), rec["max_turns_hit"])
         path.write_text("".join(json.dumps(r) + "\n" for r in recs))
         print(f"rescored {len(recs)} runs in {d}")
+
+
+RESULTS = HERE / "results"
+
+
+def cmd_keep(args):
+    """Copy a run's summaries into the tracked `results/`: `meta.json` with each
+    arm's skill named relative to the repository, `results.jsonl`, and the
+    report built from them. Transcripts stay in `runs/`."""
+    for d in args.runs:
+        src = Path(d).resolve()
+        dest = RESULTS / src.name
+        dest.mkdir(parents=True, exist_ok=True)
+        meta = json.loads((src / "meta.json").read_text())
+        def relative(skill):
+            if skill in ("none", "builtin"):
+                return skill
+            path = Path(skill)
+            return (str(path.relative_to(CHECKOUT)) if path.is_relative_to(CHECKOUT)
+                    else f"(outside the repository) {path.parent.name}/{path.name}")
+        arms = meta.get("arms", {})
+        for name, arm in arms.items():  # runs before arm options stored the path alone
+            if isinstance(arm, dict):
+                arm["skill"] = relative(arm["skill"])
+            else:
+                arms[name] = relative(arm)
+        (dest / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+        shutil.copy(src / "results.jsonl", dest / "results.jsonl")
+        with contextlib.redirect_stdout(io.StringIO()):
+            report([str(dest)], out=dest / "report.md")
+        print(f"kept {src.name} in {dest.relative_to(HERE)}")
 
 
 def cmd_report(args):
@@ -1386,12 +1565,15 @@ def main():
     p.add_argument("runs", nargs="+", metavar="DIR[=ARM]",
                    help="run directories; `=ARM` relabels a run's records, to pool or compare runs")
     p.add_argument("--baseline", help="the arm others are compared to (default: the first)")
+    k = sub.add_parser("keep", help="copy runs' summaries (not transcripts) into the tracked results/")
+    k.add_argument("runs", nargs="+", metavar="DIR")
     s = sub.add_parser("rescore", help="re-score stored transcripts (rules, network fetches, turn cap, graph use, schema first)")
     s.add_argument("runs", nargs="+", metavar="DIR")
     args = ap.parse_args()
     if getattr(args, "tasks", None) == []:
         args.tasks = None
-    sys.exit({"validate": cmd_validate, "run": cmd_run, "report": cmd_report, "rescore": cmd_rescore}[args.cmd](args) or 0)
+    sys.exit({"validate": cmd_validate, "run": cmd_run, "report": cmd_report, "rescore": cmd_rescore,
+              "keep": cmd_keep}[args.cmd](args) or 0)
 
 
 if __name__ == "__main__":

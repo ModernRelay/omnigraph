@@ -1,0 +1,47 @@
+{
+  "omnigraph": "omnigraph 0.17.1 | omnigraph-server 0.17.1",
+  "claude": "2.1.325 (Claude Code)",
+  "model": "claude-haiku-4-5",
+  "arms": {
+    "plain": {
+      "skill": "skills/omnigraph",
+      "hint": true,
+      "agents": false,
+      "installed": false
+    },
+    "agents": {
+      "skill": "skills/omnigraph",
+      "hint": true,
+      "agents": true,
+      "installed": false
+    },
+    "installed": {
+      "skill": "skills/omnigraph",
+      "hint": true,
+      "agents": false,
+      "installed": true
+    },
+    "both": {
+      "skill": "skills/omnigraph",
+      "hint": true,
+      "agents": true,
+      "installed": true
+    }
+  },
+  "tasks": [
+    "ops-idle-clients-unnamed",
+    "ops-idle-clients",
+    "ops-lead-unnamed",
+    "ops-lead",
+    "ops-load-unnamed",
+    "ops-load",
+    "ops-staffing-unnamed",
+    "ops-staffing"
+  ],
+  "repeat": 5,
+  "max_turns": 40,
+  "parallel": 8,
+  "sandbox": "sandbox-exec",
+  "platform": "darwin",
+  "started": "20261203T163104"
+}

@@ -27,6 +27,15 @@ setup leaves behind, and combine with `,hint` and each other:
 - `,installed` installs the arm's skill where Claude Code loads skills, so the
   agent sees its description from the first turn.
 
+Three more simulate CLI changes before they are written, as `,hint` does:
+
+- `,help`: top-level help opens with how to answer a question from a graph
+  (`schema show`, `query`, `skill show`, and to query rather than export), and
+  `export` describes itself as a copy for backup.
+- `,exportnote`: `export` says on stderr that it writes the whole graph.
+- `,schemaguide`: `schema` and `init` help, `schema plan`, `init` and a failed
+  schema command name `references/schema-design.md`.
+
 Only a `builtin` arm runs binaries that still embed the skill. The other arms
 run copies of `omnigraph` and `omnigraph-server` with the skill's bytes blanked:
 control agents did find the real binary through the wrapper script and ran
@@ -114,15 +123,24 @@ Haiku separates the arms more than larger models do.
 - **Graph use.** The share of runs that queried, wrote or exported the graph,
   and of those, the share that printed the schema (`omnigraph schema show`)
   before their first such command.
+- **Schema guide.** Of the runs that wrote a schema (a `.pg`, `init --schema`,
+  `schema plan` or `apply`), the share that read `references/schema-design.md`,
+  and the share that read it before that first write.
 - **Rules.** `RULES` in `run.py` scores how the agent worked, from the
   transcript, apart from whether the task passed. Examples: a schema plan before
   every apply, lint after writing a `.gq`, no rebuilding or overwriting the
   fixture graph, and doing the selecting, counting and ordering in the query
   rather than piping results into `grep`, `sort`, `wc` or `jq select`, or
-  exporting the graph and searching the file. A run can pass and still break
+  exporting the graph and searching the file, or reading an export printed to
+  the screen or a pipe (`no-dump-read`). A run can pass and still break
   one. A script written with the Write tool and then run is not read, so a
   filter inside one goes unseen. `RULE_CASES` pins down what
   each rule should say about given commands, and `validate` checks them.
+- **Keeping results.** `runs/` is gitignored. `python3 run.py keep runs/<run>`
+  copies a run's summaries (`meta.json`, `results.jsonl` and its report, not the
+  transcripts) into `results/<run>/`, which is tracked, with each arm's skill
+  named relative to the repository. Keep every run a PR or decision cites, so
+  its numbers can be checked and re-cut.
 - **Pooling runs.** `report runs/a=old runs/b=old runs/c=new` relabels and pools
   runs. Runs made at different times differ in more than the arm, though, so
   prefer arms in one run.
@@ -145,13 +163,17 @@ plain question would. `files` copies inputs from `files/<task>/`. Check kinds:
 `$FIXTURE` naming the task's fixture directory, or `fixture/` for a task without
 a graph), for history or files the agent must find.
 
-A fixture directory holds `schema.pg` and `seed.jsonl`, and optionally
+A fixture directory holds `schema.pg` and `seed.jsonl` (or a `seed.py` that
+prints it, for a graph too large to keep as a file), and optionally
 `project/`, copied into the workspace, and the `AGENTS.md` an `,agents` arm
 adds. `fixture/` is a small company whose names match everyday words.
 `fixture-ops/` is a consultancy whose questions use everyday words that name
 none of its types, properties or edges ("who is on the billing migration" is
 `Actor`, `Staffed` and `Engagement`), with notes in `project/` that are out of
-date, so an agent that answers from them fails. Its eight `ops-*` tasks ask
+date, so an agent that answers from them fails. The records the questions are
+about sit among about 9,000 filler records, so printing the whole graph
+(`omnigraph export`) cannot show the answer; `no-dump-read` flags a run that
+tries. Its eight `ops-*` tasks ask
 four questions twice: naming the graph, and as a user would, without naming
 Omnigraph (`-unnamed`, `preamble = "none"`). Add a task by writing its file,
 then run `validate`.

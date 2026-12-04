@@ -7,6 +7,7 @@ ignore-hidden = false # workflows, issue templates and .cargo/ hold prose too
 extend-exclude = [
   ".git/",
   ".typos.toml", # names the tokens it exempts
+  "tools/skill-eval/results/", # kept eval data: agents' final messages, cut to their last 300 characters mid-word
 ]
 
 [default]
@@ -19,6 +20,7 @@ AIMD = "AIMD"               # additive-increase/multiplicative-decrease retry po
 AKS = "AKS"                 # Azure Kubernetes Service (RFC 0029 assets)
 BA = "BA"                   # AB/BA measurement-order labels (RFCs 0023, 0031); also the hex fragment of the short commit SHAs 2aab48ba (RFC 0019) and da466ba (vocabulary guard test). Cost: a bare "ba" typed for "by" passes
 fof = "fof"                 # friend-of-friend: pattern variable in test queries and the query reference
+Ines = "Ines"               # a given name in the skill eval's generated filler (tools/skill-eval/fixture-ops/seed.py); changing it would change the graph kept runs used. Cost: "Ines" typed for "Lines" passes
 unparseable = "unparseable" # accepted variant; appears in operator-facing error strings and docs
 
 # Tokens that exist only inside Rust sources; the same misspelling in
