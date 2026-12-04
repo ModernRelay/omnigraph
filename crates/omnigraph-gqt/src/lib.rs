@@ -152,6 +152,9 @@ impl Observer for GqtHost {
     fn record(&self, kind: &str, value: impl FnOnce() -> Value) {
         dst_runner::record(kind, value());
     }
+    fn document(&self, ordinal: usize, value: impl FnOnce() -> Value) {
+        dst_runner::document(ordinal, value);
+    }
     fn begin_operation(&self, value: impl FnOnce() -> Value) {
         dst_runner::begin_operation(value());
     }

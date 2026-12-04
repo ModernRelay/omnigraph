@@ -332,9 +332,9 @@ async fn ann_nprobes_is_a_field_of_the_ranked_scan_and_the_rows_do_not_move() {
     );
 }
 
-/// The profile surface: one row per report row in the explain row schema,
-/// its `node` the plan node's kind and its `detail` the row's own fields,
-/// then one row per search decision the run took.
+/// The profile surface: one row per report row in the explain row schema
+/// (`node` the plan node's kind, `detail` the row's own fields), then one per
+/// search decision the run took and per cost decision made again from it.
 #[tokio::test]
 async fn profile_rows_carry_the_report_in_the_explain_row_schema() {
     let dir = tempfile::tempdir().unwrap();
@@ -364,7 +364,33 @@ async fn profile_rows_carry_the_report_in_the_explain_row_schema() {
     assert!(batch.column(1).is_null(0), "no depth on a profile row");
     let report = serde_json::to_value(&run.report).unwrap();
     let rows = report["rows"].as_array().unwrap();
-    assert_eq!(batch.num_rows(), rows.len());
+    let made_again = run
+        .explain
+        .decisions
+        .iter()
+        .filter(|decision| decision.rows_of().is_some())
+        .count();
+    assert!(made_again > 0, "the traversal's mode is a decision");
+    assert_eq!(batch.num_rows(), rows.len() + made_again);
+    for index in rows.len()..batch.num_rows() {
+        assert_eq!(
+            (tree.value(index), node.value(index)),
+            ("profile", "decision")
+        );
+        let detail: Value = serde_json::from_str(detail.value(index)).unwrap();
+        let counted = rows
+            .iter()
+            .find(|row| row["id"] == detail["rows_of"])
+            .expect("the decision's rows are a report row's");
+        assert_eq!(
+            detail["actual_rows"],
+            counted["attempts"].as_array().unwrap().last().unwrap()["actual_rows"],
+            "row {index}"
+        );
+        for key in ["pass", "drained", "chosen_from_actual_rows"] {
+            assert!(detail.get(key).is_some(), "row {index} lacks {key}");
+        }
+    }
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(tree.value(index), "profile");
         let detail: Value = serde_json::from_str(detail.value(index)).unwrap();

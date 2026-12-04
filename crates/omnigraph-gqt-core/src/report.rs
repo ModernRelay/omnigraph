@@ -122,6 +122,9 @@ pub(crate) struct Report {
     search: Vec<SearchDecision>,
     #[serde(default)]
     ann_metrics: Vec<AnnMetrics>,
+    /// The `detail` of every `decision` row of the same run's profile.
+    #[serde(skip)]
+    pub(crate) decisions: Vec<Value>,
 }
 
 impl Report {
@@ -238,6 +241,30 @@ fn profile_strings<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringA
         .column_by_name(name)
         .and_then(|column| column.as_any().downcast_ref::<StringArray>())
         .ok_or_else(|| format!("ANN profile column `{name}` is missing or is not String"))
+}
+
+/// The `detail` of every `decision` row among a profile's `rows`.
+pub(crate) fn decision_rows(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| row["node"] == "decision")
+        .map(|row| row["detail"].clone())
+        .collect()
+}
+
+/// The profile's rows as the engine rendered them, each `node` with its
+/// `detail` read back as JSON.
+pub(crate) fn profile_rows(profile: &QueryResult) -> Result<Vec<Value>, String> {
+    let mut rows = Vec::new();
+    for batch in profile.batches() {
+        let nodes = profile_strings(batch, "node")?;
+        let details = profile_strings(batch, "detail")?;
+        for row in 0..batch.num_rows() {
+            let detail = serde_json::from_str::<Value>(details.value(row))
+                .map_err(|error| format!("profile detail is malformed: {error}"))?;
+            rows.push(serde_json::json!({"node": nodes.value(row), "detail": detail}));
+        }
+    }
+    Ok(rows)
 }
 
 /// Read only the public fields needed by GQT. Other report and operator-row
