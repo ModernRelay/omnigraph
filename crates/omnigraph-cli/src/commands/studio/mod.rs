@@ -1,13 +1,14 @@
-//! `omnigraph studio`: open OmniGraph Studio on an existing server target.
+//! `omnigraph studio`: open Omnigraph Studio on a graph of a configured
+//! target.
 //!
-//! The command validates the target, builds one `omnigraph-studio://open`
-//! link, hands it to the platform and exits; it owns nothing at runtime and
-//! sends no request. The link names the target, the graph `--graph` chose,
-//! and the digests of the target's binding and of the operator home
-//! ([`crate::target_identity`]). Studio resolves the target itself through the
-//! CLI, whose `target inspect --json` reports the same digests, and refuses a
-//! link that disagrees with its own resolution. A link carries no secret,
-//! never names a path or an executable, and opening one runs no write.
+//! The command reads the target from the operator file, builds one
+//! `omnigraph-studio://graph` link that names the graph by its address,
+//! hands it to the platform and exits; it owns nothing at runtime and sends
+//! no request. A server's graph is addressed by the server's endpoint, a
+//! managed cluster's by the control plane, organization, cluster and
+//! incarnation the target pins, so the link opens the same graph on any
+//! computer whose Studio can reach it. A link carries no secret, never names
+//! a path or an executable, and opening one runs no write.
 
 mod args;
 mod desktop;
@@ -19,12 +20,13 @@ pub(crate) use open::{Platform, SystemRunner};
 use std::io::Write;
 
 use color_eyre::Result;
+use omnigraph_config::Destination;
 use serde::Serialize;
 
 use self::open::{INSTALL_URL, Opening, Runner, SCHEME};
 use crate::app::Completion;
 use crate::operator::InvocationConfig;
-use crate::targets::{ResolvedTarget, STUDIO_PROTOCOL, TargetBinding, TargetProvenance, refusal};
+use crate::targets::{ResolvedTarget, STUDIO_PROTOCOL, TargetProvenance, refusal};
 
 /// The exit of this command's refusals, the one `finish` gives a target
 /// refusal on a command without a classified outcome.
@@ -42,8 +44,7 @@ pub(crate) struct StudioScope<'a> {
 struct StudioLink {
     protocol: u32,
     target: String,
-    binding: String,
-    home: String,
+    graph: String,
     link: String,
 }
 
@@ -61,23 +62,6 @@ pub(crate) fn run(
 }
 
 fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
-    let TargetBinding::Server { endpoint, .. } = &scope.target.binding else {
-        // Applicability refused every other kind before resolution ended.
-        return Err(refusal(
-            "target_kind_unsupported",
-            "studio opens an existing server target",
-        ));
-    };
-    if crate::graph_http::server_scheme(endpoint) == Some("unix") {
-        return Err(refusal(
-            "studio_transport_unsupported",
-            format!(
-                "target '{}' is a server on a Unix socket, and Studio's client speaks TCP; \
-                 select a target with an http(s) endpoint",
-                scope.target.label()
-            ),
-        ));
-    }
     let name = match &scope.target.provenance {
         TargetProvenance::Explicit { name } | TargetProvenance::Default { name } => name,
         TargetProvenance::Inline { .. } => {
@@ -87,60 +71,87 @@ fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
             ));
         }
     };
-    if let Some(graph) = scope.graph {
-        crate::helpers::require_graph_segment(graph)
-            .map_err(|error| refusal("target_incompatible", error.to_string()))?;
-    }
-    let entry = scope
+    let config = scope
         .operator
         .get(&mut std::io::sink())?
         .schema
         .as_ref()
-        .and_then(|source| source.targets.get(name))
+        .filter(|config| config.targets.contains_key(name))
         .ok_or_else(|| {
             refusal(
                 "target_unknown",
                 format!("unknown target '{name}'; register it with `omnigraph target add {name}`"),
             )
         })?;
-    let binding = crate::target_identity::binding_digest(entry)?.ok_or_else(|| {
-        refusal(
-            "target_kind_unsupported",
-            "studio opens an existing server target",
-        )
-    })?;
-    let home = crate::target_identity::home_digest(scope.operator)?;
-    let link = link(name, &binding, &home, scope.graph);
+    let graph = scope
+        .graph
+        .or(config.targets[name].default_graph())
+        .ok_or_else(|| {
+            refusal(
+                "graph_required",
+                format!(
+                    "target '{name}' has no default_graph; pass --graph ID to name the graph \
+                     Studio opens"
+                ),
+            )
+        })?;
+    crate::helpers::require_graph_segment(graph)
+        .map_err(|error| refusal("target_incompatible", error.to_string()))?;
+    let destination = config.destination(name);
+    let address: Vec<(&str, &str)> = match &destination {
+        Some(Destination::Server { endpoint }) => vec![("server", endpoint)],
+        Some(Destination::Cluster(cluster)) => {
+            if cluster.endpoint.is_none() {
+                return Err(refusal(
+                    "target_incompatible",
+                    format!(
+                        "target '{name}' is control-only: it has no endpoint for its graphs; \
+                         run `omnigraph target refresh {name}` once the cluster serves data"
+                    ),
+                ));
+            }
+            vec![
+                ("api", &cluster.api),
+                ("organization", &cluster.organization_id),
+                ("cluster", &cluster.cluster_id),
+                ("incarnation", &cluster.cluster_incarnation),
+            ]
+        }
+        // Applicability refused every other kind before resolution ended.
+        Some(Destination::Direct { .. }) | None => {
+            return Err(refusal(
+                "target_kind_unsupported",
+                "studio opens a graph of a server or managed target",
+            ));
+        }
+    };
     Ok(StudioLink {
         protocol: STUDIO_PROTOCOL,
         target: name.clone(),
-        binding,
-        home,
-        link,
+        graph: graph.to_owned(),
+        link: link(&address, graph),
     })
 }
 
-/// `omnigraph-studio://open?target=NAME&binding=DIGEST&home=DIGEST[&graph=G]`.
-fn link(target: &str, binding: &str, home: &str, graph: Option<&str>) -> String {
-    let mut link = format!(
-        "{SCHEME}://open?target={}&binding={}&home={}",
-        query_value(target),
-        query_value(binding),
-        query_value(home)
-    );
-    if let Some(graph) = graph {
-        link.push_str("&graph=");
-        link.push_str(&query_value(graph));
-    }
-    link
+/// `omnigraph-studio://graph?<address>&graph=ID`, where the address names a
+/// server (`server=URL`) or a managed cluster by its control plane
+/// (`api=URL&organization=ORG&cluster=ID&incarnation=ID`), its URLs in the
+/// canonical form `omnigraph_config::canonical_url` gives.
+fn link(address: &[(&str, &str)], graph: &str) -> String {
+    let parameters: Vec<String> = address
+        .iter()
+        .chain([&("graph", graph)])
+        .map(|(name, value)| format!("{name}={}", query_value(value)))
+        .collect();
+    format!("{SCHEME}://graph?{}", parameters.join("&"))
 }
 
-/// Target names, graph ids and digests are already query-safe; anything else
-/// is percent-encoded, so no value can add a parameter.
+/// Every byte outside RFC 3986's unreserved set is percent-encoded, so no
+/// value can add a parameter or end the query.
 fn query_value(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':') {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             encoded.push(byte as char);
         } else {
             encoded.push_str(&format!("%{byte:02X}"));
@@ -164,8 +175,8 @@ fn deliver(
                 writeln!(stdout, "{}", link.link)?;
                 writeln!(
                     stderr,
-                    "opened Omnigraph Studio on target '{}'",
-                    link.target
+                    "opened Omnigraph Studio on graph '{}' of target '{}'",
+                    link.graph, link.target
                 )?;
             }
             return Ok(Completion::success());
@@ -199,27 +210,36 @@ fn deliver(
 mod tests {
     use super::open::tests::{Recorded, exited};
     use super::*;
-
-    const B: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const H: &str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    use crate::targets::TargetBinding;
 
     #[test]
-    fn a_link_names_the_target_its_digests_and_an_explicit_graph() {
+    fn a_link_names_a_graph_by_its_server_or_its_control_plane_and_cluster() {
         assert_eq!(
-            link("staging", B, H, None),
-            format!("omnigraph-studio://open?target=staging&binding={B}&home={H}")
+            link(
+                &[("server", "https://graph.example.com/prefix")],
+                "knowledge"
+            ),
+            "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com%2Fprefix&graph=knowledge"
         );
         assert_eq!(
-            link("prod.eu_1", B, H, Some("knowledge")),
-            format!(
-                "omnigraph-studio://open?target=prod.eu_1&binding={B}&home={H}&graph=knowledge"
-            )
+            link(
+                &[
+                    ("api", "https://control.acme.example:8443/v1"),
+                    ("organization", "org_A1"),
+                    ("cluster", "cl-1"),
+                    ("incarnation", "inc_2"),
+                ],
+                "notes"
+            ),
+            "omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%3A8443%2Fv1\
+             &organization=org_A1&cluster=cl-1&incarnation=inc_2&graph=notes"
         );
         // A value cannot add a parameter or change the link's path.
-        assert_eq!(query_value("a&b=c/d e?#"), "a%26b%3Dc%2Fd%20e%3F%23");
+        assert_eq!(query_value("a&b=c/d e?#:"), "a%26b%3Dc%2Fd%20e%3F%23%3A");
     }
 
-    /// An operator home holding `targets`, and a target resolved from it.
+    /// An operator home holding `targets` and one profile, `work`, and a
+    /// target resolved from it.
     fn resolved(
         targets: &str,
         name: &str,
@@ -227,7 +247,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.yaml"),
-            format!("version: 1\ntargets:\n{targets}"),
+            format!(
+                "version: 1\nprofiles:\n  work:\n    api: HTTPS://Control.Acme.Example:443/v1/\n    \
+                 organization_id: org_1\n    auth: {{provider: omnigraph}}\ntargets:\n{targets}"
+            ),
         )
         .unwrap();
         let input = InvocationConfig::at(Some(home.path().to_owned()), None);
@@ -243,6 +266,10 @@ mod tests {
     const STAGING: &str = "  staging:\n    kind: server\n    endpoint: https://graph.example.com\n    \
                            auth: {provider: token, source: {env: OG_STAGING_TOKEN}}\n    \
                            default_graph: knowledge\n";
+    const STAGING_LINK: &str =
+        "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com&graph=knowledge";
+    const PROD: &str = "  prod:\n    kind: managed\n    profile: work\n    cluster_id: cl-1\n    \
+                        cluster_incarnation: inc-1\n    endpoint: https://data.example\n";
 
     fn run_with(
         scope: StudioScope<'_>,
@@ -267,22 +294,8 @@ mod tests {
     }
 
     #[test]
-    fn studio_opens_one_link_whose_digests_come_from_the_resolution() {
+    fn studio_opens_one_link_to_the_graph_the_target_names() {
         let (_home, input, target) = resolved(STAGING, "staging");
-        let entry = &input
-            .get(&mut std::io::sink())
-            .unwrap()
-            .schema
-            .as_ref()
-            .unwrap()
-            .targets["staging"];
-        let binding = crate::target_identity::binding_digest(entry)
-            .unwrap()
-            .unwrap();
-        let home = crate::target_identity::home_digest(&input).unwrap();
-        let expected = format!(
-            "omnigraph-studio://open?target=staging&binding={binding}&home={home}&graph=notes"
-        );
         let mut runner = Recorded::answering(vec![("open", exited(true, ""))]);
         let scope = StudioScope {
             operator: &input,
@@ -291,13 +304,14 @@ mod tests {
         };
         let (result, stdout, _) = run_with(scope, true, Platform::MacOs, &mut runner);
         assert_eq!(result.unwrap(), Completion::success());
+        let expected =
+            "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com&graph=notes";
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
             serde_json::json!({
-                "protocol": 1,
+                "protocol": 2,
                 "target": "staging",
-                "binding": binding,
-                "home": home,
+                "graph": "notes",
                 "link": expected,
             })
         );
@@ -308,10 +322,11 @@ mod tests {
                 "open".to_owned(),
                 "-b".into(),
                 "com.modernrelay.omnigraph-studio".into(),
-                expected.clone()
+                expected.to_owned()
             ]]
         );
 
+        // Without --graph, the target's default_graph.
         let mut runner = Recorded::answering(vec![("open", exited(true, ""))]);
         let scope = StudioScope {
             operator: &input,
@@ -320,11 +335,25 @@ mod tests {
         };
         let (result, stdout, stderr) = run_with(scope, false, Platform::MacOs, &mut runner);
         assert_eq!(result.unwrap(), Completion::success());
+        assert_eq!(stdout, format!("{STAGING_LINK}\n"));
+        assert!(stderr.contains("opened Omnigraph Studio"), "{stderr}");
+
+        // A managed target is addressed by its control plane and cluster,
+        // never its endpoint, with the profile's api in canonical form.
+        let (_home, input, target) = resolved(PROD, "prod");
+        let mut runner = Recorded::answering(vec![("open", exited(true, ""))]);
+        let scope = StudioScope {
+            operator: &input,
+            target: &target,
+            graph: Some("knowledge"),
+        };
+        let (result, stdout, _) = run_with(scope, false, Platform::MacOs, &mut runner);
+        assert_eq!(result.unwrap(), Completion::success());
         assert_eq!(
             stdout,
-            format!("omnigraph-studio://open?target=staging&binding={binding}&home={home}\n")
+            "omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%2Fv1\
+             &organization=org_1&cluster=cl-1&incarnation=inc-1&graph=knowledge\n"
         );
-        assert!(stderr.contains("opened Omnigraph Studio"), "{stderr}");
     }
 
     #[test]
@@ -353,15 +382,10 @@ mod tests {
                 let body: serde_json::Value = serde_json::from_str(&stdout).unwrap();
                 assert_eq!(body["code"], "studio_unavailable");
                 assert_eq!(body["install"], INSTALL_URL);
-                assert!(
-                    body["link"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("omnigraph-studio://open?target=staging&binding=sha256:")
-                );
+                assert_eq!(body["link"], STAGING_LINK);
                 assert!(stderr.is_empty(), "{stderr}");
             } else {
-                assert!(stdout.starts_with("omnigraph-studio://open?target=staging&"));
+                assert_eq!(stdout, format!("{STAGING_LINK}\n"));
                 assert!(stderr.starts_with("studio_unavailable: "), "{stderr}");
                 assert!(stderr.contains(INSTALL_URL), "{stderr}");
             }
@@ -369,18 +393,21 @@ mod tests {
     }
 
     #[test]
-    fn a_target_studio_cannot_open_refuses_before_the_platform_is_asked() {
-        let (_home, input, server) = resolved(STAGING, "staging");
-        let unix = ResolvedTarget::new(
-            TargetBinding::Server {
-                endpoint: "unix:///run/omnigraph.sock".into(),
-                auth: crate::targets::ServerAuth::Anonymous,
-                default_graph: None,
-            },
-            TargetProvenance::Explicit {
-                name: "staging".into(),
-            },
+    fn a_graph_studio_cannot_address_refuses_before_the_platform_is_asked() {
+        let targets = format!(
+            "{STAGING}{PROD}  bare:\n    kind: server\n    endpoint: https://bare.example\n    \
+             auth: {{provider: anonymous}}\n  control:\n    kind: managed\n    profile: work\n    \
+             cluster_id: cl-2\n    cluster_incarnation: inc-2\n    default_graph: knowledge\n"
         );
+        let (_home, input, server) = resolved(&targets, "staging");
+        let named = |name: &str| {
+            let binding = input
+                .get(&mut std::io::sink())
+                .unwrap()
+                .binding(name)
+                .unwrap();
+            ResolvedTarget::new(binding, TargetProvenance::Explicit { name: name.into() })
+        };
         let inline = ResolvedTarget::new(
             server.binding.clone(),
             TargetProvenance::Inline {
@@ -394,11 +421,19 @@ mod tests {
             },
             TargetProvenance::Explicit { name: "g".into() },
         );
-        for (target, graph, code) in [
-            (&unix, None, "studio_transport_unsupported"),
-            (&inline, None, "target_invalid"),
-            (&direct, None, "target_kind_unsupported"),
-            (&server, Some("../etc"), "target_incompatible"),
+        let (bare, prod, control) = (named("bare"), named("prod"), named("control"));
+        for (target, graph, code, says) in [
+            (&inline, None, "target_invalid", "registered target"),
+            (&direct, None, "target_unknown", "unknown target 'g'"),
+            (
+                &server,
+                Some("../etc"),
+                "target_incompatible",
+                "one path segment",
+            ),
+            (&bare, None, "graph_required", "pass --graph"),
+            (&prod, None, "graph_required", "pass --graph"),
+            (&control, None, "target_incompatible", "control-only"),
         ] {
             let mut runner = Recorded::default();
             let scope = StudioScope {
@@ -408,27 +443,11 @@ mod tests {
             };
             let (result, stdout, _) = run_with(scope, true, Platform::MacOs, &mut runner);
             let error = result.unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<crate::targets::TargetError>()
-                    .unwrap()
-                    .code,
-                code
-            );
+            let error = error.downcast_ref::<crate::targets::TargetError>().unwrap();
+            assert_eq!(error.code, code);
+            assert!(error.to_string().contains(says), "{error}");
             assert!(stdout.is_empty());
             assert!(runner.calls.is_empty(), "{code}: {:?}", runner.calls);
         }
-    }
-
-    /// The version-1 operator document cannot name a Unix-socket server, so
-    /// no configured target reaches the transport refusal.
-    #[test]
-    fn a_unix_socket_server_target_is_not_configurable() {
-        let error = crate::operator_schema::parse(
-            "version: 1\ntargets:\n  s: {kind: server, endpoint: 'unix:///run/omnigraph.sock', auth: {provider: anonymous}}\n",
-            std::path::Path::new("/srv"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("targets.s.endpoint"), "{error}");
     }
 }

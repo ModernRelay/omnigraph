@@ -208,7 +208,7 @@ CLI and a server can be compared before either connects to the other.
   "channel": "stable",
   "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
   "http_contract": "0.14",
-  "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
+  "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 17,
     "serves": [14, 17]
@@ -252,8 +252,7 @@ select one of them. Use protocol 2 for the [current format](cli/targets.md).
 An incompatible change to either contract requires its discovery number to change.
 `protocols.access` identifies the `omnigraph access --json` shape: protocol 2
 uses `actor_id` in place of protocol 1's `actor`. `protocols.studio` identifies
-the [Studio link](cli/studio.md#the-link), `studio --json`, and the `home` and
-`binding` digests `target inspect --json` reports for checking a link.
+the [Studio link](cli/studio.md#the-link) and `studio --json`.
 
 Release archives from v0.14.0 on, and every `edge-<date>-<commit>` build, carry
 a build provenance attestation. When the GitHub CLI (2.49 or later) is installed
