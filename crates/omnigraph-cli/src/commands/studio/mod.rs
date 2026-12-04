@@ -97,8 +97,9 @@ fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
         })?;
     crate::helpers::require_graph_segment(graph)
         .map_err(|error| refusal("target_incompatible", error.to_string()))?;
-    let address = match config.destination(name) {
-        Some(Destination::Server { endpoint }) => Address::Server { endpoint },
+    let destination = config.destination(name);
+    let address: Vec<(&str, &str)> = match &destination {
+        Some(Destination::Server { endpoint }) => vec![("server", endpoint)],
         Some(Destination::Cluster(cluster)) => {
             if cluster.endpoint.is_none() {
                 return Err(refusal(
@@ -109,12 +110,12 @@ fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
                     ),
                 ));
             }
-            Address::Cloud {
-                api: cluster.api,
-                organization: cluster.organization_id,
-                cluster: cluster.cluster_id,
-                incarnation: cluster.cluster_incarnation,
-            }
+            vec![
+                ("api", &cluster.api),
+                ("organization", &cluster.organization_id),
+                ("cluster", &cluster.cluster_id),
+                ("incarnation", &cluster.cluster_incarnation),
+            ]
         }
         // Applicability refused every other kind before resolution ended.
         Some(Destination::Direct { .. }) | None => {
@@ -132,40 +133,17 @@ fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
     })
 }
 
-/// What names a graph's server in a link.
-enum Address<'a> {
-    Server {
-        endpoint: &'a str,
-    },
-    Cloud {
-        api: &'a str,
-        organization: &'a str,
-        cluster: &'a str,
-        incarnation: &'a str,
-    },
-}
-
-/// `omnigraph-studio://graph?server=URL&graph=ID`, or
-/// `omnigraph-studio://graph?cloud=API&organization=ORG&cluster=ID&incarnation=ID&graph=ID`.
-/// A URL is given without the trailing slash the operator file's reader adds.
-fn link(address: &Address<'_>, graph: &str) -> String {
-    let url = |value: &str| query_value(value.strip_suffix('/').unwrap_or(value));
-    let address = match address {
-        Address::Server { endpoint } => format!("server={}", url(endpoint)),
-        Address::Cloud {
-            api,
-            organization,
-            cluster,
-            incarnation,
-        } => format!(
-            "cloud={}&organization={}&cluster={}&incarnation={}",
-            url(api),
-            query_value(organization),
-            query_value(cluster),
-            query_value(incarnation)
-        ),
-    };
-    format!("{SCHEME}://graph?{address}&graph={}", query_value(graph))
+/// `omnigraph-studio://graph?<address>&graph=ID`, where the address names a
+/// server (`server=URL`) or a managed cluster by its control plane
+/// (`api=URL&organization=ORG&cluster=ID&incarnation=ID`), its URLs in the
+/// canonical form `omnigraph_config::canonical_url` gives.
+fn link(address: &[(&str, &str)], graph: &str) -> String {
+    let parameters: Vec<String> = address
+        .iter()
+        .chain([&("graph", graph)])
+        .map(|(name, value)| format!("{name}={}", query_value(value)))
+        .collect();
+    format!("{SCHEME}://graph?{}", parameters.join("&"))
 }
 
 /// Every byte outside RFC 3986's unreserved set is percent-encoded, so no
@@ -235,27 +213,25 @@ mod tests {
     use crate::targets::TargetBinding;
 
     #[test]
-    fn a_link_names_a_graph_by_its_server_or_its_cluster() {
+    fn a_link_names_a_graph_by_its_server_or_its_control_plane_and_cluster() {
         assert_eq!(
             link(
-                &Address::Server {
-                    endpoint: "https://graph.example.com/prefix/"
-                },
+                &[("server", "https://graph.example.com/prefix")],
                 "knowledge"
             ),
             "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example.com%2Fprefix&graph=knowledge"
         );
         assert_eq!(
             link(
-                &Address::Cloud {
-                    api: "https://platform.omnigraph.dev/",
-                    organization: "org_A1",
-                    cluster: "cl-1",
-                    incarnation: "inc_2",
-                },
+                &[
+                    ("api", "https://control.acme.example:8443/v1"),
+                    ("organization", "org_A1"),
+                    ("cluster", "cl-1"),
+                    ("incarnation", "inc_2"),
+                ],
                 "notes"
             ),
-            "omnigraph-studio://graph?cloud=https%3A%2F%2Fplatform.omnigraph.dev\
+            "omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%3A8443%2Fv1\
              &organization=org_A1&cluster=cl-1&incarnation=inc_2&graph=notes"
         );
         // A value cannot add a parameter or change the link's path.
@@ -272,7 +248,7 @@ mod tests {
         std::fs::write(
             home.path().join("config.yaml"),
             format!(
-                "version: 1\nprofiles:\n  work:\n    api: https://platform.example\n    \
+                "version: 1\nprofiles:\n  work:\n    api: HTTPS://Control.Acme.Example:443/v1/\n    \
                  organization_id: org_1\n    auth: {{provider: omnigraph}}\ntargets:\n{targets}"
             ),
         )
@@ -362,7 +338,8 @@ mod tests {
         assert_eq!(stdout, format!("{STAGING_LINK}\n"));
         assert!(stderr.contains("opened Omnigraph Studio"), "{stderr}");
 
-        // A managed target is addressed by its cluster, never its endpoint.
+        // A managed target is addressed by its control plane and cluster,
+        // never its endpoint, with the profile's api in canonical form.
         let (_home, input, target) = resolved(PROD, "prod");
         let mut runner = Recorded::answering(vec![("open", exited(true, ""))]);
         let scope = StudioScope {
@@ -374,8 +351,8 @@ mod tests {
         assert_eq!(result.unwrap(), Completion::success());
         assert_eq!(
             stdout,
-            "omnigraph-studio://graph?cloud=https%3A%2F%2Fplatform.example&organization=org_1\
-             &cluster=cl-1&incarnation=inc-1&graph=knowledge\n"
+            "omnigraph-studio://graph?api=https%3A%2F%2Fcontrol.acme.example%2Fv1\
+             &organization=org_1&cluster=cl-1&incarnation=inc-1&graph=knowledge\n"
         );
     }
 

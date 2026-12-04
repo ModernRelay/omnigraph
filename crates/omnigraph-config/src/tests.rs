@@ -881,11 +881,11 @@ fn a_destination_joins_a_managed_target_with_its_profile() {
     assert_eq!(
         config.destination("cluster"),
         Some(Destination::Cluster(Cluster {
-            api: "https://platform.example/Control/V1/",
-            organization_id: "org_issued-123",
-            cluster_id: "123-issued-id",
-            cluster_incarnation: "456-issued-incarnation",
-            endpoint: Some("https://private.example/Data/V1/"),
+            api: "https://platform.example/Control/V1".into(),
+            organization_id: "org_issued-123".into(),
+            cluster_id: "123-issued-id".into(),
+            cluster_incarnation: "456-issued-incarnation".into(),
+            endpoint: Some("https://private.example/Data/V1".into()),
         }))
     );
     assert!(matches!(
@@ -895,13 +895,13 @@ fn a_destination_joins_a_managed_target_with_its_profile() {
     assert_eq!(
         config.destination("server"),
         Some(Destination::Server {
-            endpoint: "https://server.example/prefix/"
+            endpoint: "https://server.example/prefix".into()
         })
     );
     assert_eq!(
         config.destination("local"),
         Some(Destination::Direct {
-            uri: "file:///missing/graph.omni"
+            uri: "file:///missing/graph.omni".into()
         })
     );
     assert_eq!(config.destination("missing"), None);
@@ -920,6 +920,41 @@ fn a_destination_joins_a_managed_target_with_its_profile() {
             ("server", TargetKind::Server, None),
         ]
     );
+}
+
+/// One control plane or server, however its URL is spelled, is one address.
+#[test]
+fn canonical_urls_keep_scheme_lower_case_host_explicit_port_and_path_without_slash() {
+    for (url, canonical) in [
+        (
+            "https://Platform.Omnigraph.dev/",
+            "https://platform.omnigraph.dev",
+        ),
+        (
+            "https://platform.omnigraph.dev",
+            "https://platform.omnigraph.dev",
+        ),
+        (
+            "HTTPS://Control.Acme.Example:443/v1/",
+            "https://control.acme.example/v1",
+        ),
+        (
+            "https://control.acme.example:8443/v1",
+            "https://control.acme.example:8443/v1",
+        ),
+        ("http://127.0.0.1:80/", "http://127.0.0.1"),
+        ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+        ("http://[::1]:8787/graphs//", "http://[::1]:8787/graphs"),
+        (
+            "https://graph.example/Prefix/",
+            "https://graph.example/Prefix",
+        ),
+    ] {
+        assert_eq!(canonical_url(url).as_deref(), Some(canonical), "{url}");
+    }
+    for url in ["graph.example", "file:///srv/graph", ""] {
+        assert_eq!(canonical_url(url), None, "{url}");
+    }
 }
 
 #[test]
