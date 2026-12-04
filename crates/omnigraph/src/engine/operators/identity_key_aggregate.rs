@@ -1,12 +1,14 @@
-//! `IdentityKeyAggregateExec`: an `AggregateExec` whose group keys are
-//! grouped by value identity. DataFusion's grouping treats `-0.0` and `0.0`
-//! as one key and keeps the merged group as `0.0`; the identity grouping,
-//! `distinct` and `count(distinct)` read (the reference interpreter's
-//! `identical`) keeps them apart. The aggregate groups each key whose type
-//! holds a float by its [`FloatIdentityKey`], every float leaf's bit
-//! pattern, and this operator maps those keys back to their values as the
-//! aggregate's batches leave. It is the `Aggregate` node's one operator: its
-//! child is the aggregate's input and its metrics are the aggregate's.
+//! `IdentityKeyAggregateExec`: an `AggregateExec` that groups and takes
+//! extrema in the fixed value order. DataFusion's grouping treats `-0.0` and
+//! `0.0` as one key and keeps the merged group as `0.0`, and its grouped
+//! `min` and `max` compare them as equal and keep the first they meet; the
+//! fixed value order (the reference interpreter's `identical` and
+//! `cmp_values`) keeps them apart, `-0.0` first. The aggregate groups each
+//! key, and takes each `min` and `max`, whose type holds a float over its
+//! [`FloatIdentityKey`], the float's position in that order, and this
+//! operator maps those columns back to their values as the aggregate's
+//! batches leave. It is the `Aggregate` node's one operator: its child is
+//! the aggregate's input and its metrics are the aggregate's.
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,7 +38,8 @@ pub(crate) struct IdentityKeyAggregateExec {
 }
 
 impl IdentityKeyAggregateExec {
-    /// Over `aggregate`, whose leading group columns `restored` names.
+    /// Over `aggregate`, whose output columns, group keys and then
+    /// aggregates, `restored` names.
     pub(crate) fn new(aggregate: Arc<dyn ExecutionPlan>, restored: Vec<Option<DataType>>) -> Self {
         let inner = aggregate.schema();
         let fields: Vec<_> = inner

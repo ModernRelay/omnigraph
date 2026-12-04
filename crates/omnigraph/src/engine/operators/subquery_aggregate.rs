@@ -202,19 +202,20 @@ fn fold_extremum(
     replace: Ordering,
 ) -> Result<()> {
     let value = ScalarValue::try_from_array(values, row).map_err(OmniError::datafusion)?;
-    if matches!(&value, ScalarValue::Float32(Some(v)) if v.is_nan())
-        || matches!(&value, ScalarValue::Float64(Some(v)) if v.is_nan())
-    {
-        return Ok(());
-    }
-    // A block column holds one type, and a NaN was skipped above, so every
-    // pair compares; one that does not is a defect, never a value to skip.
+    // Floats compare in the fixed value order, IEEE 754's `totalOrder`, as
+    // the plan's `min` and `max` and the sort do: `-0.0` before `0.0`. A
+    // block column holds one type, so every pair compares; one that does
+    // not is a defect, never a value to skip.
     let ordering = extremum
         .as_ref()
         .map(|current| {
             match (current, &value) {
-                (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => a.partial_cmp(b),
-                (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => a.partial_cmp(b),
+                (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => {
+                    Some(a.total_cmp(b))
+                }
+                (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => {
+                    Some(a.total_cmp(b))
+                }
                 _ => current.partial_cmp(&value),
             }
             .ok_or_else(|| {
@@ -893,30 +894,50 @@ mod tests {
         assert_eq!(narrow.keep_mask().unwrap(), BooleanArray::from(vec![true]));
     }
 
-    /// GQT cannot seed non-finite values or inspect signed-zero accumulator bits.
+    /// A block's `min` and `max` take the least and greatest value in the
+    /// fixed value order, IEEE 754's `totalOrder`, as the plan's aggregate
+    /// does: `-0.0` before `0.0` whichever arrives first, and a NaN, which no
+    /// stored value or expression produces, where that order places it, a
+    /// negative one below every number and a positive one above. GQT cannot
+    /// seed non-finite values, and a block predicate's comparison treats the
+    /// two zeros as equal, so only the accumulator shows the sign.
     #[test]
-    fn extrema_skip_nan_and_preserve_first_signed_zero() {
-        for func in [AggFunc::Min, AggFunc::Max] {
+    fn extrema_follow_the_fixed_value_order() {
+        let negative_nan = -f32::NAN;
+        let values: ArrayRef = Arc::new(Float32Array::from(vec![
+            -0.0,
+            0.0,
+            0.0,
+            -0.0,
+            f32::NAN,
+            1.0,
+            negative_nan,
+        ]));
+        let groups = UInt32Array::from(vec![0, 0, 1, 1, 2, 2, 2]);
+        for (func, expected) in [
+            (AggFunc::Min, [-0.0_f32, -0.0, negative_nan]),
+            (AggFunc::Max, [0.0, 0.0, f32::NAN]),
+        ] {
             let predicate = column_predicate(
                 func,
                 ScalarType::F32,
                 IRExpr::Literal(Literal::Float(0.0), scalar(ScalarType::F32, false)),
             );
-            let mut aggregate = aggregate(&predicate, 2);
-            let values: ArrayRef =
-                Arc::new(Float32Array::from(vec![f32::NAN, -0.0, 0.0, f32::NAN]));
+            let mut aggregate = aggregate(&predicate, 4);
             aggregate
-                .absorb(
-                    &UInt32Array::from(vec![0, 0, 0, 1]),
-                    Some(&values),
-                    &Unbounded,
-                )
+                .absorb(&groups, Some(&values), &Unbounded)
                 .unwrap();
-            let ScalarValue::Float32(Some(value)) = aggregate.aggregate(0).unwrap() else {
-                panic!("extremum must preserve its F32 type");
-            };
-            assert_eq!(value.to_bits(), (-0.0_f32).to_bits());
-            assert_eq!(aggregate.aggregate(1).unwrap(), ScalarValue::Float32(None));
+            for (group, expected) in expected.into_iter().enumerate() {
+                let ScalarValue::Float32(Some(value)) = aggregate.aggregate(group).unwrap() else {
+                    panic!("extremum must preserve its F32 type");
+                };
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "{func} of group {group}"
+                );
+            }
+            assert_eq!(aggregate.aggregate(3).unwrap(), ScalarValue::Float32(None));
         }
     }
 

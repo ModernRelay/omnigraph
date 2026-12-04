@@ -203,7 +203,7 @@ refused (`T25`).
 
 Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`, and integer `avg` divides that total once. A float `sum` is the exact sum of its values rounded once to `F64`, and a float `avg` that
 exact sum divided once by the count, so row order never changes either: `1e16`, `1.0` and `-1e16` sum to `1.0` in any order; a total beyond `F64` is `E3`. `min` and `max` accept numeric, `String`, `Bool`,
-`Date`, or `DateTime` columns and keep their type (false before true, dates chronologically).
+`Date`, or `DateTime` columns and keep their type, and take the least and greatest value in the value order an ascending `order` uses (false before true, dates chronologically, `-0.0` before `0.0`), so a group holding both zeros has `min` `-0.0` and `max` `0.0` whichever row comes first.
 `collect(x)` is a group's non-null values as a `[T]` list in the value order (`-0.0` before `0.0`),
 `collect(distinct x)` without repeats, held in `query_memory_bytes` as it grows; a reference
 argument is `T86`. With no matches, an aggregate-only return gives one row (`count` 0, `collect`

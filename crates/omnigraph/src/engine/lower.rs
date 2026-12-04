@@ -539,14 +539,22 @@ impl<'l, 'a> Walk<'l, 'a> {
 
     /// One declared aggregate over `input_schema` as `AggregateExec` runs
     /// it, under `name`: the stored implementation the planner selected,
-    /// its argument and result checked against the signature.
+    /// its argument and result checked against the signature. A `min` or
+    /// `max` whose argument holds a float runs over the argument's
+    /// [`FloatIdentityKey`], so it takes the least or greatest value in the
+    /// fixed value order (`-0.0` before `0.0`) as grouping and `Order` do;
+    /// the second value is then the type its column maps back to above the
+    /// aggregate (`restore_identity_groups`).
     fn aggregate_expr(
         &self,
         expr: &IRExpr,
         spec: omnigraph_planner::AggregateSpec,
         input_schema: &SchemaRef,
         name: String,
-    ) -> Lowers<Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>> {
+    ) -> Lowers<(
+        Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+        Option<DataType>,
+    )> {
         let IRExpr::Aggregate {
             func,
             distinct,
@@ -573,10 +581,18 @@ impl<'l, 'a> Walk<'l, 'a> {
                 .into());
             }
         }
-        let result = signature
+        let mut result = signature
             .result
             .to_arrow()
             .ok_or_else(|| OmniError::manifest_internal("aggregate result must be scalar"))?;
+        let mut restored = None;
+        if matches!(func, AggFunc::Min | AggFunc::Max)
+            && FloatIdentityKey::key_type(&data_type) != data_type
+        {
+            argument = Arc::new(FloatIdentityKey::new(argument, data_type.clone()));
+            let key = FloatIdentityKey::key_type(&result);
+            restored = Some(std::mem::replace(&mut result, key));
+        }
         let udaf = match (func, spec.accumulator) {
             (AggFunc::Count, Accumulator::Count) => count_udaf(),
             (AggFunc::Sum, Accumulator::ExactInteger) => {
@@ -656,7 +672,7 @@ impl<'l, 'a> Walk<'l, 'a> {
             ))
             .into());
         }
-        Ok(aggregate)
+        Ok((aggregate, restored))
     }
 
     /// `percentile`'s fraction `p`, a literal or a bound parameter, read
@@ -1310,6 +1326,7 @@ impl Lower for Walk<'_, '_> {
                 .map(Arc::new)
                 .map_err(OmniError::datafusion)?;
                 let mut aggregates = vec![first];
+                let mut restored_aggregates: Vec<Option<DataType>> = vec![None];
                 let mut carried = Vec::new();
                 let mut outputs = Vec::new();
                 let mut counts = Vec::new();
@@ -1323,12 +1340,10 @@ impl Lower for Walk<'_, '_> {
                             let spec = omnigraph_planner::plan_aggregate(*func, signature)
                                 .map_err(|e| OmniError::manifest_internal(e.to_string()))?;
                             let name = format!("~correlate_{}", item.column);
-                            aggregates.push(self.aggregate_expr(
-                                &item.expr,
-                                spec,
-                                &rows_schema,
-                                name.clone(),
-                            )?);
+                            let (aggregate, restored) =
+                                self.aggregate_expr(&item.expr, spec, &rows_schema, name.clone())?;
+                            aggregates.push(aggregate);
+                            restored_aggregates.push(restored);
                             if func.defined_on_empty() {
                                 counts.push(column.clone());
                             }
@@ -1361,7 +1376,8 @@ impl Lower for Walk<'_, '_> {
                     }
                 }
                 let filters = vec![None; aggregates.len()];
-                let (groups, restored) = identity_groups(groups, &rows_schema)?;
+                let (groups, mut restored) = identity_groups(groups, &rows_schema)?;
+                restored.extend(restored_aggregates);
                 let plan = AggregateExec::try_new(
                     AggregateMode::Single,
                     PhysicalGroupBy::new_single(groups),
@@ -1620,6 +1636,7 @@ impl Lower for Walk<'_, '_> {
         let input_schema = input.schema();
         let mut groups: NamedExprs = Vec::new();
         let mut aggregates = Vec::new();
+        let mut restored_aggregates: Vec<Option<DataType>> = Vec::new();
         if fields.return_exprs.len() != fields.aggregates.len() {
             return Err(OmniError::manifest_internal(
                 "aggregate specification count differs from return expressions",
@@ -1630,8 +1647,10 @@ impl Lower for Walk<'_, '_> {
             let name = return_name(proj);
             match (&proj.expr, spec) {
                 (IRExpr::Aggregate { .. }, Some(spec)) => {
-                    let aggregate = self.aggregate_expr(&proj.expr, *spec, &input_schema, name)?;
+                    let (aggregate, restored) =
+                        self.aggregate_expr(&proj.expr, *spec, &input_schema, name)?;
                     aggregates.push(aggregate);
+                    restored_aggregates.push(restored);
                 }
                 (IRExpr::Aggregate { .. }, None) => {
                     return Err(
@@ -1679,7 +1698,8 @@ impl Lower for Walk<'_, '_> {
             }
         }
         let filters = vec![None; aggregates.len()];
-        let (groups, restored) = identity_groups(groups, &input_schema)?;
+        let (groups, mut restored) = identity_groups(groups, &input_schema)?;
+        restored.extend(restored_aggregates);
         let aggregate = AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(groups),
@@ -2160,8 +2180,10 @@ fn identity_groups(
     Ok((keyed, restored))
 }
 
-/// The aggregate `plan`, or with any identity key `identity_groups` made,
-/// the operator that maps those keys back to their values.
+/// The aggregate `plan`, or with any key `identity_groups` or a float
+/// extremum (`aggregate_expr`) made, the operator that maps those columns
+/// back to their values; `restored` holds one entry per output column, the
+/// group keys first and then the aggregates.
 fn restore_identity_groups(
     plan: Arc<dyn ExecutionPlan>,
     restored: &[Option<arrow_schema::DataType>],

@@ -179,15 +179,19 @@ impl PhysicalExpr for GqProjectionExpr {
     }
 }
 
-/// A value under the identity grouping, `distinct` and `count(distinct)`
-/// read (the reference interpreter's `identical`): two floats are one value
-/// only when they are one bit pattern, so `-0.0` and `0.0` stay apart where a
-/// comparison finds them equal. DataFusion's grouping folds `-0.0` into `0.0`
-/// (and stores the folded group as `0.0`), so a group key whose type holds a
-/// float groups by this key instead, every `F32` and `F64` leaf (inside
-/// lists too) replaced by its bits as `I32` or `I64`, and the key is mapped
-/// back above the aggregate (`IdentityKeyAggregateExec`). `value_type` is
-/// the type of the value side.
+/// A value under the fixed value order (the GQ 3 RFC, section 2), the one
+/// total order on floats that grouping, `distinct`, `count(distinct)`, `min`
+/// and `max` read: each `F32` and `F64` leaf (inside lists too) becomes its
+/// position in IEEE 754's `totalOrder` as an `I32` or `I64`, so two keys are
+/// equal exactly when the floats are one bit pattern (the reference
+/// interpreter's `identical`: `-0.0` and `0.0` stay apart where a comparison
+/// finds them equal) and order as integers exactly as the floats order there
+/// (`-0.0` directly below `0.0`, as `f64::total_cmp` has them). DataFusion's
+/// grouping folds `-0.0` into `0.0`, and its grouped `min` and `max` compare
+/// the two as equal and keep the first they meet, so a group key and an
+/// extremum argument whose type holds a float are computed over this key,
+/// and mapped back above the aggregate (`IdentityKeyAggregateExec`).
+/// `value_type` is the type of the value side.
 #[derive(Debug, Clone)]
 pub(super) struct FloatIdentityKey {
     child: Arc<dyn PhysicalExpr>,
@@ -242,7 +246,7 @@ impl FloatIdentityKey {
                     .as_primitive::<Float32Type>()
                     .values()
                     .iter()
-                    .map(|value| value.to_bits() as i32)
+                    .map(|value| order_key_32(value.to_bits() as i32))
                     .collect(),
                 nulls,
             )),
@@ -251,7 +255,7 @@ impl FloatIdentityKey {
                     .as_primitive::<Float64Type>()
                     .values()
                     .iter()
-                    .map(|value| value.to_bits() as i64)
+                    .map(|value| order_key_64(value.to_bits() as i64))
                     .collect(),
                 nulls,
             )),
@@ -260,7 +264,7 @@ impl FloatIdentityKey {
                     .as_primitive::<Int32Type>()
                     .values()
                     .iter()
-                    .map(|bits| f32::from_bits(*bits as u32))
+                    .map(|key| f32::from_bits(order_key_32(*key) as u32))
                     .collect(),
                 nulls,
             )),
@@ -269,7 +273,7 @@ impl FloatIdentityKey {
                     .as_primitive::<Int64Type>()
                     .values()
                     .iter()
-                    .map(|bits| f64::from_bits(*bits as u64))
+                    .map(|key| f64::from_bits(order_key_64(*key) as u64))
                     .collect(),
                 nulls,
             )),
@@ -312,6 +316,19 @@ impl FloatIdentityKey {
     fn output_type(&self) -> arrow_schema::DataType {
         Self::key_type(&self.value_type)
     }
+}
+
+/// A float's bits, read as a signed integer, to and from its position in
+/// IEEE 754's `totalOrder`: a negative float's bits below the sign are
+/// flipped, so the integers order as `f32::total_cmp` orders the floats. The
+/// map is its own inverse, since it keeps the sign bit.
+fn order_key_32(bits: i32) -> i32 {
+    bits ^ (((bits >> 31) as u32) >> 1) as i32
+}
+
+/// [`order_key_32`] for `F64`.
+fn order_key_64(bits: i64) -> i64 {
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
 }
 
 impl PartialEq for FloatIdentityKey {
@@ -424,5 +441,46 @@ mod identity_key_tests {
         assert!(key.is_null(2));
         let back = FloatIdentityKey::map(&key, lists.data_type()).unwrap();
         assert_eq!(back.to_data(), lists.to_data());
+    }
+
+    /// The keys order as integers exactly as the floats order under
+    /// `total_cmp` (the fixed value order), for `F64` and `F32`: both zeros,
+    /// subnormals, the extremes, the infinities and NaNs of either sign,
+    /// whose places `total_cmp` fixes, and every key maps back to its bits.
+    #[test]
+    fn order_keys_order_as_the_total_order() {
+        let floats = [
+            f64::from_bits(0xfff8_0000_0000_0001),
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.5,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            1.5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for a in floats {
+            assert_eq!(
+                f64::from_bits(order_key_64(order_key_64(a.to_bits() as i64)) as u64).to_bits(),
+                a.to_bits()
+            );
+            for b in floats {
+                assert_eq!(
+                    order_key_64(a.to_bits() as i64).cmp(&order_key_64(b.to_bits() as i64)),
+                    a.total_cmp(&b),
+                    "{a:?} and {b:?}"
+                );
+                let (a, b) = (a as f32, b as f32);
+                assert_eq!(
+                    order_key_32(a.to_bits() as i32).cmp(&order_key_32(b.to_bits() as i32)),
+                    a.total_cmp(&b),
+                    "{a:?} and {b:?}"
+                );
+            }
+        }
     }
 }

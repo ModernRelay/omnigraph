@@ -475,8 +475,10 @@ exact sum rounded once to `F64`, and float `avg` that sum divided once by the
 count, so row order never changes either; a total beyond `F64` is `E3`.
 
 - `min`/`max` accept numeric, String, Bool (`false` before `true`), Date, and
-  DateTime values and return the column's own type; lists, vectors, and Blobs
-  are refused (`T8`).
+  DateTime values and return the column's own type, the least and greatest in
+  the value order an ascending `order` uses (`-0.0` before `0.0`, so a group
+  holding both zeros has `min` `-0.0` and `max` `0.0`); lists, vectors, and
+  Blobs are refused (`T8`).
 - `sum`/`avg`/`min`/`max` over a bare node binding are refused (`T8`);
   `count($f)` is fine.
 - An all-aggregate query over zero rows returns one row: `count` is 0, `collect`

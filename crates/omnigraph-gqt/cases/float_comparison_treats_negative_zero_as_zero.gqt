@@ -5,7 +5,10 @@
 # notes: follows comparison (`E2`). The fixed value order keeps the two apart: a
 # notes: sort puts `-0.0` before `0.0`, and `distinct`, a group key (`F64` and `F32`,
 # notes: alone and beside another key) and a correlated read's grouping keep both, where
-# notes: DataFusion 55's grouping folds `-0.0` into `0.0`.
+# notes: DataFusion 55's grouping folds `-0.0` into `0.0`. `min` and `max` take the
+# notes: least and greatest value in that order (`-0.0` before `0.0`) over a group, the
+# notes: whole read and a correlated block, where DataFusion's grouped extremum kept
+# notes: the zero it met first.
 
 --- runner
 timeout_ms: 10000
@@ -189,6 +192,55 @@ query a_correlated_read_groups_both_zeros() {
 --- expect shape
 s: F64?
 n: I64
+
+--- query
+query min_and_max_of_a_group_take_the_fixed_value_order() {
+    match { $p: Person }
+    return { $p.score <= 0.0 as nonpositive, min($p.score) as smallest, max($p.score) as largest, min($p.rating) as least_rating, max($p.rating) as greatest_rating }
+}
+
+--- expect unordered
+{"nonpositive":true,"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+{"nonpositive":false,"smallest":1.5,"largest":2.0,"least_rating":1.5,"greatest_rating":2.0}
+
+--- expect shape
+nonpositive: Bool?
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
+
+--- query
+query min_and_max_of_the_read_take_the_fixed_value_order() {
+    match { $p: Person }
+    where $p.score <= 0.0
+    return { min($p.score) as smallest, max($p.score) as largest, min($p.rating) as least_rating, max($p.rating) as greatest_rating }
+}
+
+--- expect unordered
+{"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+
+--- expect shape
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
+
+--- query
+query min_and_max_of_a_block_take_the_fixed_value_order() {
+    match { $a: Person }
+    where $a.handle = "p1"
+    return { min($o.score) { $o: Person where $o.score <= $a.score - 1.5 } as smallest, max($o.score) { $o: Person where $o.score <= $a.score - 1.5 } as largest, min($o.rating) { $o: Person where $o.rating <= $a.rating - 1.5 } as least_rating, max($o.rating) { $o: Person where $o.rating <= $a.rating - 1.5 } as greatest_rating }
+}
+
+--- expect unordered
+{"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+
+--- expect shape
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
 
 --- query
 query a_negative_zero_divisor_is_a_zero_divisor() {
