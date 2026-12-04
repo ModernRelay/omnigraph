@@ -109,10 +109,13 @@ omnigraph index build --target ./cluster-root --graph knowledge --json
 ```
 
 `index build` is a direct command. On a cluster root a running server must be
-stopped first, or use `omnigraph optimize --target <server>`, which also builds
-missing declared indexes on `main` and compacts ([Maintenance](maintenance.md)).
-Check `pending_indexes` in the JSON report: a vector property with no vectors,
-and full-text coverage, stay pending and need `index rebuild --kind full-text`.
+stopped first. A server with `optimize` enabled can build missing indexes on
+`main` and compact the graph. See [Maintenance](maintenance.md).
+
+Read `pending_indexes` in the JSON report. For a vector property with no
+non-null vectors, supply vectors and build again. Full-text searches on a
+compatible index scan any uncovered rows. An operator with direct storage
+access can run `index rebuild --kind full-text` to speed up those searches.
 
 Measured, for scale. These are the design report's and an issue's numbers, taken
 on a release build, not figures this guide promises. On the same 1,000,000-row

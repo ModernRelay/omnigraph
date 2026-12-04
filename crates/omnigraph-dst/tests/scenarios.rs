@@ -3194,6 +3194,7 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "ReadWarmHop",
         "ReadStaleLookup",
         "ReadStaleHop",
+        "ReadIndexStatus",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3255,6 +3256,7 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .load_jsonl(TEST_DATA, LoadMode::Overwrite)
             .await
             .unwrap();
+        let loaded = writer.resolve_snapshot("main").await.unwrap();
         for revision in 0..self.commits {
             writer
                 .mutate(
@@ -3328,6 +3330,28 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .to_rust_json()
             .unwrap();
         assert_eq!(bob, serde_json::json!([{"p.name": "Bob", "p.age": 40}]));
+
+        // A reopened inspector must load the earlier schema to report the
+        // indexes of the loaded graph after main has declared a new one.
+        let evolved = TEST_SCHEMA.replace("age: I32?", "age: I32? @index");
+        writer.apply_schema(&evolved).await.unwrap();
+        let inspector = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[7]);
+        let report = inspector
+            .index_status_at(omnigraph::db::ReadTarget::snapshot(loaded.clone()), None)
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label("_read_verify");
+        assert_eq!(report.graph_commit_id, loaded.as_str());
+        let properties = report
+            .indexes
+            .iter()
+            .filter(|index| index.type_key == "node:Person")
+            .map(|index| index.property.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(properties, ["@id", "name"]);
     }
 }
 

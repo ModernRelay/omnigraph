@@ -10,18 +10,18 @@ pub(crate) enum IndexCommand {
     /// Full-text coverage and vector properties without vectors stay pending;
     /// `index rebuild --kind full-text` refreshes full-text coverage.
     Build(IndexBuildArgs),
-    /// Report each declared index's state (current, missing, lagging,
-    /// incompatible or unbuildable) and the entities it covers
+    /// Report declared index states and coverage at a branch head or graph commit
     ///
-    /// A read: it builds nothing. A load builds no index, so loaded types
-    /// report `missing` until `index build` (a served cluster: its `optimize`
-    /// operation) runs. An incompatible full-text index needs
-    /// `index rebuild --kind full-text`. Works against a server.
+    /// Status works against direct storage and served graphs. Build missing indexes
+    /// with direct `index build` on the affected branch or, on main, with the
+    /// served `optimize` operation when enabled. An incompatible
+    /// full-text index requires an operator with direct storage access to run
+    /// `index rebuild --kind full-text`.
     Status(IndexStatusArgs),
     /// Rebuild one kind of index from a branch's current rows
     ///
-    /// `--kind full-text` uses the default English analyzer and replaces any
-    /// custom tokenizer settings.
+    /// Requires direct storage access. `--kind full-text` uses the default
+    /// English analyzer and replaces any custom tokenizer settings.
     Rebuild(IndexRebuildArgs),
 }
 
@@ -36,9 +36,12 @@ pub(crate) struct IndexBuildArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct IndexStatusArgs {
-    /// Branch whose indexes to report
-    #[arg(long, default_value = "main")]
-    pub(crate) branch: String,
+    /// Branch whose indexes to report (defaults to main)
+    #[arg(long, conflicts_with = "snapshot")]
+    pub(crate) branch: Option<String>,
+    /// Inspect the indexes declared at this full graph commit id
+    #[arg(long, value_name = "COMMIT_ID", conflicts_with = "branch")]
+    pub(crate) snapshot: Option<String>,
     #[arg(long)]
     pub(crate) json: bool,
 }

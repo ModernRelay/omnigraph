@@ -4857,39 +4857,27 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
     );
 }
 
-/// `/readyz` counts the declared indexes of the served graphs by state (a load builds none, so a
-/// freshly loaded graph counts `missing`), as counts only: the first request starts a background
-/// probe and answers without waiting, a later one carries the figure, and no graph, type or
-/// property name appears in the unauthenticated body. Rust: the figure is a background derived
-/// view of a served process.
-// contract: E7, maintain:1, maintain:4
+/// Readiness stays available before and after an explicit check finds missing indexes.
+// contract: E7, maintain:4
 #[tokio::test(flavor = "multi_thread")]
-async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
+async fn readyz_omits_index_diagnostics_issue_1607() {
     let (_temp, app) = app_for_loaded_graph().await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let ready = loop {
-        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{ready}");
-        if ready.get("index_counts").is_some() {
-            break ready;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no index figure: {ready}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    let counts = &ready["index_counts"];
-    assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
-    for state in [
-        "current",
-        "lagging",
-        "incompatible",
-        "unbuildable",
-        "unsupported",
-    ] {
-        assert!(counts[state].is_u64(), "{state}: {ready}");
-    }
+    let (status, ready) = get_json(&app, "/readyz".to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert!(ready.get("index_counts").is_none(), "{ready}");
+
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|index| index["state"] == "missing")
+    );
+    let (status, ready) = get_json(&app, "/readyz".to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert!(ready.get("index_counts").is_none(), "{ready}");
     let text = ready.to_string();
     for name in ["Person", "Company", "node:", "edge:"] {
         assert!(
@@ -4931,6 +4919,17 @@ async fn index_status_route_reports_declared_index_states_issue_1607() {
     let (status, again) = get_json(&app, g("/index-status?branch=main")).await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again, report, "a read changes nothing");
+    let id = main_head_commit_id(&app).await;
+    assert_eq!(report["graph_commit_id"], id);
+    let (status, historical) = get_json(&app, g(&format!("/index-status?snapshot={id}"))).await;
+    assert_eq!(status, StatusCode::OK, "{historical}");
+    assert_eq!(historical, report);
+    let (status, refused) =
+        get_json(&app, g(&format!("/index-status?branch=main&snapshot={id}"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, refused) =
+        get_json(&app, g("/index-status?snapshot=01AN4Z07BY79KA1307SR9X4MV3")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
     let (status, refused) = get_json(&app, g("/index-status?branch=nope")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
 }
@@ -9306,7 +9305,7 @@ fn stamp_previous_analyzer_generation(root: &std::path::Path) -> usize {
 }
 
 /// A graph whose full-text indexes were built under the previous analyzer generation, opened by
-/// this build: `index status` and `/readyz` report them `incompatible` (reason, remedy token),
+/// this build: `index status` reports them `incompatible` (reason, remedy token),
 /// the search is refused with the same verdict, and `index rebuild --kind full-text` makes them
 /// `current` and the search answers. The fixture is the previous generation's certificate, the
 /// one thing that generation leaves behind that this build checks.
@@ -9359,6 +9358,13 @@ async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607()
             index["message"]
                 .as_str()
                 .unwrap()
+                .contains("direct storage"),
+            "{index}"
+        );
+        assert!(
+            index["message"]
+                .as_str()
+                .unwrap()
                 .contains("index rebuild --kind full-text"),
             "{index}"
         );
@@ -9371,20 +9377,9 @@ async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607()
             .contains("full_text_index_rebuild_required"),
         "{refused}"
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let ready = loop {
-        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{ready}");
-        if ready.get("index_counts").is_some() {
-            break ready;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no index figure: {ready}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(ready["index_counts"]["incompatible"], 2, "{ready}");
+    let (status, ready) = get_json(&app, "/readyz".to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert!(ready.get("index_counts").is_none(), "{ready}");
     drop(app);
 
     // The explicit rebuild clears it, and the search answers again.

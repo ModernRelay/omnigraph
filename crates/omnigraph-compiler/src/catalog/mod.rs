@@ -77,7 +77,7 @@ pub struct NodeType {
     pub key: Option<Vec<String>>,
     /// Uniqueness constraints (each entry is a list of property names)
     pub unique_constraints: Vec<Vec<String>>,
-    /// Index declarations (each entry is a list of property names)
+    /// Explicit indexes and the index implied by a single-property key, once each.
     pub indices: Vec<Vec<String>>,
     /// Value range constraints
     pub range_constraints: Vec<RangeConstraint>,
@@ -352,6 +352,12 @@ fn normalize_edge_name(name: &str) -> String {
     name.to_lowercase()
 }
 
+fn distinct_indexes(mut indexes: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut seen = HashSet::new();
+    indexes.retain(|columns| seen.insert(columns.clone()));
+    indexes
+}
+
 fn bound_to_literal(b: &ConstraintBound) -> LiteralValue {
     match b {
         ConstraintBound::Integer(n) => LiteralValue::Integer(*n),
@@ -430,8 +436,9 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                 match constraint {
                     Constraint::Key(cols) => {
                         key = Some(cols.clone());
-                        // @key implies index on key columns
-                        indices.push(cols.clone());
+                        if cols.len() == 1 {
+                            indices.push(cols.clone());
+                        }
                     }
                     Constraint::Unique(cols) => {
                         unique_constraints.push(cols.clone());
@@ -473,7 +480,7 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                     properties,
                     key,
                     unique_constraints,
-                    indices,
+                    indices: distinct_indexes(indices),
                     range_constraints,
                     check_constraints,
                     embed_sources,
@@ -564,7 +571,7 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                     properties,
                     key,
                     unique_constraints,
-                    indices: edge_indices,
+                    indices: distinct_indexes(edge_indices),
                     blob_properties,
                     arrow_schema: Arc::new(Schema::new(fields)),
                 },
@@ -672,8 +679,10 @@ pub fn build_catalog_from_ir(ir: &schema_ir::SchemaIR) -> Result<Catalog> {
                     .into_iter()
                     .map(|(_, property_name)| property_name)
                     .collect::<Vec<_>>();
-                key = Some(columns.clone());
-                indices.push(columns);
+                if columns.len() == 1 {
+                    indices.push(columns.clone());
+                }
+                key = Some(columns);
                 continue;
             }
             match schema_ir::physical_constraint_from_ir(constraint, system_columns) {
@@ -712,7 +721,7 @@ pub fn build_catalog_from_ir(ir: &schema_ir::SchemaIR) -> Result<Catalog> {
                 properties,
                 key,
                 unique_constraints,
-                indices,
+                indices: distinct_indexes(indices),
                 range_constraints,
                 check_constraints,
                 embed_sources,
@@ -845,7 +854,7 @@ pub fn build_catalog_from_ir(ir: &schema_ir::SchemaIR) -> Result<Catalog> {
                 properties,
                 key,
                 unique_constraints,
-                indices,
+                indices: distinct_indexes(indices),
                 blob_properties,
                 arrow_schema: Arc::new(Schema::new(fields)),
             },

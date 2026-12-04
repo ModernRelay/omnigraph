@@ -733,6 +733,9 @@ pub(crate) fn write_load_human(
             payload.edges.len()
         )?,
     }
+    if let Some(commit) = &payload.commit {
+        writeln!(writer, "Published commit {}", commit.graph_commit_id)?;
+    }
     if payload.rejected_count > 0 {
         writeln!(writer, "{} records rejected:", payload.rejected_count)?;
         for record in payload.rejected.iter().take(20) {
@@ -762,19 +765,20 @@ pub(crate) fn write_load_human(
         writeln!(writer, "{}", diagnostic.message())?;
     }
     if let Some(error) = &payload.index_check_error {
-        writeln!(
-            writer,
-            "the index check after the load failed ({error}); see `omnigraph index status`"
-        )?;
+        write!(writer, "The index check failed ({error}).")?;
+        if let Some(commit) = &payload.commit {
+            write!(
+                writer,
+                " Inspect the published commit with `omnigraph index status --snapshot {}`.",
+                commit.graph_commit_id
+            )?;
+        }
+        writeln!(writer)?;
     }
     if let Some(indexes) = payload.indexes_not_current.as_deref()
         && !indexes.is_empty()
     {
-        writeln!(
-            writer,
-            "{} declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):",
-            indexes.len()
-        )?;
+        writeln!(writer, "Index diagnostics for the loaded types")?;
         for index in indexes {
             write_index_status_line(index, writer)?;
         }
@@ -821,10 +825,14 @@ pub(crate) fn write_index_status_human(
     report: &omnigraph_api_types::IndexStatusReportOutput,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    write!(writer, "index status of branch {}", report.graph_branch)?;
+    if let Some(id) = &report.graph_commit_id {
+        write!(writer, " at commit {id}")?;
+    }
     writeln!(
         writer,
-        "index status of branch {} at graph manifest version {}",
-        report.graph_branch, report.graph_manifest_version
+        " (graph manifest version {})",
+        report.graph_manifest_version
     )?;
     if report.indexes.is_empty() {
         writeln!(writer, "no declared indexes")?;
@@ -842,11 +850,11 @@ pub(crate) fn write_index_status_human(
     };
     use omnigraph_api_types::IndexState;
     let unsupported = count(IndexState::Unsupported);
-    let needing_attention = report.indexes.len() - count(IndexState::Current) - unsupported;
+    let not_current = report.indexes.len() - count(IndexState::Current);
     write!(
         writer,
         "{} of {} declared indexes are not current",
-        needing_attention + unsupported,
+        not_current,
         report.indexes.len()
     )?;
     if unsupported > 0 {
@@ -2693,6 +2701,10 @@ mod tests {
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\ntimings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
+        const ID: &str = "hb1.01AN4Z07BY79KA1307SR9X4MV3.1.01AN4Z07BY79KA1307SR9X4MV4";
+        output.commit = Some(serde_json::from_value(serde_json::json!({
+            "graph_commit_id": ID, "graph_branch": "work", "graph_manifest_version": 2, "created_at": 1
+        })).unwrap());
         output.indexes_not_current = Some(vec![omnigraph_api_types::IndexStatusOutput {
             type_key: "node:Doc".to_string(),
             property: "id".to_string(),
@@ -2705,10 +2717,24 @@ mod tests {
             entities_unindexed: Some(2),
         }]);
         assert_human_format(
-            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+            &format!(
+                "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             Published commit {ID}\n\
              timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
-             1 declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):\n\
-             \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n",
+             Index diagnostics for the loaded types\n\
+             \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n"
+            ),
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.indexes_not_current = None;
+        output.index_check_error = Some("metadata unavailable".to_string());
+        assert_human_format(
+            &format!(
+                "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             Published commit {ID}\n\
+             timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
+             The index check failed (metadata unavailable). Inspect the published commit with `omnigraph index status --snapshot {ID}`.\n"
+            ),
             |writer| super::write_load_human("graph", &output, writer),
         );
     }

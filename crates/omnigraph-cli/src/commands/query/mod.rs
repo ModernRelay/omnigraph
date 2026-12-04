@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use color_eyre::eyre::{Result, bail};
-use omnigraph::db::{ReadTarget, SnapshotId};
+use omnigraph::db::ReadTarget;
 use omnigraph_api_types::{ChangeOutput, ReadOutput};
 use omnigraph_compiler::query::ast::{BranchWrite, CommitWrite, LoadStmt, LoadStmtMode};
 use serde_json::Value;
@@ -126,7 +126,7 @@ pub(crate) async fn run_query(
             omnigraph::catalogue::CATALOGUE_SCOPE
         );
     }
-    let target = resolve_read_target(branch, snapshot)?;
+    let target = super::resolve_read_target(branch, snapshot)?;
     let source = load_source(query.as_ref(), query_string.as_deref())?;
     let envelope = Envelope {
         name: name.as_deref(),
@@ -396,17 +396,6 @@ fn load_source(query: Option<&PathBuf>, inline: Option<&str>) -> Result<Option<S
         Some(query),
         None,
     )?)?))
-}
-
-fn resolve_read_target(branch: Option<String>, snapshot: Option<String>) -> Result<ReadTarget> {
-    if branch.is_some() && snapshot.is_some() {
-        bail!("read target may specify branch or snapshot, not both");
-    }
-    Ok(if let Some(snapshot) = snapshot {
-        ReadTarget::snapshot(SnapshotId::new(snapshot))
-    } else {
-        ReadTarget::branch(branch.unwrap_or_else(|| "main".to_string()))
-    })
 }
 
 fn load_params_json(params: &ParamsArgs) -> Result<Option<Value>> {

@@ -1994,6 +1994,7 @@ impl Omnigraph {
                 branch: coord.current_branch().map(str::to_string),
                 snapshot_id,
                 graph_commit_id,
+                graph_commit_manifest_version: coord.head_manifest_version(),
                 snapshot: coord.snapshot(),
             });
         }
@@ -2203,6 +2204,7 @@ impl Omnigraph {
             branch: coordinator.current_branch().map(str::to_string),
             snapshot_id,
             graph_commit_id,
+            graph_commit_manifest_version: coordinator.head_manifest_version(),
             snapshot: coordinator.snapshot(),
         }))
     }
@@ -4031,27 +4033,32 @@ impl Omnigraph {
         table_ops::ensure_indices_on_as(self, branch, actor).await
     }
 
-    /// The status of every declared index of `branch`'s types, from one pinned
-    /// snapshot: for each, a state (`current`, `missing`, `lagging`,
-    /// `incompatible`, `unbuildable` or `unsupported`), a reason, and the
-    /// entities it covers and does not. A read built on the enumeration and
-    /// segment rules `index build` plans with, and on the search gate's own
-    /// verifier for `incompatible`, so the report and the build agree; it
-    /// publishes nothing and starts nothing. A
-    /// load builds no index, so a loaded type reports `missing` until `index
-    /// build` (or a served `optimize`) runs. `only` restricts the report to
-    /// those table keys (`node:Person`). Answers are correct in every state; the
-    /// states differ in cost, and `incompatible` in whether a full-text search
-    /// is served at all.
+    /// Inspect the declared indexes of the current head of `branch`. Each
+    /// entry gives the index state and its known coverage. For an absent
+    /// vector index, this read checks whether the property has data to train
+    /// on. `only` restricts the report to the specified table keys, such as
+    /// `node:Person`. See [`Self::index_status_at`] to inspect a commit by ID.
     pub async fn index_status(
         &self,
         branch: &str,
         only: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<IndexStatusReport> {
-        let branch = normalize_branch_name(branch)?;
-        table_ops::index_status_on_branch(
+        self.index_status_at(ReadTarget::branch(branch), only).await
+    }
+
+    /// Inspect the index declarations and table versions of one branch head
+    /// or retained graph commit, using that commit's accepted schema. A
+    /// repair publishes on a branch. Recheck the head before acting on a
+    /// historical report.
+    pub async fn index_status_at(
+        &self,
+        target: ReadTarget,
+        only: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<IndexStatusReport> {
+        let resolved = self.resolve_target_after_schema_validation(target).await?;
+        table_ops::index_status_on_snapshot(
             self,
-            branch.as_deref(),
+            resolved,
             only,
             table_ops::TrainabilityProbe::Probe,
         )
@@ -4066,34 +4073,45 @@ impl Omnigraph {
         commit_id: &str,
         only: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<IndexStatusReport> {
-        let branch = normalize_branch_name(branch)?;
-        let snapshot = self
-            .snapshot_of(ReadTarget::snapshot(SnapshotId::new(commit_id)))
-            .await?;
+        // The just-published commit is usually still the head. Only that
+        // capture may use the live read caches. If the branch advanced or
+        // disappeared, open the named commit with historical read semantics.
+        let resolved = match self
+            .resolve_target_after_schema_validation(ReadTarget::branch(branch))
+            .await
+        {
+            Ok(head) if head.graph_commit_id.as_deref() == Some(commit_id) => head,
+            Ok(_) | Err(OmniError::BranchNotFound { .. }) => {
+                self.resolve_target_after_schema_validation(ReadTarget::snapshot(SnapshotId::new(
+                    commit_id,
+                )))
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         table_ops::index_status_on_snapshot(
             self,
-            branch.as_deref(),
-            snapshot,
+            resolved,
             only,
             table_ops::TrainabilityProbe::Skip,
         )
         .await
     }
 
-    /// [`Self::index_status`] without the trainability probe: a vector
-    /// property whose index is absent reports `missing`, never `unbuildable`,
-    /// because deciding it scans the column. For the paths that run after every
-    /// load and on every readiness refresh, where the report must stay a
-    /// metadata read.
+    /// Upgrade checks use this metadata-only form of [`Self::index_status`].
+    /// An absent vector index on a nonempty table reports `missing` with
+    /// `trainability_unchecked`. An explicit inspection checks the values.
     pub async fn index_status_unprobed(
         &self,
         branch: &str,
         only: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<IndexStatusReport> {
-        let branch = normalize_branch_name(branch)?;
-        table_ops::index_status_on_branch(
+        let resolved = self
+            .resolve_target_after_schema_validation(ReadTarget::branch(branch))
+            .await?;
+        table_ops::index_status_on_snapshot(
             self,
-            branch.as_deref(),
+            resolved,
             only,
             table_ops::TrainabilityProbe::Skip,
         )
@@ -5544,6 +5562,7 @@ async fn warm_resolved_target(
             coord.manifest_incarnation().e_tag.as_deref(),
         ),
         graph_commit_id: coord.effective_graph_head().await?,
+        graph_commit_manifest_version: coord.head_manifest_version(),
         snapshot: coord.snapshot(),
     })
 }

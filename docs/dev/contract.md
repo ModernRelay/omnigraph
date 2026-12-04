@@ -383,9 +383,10 @@ the guide has the full rules and this page keeps the promise.
    *Named:* recency, the real-time part of linearizability [HW90]. It
    implies the four session guarantees [TDP94] (read-your-writes, monotonic
    reads, monotonic writes, writes-follow-reads) with no session token.
-3. `read:3` A past state is read by commit id, through today's schema. The
-   read is refused when a property it asks for was added, renamed, dropped
-   or created again since that commit `D18`.
+3. `read:3` A query reads a past commit through today's schema. The query is
+   refused when a property it asks for was added, renamed, dropped or created
+   again since that commit `D18`. Index inspection uses the schema recorded
+   at the inspected commit (`maintain:4`).
 4. `read:4` `nearest` applies the query's filters before it ranks, and says
    whether it searched everything (`exhaustive`); only a result that is not
    exhaustive can miss a nearer row. Its distance is exact, so it compares
@@ -585,11 +586,12 @@ Full rules: [schema](../user/schema/index.md).
    property `@index`, a multi-property `@index`, a property type with no index
    kind) is `unsupported`, a standing fact no command clears; the composite
    entry a multi-property `@key` implies is not a declaration. A load's answer
-   lists the indexes of the types it touched whose state asks for action, read
-   at the load's own commit, or says its check failed. A server's
-   readiness answer counts the states across its ready graphs' `main` and
-   names nothing (it is unauthenticated, `E6`); it serves no figure older than
-   a fixed bound, and a refresh that exceeds its deadline is a failed attempt.
+   reports actionable conditions and unchecked vector trainability on touched
+   types at the published commit, or says its check failed. Ordinary uncovered
+   full-text rows remain searchable and stay in the detailed report. An explicit
+   read accepts either a branch or a graph commit ID and identifies the inspected
+   commit. It reads the schema and table pins from the same snapshot.
+   Server readiness uses the graph registry and starts no index inspection.
    None of these reports changes an answer (`E7`), starts maintenance
    (`maintain:1`) or is a precondition of any operation; an `incompatible`
    full-text index refuses a search until it is rebuilt. Cost: a handle open

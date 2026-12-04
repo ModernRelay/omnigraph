@@ -864,13 +864,10 @@ pub struct ChangeOutput {
     /// the engine ran (`mode overwrite`): what the plan measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed: Option<LoadExecutedOutput>,
-    /// The declared indexes of the touched types whose state asks for action
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,
-    /// not the standing `unsupported`), read after the load published. A load
-    /// builds no index, so a loaded type lists its indexes as `missing` until
-    /// `index build` (or a served `optimize`) builds them; answers are
-    /// unchanged. An empty list means every index is in order. Absent when the
-    /// check did not succeed: see `index_check_error`.
+    /// Index diagnostics for the touched types after publication. Missing vector
+    /// indexes may have unchecked trainability. Compatible full-text indexes that
+    /// scan newly loaded rows are omitted. Absent when the check did not run or
+    /// failed (see `index_check_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
     /// Why the index check after the load failed. Present only then, and then
@@ -921,7 +918,7 @@ impl LoadEmbeddingGeneration {
 pub enum IndexState {
     /// Built, and covers every current entity.
     Current,
-    /// Declared and never built: lookups scan.
+    /// Declared index has not been built.
     Missing,
     /// Built, but entities written since are not covered, or coverage is unknown.
     Lagging,
@@ -954,15 +951,15 @@ pub struct IndexStatusOutput {
     /// A machine-readable cause of a state other than `current`; an open set
     /// of tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,
     /// `multiple_segments`, `full_text_index_rebuild_required`,
-    /// `no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,
-    /// `edge_index_unsupported`).
+    /// `no_trainable_vectors`, `trainability_unchecked`, `composite_unsupported`,
+    /// `type_unindexable`, `edge_index_unsupported`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// What clears the state, as a closed token: `index_build`,
     /// `full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no
-    /// command repairs it yet). Absent for `current`. A key's full-text index
-    /// reads `lagging` with `full_text_rebuild` after every later load, because
-    /// an ordinary build never folds full-text: that is its steady state.
+    /// command repairs it yet). Absent for current indexes, routine full-text
+    /// lag, and missing vectors with unchecked trainability. A full-text rebuild
+    /// requires an operator with direct storage access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remedy: Option<String>,
     /// The reason in words, with its remedy where there is one. For people,
@@ -982,12 +979,16 @@ pub struct IndexStatusOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IndexStatusReportOutput {
     pub graph_branch: String,
+    /// Full graph commit inspected. Older servers reported only the manifest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = String, required = true)]
+    pub graph_commit_id: Option<String>,
+    /// Manifest version of the graph commit that supplied the declarations and table pins.
     pub graph_manifest_version: u64,
     pub indexes: Vec<IndexStatusOutput>,
 }
 
-/// How many declared indexes are in each state, over the ready graphs' `main`
-/// (`GET /readyz`): counts only, with no graph, type or property name.
+/// Counts of the index states in an inspected snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IndexStateCountsOutput {
     pub current: u64,
@@ -995,8 +996,7 @@ pub struct IndexStateCountsOutput {
     pub lagging: u64,
     pub incompatible: u64,
     pub unbuildable: u64,
-    /// A standing count of schema declarations Omnigraph builds nothing for;
-    /// alert on the other four, not on this one.
+    /// Schema declarations for which Omnigraph cannot build an index.
     pub unsupported: u64,
 }
 
@@ -1040,6 +1040,7 @@ pub fn index_status_report_output(
 ) -> IndexStatusReportOutput {
     IndexStatusReportOutput {
         graph_branch: report.graph_branch.clone(),
+        graph_commit_id: Some(report.graph_commit_id.clone()),
         graph_manifest_version: report.graph_manifest_version,
         indexes: report.indexes.iter().map(index_status_output).collect(),
     }
@@ -1126,13 +1127,10 @@ pub struct LoadReportOutput {
     pub status: LoadStatus,
     /// The commit the load published; `null` unless `status` is `published`.
     pub commit: Option<CommitOutput>,
-    /// The declared indexes of the touched types that are not current
-    /// (`missing`, `lagging`, `incompatible` or `unbuildable`), read after the
-    /// load published. A load builds no index, so a loaded type lists its
-    /// indexes as `missing` until `index build` (or a served `optimize`)
-    /// builds them; answers are unchanged. An empty list means every index is
-    /// in order. Absent unless the load published, and when the check did not
-    /// succeed: see `index_check_error`.
+    /// Index diagnostics for the touched types after publication. Missing vector
+    /// indexes may have unchecked trainability. Compatible full-text indexes that
+    /// scan newly loaded rows are omitted. Absent when the check did not run or
+    /// failed (see `index_check_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
     /// Why the index check after the load failed. Present only then, and then
@@ -2427,8 +2425,10 @@ pub struct SnapshotQuery {
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub struct IndexStatusQuery {
-    /// Branch whose indexes to report. Defaults to `main`.
+    /// Branch to inspect. Defaults to `main` when neither selector is supplied.
     pub branch: Option<String>,
+    /// Full graph commit id to inspect. Mutually exclusive with `branch`.
+    pub snapshot: Option<String>,
 }
 
 /// Query parameters for `GET /graphs/{graph_id}/access`.
@@ -2754,12 +2754,9 @@ pub struct ReadinessOutput {
     pub blocked_graph_count: usize,
     /// The bound on graceful shutdown, after which the process exits 2.
     pub shutdown_grace_seconds: u64,
-    /// How many declared indexes of the ready graphs' `main` are in each
-    /// state (a load builds none, so freshly loaded types count as `missing`):
-    /// the figure the last background probe found, at most about a minute old.
-    /// Absent until the first probe finishes, and when a graph could not be
-    /// probed. Counts only: a load's receipt and `GET .../index-status` name
-    /// the indexes.
+    /// Deprecated. Earlier servers could include index counts here. Use the
+    /// graph's authenticated index-status endpoint to inspect coverage.
+    #[deprecated(note = "Use the graph index-status endpoint for index coverage")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_counts: Option<IndexStateCountsOutput>,
 }

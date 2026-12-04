@@ -95,6 +95,9 @@ pub struct ResolvedTarget {
     /// forked named branch this is the inherited source commit even though the
     /// branch intentionally has no materialized `graph_head:<branch>` row yet.
     pub graph_commit_id: Option<String>,
+    /// Manifest version of the effective commit itself. A later branch
+    /// registration or writer claim can advance the manifest without a commit.
+    pub graph_commit_manifest_version: u64,
     pub snapshot: Snapshot,
 }
 
@@ -405,6 +408,10 @@ impl GraphCoordinator {
         graph_commit_from_manifest_row(self.manifest.head().clone())
     }
 
+    pub(crate) fn head_manifest_version(&self) -> u64 {
+        self.manifest.head().graph_manifest_version
+    }
+
     /// The id of [`Self::head_commit`].
     pub(crate) async fn effective_graph_head(&self) -> Result<Option<String>> {
         Ok(Some(self.manifest.head().graph_commit_id.clone()))
@@ -701,6 +708,7 @@ impl GraphCoordinator {
                     branch: other.bound_branch.clone(),
                     snapshot_id,
                     graph_commit_id,
+                    graph_commit_manifest_version: other.head_manifest_version(),
                     snapshot: other.snapshot(),
                 })
             }
@@ -711,6 +719,7 @@ impl GraphCoordinator {
                     branch: commit.graph_branch.clone(),
                     snapshot_id: snapshot_id.clone(),
                     graph_commit_id: Some(commit.graph_commit_id),
+                    graph_commit_manifest_version: commit.graph_manifest_version,
                     snapshot,
                 })
             }

@@ -274,8 +274,9 @@ omnigraph optimize --target ./graph.omni
 ```
 
 after a large load or merge, and on a regular maintenance cadence, to refresh
-BTREE and vector coverage and compact data on `main`. Full-text coverage needs
-`omnigraph index rebuild --kind full-text`; see
+BTREE and vector coverage and compact data on `main`. If scanning uncovered
+full-text rows is costly, an operator with direct storage access can run
+`omnigraph index rebuild --kind full-text`. See
 [Rebuild full-text indexes](../operations/maintenance.md#rebuild-full-text-indexes).
 On another branch, `index build` builds the
 branch's missing indexes and refreshes lagging BTREE and vector coverage; see

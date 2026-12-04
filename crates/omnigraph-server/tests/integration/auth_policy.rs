@@ -2249,6 +2249,13 @@ async fn policy_unattached_child_writes_authorize_on_the_recorded_target() {
         StatusCode::FORBIDDEN,
         "a snapshot read takes the read decision on the recorded target: {body}"
     );
+    let inspection = g(&format!("/index-status?snapshot={feature_child}"));
+    let (status, body) = json_response(&app, get_request(&inspection, "main-reader-token")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = json_response(&app, get_request(&inspection, "reader-token")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["graph_commit_id"], feature_child);
+    assert_eq!(body["graph_branch"], "feature");
 }
 
 /// A direct commit diff resolves the commit across ALL branches before it

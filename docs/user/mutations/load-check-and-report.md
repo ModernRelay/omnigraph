@@ -94,7 +94,7 @@ MCP `load` tool) answers one report:
 | `status` | `published`, `checked` (nothing written) or `nothing_published` (every record rejected, no commit) |
 | `commit` | the one commit, or `null` unless `status` is `published` |
 | `rejected_count`, `rejected` | records set aside (`line`, `reason`); the count is exact, the list holds the first 1000 |
-| `indexes_not_current` | the touched types' indexes that are not current ([index status](../operations/index-status.md)) |
+| `indexes_not_current` | actionable index conditions and unchecked vector trainability on touched types at the published commit ([index status](../operations/index-status.md)) |
 | `timings` | `parse_ms`, `validate_ms`, `commit_ms`, `total_ms` |
 
 One type answers every door, so the fields cannot differ between them. The

@@ -61,8 +61,8 @@ pub(crate) async fn run(
 /// binary cannot open (it needs the upgrade first) reports `checked: false`
 /// with the reason, never an error: the check's own verdict is the
 /// conversion's. A branch whose read fails is `checked: false` on its own
-/// entry and does not hide the others. The states are the `/readyz` tally
-/// ([`omnigraph::db::IndexStatusReport::counts`]), zero-filled.
+/// entry and does not hide the others. Each branch has a zero-filled tally from
+/// [`omnigraph::db::IndexStatusReport::counts`].
 async fn index_check(
     uri: &str,
     binding: &omnigraph::storage::CapturedStorageBinding,
@@ -278,9 +278,10 @@ fn write_index_check_human(indexes: &serde_json::Value, writer: &mut dyn Write) 
             .cloned()
             .unwrap_or_default();
         if !incompatible.is_empty() {
+            let command = omnigraph::error::FULL_TEXT_REBUILD_COMMAND.replace("<branch>", name);
             writeln!(
                 writer,
-                "{} index(es) this binary will refuse to serve on {name}; run `omnigraph index rebuild --kind full-text --branch {name}` after the upgrade:",
+                "{} index(es) this binary will refuse to serve on {name}. After the upgrade, an operator with direct storage access must stop overlapping writers and run `{command}`.",
                 incompatible.len()
             )?;
             for index in incompatible {

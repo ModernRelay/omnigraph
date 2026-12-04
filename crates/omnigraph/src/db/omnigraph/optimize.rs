@@ -235,9 +235,9 @@ pub struct DatasetOptimizeStats {
     pub fragments_removed: usize,
     /// Number of new, larger fragments Lance produced.
     pub fragments_added: usize,
-    /// Index work deferred this run, with the reason and remedy: a vector
-    /// property without trainable vectors, or full-text coverage requiring an
-    /// explicit rebuild. Deferred work alone does not stage or publish.
+    /// Index work deferred this run. A vector property can lack training
+    /// data. Full-text coverage can be incomplete or unknown. Refreshing
+    /// compatible full-text coverage is optional.
     pub pending_indexes: Vec<super::PendingIndex>,
     /// Time from the start of the table's planning to the end of its staging;
     /// zero for a table the run did not start.

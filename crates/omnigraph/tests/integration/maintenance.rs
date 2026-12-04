@@ -1529,6 +1529,8 @@ node Doc {
         .pending_indexes;
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].property, "slug");
+    assert!(deferred[0].reason.contains("for faster searches"));
+    assert!(deferred[0].reason.contains("direct storage"));
     assert!(
         deferred[0]
             .reason
@@ -3824,6 +3826,20 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
     db.branch_create_from(at(&loaded), "again")
         .await
         .expect("a commit a live branch starts at stays retained");
+    let inherited = db.index_status("at-load", None).await.unwrap();
+    let retained = db.index_status_at(at(&loaded), None).await.unwrap();
+    assert_eq!(inherited.graph_branch, "at-load");
+    assert_eq!(retained.graph_branch, "main");
+    assert_eq!(inherited.graph_commit_id, loaded);
+    assert_eq!(retained.graph_commit_id, loaded);
+    assert_eq!(inherited.indexes, retained.indexes);
+    assert!(
+        matches!(
+            db.index_status_at(at(&eve), None).await,
+            Err(OmniError::HistoricalVersionReclaimed { .. })
+        ),
+        "inspection cannot serve the reclaimed commit's table pins from a warm handle"
+    );
 
     let refused = db
         .branch_create_from(at(&eve), "at-eve")

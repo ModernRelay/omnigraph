@@ -397,7 +397,7 @@ pub enum OmniError {
     /// be proven compatible. Ordinary reads remain available; do not return a
     /// partial indexed result or infer provenance from the dataset writer.
     #[error(
-        "full-text index '{index}' requires rebuild: {reason}; run {remedy} on the live branch (historical snapshots are unchanged)",
+        "full-text index '{index}' requires rebuild: {reason}. An operator with direct storage access must stop overlapping writers and run {remedy} on the live branch (historical snapshots are unchanged)",
         remedy = FULL_TEXT_REBUILD_COMMAND
     )]
     FullTextIndexRebuildRequired { index: String, reason: String },

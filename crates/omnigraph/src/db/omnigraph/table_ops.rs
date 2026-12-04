@@ -1,6 +1,9 @@
 use super::*;
 use crate::dataset_index::is_full_text_index;
-use crate::error::{ManifestConflictDetails, ManifestError, missing_graph_type_at_snapshot};
+use crate::error::{
+    FULL_TEXT_REBUILD_COMMAND, ManifestConflictDetails, ManifestError,
+    missing_graph_type_at_snapshot,
+};
 use crate::seams::{decide_seam, fail};
 use crate::table_store::{RefreshedIndex, TableStore};
 use futures::{StreamExt, TryStreamExt};
@@ -88,10 +91,10 @@ pub(super) async fn ensure_indices_on_as(
 pub enum IndexState {
     /// Built, and covers every current entity.
     Current,
-    /// Declared and never built: lookups scan.
+    /// The index is absent or its full-text analyzer has no postings yet.
     Missing,
-    /// Built, but entities written since are not covered (or coverage is
-    /// unknown): those are read by a scan beside the index.
+    /// An existing index has incomplete or unknown coverage, or a vector
+    /// index is split into multiple segments.
     Lagging,
     /// Built, and must be rebuilt before it serves: a full-text index whose
     /// analyzer certificate does not verify for this engine, decided by the
@@ -128,8 +131,8 @@ impl IndexState {
         }
     }
 
-    /// Whether the state asks for action: everything but `Current` and the
-    /// standing `Unsupported`.
+    /// Whether this state can need attention. A report also checks the
+    /// individual index's remedy to distinguish routine full-text lag.
     pub fn needs_attention(self) -> bool {
         !matches!(self, Self::Current | Self::Unsupported)
     }
@@ -138,11 +141,9 @@ impl IndexState {
 /// What clears a state that is not `current`, as a closed token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexRemedy {
-    /// `index build` (a served cluster: the `optimize` operation).
+    /// Direct `index build` on the affected branch, or enabled served `optimize` on main.
     IndexBuild,
-    /// `index rebuild --kind full-text`. Ordinary builds never fold a
-    /// full-text index, so a key's full-text index reads `lagging` after every
-    /// later load until this runs: that is its steady state.
+    /// Rebuild a full-text index through direct storage access.
     FullTextRebuild,
     /// Load vectors for the property, then `index build`.
     LoadVectors,
@@ -164,8 +165,7 @@ impl IndexRemedy {
     }
 }
 
-/// How many indexes are in each state: the one tally every surface (`/readyz`,
-/// `upgrade --check`) derives from a report.
+/// Counts of the states in one index-status report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexStateCounts {
     pub current: u64,
@@ -209,7 +209,7 @@ pub struct IndexStatus {
     pub state: IndexState,
     pub reason: Option<&'static str>,
     /// What clears the state, as a token a caller can act on without reading
-    /// `message`: see [`IndexRemedy`]. `None` for `current`.
+    /// `message`: see [`IndexRemedy`]. Absent when no action is indicated.
     pub remedy: Option<IndexRemedy>,
     pub message: Option<String>,
     /// Entities the index covers and does not cover (deleted ones excluded).
@@ -218,11 +218,12 @@ pub struct IndexStatus {
     pub entities_unindexed: Option<u64>,
 }
 
-/// The status of every declared index of a branch's types, from one pinned
-/// snapshot, in type-key then declaration order.
+/// The indexes declared by the schema of one graph commit, in type-key
+/// then declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexStatusReport {
     pub graph_branch: String,
+    pub graph_commit_id: String,
     pub graph_manifest_version: u64,
     pub indexes: Vec<IndexStatus>,
 }
@@ -235,11 +236,13 @@ impl IndexStatusReport {
             .filter(|index| index.state != IndexState::Current)
     }
 
-    /// Indexes whose state asks for action ([`IndexState::needs_attention`]).
+    /// Receipt diagnostics. Missing indexes include vectors whose trainability
+    /// is unchecked. A compatible full-text index scanning its tail is routine.
     pub fn needing_attention(&self) -> impl Iterator<Item = &IndexStatus> {
-        self.indexes
-            .iter()
-            .filter(|index| index.state.needs_attention())
+        self.indexes.iter().filter(|index| {
+            index.state.needs_attention()
+                && (index.state != IndexState::Lagging || index.remedy.is_some())
+        })
     }
 
     /// The tally of the report by state.
@@ -304,8 +307,7 @@ pub(super) struct DeclaredIndex {
     /// composite, or `@id`, `@src`, `@dst` for the identity and endpoint
     /// indexes every table has, whatever the storage vintage spells them.
     pub(super) property: String,
-    /// The physical column the index is keyed on (the system column for the
-    /// logical `@id`, `@src`, `@dst`); equal to `property` for a declared one.
+    /// The physical column spelling, comma-joined for an unsupported composite.
     pub(super) column: String,
     pub(super) kind: BuiltIndexKind,
     pub(super) unsupported: Option<UnsupportedIndex>,
@@ -315,14 +317,12 @@ pub(super) struct DeclaredIndex {
 /// that `index build` plans from ([`plan_index_work_on_dataset_for_catalog`])
 /// and `index status` reports on. Every table has an identity BTREE, and an
 /// edge its endpoint BTREEs, under the logical names `@id`, `@src`, `@dst`. A
-/// node type's declared `@index` and `@key` properties follow; the ones
-/// Omnigraph does not build are marked `unsupported`. Not declared, so not
-/// listed: the composite entry a multi-property `@key` implies (an identity,
-/// not an index the user wrote).
+/// type's declared indexes follow, including the index implied by a
+/// single-property node key. Unsupported declarations remain visible.
 pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<DeclaredIndex> {
     let columns = catalog.system_columns;
-    let system = |logical: &str, column: &str| DeclaredIndex {
-        property: logical.to_string(),
+    let system = |column: &str| DeclaredIndex {
+        property: logical_index_property(catalog, table_key, column),
         column: column.to_string(),
         kind: BuiltIndexKind::Btree,
         unsupported: None,
@@ -334,23 +334,28 @@ pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<Declar
         unsupported,
     };
     if let Some(type_name) = table_key.strip_prefix("edge:") {
-        let mut declared = vec![
-            system("@id", columns.id),
-            system("@src", columns.src),
-            system("@dst", columns.dst),
-        ];
+        let mut declared = vec![system(columns.id), system(columns.src), system(columns.dst)];
         if let Some(edge_type) = catalog.edge_types.get(type_name) {
             for index_cols in &edge_type.indices {
-                declared.push(declared_index(
-                    index_cols.join(","),
-                    BuiltIndexKind::Btree,
-                    Some(UnsupportedIndex::EdgeProperty),
-                ));
+                let property = index_cols
+                    .iter()
+                    .map(|column| logical_index_property(catalog, table_key, column))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if matches!(property.as_str(), "@id" | "@src" | "@dst") {
+                    continue;
+                }
+                declared.push(DeclaredIndex {
+                    property,
+                    column: index_cols.join(","),
+                    kind: BuiltIndexKind::Btree,
+                    unsupported: Some(UnsupportedIndex::EdgeProperty),
+                });
             }
         }
         return declared;
     }
-    let mut declared = vec![system("@id", columns.id)];
+    let mut declared = vec![system(columns.id)];
     let Some(node_type) = table_key
         .strip_prefix("node:")
         .and_then(|type_name| catalog.node_types.get(type_name))
@@ -359,11 +364,6 @@ pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<Declar
     };
     for index_cols in &node_type.indices {
         if index_cols.len() != 1 {
-            // A multi-property `@key` implies this entry; it is the key, not a
-            // declared index.
-            if node_type.key.as_ref() == Some(index_cols) {
-                continue;
-            }
             declared.push(declared_index(
                 index_cols.join(","),
                 BuiltIndexKind::Btree,
@@ -392,13 +392,14 @@ pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<Declar
 /// The public name of an index's physical column: `@id`, `@src` or `@dst` for
 /// a system column (whichever way the storage vintage spells it), the column
 /// itself for a declared property. The one place the physical names stop.
-pub(super) fn logical_index_property(catalog: &Catalog, column: &str) -> String {
+fn logical_index_property(catalog: &Catalog, table_key: &str, column: &str) -> String {
     let columns = catalog.system_columns;
+    let edge = table_key.starts_with("edge:");
     if column == columns.id {
         "@id".to_string()
-    } else if column == columns.src {
+    } else if edge && column == columns.src {
         "@src".to_string()
-    } else if column == columns.dst {
+    } else if edge && column == columns.dst {
         "@dst".to_string()
     } else {
         column.to_string()
@@ -429,10 +430,7 @@ fn index_present(kind: BuiltIndexKind, segments: &[&IndexMetadata]) -> bool {
 }
 
 /// The command that builds a declared index that is missing.
-const BUILD_REMEDY: &str = "`omnigraph index build` (or a served `optimize`)";
-/// The command that rebuilds a full-text index whole. Ordinary builds never
-/// fold full-text (`TableStore::can_fold_index`).
-const FULL_TEXT_REMEDY: &str = "`omnigraph index rebuild --kind full-text`";
+const BUILD_REMEDY: &str = "`omnigraph index build` with direct storage access on the affected branch (on main, served `optimize` also works when enabled)";
 
 /// Everything the classification of one declared index reads, gathered by
 /// [`index_facts`], so [`classify_index`] is a pure function of it.
@@ -448,14 +446,18 @@ struct IndexFacts<'a> {
     /// The search gate's verdict over the property's full-text segments: the
     /// refusal reason when it would refuse a search on the property.
     verification: std::result::Result<(), String>,
-    /// Whether a vector property has a vector to train on. Read only when a
-    /// vector index is absent; `false` otherwise.
-    vector_trainable: bool,
+    /// Whether the column has a non-null vector. Absent when the probe was skipped.
+    vector_trainable: Option<bool>,
 }
 
 /// Classify one declared index. The order is the contract: what the gate
 /// refuses comes before any coverage or emptiness rule.
-fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'_>) -> IndexStatus {
+fn classify_index(
+    type_key: &str,
+    declared: &DeclaredIndex,
+    facts: &IndexFacts<'_>,
+    graph_commit_id: &str,
+) -> IndexStatus {
     let kind = declared.kind;
     let total = facts.total_entities;
     let status = |state, reason, remedy, message: Option<String>, indexed, unindexed| IndexStatus {
@@ -484,7 +486,9 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
             IndexState::Incompatible,
             Some("full_text_index_rebuild_required"),
             Some(IndexRemedy::FullTextRebuild),
-            Some(format!("{reason}; run {FULL_TEXT_REMEDY} on this branch")),
+            Some(format!(
+                "Full-text searches on this property are blocked. {reason}. An operator with direct storage access must stop overlapping writers and run `{FULL_TEXT_REBUILD_COMMAND}`."
+            )),
             None,
             None,
         );
@@ -504,7 +508,19 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
         );
     }
     if !index_present(kind, &facts.segments) {
-        if kind == BuiltIndexKind::Vector && !facts.vector_trainable {
+        if kind == BuiltIndexKind::Vector && facts.vector_trainable.is_none() {
+            return status(
+                IndexState::Missing,
+                Some("trainability_unchecked"),
+                None,
+                Some(format!(
+                    "Vector trainability was not checked. Inspect this commit with `omnigraph index status --snapshot {graph_commit_id}`."
+                )),
+                Some(0),
+                Some(total),
+            );
+        }
+        if kind == BuiltIndexKind::Vector && facts.vector_trainable == Some(false) {
             return status(
                 IndexState::Unbuildable,
                 Some("no_trainable_vectors"),
@@ -514,11 +530,20 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
                 Some(total),
             );
         }
+        let message = match kind {
+            BuiltIndexKind::FullText if facts.segments.is_empty() => format!(
+                "No full-text index records an analyzer for this property. A search blocked with `full_text_index_required` needs the first build. Run {BUILD_REMEDY}."
+            ),
+            BuiltIndexKind::FullText => format!(
+                "Full-text searches scan this property with its recorded analyzer. Run {BUILD_REMEDY} to build the postings."
+            ),
+            _ => format!("No index is built. Run {BUILD_REMEDY}."),
+        };
         return status(
             IndexState::Missing,
             Some("not_built"),
             Some(IndexRemedy::IndexBuild),
-            Some(format!("no index is built; run {BUILD_REMEDY}")),
+            Some(message),
             Some(0),
             Some(total),
         );
@@ -526,18 +551,13 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
     let current: BTreeSet<u64> = facts.fragments.iter().map(|(id, _)| *id).collect();
     let coverage =
         crate::dataset_index::SegmentCoverage::of(facts.segments.iter().copied(), &current);
-    // The command that clears a lag depends on the kind: an ordinary build
-    // folds a BTREE or vector index and never a full-text one.
-    let lag_remedy = if kind == BuiltIndexKind::FullText {
-        FULL_TEXT_REMEDY
-    } else {
-        BUILD_REMEDY
-    };
     if !coverage.known {
         // `index build` skips unknown coverage ("not evidence of work"), so
         // only a whole rebuild records it, and only full-text has one.
         let remedy = if kind == BuiltIndexKind::FullText {
-            format!("{FULL_TEXT_REMEDY} rebuilds it with its coverage recorded")
+            format!(
+                "an operator with direct storage access can record coverage by running `{FULL_TEXT_REBUILD_COMMAND}` after stopping overlapping writers"
+            )
         } else {
             format!("{BUILD_REMEDY} does not repair it, and no other command does yet")
         };
@@ -563,17 +583,23 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
             .filter(|(id, _)| !coverage.covered.contains(id))
             .map(|(_, entities)| *entities)
             .sum();
+        let (remedy, message) = if kind == BuiltIndexKind::FullText {
+            (
+                None,
+                "Full-text search includes new entities by scanning them alongside the index."
+                    .to_string(),
+            )
+        } else {
+            (
+                Some(IndexRemedy::IndexBuild),
+                format!("Lookups scan the uncovered entities. Run {BUILD_REMEDY} to index them."),
+            )
+        };
         return status(
             IndexState::Lagging,
             Some("uncovered_entities"),
-            Some(if kind == BuiltIndexKind::FullText {
-                IndexRemedy::FullTextRebuild
-            } else {
-                IndexRemedy::IndexBuild
-            }),
-            Some(format!(
-                "entities written since the index was built are read by a scan; run {lag_remedy}"
-            )),
+            remedy,
+            Some(message),
             uncovered.map(|uncovered| total.saturating_sub(uncovered)),
             uncovered,
         );
@@ -625,8 +651,8 @@ fn declared_segments<'a>(
 
 /// Whether `index status` asks the data whether a vector property has a
 /// vector to train on, when its index is absent. That is a filtered count, a
-/// scan and not a metadata read, so the paths that run after every load and on
-/// every readiness refresh skip it and report `missing`.
+/// scan, so load receipts and upgrade checks skip it and report unchecked
+/// trainability for an absent vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrainabilityProbe {
     Probe,
@@ -665,12 +691,11 @@ async fn index_facts<'a>(
         && field_id.is_some()
         && total_entities > 0
         && !index_present(declared.kind, &segments);
-    let vector_trainable = needs_training_answer
-        && match probe {
-            TrainabilityProbe::Probe => vector_column_trainable(db, ds, &declared.column).await?,
-            // Not asked: report the index as missing, not unbuildable.
-            TrainabilityProbe::Skip => true,
-        };
+    let vector_trainable = if needs_training_answer && matches!(probe, TrainabilityProbe::Probe) {
+        Some(vector_column_trainable(db, ds, &declared.column).await?)
+    } else {
+        None
+    };
     Ok(IndexFacts {
         total_entities,
         field_present: field_id.is_some(),
@@ -685,30 +710,20 @@ async fn index_facts<'a>(
     })
 }
 
-/// The status of every declared index of `branch`'s types (or only the table
-/// keys in `only`), read from one pinned snapshot. A read: it opens each table
-/// at its pinned version through the held handle cache and publishes nothing.
-pub(super) async fn index_status_on_branch(
-    db: &Omnigraph,
-    branch: Option<&str>,
-    only: Option<&std::collections::BTreeSet<String>>,
-    probe: TrainabilityProbe,
-) -> Result<IndexStatusReport> {
-    let snapshot = db.snapshot_for_branch(branch).await?;
-    index_status_on_snapshot(db, branch, snapshot, only, probe).await
-}
-
-/// [`index_status_on_branch`] over a snapshot the caller already holds, so a
-/// load reports the state at its own commit and not at whatever head a later
-/// commit left.
+/// Read the declarations and physical indexes from the same accepted image.
+/// The resolved target carries the full commit id, including a fresh fork's inherited head.
 pub(super) async fn index_status_on_snapshot(
     db: &Omnigraph,
-    branch: Option<&str>,
-    snapshot: crate::db::Snapshot,
+    resolved: ResolvedTarget,
     only: Option<&std::collections::BTreeSet<String>>,
     probe: TrainabilityProbe,
 ) -> Result<IndexStatusReport> {
-    let catalog = db.catalog();
+    let snapshot = resolved.snapshot;
+    let graph_commit_id = resolved.graph_commit_id.ok_or_else(|| {
+        OmniError::manifest_internal("the inspected graph snapshot has no head commit")
+    })?;
+    let (catalog, _) = db.accepted_catalog_for_snapshot(&snapshot).await?;
+    validate_bound_catalog_against_snapshot(&catalog, &snapshot)?;
     let mut table_keys: Vec<String> = catalog
         .node_types
         .keys()
@@ -719,11 +734,10 @@ pub(super) async fn index_status_on_snapshot(
     table_keys.sort();
     let mut indexes = Vec::new();
     for table_key in table_keys {
-        let Some(entry) = snapshot.dataset(&table_key) else {
-            continue;
-        };
-        let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
-        let ds = db.open_pinned_for_write(&full_path, entry).await?;
+        let ds = db
+            .storage()
+            .open_snapshot_at_table(&snapshot, &table_key)
+            .await?;
         let total = db.storage().count_rows(&ds, None).await? as u64;
         let inventory = ds
             .dataset()
@@ -732,12 +746,18 @@ pub(super) async fn index_status_on_snapshot(
             .map_err(OmniError::storage)?;
         for declared in declared_indexes(&catalog, &table_key) {
             let facts = index_facts(db, &ds, &declared, total, &inventory, probe).await?;
-            indexes.push(classify_index(&table_key, &declared, &facts));
+            indexes.push(classify_index(
+                &table_key,
+                &declared,
+                &facts,
+                &graph_commit_id,
+            ));
         }
     }
     Ok(IndexStatusReport {
-        graph_branch: branch.unwrap_or("main").to_string(),
-        graph_manifest_version: snapshot.graph_manifest_version(),
+        graph_branch: resolved.branch.unwrap_or_else(|| "main".to_string()),
+        graph_commit_id,
+        graph_manifest_version: resolved.graph_commit_manifest_version,
         indexes,
     })
 }
@@ -1392,7 +1412,7 @@ async fn maintain_indices_for_branch(
                     .chain(refreshed)
                     .map(|(column, kind, action)| BuiltIndex {
                         type_key: target.table_key.clone(),
-                        property: logical_index_property(&db.catalog(), &column),
+                        property: logical_index_property(&catalog, &target.table_key, &column),
                         kind,
                         action,
                     }),
@@ -1451,7 +1471,7 @@ pub(super) async fn append_deferred_full_text_indexes(
         .filter(|index| is_full_text_index(index))
         .map(|index| (index.name.as_str(), index))
         .collect();
-    let remedy = crate::error::FULL_TEXT_REBUILD_COMMAND.replace("<branch>", branch);
+    let remedy = FULL_TEXT_REBUILD_COMMAND.replace("<branch>", branch);
     for (name, index) in full_text {
         let coverage_unknown = indices
             .iter()
@@ -1465,6 +1485,11 @@ pub(super) async fn append_deferred_full_text_indexes(
         {
             continue;
         }
+        let coverage = if coverage_unknown {
+            "unknown"
+        } else {
+            "incomplete"
+        };
         for field in index
             .keyed_fields()
             .iter()
@@ -1475,7 +1500,7 @@ pub(super) async fn append_deferred_full_text_indexes(
                 type_key: table_key.to_string(),
                 property: field.name.clone(),
                 reason: format!(
-                    "full-text index '{name}' has incomplete or unknown coverage; run {remedy}"
+                    "Full-text index '{name}' has {coverage} coverage. An operator with direct storage access can stop overlapping writers and run `{remedy}` for faster searches. If `index status` reports `incompatible`, that rebuild is required to restore search."
                 ),
             });
         }
@@ -2493,12 +2518,12 @@ mod index_status_tests {
             segments: segments.iter().collect(),
             fragments: fragments.to_vec(),
             verification: Ok(()),
-            vector_trainable: false,
+            vector_trainable: Some(false),
         }
     }
 
     fn classify(kind: BuiltIndexKind, facts: &IndexFacts<'_>) -> IndexStatus {
-        classify_index("node:T", &declared(kind), facts)
+        classify_index("node:T", &declared(kind), facts, "commit")
     }
 
     fn shape(status: &IndexStatus) -> (IndexState, Option<&'static str>, Option<u64>, Option<u64>) {
@@ -2522,7 +2547,8 @@ mod index_status_tests {
                 ..declared(BuiltIndexKind::Btree)
             };
             for total in [0, 5] {
-                let status = classify_index("node:T", &declaration, &facts(total, &[], &[]));
+                let status =
+                    classify_index("node:T", &declaration, &facts(total, &[], &[]), "commit");
                 assert_eq!(
                     shape(&status),
                     (IndexState::Unsupported, Some(reason), None, None)
@@ -2597,12 +2623,17 @@ mod index_status_tests {
                 shape(&status),
                 (IndexState::Missing, Some("not_built"), Some(0), Some(4))
             );
-            assert!(status.message.unwrap().contains("omnigraph index build"));
+            let message = status.message.unwrap();
+            assert!(message.contains("omnigraph index build"));
+            if kind == BuiltIndexKind::FullText {
+                assert!(message.contains("blocked"), "{message}");
+            }
         }
         // A full-text segment that only declares the analyzer is not a built index.
         let untrained = [segment("InvertedIndexDetails", Some(&[]))];
         let status = classify(BuiltIndexKind::FullText, &facts(4, &untrained, &fragments));
         assert_eq!(shape(&status).0, IndexState::Missing);
+        assert!(status.message.unwrap().contains("scan"));
         let status = classify(BuiltIndexKind::Vector, &facts(4, &[], &fragments));
         assert_eq!(
             shape(&status),
@@ -2614,7 +2645,7 @@ mod index_status_tests {
             )
         );
         let mut trainable = facts(4, &[], &fragments);
-        trainable.vector_trainable = true;
+        trainable.vector_trainable = Some(true);
         assert_eq!(
             shape(&classify(BuiltIndexKind::Vector, &trainable)).0,
             IndexState::Missing
@@ -2709,12 +2740,10 @@ mod index_status_tests {
         );
         let full_text = [segment("InvertedIndexDetails", Some(&[0]))];
         let status = classify(BuiltIndexKind::FullText, &facts(7, &full_text, &fragments));
-        assert!(
-            status
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("index rebuild --kind full-text")
+        assert_eq!(status.remedy, None);
+        assert_eq!(
+            (status.entities_indexed, status.entities_unindexed),
+            (Some(4), Some(3))
         );
         // A legacy fragment that does not say how many it holds leaves the count unknown.
         let legacy = [(0, Some(4)), (1, None)];
@@ -2812,6 +2841,7 @@ mod index_status_tests {
         };
         let report = IndexStatusReport {
             graph_branch: "main".into(),
+            graph_commit_id: "commit".into(),
             graph_manifest_version: 1,
             indexes: IndexState::ALL
                 .into_iter()

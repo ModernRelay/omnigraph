@@ -208,25 +208,21 @@ pub struct LoadReceipt {
     pub index_status: LoadIndexStatus,
 }
 
-/// The declared indexes of the types a load touched, read from the branch
-/// after the load published: a load builds no index, so a loaded type reports
-/// `missing` until `index build`. The check is a read of a load that already
-/// succeeded, so its failure is a value here, never a failed load, and a
-/// failed check is distinguishable from a clean one.
+/// Index diagnostics for the types a load touched, read at its published
+/// commit. The check can fail after publication, independently of the load.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LoadIndexStatus {
     /// The check did not run (a receipt not yet assembled).
     #[default]
     NotChecked,
-    /// The check ran: the indexes whose state asks for action
-    /// ([`crate::db::IndexState::needs_attention`]); empty when none does.
+    /// Diagnostics for the touched indexes. See [`crate::db::IndexStatusReport::needing_attention`].
     Checked(Vec<crate::db::IndexStatus>),
     /// The check failed; the message says why. The load itself succeeded.
     Failed(String),
 }
 
 impl LoadIndexStatus {
-    /// The indexes asking for action, when the check ran.
+    /// The reported indexes, when the check ran.
     pub fn checked(&self) -> Option<&[crate::db::IndexStatus]> {
         match self {
             Self::Checked(indexes) => Some(indexes),
@@ -919,10 +915,10 @@ impl Omnigraph {
 }
 
 impl Omnigraph {
-    /// The declared indexes of the types `loaded` touched whose state asks for
-    /// action, on the branch it landed on. The load is already published, so a
-    /// failed check is logged and reported as [`LoadIndexStatus::Failed`],
-    /// never as a failed load.
+    /// Collect receipt diagnostics for the types `loaded` touched, using
+    /// the schema and table versions published by `commit_id`. An absent
+    /// vector index keeps its unchecked trainability here. An ordinary
+    /// full-text tail appears only in the detailed inspection.
     async fn load_index_status(&self, loaded: &LoadResult, commit_id: &str) -> LoadIndexStatus {
         let touched: std::collections::BTreeSet<String> = loaded
             .nodes_loaded
