@@ -6561,6 +6561,7 @@ async fn branch_merge_keeps_an_unassigned_external_reference_unread_issue_1274()
 /// unread; a row rewrite that would carry it is refused before any effect,
 /// naming the cell and the fix, without reading the object or consulting the
 /// policy. Only a graph written outside Omnigraph holds a ranged reference.
+#[cfg(feature = "failpoints")]
 #[tokio::test]
 async fn row_rewrite_refuses_to_widen_a_ranged_external_reference_issue_1274() {
     const MUTATIONS: &str = r#"
