@@ -866,7 +866,7 @@ pub struct ChangeOutput {
     pub executed: Option<LoadExecutedOutput>,
     /// Index diagnostics for the touched types after publication. Missing vector
     /// indexes may have unchecked trainability. Compatible full-text indexes that
-    /// scan newly loaded rows are omitted. Absent when the check did not run or
+    /// scan newly loaded entities are omitted. Absent when the check did not run or
     /// failed (see `index_check_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,
@@ -979,11 +979,11 @@ pub struct IndexStatusOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IndexStatusReportOutput {
     pub graph_branch: String,
-    /// Full graph commit inspected. Older servers reported only the manifest version.
+    /// Full ID of the inspected graph commit. Older servers may omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = String, required = true)]
     pub graph_commit_id: Option<String>,
-    /// Manifest version of the graph commit that supplied the declarations and table pins.
+    /// Numeric version of the graph manifest recorded for the inspected commit.
     pub graph_manifest_version: u64,
     pub indexes: Vec<IndexStatusOutput>,
 }
@@ -1129,7 +1129,7 @@ pub struct LoadReportOutput {
     pub commit: Option<CommitOutput>,
     /// Index diagnostics for the touched types after publication. Missing vector
     /// indexes may have unchecked trainability. Compatible full-text indexes that
-    /// scan newly loaded rows are omitted. Absent when the check did not run or
+    /// scan newly loaded entities are omitted. Absent when the check did not run or
     /// failed (see `index_check_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes_not_current: Option<Vec<IndexStatusOutput>>,

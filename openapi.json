@@ -9267,7 +9267,7 @@
           "indexes"
         ],
         "summary": "Report the state of every declared index at a branch head or a graph commit.",
-        "description": "Reads the selected commit's schema and table versions and returns its full\ngraph commit id with the declared indexes and their coverage. Requires\nread permission on the selected branch or the commit's recorded branch.\nDefaults to `main` when both selectors are omitted.",
+        "description": "Returns the selected commit's full ID, declared indexes, and index coverage.\nRequires read permission on the selected branch or the commit's recorded branch.\nDefaults to `main` when both selectors are omitted.",
         "operationId": "indexStatus",
         "parameters": [
           {
@@ -15398,7 +15398,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded rows are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
+            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded entities are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
           },
           "outcome": {
             "oneOf": [
@@ -16460,12 +16460,12 @@
           },
           "graph_commit_id": {
             "type": "string",
-            "description": "Full graph commit inspected. Older servers reported only the manifest version."
+            "description": "Full ID of the inspected graph commit. Older servers may omit this field."
           },
           "graph_manifest_version": {
             "type": "integer",
             "format": "int64",
-            "description": "Manifest version of the graph commit that supplied the declarations and table pins.",
+            "description": "Numeric version of the graph manifest recorded for the inspected commit.",
             "minimum": 0
           },
           "indexes": {
@@ -16781,7 +16781,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded rows are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
+            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded entities are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"

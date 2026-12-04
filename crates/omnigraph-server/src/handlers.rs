@@ -896,9 +896,8 @@ pub(crate) fn authorize_request(
 )]
 /// Report the state of every declared index at a branch head or a graph commit.
 ///
-/// Reads the selected commit's schema and table versions and returns its full
-/// graph commit id with the declared indexes and their coverage. Requires
-/// read permission on the selected branch or the commit's recorded branch.
+/// Returns the selected commit's full ID, declared indexes, and index coverage.
+/// Requires read permission on the selected branch or the commit's recorded branch.
 /// Defaults to `main` when both selectors are omitted.
 pub(crate) async fn server_index_status(
     Extension(handle): Extension<GraphRequest>,
