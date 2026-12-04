@@ -89,7 +89,7 @@ omnigraph-bench run                          parent process
     host        BenchHost                      runs the program, times the selected step
       driver    driver.rs                      only when the selected step is a measured block
           |
-          |  HTTP, under --server-product only
+          |  HTTP, under --server naming no URL only
           v
   server        gqt_server_process.rs        omnigraph-server, a child of the parent,
                                              started and stopped around the worker
@@ -241,7 +241,7 @@ own identity (the target, the receipt's backend and the network position enter
 
 ```bash
 target/release/omnigraph-bench run e2e-query-count \
-  --server http://127.0.0.1:8080 --graph bench \
+  --server=http://127.0.0.1:8080 --graph bench \
   --server-receipt /path/to/deployment.json \
   --server-token-env BENCH_SERVER_TOKEN \
   --network-position same-host \
@@ -347,12 +347,13 @@ projection preserves those absences as nulls and marks the SUT evidence
 containment, not server-side cancellation. Existing clean-client release and
 archive publication guards still apply.
 
-A run can start the server itself instead. `--store` with `--server-product`
-plans the same scenarios at the `rebuild` reset level: the harness starts the
-build's `omnigraph-server` for every repetition over an empty cluster, loads
-the fixture through it, and a workload may publish writes and run a measured
-block, since no repetition shares a graph with another. No receipt, endpoint
-or token is given; see [A server per repetition](#a-server-per-repetition).
+A run can start the server itself instead. `--store` with `--server` naming
+no URL plans the same scenarios at the `clone` reset level: the harness loads
+the fixture once into a frozen cluster root beside the bases, starts the
+build's `omnigraph-server` for every repetition on an empty clone root over
+it, and a workload may publish writes and run a measured block, since every
+write lands in the repetition's own root. No receipt, endpoint or token is
+given; see [A server per repetition](#a-server-per-repetition).
 
 ## Logical references for real graphs
 
@@ -847,8 +848,9 @@ location names it first and a location of its own last. The clone roots, the
 records and the binaries stay in the store either way. The store and the bases
 locations are all local paths or all `s3://` prefixes, under the one declared
 backend; under the `clone` reset on local paths the store and the base's
-location are each checked against the declared filesystem. `--server-product`
-takes `--bases` for its base under the same one-kind rule.
+location are each checked against the declared filesystem. A run that starts
+its server (`--server` naming no URL) takes `--bases` for its base and for
+the frozen cluster root loaded from it, under the same one-kind rule.
 
 The S3 client of this harness and of the measured `omnigraph` is object_store's,
 reading its credential from that crate's own chain, not the AWS SDK's: a
@@ -987,9 +989,9 @@ bounds, and a plain GQT record whose samples carry a block. The projection
 reads the inner record and takes `claim_eligible` from the wrapper, so a
 closed-loop run is never claim-eligible.
 
-`run --archive` publishes the record. A `--store` run at the `clone` reset
-level runs no measured block; one with `--server-product` runs it against a
-server (next section) and puts its record into the store. `report`, which
+`run --archive` publishes the record. An embedded `--store` run at the
+`clone` reset level runs no measured block; one with `--server` naming no URL
+runs it against a server (next section) and puts its record into the store. `report`, which
 reads a store, prints a concurrent record it finds there with its run and,
 per label, every repetition's rate, p50, p99 and conflicts in repetition
 order. It summarizes nothing across repetitions, and its `*_us` columns time
@@ -999,17 +1001,22 @@ is the harness's ceiling around it (`benchmarks/README.md`, The budget).
 
 ### A server per repetition
 
-`run --store <directory | s3://bucket/prefix> --server-product[=<path>]`
-plans every selected scenario in the served environment of the store's
-backend, the host's probed local one or the one `--backend` declares for an
-`s3://` store, at `ResetMode::Rebuild`, spelled `rebuild`. A server point at that level is
+`run --store <directory | s3://bucket/prefix> --server[=<path>]` plans every
+selected scenario in the served environment of the store's backend, the
+host's probed local one or the one `--backend` declares for an `s3://` store,
+at `ResetMode::Clone`, spelled `clone`: the level an embedded `--store` run
+has, here over a frozen cluster root. A server point at that level is
 `ProcessLifecycle::FreshPerRepetition`, admits a workload step that loads or
 moves a head (the graph is the repetition's own), and admits the measured
-block with at most `SERVED_BLOCK_SESSIONS` (64) sessions. `--server` keeps
-`reset: none` and its refusals. `validate_run_options` requires a store of
-the declared backend's kind (an `s3://` store declares an S3 backend, a local
-store a local one), `--bases` locations of that kind and the direct route, and
-refuses the flag on an engine point.
+block with at most `SERVED_BLOCK_SESSIONS` (64) sessions. `--server=<url>`
+keeps `reset: none` and its refusals; the one flag takes its value after an
+equals sign, since the bare form is a spelling of its own. `validate_run_options` requires a store
+of the declared backend's kind (an `s3://` store declares an S3 backend, a
+local store a local one), `--bases` locations of that kind and the direct
+route, and refuses the flag on an engine point. `rebuild`, the level under
+which a server the run started loaded the fixture per repetition, is the
+level of the records written before this one: it parses and its records
+validate, and a run that plans it is refused by name.
 
 `ProductBinary.server` is the server binary's canonical path and file digest:
 the path the flag gives, or `omnigraph-server` beside the product. The record
@@ -1021,42 +1028,65 @@ admitted, as the product's is. Under `--at` the flag takes no path and a ref
 without one is refused, since the store's `builds/` holds no server binary.
 
 The owner loop (`execute_owned_server` in `src/gqt_owned_server.rs`, Unix)
-acquires the point's base from the store for two things only, the logical
-digest the point binds and the row count of every node and edge table, and
-never reads it again. Per repetition it:
+acquires the point's base from the store for the logical digest the point
+binds and the row count of every node and edge table, writes a cluster source
+beside the run's scratch (the fixture's schema, and a policy that lets
+`act-bench-steps` and one `act-bench-s<n>` per block session read, write,
+and create, delete, merge, publish and drop on any branch), and acquires the
+frozen cluster root of that base under that declaration
+(`RunStores::acquire_cluster`): an entry of a base's shape,
+`format-<n>/<key>/root` with `cluster-manifest.json` beside it, looked up in
+the run's locations in the order a base is and built in the last one named
+when none publishes it. Its key names the base's key and the digest of the
+declaration (the policy names the workload's actors), never the commit that
+built it, so every commit that writes the storage format reads the same
+bytes. The build, once, under the entry's lease:
+
+1. runs the product's `omnigraph cluster apply` onto the empty root, under
+   the run's child environment plus an `OMNIGRAPH_HOME` created empty, and
+   refuses a receipt that is not complete and converged;
+2. starts the server with `--cluster file://<root> --bind 127.0.0.1:0` (a
+   root under a bucket as its `s3://` URI) with the steps' token, calls
+   `omnigraph_gqt_core::provision_served`, which executes the dataset file
+   against the server, counts each node table through `POST /query` and reads
+   each edge table's rows from `GET /snapshot` of its branch (the count the
+   branch's manifest publishes), and stops the server (SIGTERM, 40 seconds,
+   then a kill);
+3. refuses an admission lock left behind: the lock file under a local root,
+   and under a bucket, where a release keeps the lock's key, a `lock_id` in
+   the product's `cluster status --json`;
+4. lists the root and publishes the manifest: the listing, the base's key
+   and manifest digest, the declaration's digest, the storage format, and the
+   commit, product digest and server digest of the build that loaded it.
+
+A published root's listing is checked against its manifest at every later
+acquisition and after a scenario's last repetition, as a base's is; a
+difference is corruption, never a rebuild. The manifest also names the base's
+manifest digest and the declaration's, so a base rebuilt in place (a new
+manifest under the old key) turns every frozen cluster root loaded from it
+into corruption until those entries are deleted with it. Per repetition the loop:
 
 1. takes `<store>/servers/<run>-<repetition>` from the store, a directory or
    a prefix of the bucket that a listing shows empty
-   (`FixtureStore::empty_server_root`), and writes a cluster source
-   beside the run's scratch: the fixture's schema, and a policy that lets
-   `act-bench-steps` and one `act-bench-s<n>` per block session read, write,
-   and create, delete, merge, publish and drop on any branch;
-2. runs the product's `omnigraph cluster apply` onto the root, under the
-   run's child environment plus an `OMNIGRAPH_HOME` created empty for the
-   repetition, and refuses a receipt that is not complete and converged, or
-   an admission lock left behind: the lock file under a local root, and
-   under a bucket, where a release keeps the lock's key, a `lock_id` in the
-   product's `cluster status --json`;
-3. starts the server with `--cluster file://<root> --bind 127.0.0.1:0` (a
-   root under a bucket as its `s3://` URI) under
-   the same environment, a `TMPDIR` of its own under the run's scratch and
-   the token map, reads the bound address from its stdout, polls `/readyz`
-   and reads the commit the server names at `/healthz`
-   (`gqt_server_process`);
-4. supervises a worker with `RepetitionInputV2::OwnedServer`: the server's
-   URL, the steps' token, one token per session, the server digest and the
-   expected counts. Tokens are two ULIDs each, made per repetition, sent on
-   the private stdin frame, and redacted from every error;
-5. stops the server (SIGTERM, 40 seconds, then a kill), takes its peak
+   (`FixtureStore::empty_server_root`): the repetition's clone root;
+2. starts the server with `--cluster file://<clone root> --base
+   file://<frozen root> --bind 127.0.0.1:0` (roots under a bucket as their
+   `s3://` URIs) under the same environment, a `TMPDIR` of its own under the
+   run's scratch and the token map, reads the bound address from its stdout,
+   polls `/readyz` and reads the commit the server names at `/healthz`
+   (`gqt_server_process`); the server reads the cluster and its graph through
+   the frozen root and writes into the clone root alone;
+3. supervises a worker with `RepetitionInputV2::OwnedServer`: the server's
+   URL, the steps' token, one token per session and the server digest. Tokens
+   are two ULIDs each, made per repetition, sent on the private stdin frame,
+   and redacted from every error;
+4. stops the server (SIGTERM, 40 seconds, then a kill), takes its peak
    resident set from the reaped process as the sample's `peak_rss_bytes`,
-   and deletes the root through the store, which lists it empty afterwards
-   (`FixtureStore::delete_server_root`).
+   and deletes the clone root through the store, which lists it empty
+   afterwards (`FixtureStore::delete_server_root`).
 
-The worker (`execute_owned_server_rep_signaled`) calls
-`omnigraph_gqt_core::provision_served`, which executes the dataset file
-against the server, counts each node table through `POST /query` and reads
-each edge table's rows from `GET /snapshot` of its branch (the count the
-branch's manifest publishes), then runs the workload with
+The worker (`execute_owned_server_rep_signaled`) loads and counts nothing,
+since the graph is the frozen cluster root's, and runs the workload with
 `execute_measured_served`. The host's `served_block` opens one
 `ServedSession` per session of the block and hands them to `driver::drive`
 as its `SessionRunner`s, where the embedded block hands it clones of the case
@@ -1084,24 +1114,32 @@ physical digest, store calls or merge evidence; the worker leaves
 `peak_rss_bytes` absent and the owner sets it. The record's SUT is the
 product identity with `server_executable_sha256`, beside the machine, the
 backend (probed for a local store, the run's declaration with
-`probe: "declared"` for a bucket) and the base; a product record names a
-server binary exactly
-when its target is the server. Validation requires the server's peak on
-every sample, and the projection leaves the logical-call columns absent.
-`report` names such a row `product-server`.
+`probe: "declared"` for a bucket) and the base, whose `cluster` names the
+frozen cluster root: its key, the declaration's digest, the commit and the
+two digests of the build that loaded it, the listing's size and the
+manifest's digest. A product record names a server binary exactly when its
+target is the server, and a server record under `clone` names its frozen
+cluster root where one under `rebuild` names none. Validation requires the
+server's peak on every sample, and the projection leaves the logical-call
+columns absent. `report` names such a row `product-server`.
 
 A worker error gets the stop's error and the last 4 KiB of each of the
 server's two logs appended: stdout, where the server logs, and stderr. A
 failed start or stop carries the same two tails. A worker failure the cache
-layer classes as contained removes the root. Any other worker failure, and
-every failed apply, start, stop or sample validation, leaves the root and
-the scratch directory, marked quarantined, and names both. A stop that fails
+layer classes as contained removes the clone root. Any other worker failure,
+and every failed start, stop or sample validation, leaves the clone root and
+the scratch directory, marked quarantined, and names both. A failed build of
+the frozen cluster root leaves its entry under the lease, named, until it is
+deleted explicitly, as an interrupted base build does. A stop that fails
 after a good sample fails the repetition. Every error of a repetition names
 it. Error codes of the parent's side: `server_cluster_apply_failed`,
-`server_start_failed`, `server_commit_mismatch`, `server_stop_failed`.
+`server_start_failed`, `server_commit_mismatch`, `server_stop_failed`,
+`fixture_build_failed`.
 
-Not covered: the page cache is uncontrolled, and a bench killed in the
-middle of a repetition leaves its server running.
+Not covered: the page cache is uncontrolled; a bench killed in the middle of
+a repetition leaves its server running; and no test of this crate starts the
+server on a clone root over a bucket, so the route over an `s3://` store
+rests on the local tests and the server's own.
 
 ## End-to-end query and traversal workloads
 

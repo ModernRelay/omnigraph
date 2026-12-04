@@ -3,7 +3,7 @@ use crate::case::{Backend, ResetMode};
 use crate::dataset_cache::{DatasetManifestV1, validate_manifest_evidence};
 use crate::driver::Driver;
 use crate::gqt_case::{
-    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, Target, validate_point_spec,
+    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, Target, started_server, validate_point_spec,
 };
 use crate::gqt_evidence::PreparationProofV2;
 use crate::gqt_runner::{
@@ -14,7 +14,7 @@ use crate::gqt_served::ServerDeploymentReceiptV1;
 use crate::machine::{MachineIdentityV1, validate_machine_identity};
 use crate::model::{typed_sha256, valid_kebab_id};
 use crate::record::*;
-use crate::store::BaseManifestV1;
+use crate::store::{BaseManifestV1, ClusterManifestV1};
 use omnigraph_gqt_core::{
     Case, Item, MAX_DURATION_SECONDS, MAX_WARMUP_SECONDS, Step, StepKind, parse_case,
 };
@@ -86,9 +86,9 @@ pub struct ProductSutIdentityV1 {
     /// of itself is `source_commit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_commit: Option<String>,
-    /// The digest of the build's `omnigraph-server`, on a `reset: rebuild`
-    /// record: the run started that binary per repetition and the workload
-    /// ran against it. Absent where the product binary itself ran the steps.
+    /// The digest of the build's `omnigraph-server`, on the record of a server
+    /// the run started: that binary ran per repetition and the workload ran
+    /// against it. Absent where the product binary itself ran the steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_executable_sha256: Option<String>,
     pub harness: SutIdentityV1,
@@ -147,9 +147,57 @@ pub struct BaseEvidenceV1 {
     /// `base_manifest_sha256` carries.
     pub manifest_sha256: String,
     pub built_at_unix_ms: u64,
+    /// The frozen cluster root a server the run started read as its base: on
+    /// a server point under `clone` alone, where the repetitions read the
+    /// fixture through it and never the base itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterEvidenceV1>,
+}
+/// What a record keeps of the frozen cluster root its server read: the
+/// identity fields of the store's `cluster-manifest.json`, the listing's size
+/// and digest in place of the listing, and the product that built it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterEvidenceV1 {
+    pub format_version: u32,
+    pub key: String,
+    pub declaration_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_commit: Option<String>,
+    pub builder_product_sha256: String,
+    pub builder_server_sha256: String,
+    pub object_count: u64,
+    pub object_bytes: u64,
+    pub manifest_sha256: String,
+    pub built_at_unix_ms: u64,
 }
 impl BaseEvidenceV1 {
-    pub fn of(manifest: &BaseManifestV1) -> RecordResult<Self> {
+    pub fn of(
+        manifest: &BaseManifestV1,
+        cluster: Option<&ClusterManifestV1>,
+    ) -> RecordResult<Self> {
+        let base_manifest_sha256 = typed_sha256(manifest).map_err(error)?;
+        let cluster = cluster
+            .map(|cluster| {
+                if cluster.base_key != manifest.key
+                    || cluster.base_manifest_sha256 != base_manifest_sha256
+                {
+                    return Err(error("the frozen cluster root names another base"));
+                }
+                Ok(ClusterEvidenceV1 {
+                    format_version: cluster.format_version,
+                    key: cluster.key.clone(),
+                    declaration_sha256: cluster.declaration_sha256.clone(),
+                    builder_commit: cluster.builder_commit.clone(),
+                    builder_product_sha256: cluster.builder_product_sha256.clone(),
+                    builder_server_sha256: cluster.builder_server_sha256.clone(),
+                    object_count: cluster.objects.len() as u64,
+                    object_bytes: object_bytes(&cluster.objects, "cluster")?,
+                    manifest_sha256: typed_sha256(cluster).map_err(error)?,
+                    built_at_unix_ms: cluster.built_at_unix_ms,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             format_version: manifest.format_version,
             key: manifest.key.clone(),
@@ -160,15 +208,18 @@ impl BaseEvidenceV1 {
             summary: manifest.summary.clone(),
             registered_source_identity: manifest.registered_source_identity.clone(),
             object_count: manifest.objects.len() as u64,
-            object_bytes: manifest
-                .objects
-                .iter()
-                .try_fold(0u64, |total, object| total.checked_add(object.bytes))
-                .ok_or_else(|| error("base object bytes overflow"))?,
-            manifest_sha256: typed_sha256(manifest).map_err(error)?,
+            object_bytes: object_bytes(&manifest.objects, "base")?,
+            manifest_sha256: base_manifest_sha256,
             built_at_unix_ms: manifest.built_at_unix_ms,
+            cluster,
         })
     }
+}
+fn object_bytes(objects: &[crate::store::ObjectWitnessV1], what: &str) -> RecordResult<u64> {
+    objects
+        .iter()
+        .try_fold(0u64, |total, object| total.checked_add(object.bytes))
+        .ok_or_else(|| error(format!("{what} object bytes overflow")))
 }
 const MAX_BASE_EVIDENCE_BYTES: usize = 64 * 1024;
 fn validate_base_evidence(base: &BaseEvidenceV1) -> RecordResult<()> {
@@ -187,6 +238,41 @@ fn validate_base_evidence(base: &BaseEvidenceV1) -> RecordResult<()> {
     }
     if base.format_version != 1 || base.object_count == 0 {
         return Err(error("base evidence names no object or an unknown format"));
+    }
+    if let Some(cluster) = &base.cluster {
+        for (digest, path) in [
+            (&cluster.key, "base.cluster.key"),
+            (
+                &cluster.declaration_sha256,
+                "base.cluster.declaration_sha256",
+            ),
+            (
+                &cluster.builder_product_sha256,
+                "base.cluster.builder_product_sha256",
+            ),
+            (
+                &cluster.builder_server_sha256,
+                "base.cluster.builder_server_sha256",
+            ),
+            (&cluster.manifest_sha256, "base.cluster.manifest_sha256"),
+        ] {
+            validate_sha256(digest, path)?;
+        }
+        if let Some(commit) = &cluster.builder_commit {
+            validate_text(commit, "base.cluster.builder_commit")?;
+        }
+        if cluster.format_version != 1 || cluster.object_count == 0 {
+            return Err(error(
+                "cluster evidence names no object or an unknown format",
+            ));
+        }
+        let keyed = crate::store::cluster_key(&base.key, &cluster.declaration_sha256)
+            .map_err(|e| error(e.message))?;
+        if keyed != cluster.key {
+            return Err(error(
+                "cluster evidence names a key that is not the base's key under its declaration",
+            ));
+        }
     }
     Ok(())
 }
@@ -426,7 +512,10 @@ fn assemble(
             Some(execution.machine.clone()),
             Some(backend),
         )
-    } else if execution.base.is_some() || execution.observed_backend.is_some() {
+    } else if execution.base.is_some()
+        || execution.cluster.is_some()
+        || execution.observed_backend.is_some()
+    {
         return Err(error("inconsistent execution evidence"));
     } else {
         match (
@@ -491,7 +580,7 @@ fn assemble(
         base: execution
             .base
             .as_ref()
-            .map(BaseEvidenceV1::of)
+            .map(|base| BaseEvidenceV1::of(base, execution.cluster.as_ref()))
             .transpose()?,
         acquisition: AcquisitionV1 {
             status: if terminal.is_some() {
@@ -581,7 +670,7 @@ fn validate_concurrent_with_proof(r: &ConcurrentRunRecordV1) -> RecordResult<Pre
     let spec = &r.record.run.run_spec;
     let runs_a_block = match spec.environment.target {
         Target::Engine => spec.protocol.reset != ResetMode::Clone,
-        Target::Server => spec.protocol.reset == ResetMode::Rebuild,
+        Target::Server => started_server(Target::Server, spec.protocol.reset),
     };
     if r.format_version != 1
         || r.driver != Driver::ClosedLoop
@@ -590,7 +679,7 @@ fn validate_concurrent_with_proof(r: &ConcurrentRunRecordV1) -> RecordResult<Pre
         || !runs_a_block
     {
         return Err(error(
-            "a concurrent record is a closed-loop run at its swept value, of an embedded point on a restored store or a server point under reset: rebuild, and never claim-grade",
+            "a concurrent record is a closed-loop run at its swept value, of an embedded point on a restored store or a server point the run started, and never claim-grade",
         ));
     }
     let run = BlockRun {
@@ -799,9 +888,9 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
         GqtEvidence::Served(sut) => {
             let receipt = &sut.receipt;
             sut.validate()?;
-            if spec.protocol.reset == ResetMode::Rebuild {
+            if started_server(Target::Server, spec.protocol.reset) {
                 return Err(error(
-                    "a deployment receipt names a server an operator provisioned, and reset: rebuild a server the run starts",
+                    "a deployment receipt names a server an operator provisioned, and reset: clone (or the older reset: rebuild) a server the run starts",
                 ));
             }
             if receipt.backend != spec.environment.backend
@@ -829,6 +918,7 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
                 || base.summary.logical_content_sha256 != spec.dataset_logical_digest
                 || base.summary.algorithm != spec.dataset_identity_algorithm
                 || spec.protocol.reset != ResetMode::Clone
+                || base.cluster.is_some()
             {
                 return Err(error("base binding mismatch"));
             }
@@ -852,14 +942,15 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
             if base.recipe_sha256 != spec.dataset_recipe_sha256
                 || base.summary.logical_content_sha256 != spec.dataset_logical_digest
                 || base.summary.algorithm != spec.dataset_identity_algorithm
-                || spec.protocol.reset != ResetMode::Rebuild
+                || !started_server(Target::Server, spec.protocol.reset)
+                || base.cluster.is_some() != (spec.protocol.reset == ResetMode::Clone)
                 || r.measurements
                     .raw_samples
                     .iter()
                     .any(|sample| sample.peak_rss_bytes.is_none())
             {
                 return Err(error(
-                    "base binding mismatch, or a sample without its server's peak memory",
+                    "base binding mismatch (a server point under reset: clone names its frozen cluster root, one under the older reset: rebuild names none), or a sample without its server's peak memory",
                 ));
             }
             Ok(PreparationProofV2::OwnedServer { server_sha256 })

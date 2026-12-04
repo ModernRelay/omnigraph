@@ -464,10 +464,12 @@ pub enum ResetMode {
     LocalClonefile,
     S3Versioning,
     /// Each repetition opens an empty graph shallow clone over a frozen
-    /// fixture that nothing writes to; a new point beside the restore levels.
+    /// fixture that nothing writes to (under a server the run starts, over a
+    /// frozen cluster root); a new point beside the restore levels.
     Clone,
-    /// Each repetition starts a server of its own over an empty cluster and
-    /// loads the fixture through it: nothing is restored and nothing shared.
+    /// Each repetition started a server over an empty cluster and loaded the
+    /// fixture through it: the records before a started server ran at
+    /// `clone`; no run plans it anymore.
     Rebuild,
 }
 

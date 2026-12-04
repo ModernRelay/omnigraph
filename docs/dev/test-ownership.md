@@ -739,12 +739,13 @@ materialization are timed; expectations remain outside the interval. Server
 identity comes from a declared deployment receipt, while server storage counts
 and RSS remain absent. Client build, machine and RSS evidence stay separate.
 
-A run under `--server-product` starts the build's `omnigraph-server` for every
-repetition, over an empty cluster the product binary applies, loads the fixture
-through the server and runs the workload there, a measured block included
+A run under `--store` with `--server` naming no URL loads the fixture once
+into a frozen cluster root through the build's `omnigraph-server`, then starts
+that server for every repetition on an empty clone root over it and runs the
+workload there, a measured block included
 ([a server per repetition](../../crates/omnigraph-bench/README.md#a-server-per-repetition)).
-The record names the server binary's digest and each repetition's server peak
-RSS; server storage counts remain absent.
+The record names the server binary's digest, the frozen cluster root and each
+repetition's server peak RSS; server storage counts remain absent.
 
 ```bash
 RUSTFLAGS= cargo run --release --locked -p omnigraph-bench -- \
@@ -770,20 +771,26 @@ missing at the readback), a free-running block beside the measured one, and
 the one-point routes' refusal of a sweep; `driver` owns the driver's
 counting, service-time buckets and percentile arithmetic, and `projection` the
 claim eligibility of a concurrent record. `gqt_owned_server_tests.rs` owns the
-server per repetition against a stand-in HTTP server: the seed, the block and
-the readback over HTTP, which conflict is run again (a 409 that names a
-read-set conflict and applied nothing, up to the host's bound) and which is
-not, a failed block left unsettled, a refusal that repeats a token reaching
-the parent redacted, a seeded graph whose node or edge rows differ from the
-base, the planning and run-option refusals, the record's round trip and
-projection, and the server process's start, readiness, build identity, log
-tails and stop. Its two ignored tests,
-`a_rebuild_repetition_runs_against_the_builds_own_server` and
+server per repetition against a stand-in HTTP server holding the seeded rows:
+the block and the readback over HTTP, which conflict is run again (a 409 that
+names a read-set conflict and applied nothing, up to the host's bound) and
+which is not, a failed block left unsettled, a refusal that repeats a token
+reaching the parent redacted, a seeded graph whose node or edge rows differ
+from the base at the frozen cluster root's build, the planning and run-option
+refusals (the older `rebuild` level planned for its records and run no more),
+the record's round trip and projection with and without the frozen cluster
+root, and the server process's start, with and without a base, readiness,
+build identity, log tails and stop. `store.rs` owns the frozen cluster root's
+entry: built once by the closure the run hands in, found by the next run,
+keyed by the base and the declaration, refused on a stray object and built in
+the last location named. The two ignored tests of
+`gqt_owned_server_tests.rs`,
+`a_clone_repetition_runs_against_the_builds_own_server` and
 `every_statement_kind_runs_against_the_builds_own_server`, run a repetition
 against the built `omnigraph` and `omnigraph-server`, which they take from
 the test executable's profile directory; `tests-slow-nightly.yml` enrolls
 both, after the compile that leaves the binaries there.
-`rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket`
+`rustfs_integration_a_clone_repetition_runs_against_the_builds_own_server_over_a_bucket`
 runs one repetition with the same two binaries over a prefix of a bucket:
 the apply onto the prefix, the lock read from `cluster status`, the server
 started on the prefix, and the root's deletion. It returns early without
@@ -792,8 +799,8 @@ the call that leaves the binaries in `target/debug`. In CI the benchmark
 reads the RustFS version and digest from `OMNIGRAPH_S3_TEST_RUSTFS_IMAGE`,
 the exact image the job starts. Local tests without that variable use a
 synthetic benchmark identity. The release tests of
-`tests/integration/cli.rs` named `the_rebuild_route_…` own the owner loop end
-to end. Each returns early unless the build is release and
+`tests/integration/cli.rs` named `the_server_route_…` own the owner loop end
+to end, the frozen cluster root's build and reuse included. Each returns early unless the build is release and
 `OMNIGRAPH_BENCH_PRODUCT` and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the
 build's `omnigraph` and `omnigraph-server`, and the store's volume has to pass
 the backend qualification (APFS on macOS, XFS on EC2 instance-store NVMe on
