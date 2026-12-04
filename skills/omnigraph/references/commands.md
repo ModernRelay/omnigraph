@@ -353,32 +353,34 @@ Builds every declared index a table on the branch lacks (a type whose first rows
 landed there) and rebuilds each BTREE or vector index that leaves the branch's
 rows uncovered, in one graph commit on that branch; a second run is a no-op with
 a null `graph_commit_id`. Read `indexes` (`kind`, `action`: `built` or
-`refreshed`) and `pending_indexes`: full-text coverage stays pending with the
-`index rebuild --kind full-text` remedy, as do vector properties with no vectors.
-Only those are pending: a rebuild that fails for another reason, a storage
-failure for one, fails the command.
+`refreshed`) and `pending_indexes`. Supply a non-null vector before building
+a pending vector index. A compatible full-text index scans uncovered rows;
+use a direct `index rebuild --kind full-text` if that scan is costly.
+A build error, such as a storage failure, fails the command.
 The remedy for `FullTextIndexRequired` on any branch.
 
 ### `index status` - the state of every declared index
 
 ```bash
-omnigraph index status --target "$REPO" --branch main --json   # direct or served
-curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report, a read
+omnigraph index status --target "$REPO" --branch main --json
+omnigraph index status --target "$REPO" --snapshot "$GRAPH_COMMIT_ID" --json
+curl "$SERVER/graphs/$GRAPH/index-status?snapshot=$GRAPH_COMMIT_ID"
 ```
 
-A read: it builds nothing. Each declared index of a branch is `current`, `missing`
-(declared, never built), `lagging` (built, but entities written since are not covered, a vector
-index is split, or coverage is unknown), `incompatible` (a full-text index this binary must refuse
-until `index rebuild --kind full-text`, decided by the verifier a search uses), `unbuildable` (a
-vector property with no vectors yet) or `unsupported` (a multi-property `@index` or a list
-property: a standing declaration fact no command clears), with a `reason` token, a `remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`, `schema_change`, `none`), a `message`, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
-loaded type reports `missing` until `index build` (a served cluster: its `optimize` operation,
-which builds missing declared indexes). The same state is reported by a load receipt (`load
---json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as
-`indexes_not_current` (or `index_check_error` when the check itself failed), by `GET /readyz` as
-counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
-on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
-per branch.
+The direct and served commands inspect one snapshot. Select a branch (default
+`main`) or an exact graph commit ID. The report includes the commit ID, manifest
+version and one row per declared index. Read `entities_indexed`,
+`entities_unindexed`, `reason` and any `remedy`. An uncovered full-text tail
+still answers searches by scanning recent data. An `incompatible` full-text index
+refuses searches and requires an operator to rebuild it with direct storage access.
+Before applying a historical report's remedy, inspect the current branch head.
+Maintenance publishes a new commit there.
+
+Published load receipts list actionable conditions in `indexes_not_current` and
+flag absent vector indexes whose trainability was not checked. Inspect the
+receipt's commit explicitly before building those indexes. If the check fails the
+receipt carries `index_check_error`. Use `upgrade --check` for a per-branch
+compatibility report and `/readyz` for traffic readiness.
 
 ### `index rebuild` — explicit analyzer upgrade
 

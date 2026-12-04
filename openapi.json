@@ -9266,8 +9266,8 @@
         "tags": [
           "indexes"
         ],
-        "summary": "Report the state of every declared index of a branch.",
-        "description": "Each index is `current`, `missing`, `lagging`, `incompatible` or\n`unbuildable`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
+        "summary": "Report the state of every declared index at a branch head or a graph commit.",
+        "description": "Returns the selected commit's full ID, declared indexes, and index coverage.\nRequires read permission on the selected branch or the commit's recorded branch.\nDefaults to `main` when both selectors are omitted.",
         "operationId": "indexStatus",
         "parameters": [
           {
@@ -9282,7 +9282,16 @@
           {
             "name": "branch",
             "in": "query",
-            "description": "Branch whose indexes to report. Defaults to `main`.",
+            "description": "Branch to inspect. Defaults to `main` when neither selector is supplied.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshot",
+            "in": "query",
+            "description": "Full graph commit id to inspect. Mutually exclusive with `branch`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -9312,7 +9321,7 @@
         ],
         "responses": {
           "200": {
-            "description": "State of every declared index of the branch",
+            "description": "State of every index declared at the selected branch head or graph commit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9333,7 +9342,7 @@
             }
           },
           "400": {
-            "description": "api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "description": "Invalid selector, including branch and snapshot together; api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9402,7 +9411,7 @@
             }
           },
           "404": {
-            "description": "Unknown branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "description": "Unknown branch or snapshot; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -15389,7 +15398,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded entities are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
           },
           "outcome": {
             "oneOf": [
@@ -16327,7 +16336,7 @@
       },
       "IndexStateCountsOutput": {
         "type": "object",
-        "description": "How many declared indexes are in each state, over the ready graphs' `main`\n(`GET /readyz`): counts only, with no graph, type or property name.",
+        "description": "Counts of the index states in an inspected snapshot.",
         "required": [
           "current",
           "missing",
@@ -16365,7 +16374,7 @@
           "unsupported": {
             "type": "integer",
             "format": "int64",
-            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
+            "description": "Schema declarations for which Omnigraph cannot build an index.",
             "minimum": 0
           }
         }
@@ -16418,14 +16427,14 @@
               "string",
               "null"
             ],
-            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,\n`edge_index_unsupported`)."
+            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `trainability_unchecked`, `composite_unsupported`,\n`type_unindexable`, `edge_index_unsupported`)."
           },
           "remedy": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
+            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for current indexes, routine full-text\nlag, and missing vectors with unchecked trainability. A full-text rebuild\nrequires an operator with direct storage access."
           },
           "state": {
             "$ref": "#/components/schemas/IndexState"
@@ -16441,6 +16450,7 @@
         "description": "The status of every declared index of a branch, from one pinned snapshot\n(`GET /graphs/{graph_id}/index-status`, `omnigraph index status`).",
         "required": [
           "graph_branch",
+          "graph_commit_id",
           "graph_manifest_version",
           "indexes"
         ],
@@ -16448,9 +16458,14 @@
           "graph_branch": {
             "type": "string"
           },
+          "graph_commit_id": {
+            "type": "string",
+            "description": "Full ID of the inspected graph commit. Older servers may omit this field."
+          },
           "graph_manifest_version": {
             "type": "integer",
             "format": "int64",
+            "description": "Numeric version of the graph manifest recorded for the inspected commit.",
             "minimum": 0
           },
           "indexes": {
@@ -16766,7 +16781,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. An empty list means every index is\nin order. Absent unless the load published, and when the check did not\nsucceed: see `index_check_error`."
+            "description": "Index diagnostics for the touched types after publication. Missing vector\nindexes may have unchecked trainability. Compatible full-text indexes that\nscan newly loaded entities are omitted. Absent when the check did not run or\nfailed (see `index_check_error`)."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
@@ -17458,7 +17473,7 @@
               },
               {
                 "$ref": "#/components/schemas/IndexStateCountsOutput",
-                "description": "How many declared indexes of the ready graphs' `main` are in each\nstate (a load builds none, so freshly loaded types count as `missing`):\nthe figure the last background probe found, at most about a minute old.\nAbsent until the first probe finishes, and when a graph could not be\nprobed. Counts only: a load's receipt and `GET .../index-status` name\nthe indexes."
+                "description": "Deprecated. Earlier servers could include index counts here. Use the\ngraph's authenticated index-status endpoint to inspect coverage."
               }
             ]
           },

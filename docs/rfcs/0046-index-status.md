@@ -7,7 +7,7 @@ implementation: partial
 authors:
   - Azim Afroozeh
 created: 2026-08-25
-updated: 2026-12-02
+updated: 2026-12-04
 discussion: https://github.com/ModernRelay/omnigraph/issues/550
 supersedes: []
 superseded_by: []
@@ -85,6 +85,23 @@ a state-set change only by amendment):
   `None`-bitmap indexes (a `lagging/coverage_unknown` row stays until the
   full-text rebuild, or for a BTREE or vector index until that repair exists). The reasons that need no new probe (`composite_unsupported`,
   `type_unindexable`, `no_trainable_vectors`) are reported, plus `edge_index_unsupported` for an `@index` on an edge property. Identity and endpoint indexes are named `@id`, `@src`, `@dst`; every row carries a `remedy` token. The composite entry a multi-property `@key` implies is not a declared index.
+
+## Amendment 2026-12-04: snapshot inspection and load advice
+
+A status report names the inspected graph commit. CLI and HTTP readers can give
+that commit explicitly or resolve a branch. Schema declarations and table pins
+belong to the same snapshot. Repeated declarations of the same index yield one
+row, including when a key implies the same index. An explicit composite index
+is reported even when it names the same properties as a composite key.
+
+The inexpensive receipt check leaves vector trainability unchecked. It reports
+the missing index without recommending a build until an explicit inspection
+verifies usable data. An ordinary full-text tail remains visible in the full
+report. The receipt distinguishes that expected condition from an incompatible
+analyzer that refuses search and needs an operator's direct-storage rebuild.
+
+Index diagnostics belong to the authenticated graph read. Readiness no longer
+starts a background inspection and omits the deprecated optional index counts.
 
 ## Motivation
 

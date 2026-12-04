@@ -1,1 +1,1 @@
-- `omnigraph index status`, `GET /graphs/{id}/index-status`, load receipts, `/readyz` and `upgrade --check` report each declared index as current, missing, lagging, incompatible, unbuildable or unsupported.
+- Inspect declared indexes by branch or commit with `omnigraph index status` and its HTTP route. Load receipts flag actionable index conditions, and upgrade checks identify required full-text rebuilds.

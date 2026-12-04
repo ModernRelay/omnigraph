@@ -1,0 +1,1 @@
+- Load receipts no longer recommend rebuilding a searchable full-text index after an append. When vector trainability is unknown, the receipt gives the command to inspect the published commit.

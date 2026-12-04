@@ -10,7 +10,6 @@ mod extract;
 mod handlers;
 mod http_contract;
 mod http_operations;
-mod index_coverage;
 mod ingress;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
@@ -459,8 +458,6 @@ pub struct AppState {
     export_transport: export_transport::ExportTransport,
     /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
     witness: Arc<BootWitness>,
-    /// The index-coverage figure `/readyz` reports (a derived view).
-    index_coverage: Arc<index_coverage::IndexCoverageView>,
     /// Set at the shutdown signal; `/readyz` answers 503 from then on.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Reported by `/readyz` so an orchestrator can check its own grace
@@ -900,7 +897,6 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
-            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -957,7 +953,6 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
-            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),

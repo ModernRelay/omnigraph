@@ -134,7 +134,12 @@ async fn run_index_status(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
-    let IndexStatusArgs { branch, json } = args;
+    let IndexStatusArgs {
+        branch,
+        snapshot,
+        json,
+    } = args;
+    let target = crate::commands::resolve_read_target(branch, snapshot)?;
     let client = crate::client::GraphClient::from_target(
         scope.operator,
         scope.target,
@@ -143,7 +148,7 @@ async fn run_index_status(
         stderr,
     )
     .await?;
-    let report = client.index_status(&branch).await?;
+    let report = client.index_status(target).await?;
     if json {
         crate::output::write_json(&report, stdout)?;
     } else {

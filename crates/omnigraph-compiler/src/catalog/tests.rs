@@ -274,12 +274,17 @@ age: I32?
 fn test_key_implies_index() {
     let input = r#"
 node Signal {
-slug: String @key
+slug: String @key @index
 title: String
 }
+node Implicit { slug: String @key }
+node KeyOnly { a: String b: I32 @key(a, b) }
+node IndexedPair { a: String b: I32 @key(a, b) @index(a, b) }
 "#;
     let schema = parse_schema(input).unwrap();
     let catalog = build_catalog(&schema).unwrap();
-    let signal = &catalog.node_types["Signal"];
-    assert!(signal.indices.contains(&vec!["slug".to_string()]));
+    assert_eq!(catalog.node_types["Signal"].indices, [vec!["slug"]]);
+    assert_eq!(catalog.node_types["Implicit"].indices, [vec!["slug"]]);
+    assert!(catalog.node_types["KeyOnly"].indices.is_empty());
+    assert_eq!(catalog.node_types["IndexedPair"].indices, [vec!["a", "b"]]);
 }

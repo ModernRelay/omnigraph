@@ -370,6 +370,7 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     let head = resolved_snapshot_id(&graph, "main");
     let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
     assert_eq!(report["graph_branch"], "main");
+    assert_eq!(report["graph_commit_id"], head);
     let indexes = report["indexes"].as_array().unwrap();
     assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
     assert_eq!(
@@ -384,19 +385,125 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
         "the logical type name: {human}"
     );
     assert!(!human.contains("node:Person"), "{human}");
+    assert!(human.contains(&head), "{human}");
 
     output_success(cli().args(["index", "build", "--target"]).arg(&graph));
-    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let built = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(
+        built["graph_commit_id"],
+        resolved_snapshot_id(&graph, "main")
+    );
     assert!(
-        report["indexes"]
+        built["indexes"]
             .as_array()
             .unwrap()
             .iter()
             .all(|index| index["state"] == "current"),
-        "{report}"
+        "{built}"
     );
     let human = stdout_string(&output_success(&mut status(&[])));
     assert!(human.contains("0 of"), "{human}");
+
+    let schema = temp.path().join("indexed.pg");
+    let source = fs::read_to_string(fixture("test.pg")).unwrap();
+    fs::write(&schema, source.replace("age: I32?", "age: I32? @index")).unwrap();
+    output_success(
+        cli()
+            .args(["schema", "apply", "--schema"])
+            .arg(&schema)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let current = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        current["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["property"] == "age")
+    );
+    let historical = parse_stdout_json(&output_success(&mut status(&[
+        "--snapshot",
+        &head,
+        "--json",
+    ])));
+    assert_eq!(
+        historical, report,
+        "both the declarations and the index files belong to the named commit"
+    );
+    output_failure(&mut status(&["--branch", "main", "--snapshot", &head]));
+
+    let id = current["graph_commit_id"].as_str().unwrap();
+    output_success(
+        cli()
+            .args(["branch", "create", "review", "--target"])
+            .arg(&graph),
+    );
+    for selector in [
+        &["--json", "--branch", "main"][..],
+        &["--json", "--snapshot", id],
+    ] {
+        assert_eq!(
+            parse_stdout_json(&output_success(&mut status(selector))),
+            current,
+            "registering a branch changes no graph content"
+        );
+    }
+}
+
+/// An older server can answer a branch inspection without a commit id.
+/// A historical inspection requires the server to identify the requested commit.
+#[test]
+fn served_index_status_verifies_the_requested_snapshot() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+
+    const ID: &str = "hb1.01AN4Z07BY79KA1307SR9X4MV1.3.01AN4Z07BY79KA1307SR9X4MV3";
+    for (historical, returned_id, success) in [
+        (false, None, true),
+        (true, None, false),
+        (
+            true,
+            Some("hb1.01AN4Z07BY79KA1307SR9X4MV1.4.01AN4Z07BY79KA1307SR9X4MV4"),
+            false,
+        ),
+        (true, Some(ID), true),
+    ] {
+        let mut report = json!({"graph_branch":"main","graph_manifest_version":3,"indexes":[]});
+        if let Some(id) = returned_id {
+            report["graph_commit_id"] = json!(id);
+        }
+        let server = IntentApiFixture::graph(vec![IntentReply::json(200, report.clone())]);
+        let mut command = cli();
+        command
+            .args(["index", "status", "--json", "--target"])
+            .fixture_target(&server.origin)
+            .args(["--graph", "knowledge"]);
+        let selector = if historical {
+            command.args(["--snapshot", ID]);
+            format!("snapshot={ID}")
+        } else {
+            "branch=main".to_string()
+        };
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        if success {
+            assert_eq!(parse_stdout_json(&output), report);
+        } else {
+            assert!(
+                output.stdout.is_empty(),
+                "no unconfirmed report: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(ID),
+                "{output:?}"
+            );
+        }
+        assert_eq!(
+            server.workflow_requests()[0].path,
+            format!("/graphs/knowledge/index-status?{selector}")
+        );
+        server.assert_complete();
+    }
 }
 
 /// `upgrade --check --json` also reads the graph's indexes through this binary and reports their
@@ -502,7 +609,8 @@ fn upgrade_check_reports_index_states_issue_1607() {
     let human = stdout_string(&output_success(&mut check(false)));
     assert!(
         human.contains("2 index(es) this binary will refuse to serve on main")
-            && human.contains("2 index(es) this binary will refuse to serve on side"),
+            && human.contains("2 index(es) this binary will refuse to serve on side")
+            && human.contains("direct storage"),
         "{human}"
     );
     assert!(

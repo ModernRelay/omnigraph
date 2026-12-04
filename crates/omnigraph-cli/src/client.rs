@@ -726,13 +726,13 @@ impl GraphClient {
         }
     }
 
-    /// `index status`: the state of every declared index of `branch`, read
+    /// `index status`: the state of every declared index of the target, read
     /// from one pinned snapshot. Both arms return the route's body: the remote
     /// arm as the server sent it, the embedded arm built by the constructor the
     /// route uses.
     pub(crate) async fn index_status(
         &self,
-        branch: &str,
+        target: ReadTarget,
     ) -> Result<omnigraph_api_types::IndexStatusReportOutput> {
         match self {
             GraphClient::Remote {
@@ -742,22 +742,32 @@ impl GraphClient {
                 response_limit,
                 ..
             } => {
-                remote_json_bounded(
+                let selector = match &target {
+                    ReadTarget::Branch(branch) => ("branch", branch.as_str()),
+                    ReadTarget::Snapshot(id) => ("snapshot", id.as_str()),
+                };
+                let report: omnigraph_api_types::IndexStatusReportOutput = remote_json_bounded(
                     http,
                     Method::GET,
-                    remote_url(base_url, &["index-status"], &[("branch", branch)])?,
+                    remote_url(base_url, &["index-status"], &[selector])?,
                     None,
                     token.as_deref(),
                     None,
                     *response_limit,
                 )
-                .await
+                .await?;
+                if let ReadTarget::Snapshot(id) = &target
+                    && report.graph_commit_id.as_deref() != Some(id.as_str())
+                {
+                    bail!("the server did not confirm the requested index snapshot '{id}'");
+                }
+                Ok(report)
             }
             GraphClient::Embedded {
                 uri, binding, base, ..
             } => {
                 let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
-                let report = db.index_status(branch, None).await?;
+                let report = db.index_status_at(target, None).await?;
                 Ok(omnigraph_api_types::index_status_report_output(&report))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("index status")),

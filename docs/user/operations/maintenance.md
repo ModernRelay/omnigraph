@@ -140,11 +140,11 @@ graph commit on that branch; other branches and snapshots keep their indexes,
 and a branch with nothing to do publishes nothing. The default branch is `main`. [Index status](index-status.md) says which indexes are missing, lagging or incompatible.
 As with optimize, a write that lands on a table while its batch is staged fails
 the run with a read-set conflict; run the command again. A vector property with
-no vectors yet and full-text coverage stay pending: only `index rebuild --kind
-full-text` refreshes a full-text index's coverage, and queries match uncovered
-rows with the index's analyzer meanwhile. Pending covers only a vector
-property with nothing to train on; a rebuild that fails for any other reason,
-a storage failure for one, fails the command.
+no vectors yet stays pending until you supply a non-null vector and build
+again. For an existing compatible full-text index, queries match uncovered
+rows with the recorded analyzer. Its pending entry names an optional direct
+rebuild to speed up those queries. A build error, such as a storage failure,
+fails the command.
 
 JSON reports `branch`, `graph_commit_id` (null for a no-op), `indexes` with each
 `type_key`, `property` (the indexed property; `@id`, `@src` or `@dst` for the identity and endpoint indexes),

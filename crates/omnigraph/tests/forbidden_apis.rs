@@ -361,6 +361,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     // The state of each declared index of a branch: a read through the pinned
     // handle cache, no write.
     ("db/omnigraph.rs", "index_status"),
+    ("db/omnigraph.rs", "index_status_at"),
     // The same read without the trainability probe.
     ("db/omnigraph.rs", "index_status_unprobed"),
     ("db/omnigraph.rs", "index_status_unprobed_at_commit"),

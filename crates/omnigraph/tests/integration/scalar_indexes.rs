@@ -366,6 +366,10 @@ async fn index_status_reports_each_state_issue_1607() {
         .checked()
         .expect("the status check ran")
         .to_vec();
+    assert!(
+        listed.iter().all(|index| index.property != "title"),
+        "{listed:?}"
+    );
     let rank = find(&listed, "rank");
     assert_eq!(rank.state, IndexState::Lagging);
     assert_eq!(rank.reason, Some("uncovered_entities"));
@@ -379,11 +383,12 @@ async fn index_status_reports_each_state_issue_1607() {
     db.ensure_indices_as(None).await.unwrap();
     let report = db.index_status("main", None).await.unwrap();
     assert_eq!(find(&report.indexes, "rank").state, IndexState::Current);
-    assert_eq!(find(&report.indexes, "title").state, IndexState::Lagging);
-    // The steady state of a full-text index after later loads, with a token a caller can act on.
+    let title = find(&report.indexes, "title");
+    assert_eq!(title.state, IndexState::Lagging);
+    assert_eq!(title.remedy, None);
     assert_eq!(
-        find(&report.indexes, "title").remedy,
-        Some(omnigraph::db::IndexRemedy::FullTextRebuild)
+        (title.entities_indexed, title.entities_unindexed),
+        (Some(3), Some(1))
     );
     db.rebuild_full_text_indices_on_as("main", None)
         .await
@@ -458,9 +463,32 @@ async fn index_status_names_an_untrainable_vector_index_unbuildable_issue_1607()
             .iter()
             .all(|index| index.state == IndexState::Current)
     );
-    db.load_jsonl(r#"{"type":"Doc","data":{"slug":"a"}}"#, LoadMode::Overwrite)
+    let receipt = db
+        .load_with_receipt(
+            "main",
+            r#"{"type":"Doc","data":{"slug":"a"}}"#,
+            LoadMode::Overwrite,
+        )
         .await
         .unwrap();
+    let unprobed = receipt
+        .index_status
+        .checked()
+        .unwrap()
+        .iter()
+        .find(|index| index.property == "embedding")
+        .unwrap();
+    assert_eq!(unprobed.state, IndexState::Missing);
+    assert_eq!(unprobed.reason, Some("trainability_unchecked"));
+    assert_eq!(unprobed.remedy, None);
+    assert!(unprobed.message.as_deref().unwrap().contains(&format!(
+        "index status --snapshot {}",
+        receipt.commit.graph_commit_id
+    )));
+    assert_eq!(
+        (unprobed.entities_indexed, unprobed.entities_unindexed),
+        (Some(0), Some(1))
+    );
     let report = db.index_status("main", None).await.unwrap();
     let vector = report
         .indexes
@@ -473,7 +501,7 @@ async fn index_status_names_an_untrainable_vector_index_unbuildable_issue_1607()
 
 const ALL_KINDS_SCHEMA: &str = r#"
 node Doc {
-    slug: String @key
+    slug: String @key @index
     body: String @index
     rank: I32 @index
     embedding: Vector(4)? @index
@@ -483,15 +511,17 @@ node Doc {
     @index(tags)
     @index(a, b)
 }
-node Plain { name: String @key }
+node Plain { name: String @key src: I32? @index }
 node Pair { a: String b: I32 @key(a, b) }
-edge Link: Doc -> Doc { weight: I32? @index }
+node IndexedPair { a: String b: I32 @key(a, b) @index(a, b) }
+edge Link: Doc -> Doc { weight: I32? @index @index(weight) @index(@src) @index(@src, weight) }
 "#;
 
 const ALL_KINDS_DATA: &str = r#"{"type":"Doc","data":{"slug":"x","body":"alpha","rank":1,"embedding":[0.1,0.2,0.3,0.4],"tags":["t"],"a":"p","b":1}}
 {"type":"Doc","data":{"slug":"y","body":"beta","rank":2,"embedding":[0.4,0.3,0.2,0.1],"tags":["u"],"a":"q","b":2}}
-{"type":"Plain","data":{"name":"n"}}
+{"type":"Plain","data":{"name":"n","src":3}}
 {"type":"Pair","data":{"a":"k","b":1}}
+{"type":"IndexedPair","data":{"a":"k","b":1}}
 {"edge":"Link","from":"x","to":"y","data":{"weight":3}}"#;
 
 fn certificates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -521,12 +551,29 @@ fn certificates(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 // contract: E7, maintain:4
 #[tokio::test]
 async fn index_status_agrees_with_index_build_issue_1607() {
-    use omnigraph::db::IndexState;
-    use omnigraph::loader::LoadIndexStatus;
-    use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = session(Omnigraph::init(uri, ALL_KINDS_SCHEMA).await.unwrap());
+    assert_index_status_agrees_with_build(&db).await;
+}
+
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn legacy_index_status_agrees_with_index_build_issue_1607() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Omnigraph::init_with_legacy_system_columns_for_tests(
+        dir.path().to_str().unwrap(),
+        ALL_KINDS_SCHEMA,
+    )
+    .await
+    .unwrap();
+    assert_index_status_agrees_with_build(&session(db)).await;
+}
+
+async fn assert_index_status_agrees_with_build(db: &Session) {
+    use omnigraph::db::IndexState;
+    use omnigraph::loader::LoadIndexStatus;
+    use std::collections::BTreeSet;
     let receipt = db
         .load_with_receipt("main", ALL_KINDS_DATA, LoadMode::Overwrite)
         .await
@@ -540,6 +587,12 @@ async fn index_status_agrees_with_index_build_issue_1607() {
             .all(|index| index.state == IndexState::Missing),
         "unsupported declarations are not listed on a receipt: {listed:?}"
     );
+    let vector = listed
+        .iter()
+        .find(|index| index.property == "embedding")
+        .unwrap();
+    assert_eq!(vector.reason, Some("trainability_unchecked"));
+    assert_eq!(vector.remedy, None);
 
     let report = db.index_status("main", None).await.unwrap();
     let unsupported: BTreeSet<(&str, &str, &str)> = report
@@ -559,6 +612,8 @@ async fn index_status_agrees_with_index_build_issue_1607() {
         BTreeSet::from([
             ("node:Doc", "a,b", "composite_unsupported"),
             ("node:Doc", "tags", "type_unindexable"),
+            ("node:IndexedPair", "a,b", "composite_unsupported"),
+            ("edge:Link", "@src,weight", "edge_index_unsupported"),
             ("edge:Link", "weight", "edge_index_unsupported"),
         ])
     );
@@ -576,12 +631,21 @@ async fn index_status_agrees_with_index_build_issue_1607() {
         report
             .indexes
             .iter()
-            .filter(|index| index.type_key == table && index.property.starts_with('@'))
+            .filter(|index| {
+                index.type_key == table
+                    && matches!(index.property.as_str(), "@id" | "@src" | "@dst")
+            })
             .map(|index| index.property.as_str())
             .collect()
     };
     assert_eq!(names("node:Doc"), ["@id"]);
     assert_eq!(names("edge:Link"), ["@id", "@src", "@dst"]);
+    let unique: BTreeSet<_> = report
+        .indexes
+        .iter()
+        .map(|index| (&index.type_key, &index.property))
+        .collect();
+    assert_eq!(unique.len(), report.indexes.len(), "{:?}", report.indexes);
     assert!(
         report
             .indexes
@@ -615,9 +679,10 @@ async fn index_status_agrees_with_index_build_issue_1607() {
         assert!(missing.iter().any(|(_, _, k)| *k == kind), "{kind}");
     }
     assert!(missing.iter().any(|(table, ..)| table.starts_with("edge:")));
-    assert!(missing.iter().any(|(table, ..)| table == "node:Plain"));
+    assert!(missing.contains(&("node:Plain".to_string(), "src".to_string(), "btree")));
 
     let built = db.ensure_indices_on_as("main", None).await.unwrap();
+    assert_eq!(built.indexes.len(), missing.len(), "{:?}", built.indexes);
     let built: BTreeSet<(String, String, &str)> = built
         .indexes
         .iter()
@@ -651,9 +716,13 @@ async fn index_status_agrees_with_index_build_issue_1607() {
         assert_eq!(index.state, expected, "{index:?}");
     }
     let counts = report.counts();
+    let unsupported_count = unsupported.len() as u64;
     assert_eq!(
         (counts.unsupported, counts.current),
-        (3, report.indexes.len() as u64 - 3)
+        (
+            unsupported_count,
+            report.indexes.len() as u64 - unsupported_count
+        )
     );
     assert!(
         db.ensure_indices_on_as("main", None)

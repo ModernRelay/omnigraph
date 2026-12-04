@@ -50,11 +50,13 @@ root is a preview, through the embedded Rust API only. That root is the graph's
 consistency and history boundary; cross-graph transactions are not supported.
 See [storage](storage.md) for supported URI forms and backend configuration.
 
-Indexes improve performance but do not define logical correctness. A declared
-index may be missing or cover only part of recent data; queries still return
-matching entities outside its coverage. Run `omnigraph optimize` to compact
-data and refresh BTREE and vector coverage; full-text coverage needs
-`omnigraph index rebuild --kind full-text`.
+A newly written entity remains searchable when it falls outside an index's
+coverage. Use `omnigraph optimize` to compact data and refresh BTREE and
+vector coverage. A compatible full-text index scans uncovered entities with
+its recorded analyzer. If that scan is costly, an operator can refresh the
+coverage with `omnigraph index rebuild --kind full-text`. See
+[index status](../operations/index-status.md) for what to do when the analyzer
+is missing or incompatible.
 
 ## Access paths
 
