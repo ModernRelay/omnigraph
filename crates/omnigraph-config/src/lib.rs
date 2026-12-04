@@ -130,36 +130,41 @@ impl Target {
 }
 
 /// Where a target's requests go, with a managed target's profile resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Destination<'a> {
+/// URLs are in [`canonical_url`] form, so two spellings of one control plane
+/// or server give one destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Destination {
     /// Local storage: a graph, or a root of graphs.
-    Direct { uri: &'a str },
-    /// A standalone server.
-    Server { endpoint: &'a str },
-    /// A cluster on an Omnigraph control plane.
-    Cluster(Cluster<'a>),
+    Direct { uri: String },
+    /// A standalone server, by its endpoint.
+    Server { endpoint: String },
+    /// A cluster a control plane runs, wherever the control plane runs.
+    Cluster(Cluster),
 }
 
-/// A managed target's cluster and the control plane that issues it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cluster<'a> {
-    /// The profile's control-plane `api`.
-    pub api: &'a str,
+/// A managed target's cluster and the control plane that runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cluster {
+    /// The control plane: the profile's `api`.
+    pub api: String,
     /// The profile's organization.
-    pub organization_id: &'a str,
-    pub cluster_id: &'a str,
-    pub cluster_incarnation: &'a str,
+    pub organization_id: String,
+    pub cluster_id: String,
+    pub cluster_incarnation: String,
     /// The cluster's data endpoint; without one the target is control-only.
-    pub endpoint: Option<&'a str>,
+    pub endpoint: Option<String>,
 }
 
 impl OperatorConfig {
     /// The destination of the target `name`, or `None` when there is no such
     /// target or its profile is missing.
-    pub fn destination(&self, name: &str) -> Option<Destination<'_>> {
+    pub fn destination(&self, name: &str) -> Option<Destination> {
+        let url = |value: &str| canonical_url(value).unwrap_or_else(|| value.to_owned());
         Some(match self.targets.get(name)? {
-            Target::Direct { uri, .. } => Destination::Direct { uri },
-            Target::Server { endpoint, .. } => Destination::Server { endpoint },
+            Target::Direct { uri, .. } => Destination::Direct { uri: uri.clone() },
+            Target::Server { endpoint, .. } => Destination::Server {
+                endpoint: url(endpoint),
+            },
             Target::Managed {
                 profile,
                 cluster_id,
@@ -169,15 +174,30 @@ impl OperatorConfig {
             } => {
                 let profile = self.profiles.get(profile)?;
                 Destination::Cluster(Cluster {
-                    api: &profile.api,
-                    organization_id: &profile.organization_id,
-                    cluster_id,
-                    cluster_incarnation,
-                    endpoint: endpoint.as_deref(),
+                    api: url(&profile.api),
+                    organization_id: profile.organization_id.clone(),
+                    cluster_id: cluster_id.clone(),
+                    cluster_incarnation: cluster_incarnation.clone(),
+                    endpoint: endpoint.as_deref().map(url),
                 })
             }
         })
     }
+}
+
+/// A control plane's route or a server's URL in the one form addresses are
+/// compared in: scheme, lower-case host, the port only when it is not the
+/// scheme's default, and the path with no trailing `/`; no user, query or
+/// fragment. `None` when `url` is not an absolute URL with a host.
+pub fn canonical_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    Some(format!("{}://{host}{port}{path}", parsed.scheme()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

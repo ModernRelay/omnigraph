@@ -7317,7 +7317,7 @@ fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
         encoded(&format!("{endpoint}/graph"))
     );
     let managed = format!(
-        "omnigraph-studio://graph?cloud={}&organization=org&cluster=c&incarnation=i&graph=notes",
+        "omnigraph-studio://graph?api={}&organization=org&cluster=c&incarnation=i&graph=notes",
         encoded(&endpoint)
     );
     for (args, target, graph, link) in [

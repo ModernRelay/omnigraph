@@ -34,18 +34,21 @@ Studio that can reach it, on any computer:
 
 ```text
 omnigraph-studio://graph?server=URL&graph=ID
-omnigraph-studio://graph?cloud=URL&organization=ORG&cluster=ID&incarnation=ID&graph=ID
+omnigraph-studio://graph?api=URL&organization=ORG&cluster=ID&incarnation=ID&graph=ID
 ```
 
 | Parameter | Meaning |
 |---|---|
 | `server` | A server target's `endpoint` |
-| `cloud` | A managed target's control plane: its profile's `api` |
+| `api` | A managed target's control plane: its profile's `api`, wherever that control plane runs |
 | `organization` | The profile's `organization_id` |
 | `cluster`, `incarnation` | The target's `cluster_id` and `cluster_incarnation` |
 | `graph` | `--graph`, else the target's `default_graph` |
 
-A URL is given without a trailing slash, and every value is percent-encoded.
+`server` and `api` are given in canonical form: the scheme, the host in lower
+case, the port only when it is not the scheme's default, and the path without
+a trailing `/`. So `HTTPS://Control.Example:443/v1/` in a profile is
+`https://control.example/v1` in the link. Every value is percent-encoded.
 A managed target's link names its cluster, not its endpoint: Studio finds the
 cluster's endpoint through the control plane. A link carries no secret,
 never names a path, an executable or a target name, and opening one runs no

@@ -547,8 +547,10 @@ target, prints the link and exits. The graph is `--graph`, else the target's
 `omnigraph-studio://graph` link names the graph by its address, so it opens on
 any computer whose Studio can reach it:
 `server=URL&graph=G` for a server target, and
-`cloud=API&organization=ORG&cluster=ID&incarnation=ID&graph=G` for a managed
-target, whose profile gives `api` and the organization. It sends no request,
+`api=URL&organization=ORG&cluster=ID&incarnation=ID&graph=G` for a managed
+target, whose profile gives the control plane's `api` (any route) and the
+organization. URLs are canonical: lower-case host, no default port, no
+trailing `/`. It sends no request,
 reads no credential and carries no secret. A control-only managed target (no
 `endpoint`) refuses with `target_incompatible`; direct targets refuse with
 `target_kind_unsupported`. Where nothing opens Studio's links it prints the
