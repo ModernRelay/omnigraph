@@ -74,10 +74,10 @@ a native Rust app on GPUI, the framework behind Zed, for macOS, Windows and Linu
 
 <a href="https://www.omnigraph.dev/studio?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=studio"><img alt="Omnigraph Studio showing what a branch adds, changes and removes, inline in a table" src="https://www.omnigraph.dev/studio/studio-demo-poster.jpg" width="800"></a>
 
-Open a graph on one of your server targets in Studio:
+Open a graph of one of your server or managed targets in Studio:
 
 ```bash
-omnigraph studio --target <server> --graph <graph>
+omnigraph studio --target <target> --graph <graph>
 ```
 
 [Download Studio](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) or read [its source](https://github.com/ModernRelay/omnigraph-studio).

@@ -13,10 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::read_format::{ReadOutputFormat, TableCellLayout};
 
-pub(crate) const OPERATOR_HOME_ENV: &str = "OMNIGRAPH_HOME";
-pub(crate) const OPERATOR_DIR: &str = ".omnigraph";
-pub(crate) const OPERATOR_CONFIG_FILE: &str = "config.yaml";
-pub(crate) const OPERATOR_FILE_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const OPERATOR_FILE_MAX_BYTES: usize = omnigraph_config::MAX_CONFIG_BYTES;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,10 +76,7 @@ impl OperatorConfig {
 }
 
 pub(crate) fn operator_dir() -> Option<PathBuf> {
-    if let Some(home_override) = env::var_os(OPERATOR_HOME_ENV) {
-        return Some(expand_tilde(&home_override.to_string_lossy()));
-    }
-    env::home_dir().map(|home| home.join(OPERATOR_DIR))
+    omnigraph_config::home_dir()
 }
 
 #[derive(Debug)]
@@ -114,13 +108,12 @@ impl InvocationConfig {
         }
         self.directory
             .as_ref()
-            .map(|dir| dir.join(OPERATOR_CONFIG_FILE))
+            .map(|dir| dir.join(omnigraph_config::CONFIG_FILE))
     }
     /// The selected operator file at its canonical location: directory aliases
     /// resolved, the file name preserved, so a projected file's symlink
-    /// rotation keeps its location. Credential custody is keyed by it, and the
-    /// operator-home digest of Studio links is computed from it.
-    pub(crate) fn canonical_config_path(&self) -> Result<PathBuf> {
+    /// rotation keeps its location. Credential custody is keyed by it.
+    fn canonical_config_path(&self) -> Result<PathBuf> {
         let config = self
             .config_path()
             .ok_or_else(|| eyre!("no operator configuration path"))?;

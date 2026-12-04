@@ -165,7 +165,8 @@ jobs:
           # compiler, storage and seams; omnigraph-catalog adds core; planner
           # depends on compiler; engine depends on all of the above;
           # omnigraph-api-types and omnigraph-cluster depend on engine
-          # (+ compiler); omnigraph-skill has no internal deps; omnigraph-mcp
+          # (+ compiler); omnigraph-skill and omnigraph-config have no
+          # internal deps; omnigraph-mcp
           # depends on skill; server adds engine + api-types + cluster + mcp;
           # cli depends on everything above it.
           publish_if_new omnigraph-compiler
@@ -179,6 +180,7 @@ jobs:
           publish_if_new omnigraph-api-types
           publish_if_new omnigraph-cluster
           publish_if_new omnigraph-skill
+          publish_if_new omnigraph-config
           publish_if_new omnigraph-mcp
           publish_if_new omnigraph-server
           publish_if_new omnigraph-cli

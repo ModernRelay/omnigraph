@@ -1,0 +1,19 @@
+[package]
+name = "omnigraph-config"
+version = "0.18.1"
+edition = "2024"
+description = "Reads the Omnigraph operator file (version, profiles and targets). No engine, storage or network dependency."
+license = "MIT"
+repository = "https://github.com/ModernRelay/omnigraph"
+homepage = "https://github.com/ModernRelay/omnigraph"
+documentation = "https://docs.rs/omnigraph-config"
+
+[dependencies]
+libyaml-rs = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }
+yaml_serde = { workspace = true }
+
+[lints]
+workspace = true

@@ -463,8 +463,8 @@ echo '{"kind":"server","endpoint":"http://127.0.0.1:8080","auth":{"provider":"an
 omnigraph studio --target local --graph knowledge
 ```
 
-`--graph` is required: a server without a cluster policy refuses to list its
-graphs. Without Studio installed, `omnigraph studio` prints the link and fails
+`--graph` names the graph the link opens; without it the command uses the
+target's `default_graph`, and with neither it refuses. Without Studio installed, `omnigraph studio` prints the link and fails
 with `studio_unavailable`. `./served` is a second graph, so writes through
 `--target local` land there, not in `./graph.omni`; if the user keeps it, use
 `local` instead of `brain` in both agent files and add `served/` to

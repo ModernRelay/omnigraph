@@ -20,6 +20,8 @@ fn path(input: &InvocationConfig) -> Result<std::path::PathBuf> {
 }
 
 /// Change the operator config under its edit lock, validating the result.
+/// The file is rewritten from the types this CLI knows, so a file with a
+/// field it does not know refuses before any change rather than losing it.
 pub(crate) fn edit(
     input: &InvocationConfig,
     change: impl FnOnce(&mut crate::operator_schema::OperatorConfig) -> Result<()>,
@@ -30,10 +32,10 @@ pub(crate) fn edit(
     input.check_rename_pending()?;
     let before = crate::operator::read_operator_file(&path, "operator config")?
         .unwrap_or_else(|| "version: 1\n".into());
-    let mut config = crate::operator_schema::parse(&before, path.parent().unwrap())?;
+    let mut config = crate::operator_schema::parse_file_strict(&before, &path)?;
     change(&mut config)?;
     let after = yaml_serde::to_string(&config)?;
-    crate::operator_schema::parse(&after, path.parent().unwrap())?;
+    crate::operator_schema::parse_strict(&after, path.parent().unwrap())?;
     targets::replace_file(&path, &after)
 }
 
@@ -183,12 +185,23 @@ pub(crate) fn run_config(
                 Ok(())
             }
         }
-        ConfigCommand::Validate { json: true } => {
-            crate::output::write_json(&serde_json::json!({"valid":true,"version":1}), stdout)
-        }
-        ConfigCommand::Validate { json: false } => {
-            writeln!(stdout, "operator configuration is valid")?;
-            Ok(())
+        ConfigCommand::Validate { json } => {
+            // Validation is strict where reading is not: a field this CLI
+            // does not know refuses here, though commands ignore it.
+            if let Some(path) = input.config_path() {
+                if let Some(text) = crate::operator::read_operator_file(&path, "operator config")? {
+                    crate::operator_schema::parse_file_strict(&text, &path)?;
+                }
+            }
+            if json {
+                crate::output::write_json(
+                    &serde_json::json!({"valid":true,"version":omnigraph_config::VERSION}),
+                    stdout,
+                )
+            } else {
+                writeln!(stdout, "operator configuration is valid")?;
+                Ok(())
+            }
         }
     }
 }
@@ -261,12 +274,6 @@ pub(crate) async fn run_target(
                 .get(&name)
                 .ok_or_else(|| eyre!("unknown target '{name}'"))?;
             let mut output = serde_json::json!({"name":name,"target":target});
-            // The digests a Studio link carries, recomputed for this home, so
-            // a client resolving the target itself can compare them.
-            if let Some(binding) = crate::target_identity::binding_digest(target)? {
-                output["binding"] = binding.into();
-            }
-            output["home"] = crate::target_identity::home_digest(input)?.into();
             if resolved {
                 if let Target::Managed { profile, .. } = target {
                     output["profile"] = serde_json::to_value(&source.profiles[profile])?;
@@ -338,7 +345,18 @@ pub(crate) async fn run_target(
                         "no target JSON on stdin; pipe a target object to target add NAME, or use --cluster ID for managed discovery"
                     );
                 }
-                serde_json::from_slice::<Target>(&bytes)?
+                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let target: Target = serde_json::from_value(value.clone())?;
+                // The target is written as read, so a field it would drop refuses.
+                let ignored = omnigraph_config::ignored_fields(&value, &target);
+                if !ignored.is_empty() {
+                    bail!(
+                        "{}: not fields of a version-{} target as this omnigraph knows it",
+                        ignored.join(", "),
+                        omnigraph_config::VERSION
+                    );
+                }
+                target
             };
             edit(input, |config| {
                 if let Some(profile) = profile {
