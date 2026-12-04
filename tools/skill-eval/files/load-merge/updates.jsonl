@@ -1,4 +1,0 @@
-{"type":"Person","data":{"slug":"bob","name":"Bob","role":"engineer","level":3,"joined":"2022-07-15"}}
-{"type":"Person","data":{"slug":"ivan","name":"Ivan","role":"designer","level":2,"joined":"2026-10-01"}}
-{"edge":"MemberOf","from":"ivan","to":"t-web"}
-{"edge":"WorksOn","from":"ivan","to":"p-site","data":{"hours":15}}
