@@ -247,6 +247,44 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
     );
 }
 
+/// Every failed invocation ends stderr with one line naming `omnigraph skill
+/// show`, after its own report in whichever format it chose; a refused command
+/// line carries it too. `skill`'s own refusal lists the skill's files instead,
+/// and a success carries none.
+#[test]
+fn a_failure_ends_with_the_skill_hint() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let graph = graph.to_str().unwrap();
+    let unknown_type = "query q() { match { $x: Nope } return { $x.name } }";
+    for (args, hinted) in [
+        (vec!["query", "--target", graph, "-e", unknown_type], true),
+        (
+            vec!["query", "--target", graph, "-e", unknown_type, "--json"],
+            true,
+        ),
+        (vec!["--unknown-option"], true),
+        (vec!["skill", "list"], true),
+        (vec!["skill", "show", "references/absent.md"], false),
+        (vec!["snapshot", "--target", graph], false),
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if hinted {
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                stderr.lines().last(),
+                Some(SKILL_HINT),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.matches(SKILL_HINT).count(), 1, "{args:?}: {stderr}");
+        } else {
+            assert!(!stderr.contains(SKILL_HINT), "{args:?}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded_files() {
     let temp = tempdir().unwrap();

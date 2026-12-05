@@ -4855,13 +4855,8 @@ fn remote_human_and_invalid_json_errors_remain_diagnostics() {
             );
             assert_eq!(failure["http_status"], 403);
             assert_eq!(failure["disposition"]["effects"], "none");
-            // Only the resolved destination precedes it, on stderr.
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .all(|line| line.starts_with("target ")),
-                "{output:?}"
-            );
+            // Only the resolved destination and the skill hint are on stderr.
+            assert!(only_target_report(&output), "{output:?}");
         } else {
             assert!(output.stdout.is_empty(), "{output:?}");
             assert!(
