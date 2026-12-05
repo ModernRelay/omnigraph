@@ -1,8 +1,9 @@
 //! The read engine's operators, one per read `PhysicalNode` kind, with
 //! shared query memory accounting. Every operator holds one shape from
 //! `shape` (`Breaker`, `Streaming`, `Source`) and builds its output stream
-//! only through it, so its declared emission is the one it executes and the
-//! planner's `PipelineShape` needs no second declaration here. A breaker
+//! only through it, so its declared emission is the one it executes; the
+//! planner's `PipelineShape` is the same fact, and `lower.rs` `built` refuses
+//! a node whose operator emits otherwise. A breaker
 //! drains the input it needs, admits retained batches and work storage to
 //! the query's pool, and emits results in batch-size slices. The shape
 //! counts the polls of the stream it hands out and, where the node declares

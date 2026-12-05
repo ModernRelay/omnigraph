@@ -595,7 +595,13 @@ Whether an operator holds its input is one planner fact,
 `PhysicalNode::shape()` (`PipelineShape::Streaming` or `Breaker`), and the
 inputs a node drains whole before its streamed input runs are
 `PhysicalNode::collected_sides()`; explain's `pipelines`, the push executor
-and the engine read both. The engine makes the shape a consequence of
+and the engine read both. The engine's lowering checks the fact at `built`,
+where every node meets its operator: a node whose operator's emission
+(`EmissionType::Final` for a `Breaker`, `Incremental` for `Streaming`)
+disagrees with its cut is refused, so the cut explain's `pipelines` prints
+is the one each operator declares; a source and the `FragmentWrite` sink, whose
+`DataSinkExec` inherits its input's emission, declare no cut and are
+compared against nothing. The engine makes the shape a consequence of
 construction (`engine/operators/shape.rs`): every operator holds one shape
 value and builds its output stream only through it. `Breaker` owns the
 materialization (`stream`: one batch sliced out after the body returns;
@@ -607,8 +613,8 @@ streamed input only after `open`, so a collected side or a filled runtime
 filter is in place first), and `Source` is a leaf's free producer. A join
 drains a side only through `CollectedSide`. The producer channel, the
 breaker's slicer and the poll counter are private to that module, so no
-operator declares an emission beside the stream it builds, and the lowering
-compares nothing but DataFusion's own `AggregateExec`.
+operator declares an emission beside the stream it builds. DataFusion's own
+`AggregateExec` is built through no shape and meets the same check.
 
 `QueryResources` tracks retained Arrow buffers by allocation identity. Child
 arrays and null buffers participate, and shared views or slices reuse one
