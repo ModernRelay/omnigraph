@@ -1,90 +1,63 @@
 # Load: check, skip and the report
 
-**Audience:** people and agents that load data in bulk
-**Authority:** what `load --check`, `--on-error skip` and the load report promise
-
-A bulk load ends in one commit or none. Three tools make that usable on a
-real source file: a dry run, a bounded way to set aside bad records, and one
-report every door answers in the same shape.
+Use `omnigraph load --check` to validate a JSONL file before importing it.
+For an append or merge, you can skip a limited number of bad records and see
+which lines to fix.
 
 ## Check a load without writing
 
 ```bash
 omnigraph load --mode merge --check --data people.jsonl --target ./graph.omni
-omnigraph load --mode merge --check --json --data people.jsonl --target http://localhost:8080 --graph knowledge
-curl -X POST "$SERVER/graphs/knowledge/load/ndjson?mode=merge&check=true" --data-binary @people.jsonl ...
 ```
 
-`--check` (`check=true` on the HTTP routes, `check` in the MCP `load` tool)
-runs every step a load would run before it stages a file: it parses the
-source, types each record, resolves every key and edge endpoint against the
-branch, and judges the whole set against the schema (`@key`, `@unique`, enums,
-cardinality, endpoints). It then stops. Nothing is staged and no commit is
-made, so the branch head does not move; a missing target branch is not
-created (the check reads the branch it would fork from). The report says
-`status: checked`, has `commit: null`, and its counts are what the load would
-load. A check refuses with the error the load would refuse with for everything
-it runs, so a passing check is the evidence to run the load. It does not run
-staging or publication, so their errors (a full disk, a lost race) are not
-reproduced, and it does not hold the source against a later write: a commit
-that lands between the check and the load can still make the load refuse. A
-check reports no index state (`indexes_not_current` is absent): it builds
-nothing and reads the indexes of no commit.
+The check parses the records, resolves keys and edge endpoints against the
+target branch, and checks the batch against the schema, including uniqueness
+and cardinality. HTTP accepts `check=true` on both load routes. The MCP
+`load` tool accepts `check`.
 
-A check needs the same permission as the load. It does not confirm an
-`overwrite`, which it cannot make. Writing nothing is a promise about the graph:
-a direct CLI check still opens the graph for writing, which can run a crash
-recovery that an earlier interrupted write left pending.
+A successful check reports `status: checked`, the counts it would load, and
+`commit: null`. It stages no data, creates no branch, and reports no index
+coverage. If the target branch does not exist, it checks against the branch
+it would fork from. A later load can still fail during a write or if another
+commit changes the graph.
+
+Use the same permissions as for the load. When you run an overwrite against a
+non-local target, the CLI prompts for confirmation. In a script, pass `--yes`.
+A direct CLI check opens the graph for writing and can finish recovery from an
+earlier interrupted write.
 
 ## Set bad records aside, bounded
 
-By default a load is all-or-nothing: the first faulty record refuses the whole
-load. `--on-error skip` (`on_error=skip` on `POST /load/ndjson`) changes that
-for the **faults one record carries**, whichever step of the load notices them:
+By default a faulty record rejects the batch. To load the valid records on
+append or merge, pass `--on-error skip` to the CLI or `on_error=skip` to
+`POST /graphs/{id}/load/ndjson`. The report gives the 1-based line number
+and reason for each rejection, in source order. Eligible faults include:
 
-- a line that is not valid JSON, or not one record of the strict envelope;
-- a record that names an unknown type or edge, or an unknown property;
-- a record that lacks a required property or its `@key`;
-- a record whose values its type refuses (a string for an `I32`), or that breaks
-  a constraint on its own values: `@range`, `@check` or an enum;
-- an edge whose endpoint node was rejected. It is rejected with the reason
-  `endpoint rejected at line N` and counts against the bound, because the
-  rejected node is the cause. Only a rejected record that named its id (an `id`,
-  or its `@key` values) can be matched; an edge to a record that did not parse
-  is left to the set-wide check below. An edge to a rejected node is rejected
-  even when an older node of that id is stored: the load asked to replace that
-  node and did not.
+- invalid JSON or an invalid record envelope;
+- an unknown type, edge or property;
+- a missing required property or key;
+- an invalid value, including a type mismatch or a failed range, check or enum constraint;
+- an edge to a rejected node identified by its ID or key. The edge counts
+  toward the limit even if an older node with that ID already exists. A node
+  that could not be parsed has no ID to match against.
 
-Each such record is rejected and listed by its 1-based source line, in line
-order, with the reason. The accepted records load as **one atomic commit**, so
-publication keeps its guarantee: the graph moves from its old state to a state
-that contains exactly the accepted records, never part of them. `--max-rejected
-N` (default 100) bounds the set-aside; a load that finds more than `N` rejects
-nothing at all and refuses, naming the first fault. A load that rejects **every**
-record makes no commit: the report says `status: nothing_published`, `commit` is
-`null`, and the head does not move (a script must read the `status`, not the exit
-code alone, to know data loaded). If the load forked its branch first, the branch
-exists; that step is separate from the load (`D14`).
+`--max-rejected N` defaults to 100. If the batch stays within that limit,
+Omnigraph publishes the accepted records in one commit. If the batch exceeds
+the limit, the load fails with the first fault and publishes no records.
+If all records are rejected within the limit, the command succeeds with
+`status: nothing_published` and `commit: null`. A branch created for the load
+still exists. Scripts should check `status` to determine whether data landed.
 
-A fault of the set as a whole is not a record fault and is never skipped: a
-duplicate `@key` or `@unique` value, an edge whose endpoint exists nowhere, a
-cardinality violation. An error that is not about a record's content (a limit, a
-storage fault, an engine fault) is never skipped either. Skipping them would
-silently change what the graph means or hide a fault of the engine, so the load
-still refuses entirely, as it does without `skip`.
-
-`skip` is refused with `--mode overwrite`. Overwrite makes each type exactly the
-batch's rows, so a rejected record would delete the stored entity it was meant
-to replace. It is offered at the strict NDJSON door (`omnigraph load`,
-`POST /load/ndjson`); the ordinary JSON door (`POST /load`, the MCP `load`
-tool) reads one stream of values it cannot resynchronize after a fault, and
-offers `check` only. Typing each record alone costs more than typing a batch,
-so `skip` is slower than a load that finds no fault.
+Duplicate keys or unique values, missing endpoints and cardinality violations
+across the batch still fail the load. Resource limits and storage errors also
+fail the load. Overwrite requires valid input for the entire replacement.
+The JSON HTTP route and the MCP `load` tool accept both normal loads and checks.
+To skip bad records, use the CLI or the NDJSON HTTP route.
 
 ## The load report
 
-Every JSONL door (the CLI with `--json`, `POST /load`, `POST /load/ndjson`, the
-MCP `load` tool) answers one report:
+Read these fields in CLI JSON output, in either HTTP load response, or in the
+MCP `load` result.
 
 | Field | Meaning |
 |---|---|
@@ -95,40 +68,24 @@ MCP `load` tool) answers one report:
 | `commit` | the one commit, or `null` unless `status` is `published` |
 | `rejected_count`, `rejected` | records set aside (`line`, `reason`); the count is exact, the list holds the first 1000 |
 | `indexes_not_current` | the touched types' indexes that are not current ([index status](../operations/index-status.md)) |
+| `index_check_error` | index status could not be checked after publication. The load succeeded. Use `index status` before deciding whether indexes need work |
 | `timings` | `parse_ms`, `validate_ms`, `commit_ms`, `total_ms` |
 
-One type answers every door, so the fields cannot differ between them. The
-human CLI output prints the same facts. A `load csv` statement answers its own
-change report with the plan's measured operators.
+CSV statements have a separate [change report](../queries/explain-load.md).
 
 ## Limits and refusals
 
-A load is bounded by `query_memory_bytes` (the memory a load statement tracks),
-`load_source_max_bytes` (the largest source) and `write_max_bytes` (each staged
-input); the [settings table](../queries/settings.md) gives each default. A
-100,000-node CSV of 27 MB tracks about 222 MB, more than the 150 MiB default of
-`query_memory_bytes`, so an ordinary first `load csv` needs the setting raised.
-**The out-of-the-box limits are not changed here: they change with the planned
-redesign of resource control** (a memory ledger and one naming scheme for these
-settings), so do not rely on today's defaults or setting names staying as they
-are.
+A limit error names the setting, the demand at the point of failure, and a
+suggested value. Check the [settings table](../queries/settings.md) for the
+current default and the server ceiling.
 
-When a limit refuses, the message names the setting, its environment variable,
-its `--set` spelling and a value that would admit the request, all read from the
-settings table:
+| Setting | When to adjust it |
+|---|---|
+| `load_source_max_bytes` | The source file exceeds the allowed size. |
+| `query_memory_bytes` | A `load csv` statement exceeds its memory budget during parsing, validation or staging. |
+| `write_max_bytes` | The data retained or staged for a write exceeds its byte allowance. |
 
-```text
-resource limit exceeded for query_memory_bytes: actual 221716773, limit 157286400;
-the limit is the `query_memory_bytes` setting (default 150 MiB): the figure above is a
-floor, set it to at least 332575159 with OMNIGRAPH_QUERY_MEMORY_BYTES or
-`--set query_memory_bytes=332575159` (a served request only up to its server's
-ceiling)
-```
-
-The figure a refusal reports is the demand when it refused, a floor: a load's
-allowance is shared out across its parse partitions, and a running total stops at
-the refusing step. For the memory pool the value to set adds half again as
-headroom; a load that still refuses names the next value. A `max_rejected`
-refusal cannot know how many records would be rejected in all: it names the
-bound and the first fault, and `load --check --on-error skip --max-rejected N`
-with a larger `N` lists them.
+The reported demand is a lower bound. A later step can need more memory
+even if you use the suggested value. To inspect more rejected records before
+publishing, rerun `load --check --on-error skip --max-rejected N` with a
+larger limit.

@@ -1,17 +1,12 @@
 # Quickstart
 
-This walks the core loop end to end: define a schema, initialize a graph, load
-data, query it, and use a branch. It uses a local file-backed graph. CLI direct
-targets support local files only; access hosted graphs through a registered
-server or managed target. See [operator configuration](cli/targets.md).
-
-[Install](install.md) the `omnigraph` CLI first.
-
-The example builds a small evidence graph in which sources support a claim.
+Build a local graph to answer “Which sources support this claim?” You’ll load
+two sources, add a third on a branch, then merge it into `main`.
+[Install the CLI](install.md) and run the commands in a new directory.
 
 ## 1. Write a schema
 
-A schema (`.pg`) declares your node and edge types. Save this as `schema.pg`:
+Save this schema as `schema.pg`. Each `Supports` edge connects a source to a claim.
 
 ```pg
 node Source {
@@ -35,12 +30,11 @@ See the [schema language](schema/index.md) for types, constraints, and edges.
 omnigraph init --schema schema.pg graph.omni
 ```
 
-`init` creates an empty graph at the given URI with your schema applied.
+`graph.omni` is the directory that holds the graph.
 
 ## 3. Load data
 
-Data is newline-delimited JSON, one node or edge per line. Save this as
-`evidence.jsonl`:
+Save these five records as `evidence.jsonl`, one per line.
 
 ```jsonl
 {"type":"Claim","data":{"slug":"lower-latency","statement":"The migration reduced request latency."}}
@@ -50,10 +44,8 @@ Data is newline-delimited JSON, one node or edge per line. Save this as
 {"edge":"Supports","from":"production-metrics","to":"lower-latency"}
 ```
 
-The keyed `slug` values become node IDs, so the edges can refer to
-`load-test`, `production-metrics`, and `lower-latency`. One load can contain
-several node and edge types and publishes them as one graph commit. `--mode` is
-required (`overwrite | append | merge`):
+The schema marks `slug` as the key, so each edge can refer to a source and
+claim by slug. Load the nodes and edges together into the empty graph.
 
 ```bash
 omnigraph load --data evidence.jsonl --mode overwrite --target ./graph.omni
@@ -64,7 +56,7 @@ For finer-grained writes and the node/edge JSONL shapes, see
 
 ## 4. Query
 
-Write a query (`.gq`) — save as `queries.gq`:
+Save this query as `queries.gq`.
 
 ```gq
 query sources_for_claim($claim: String) {
@@ -78,7 +70,7 @@ query sources_for_claim($claim: String) {
 }
 ```
 
-Run it:
+Run it for the claim with slug `lower-latency`.
 
 ```bash
 omnigraph query sources_for_claim --query queries.gq \
@@ -87,24 +79,16 @@ omnigraph query sources_for_claim --query queries.gq \
 
 This returns `Load test report` and `Production metrics`.
 
-The query name is positional; `--query` points at the `.gq` source and
-`--target` addresses the graph's storage directly.
-
-The [query language](queries/index.md) covers `match`/`return`/`order`, and
-[search](search/index.md) covers vector and full-text search.
-
 ## 5. Work on a branch
 
-Branches isolate changes until you merge them — Git-style, across the whole
-graph. Save an additional source and evidence link as `benchmark.jsonl`:
+Save the third source and its link to the claim as `benchmark.jsonl`.
 
 ```jsonl
 {"type":"Source","data":{"slug":"independent-benchmark","title":"Independent benchmark"}}
 {"edge":"Supports","from":"independent-benchmark","to":"lower-latency"}
 ```
 
-`branch` commands reserve their positional argument for the branch name, so
-they address the graph with `--target` (the same flag `query` uses above):
+Create a branch, append the new source there, and run the same query on that branch.
 
 ```bash
 omnigraph branch create review/add-benchmark --target ./graph.omni
@@ -113,7 +97,16 @@ omnigraph load --data benchmark.jsonl --mode append \
 omnigraph query sources_for_claim --query queries.gq \
   --params '{"claim":"lower-latency"}' \
   --branch review/add-benchmark --target ./graph.omni
+```
+
+The branch now returns three sources, including `Independent benchmark`.
+The query from step 4 still returns two on `main`. Merge the branch, then
+run the query on `main` to see all three.
+
+```bash
 omnigraph branch merge review/add-benchmark --into main --target ./graph.omni
+omnigraph query sources_for_claim --query queries.gq \
+  --params '{"claim":"lower-latency"}' --format table --target ./graph.omni
 ```
 
 See [branches & commits](branching/index.md) and [merging](branching/merge.md).

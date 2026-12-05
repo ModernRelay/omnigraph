@@ -1,15 +1,8 @@
 # Query Language (`.gq`)
 
-A `.gq` file contains named, typed queries. Read queries match graph patterns
-and return columns; mutation queries use the same declaration form and are
-covered in [Mutations](../mutations/index.md). A file may instead hold exactly
-one statement, never beside a query declaration: a branch statement (`branch
-create`, `delete`, `merge`, `list`, `diff`, or `merge-base`; see [Branches,
-Commits, and History](../branching/index.md)), a `show` statement (see
-[session settings](#session-settings)), or an `explain` statement, which
-answers the plan a read query would run under instead of its rows (see
-[Explain](explain.md)). Any of them may open with
-[session settings](#session-settings) lines.
+A named read query matches graph patterns and returns columns. Declare its
+parameters in parentheses and enclose its body in braces. [Mutations](../mutations/index.md)
+use the same declaration form.
 
 ```gq
 query engineers($title: String) @description("People with a title") {
@@ -29,6 +22,11 @@ Run an ad-hoc query with:
 omnigraph query engineers --query queries.gq \
   --params '{"title":"Engineer"}' --target ./graph.omni
 ```
+
+A file can contain several query declarations, or a single standalone
+statement. Standalone statements include [`branch` and `commit`](../branching/index.md),
+[`load csv`](../mutations/index.md#csv-loading), [`show`](settings.md) and
+[`explain`](explain.md). Either form can begin with [session settings](settings.md).
 
 ## Declarations and parameters
 

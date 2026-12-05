@@ -295,15 +295,13 @@ borrow credentials from, or carry the parent's token into, a more-specific
 registered endpoint. Targets at the same root do not override the selected
 owner. These boundaries are captured for the invocation.
 
-Version 1 does not support other cloud-direct targets, catalogue targets, Unix sockets,
-mTLS, tunnels or arbitrary private identity-provider transport. Server storage
-and deployment retain separate contracts. This rewrite does not qualify BYOC
-private routes or workload federation. Managed and standalone targets share
-served graph operations subject to capabilities and policy; maintenance, schema
-changes and direct-root administration keep their storage restrictions. Remote
-failures never trigger direct storage fallback.
-The old standalone `--target og_catalog` shorthand is not a built-in target;
-catalogue reads through a registered server still use `--graph og_catalog`.
+Operator configuration version 1 supports HTTPS server endpoints and anonymous
+HTTP on loopback. It excludes Unix sockets, mTLS, tunnels, private
+identity-provider transport and workload federation. For catalogue reads,
+select a registered server target and pass `--graph og_catalog`.
+Managed and standalone targets run the served graph operations their server
+and policy permit. A failed request keeps the selected destination.
+[Direct S3 commands](../operations/s3-cluster-roots.md)
 
 ## Read aliases
 

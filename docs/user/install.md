@@ -1,5 +1,8 @@
 # Install
 
+Install the CLI to work with a local graph or connect to a server. Once
+`omnigraph version` runs in your terminal, continue with the [quickstart](quickstart.md).
+
 ## macOS and Linux
 
 ```bash
@@ -7,7 +10,8 @@ curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/
 ```
 
 The installer downloads a release archive, verifies its SHA-256 checksum, and
-installs the binaries in `~/.local/bin`.
+installs the binaries in `~/.local/bin`. Add that directory to your `PATH`
+if your shell cannot find `omnigraph`.
 
 Prebuilt archives support Linux x86_64 and arm64, macOS arm64, and Windows
 x86_64. The Linux archives need glibc 2.39 or newer, as on Ubuntu 24.04 and
@@ -22,23 +26,12 @@ brew install ModernRelay/tap/omnigraph
 
 ### macOS signing and Keychain access
 
-New macOS release archives are signed with EQTR INC's Developer ID and
-notarized by Apple, on both stable and edge channels. The CLI keeps the
-signing identifier `com.modernrelay.omnigraph` across updates so Keychain
-can recognize the new executable as the same application.
+macOS release binaries use EQTR INC’s Developer ID. When you upgrade from
+an older ad hoc signed build, Keychain may ask you once to allow access to an
+existing credential. Source and Nix builds use their own signing identities.
 
-When moving from an older ad hoc signed build, macOS may ask you once to
-authorize the signed CLI to access an existing credential. Signing does not
-grant access to an item you have not authorized. Source and Nix builds use
-their own local signing identity and do not inherit release trust.
-
-The release remains a tarball of three executables. Apple's notarization
-ticket is checked online: a ticket cannot be stapled to a standalone CLI
-binary or a tarball. A release can be published before Apple finishes
-notarizing it; its binaries count as notarized once Apple accepts the
-submission. Until then, macOS may refuse to open a copy downloaded with a web
-browser. The install script downloads with `curl`, which does not mark files
-for that check. Older published archives are unchanged.
+Apple checks notarization online. If macOS refuses a newly released binary
+downloaded in a browser, Apple's notarization of that release may still be pending.
 
 ## Nix
 
@@ -61,22 +54,17 @@ checkout reports its commit; it reports no release channel.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.ps1 | iex"
 ```
 
-Binaries are installed in `%USERPROFILE%\.local\bin`.
+The installer places the binaries in `%USERPROFILE%\.local\bin`. Add that directory
+to your `PATH` if PowerShell cannot find `omnigraph`.
 
 ## Release channels
 
-The default is the latest stable release; `install.sh` prints its tag before
-downloading, and `install.ps1` names the channel. Only when no stable release publishes the platform's archive
-(HTTP 404) does it fall back to `edge`, and it says so; a network or server
-failure stops the install instead of switching channels.
+Both installers default to the latest stable release. If the stable archive is
+missing for your platform (HTTP 404), they announce a fallback to edge.
+Other download errors stop the install.
 
-Edge builds are prereleases built once a day from the tip of `main`, after its
-whole CI run passes, when `main` has moved since the last one. Each is
-published as its own release, `edge-<commit date>-<commit>` (for example
-`edge-20261016-9c2b367`), whose files never change; the rolling `edge` release
-always holds the newest one. The 30 newest edge builds are kept, and so is the
-newest build of every storage format they no longer cover, since that build can
-still export a graph written at that format. To install the newest:
+Use edge to try changes from `main` that have passed CI. The rolling `edge` tag
+advances when a newer build is published. To install it, use one of these commands.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/install.sh \
@@ -88,60 +76,43 @@ iwr -UseBasicParsing https://raw.githubusercontent.com/ModernRelay/omnigraph/mai
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -ReleaseChannel edge
 ```
 
-To deploy an edge build, pin it by its tag, so every machine installs the same
-binaries and you can return to them: `VERSION=edge-20261016-9c2b367` on
-macOS/Linux or `-Version edge-20261016-9c2b367` on Windows.
+Pin a build when installing it on multiple machines. Set `VERSION` on macOS or Linux,
+or pass `-Version` on Windows. Use a stable tag such as `v0.18.0` or a dated edge
+tag such as `edge-20261016-9c2b367`. To choose the install directory, set
+`INSTALL_DIR` or pass `-InstallDir`. On macOS and Linux, set `ARCHIVE_SHA256` to
+require a specific archive digest as well as its published checksum.
 
-Each edge build is also a [container image](deployment.md#container) with the
-same tag, `modernrelay/omnigraph-server:edge-20261016-9c2b367` on Docker Hub
-and `ghcr.io/modernrelay/omnigraph-server:edge-20261016-9c2b367`, holding that
-build's Linux x86_64 binaries on Debian trixie. The `edge` image tag follows the
-rolling `edge` release; `latest` stays on the newest stable release. Pin a
-deployment to the image's digest, which the run's summary lists. Provenance is
-attached to the GHCR digest; do not use a Docker Hub manifest digest to verify
-that attestation. GHCR access may require registry authentication; Docker Hub
-is the public pull channel. See [container verification](#verify).
+Before testing edge on existing data, read the build’s release description.
+Compare its storage format and HTTP contract with your stable release.
+Test on a copy or take a backup before writing a graph you may need to reopen
+with an older binary. The newest edge build for each older storage format stays
+available so you can export a graph that requires it. [Storage upgrades](operations/upgrade.md)
 
-Read the build's release description before pointing it at a graph that a
-stable release must still read. It lists the storage format the build writes
-and the HTTP contract it speaks next to the latest stable release's. A branch
-the build writes to is left at the build's storage format, and a stable binary
-refuses a format newer than its own, so test on a copy of the graph or back it
-up first ([upgrades](operations/upgrade.md)). A client and a server must speak
-the same HTTP contract.
+The Linux x86_64 [server image](deployment.md#container) uses the same dated edge tag.
+Docker Hub serves public pulls at `modernrelay/omnigraph-server`. GHCR hosts
+`ghcr.io/modernrelay/omnigraph-server` and may require authentication. The
+`latest` image is stable. Pin the digest from the build summary to deploy the
+same image on each host. [Verify its provenance](#verify)
 
-Install a specific stable tag with `VERSION=v0.16.0` on macOS/Linux or
-`-Version v0.16.0` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
-different destination. On macOS/Linux, `ARCHIVE_SHA256=<digest>` also
-requires the downloaded archive to have that SHA256, in addition to the
-`.sha256` published beside it, so a pinned install refuses an asset replaced
-under its tag.
-
-Documentation on `main` may describe behavior newer than the latest stable
-binary. Check `omnigraph version` and the [release notes](../releases/).
+Check `omnigraph version` when following documentation on `main`, which can
+describe changes newer than your install. [Release notes](../releases/)
 
 ## Client compatibility
 
-Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.14 requires
-HTTP contract `0.14`; the npm `0.13.0` clients are not compatible with it.
-Both `@modernrelay/omnigraph@0.14.0` and
-`@modernrelay/omnigraph-mcp@0.14.0` are published on npm. Install the 0.14.0
-clients alongside the 0.14 server; see the
-[SDK release](https://github.com/ModernRelay/omnigraph-ts/releases/tag/v0.14.0).
-For an existing deployment, follow the
-[0.13 → 0.14 checklist](operations/upgrade-0.14.md), including configuration
-and command replacements.
+Upgrade the CLI and server together. For an HTTP integration, match the client
+to the server’s `http-contract` value from `omnigraph-server --version`.
+Omnigraph 0.18.0 uses HTTP contract `0.14`.
 
-The Python client is [`omnigraph`](https://pypi.org/project/omnigraph/) on
-PyPI ([source](https://github.com/ModernRelay/omnigraph-python)). Its
-major.minor is the HTTP contract it speaks, and it refuses any other; its patch
-number is its own and does not track the server's. For the 0.14 server, install
-it with `pip install "omnigraph>=0.14,<0.15"`.
+| Client | Install for HTTP contract `0.14` |
+|---|---|
+| TypeScript | `npm install @modernrelay/omnigraph@0.14.0` |
+| TypeScript MCP package | `npm install @modernrelay/omnigraph-mcp@0.14.0` |
+| Python | `pip install "omnigraph>=0.14,<0.15"` |
 
-You can use the released CLI, the [HTTP API](operations/server.md), or the
-server's built-in [MCP endpoint and CLI stdio bridge](operations/mcp.md)
-without any of these client packages. The MCP protocol has its own negotiation; refresh
-cached tool schemas when upgrading a client.
+The CLI and the server’s [built-in MCP endpoint](operations/mcp.md) work
+without an SDK. Refresh cached MCP tool schemas after upgrading the client.
+[TypeScript SDK release](https://github.com/ModernRelay/omnigraph-ts/releases/tag/v0.14.0)
+· [Python SDK](https://pypi.org/project/omnigraph/) · [Upgrading a 0.13 client](operations/upgrade-0.14.md)
 
 ## Build from source
 
@@ -155,9 +126,7 @@ RUSTFLAGS= cargo build --release --locked \
   -p omnigraph-azure-admission
 ```
 
-The empty `RUSTFLAGS` replaces the workspace `.cargo/config.toml` build flags,
-which exist for the development test suites; release binaries build without
-them.
+Setting `RUSTFLAGS` to an empty value for this build omits the workspace's test flags.
 
 Or use the source installer:
 
@@ -167,11 +136,11 @@ curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/
 
 ## Installed programs
 
-Release archives contain:
-
-- `omnigraph` — CLI;
-- `omnigraph-server` — HTTP server;
-- `omnigraph-azure-admission` — Azure writer-admission utility.
+| Program | Use |
+|---|---|
+| `omnigraph` | Work with a graph or connect to a server. |
+| `omnigraph-server` | Serve a cluster over HTTP. |
+| `omnigraph-azure-admission` | Inspect and manage writer admission in the Azure reference deployment. |
 
 The admission utility's `inspect`, `break`, and help commands are available on
 Windows. Its child-supervision `run` mode is supported only by the Unix
@@ -179,81 +148,28 @@ deployment images used for the Azure reference topology.
 
 ## Verify
 
+Compare the CLI and server versions before connecting them.
+
 ```bash
 omnigraph version
 omnigraph-server --version
-omnigraph-server --help
-omnigraph-azure-admission --help
 ```
 
-`omnigraph version` reports what the binary itself speaks, without opening a
-graph or contacting a server. For example, the `v0.16.0` release archive
-prints:
+For scripts, run `omnigraph version --json`. The stable 0.18.0 release reports the following values.
 
-```text
-omnigraph 0.16.0
-internal-schema 17 (serves v14 to v17)
-http-contract 0.14
-commit 00b8cca842f2bf009bebeefcf765672b5ff64b26
-```
+| Field | Value | When to use it |
+|---|---|---|
+| `http_contract` | `"0.14"` | Match the HTTP client and server. A running server also returns this value in the `Omnigraph-Http-Api` response header. |
+| `internal_schema.writes` | `20` | Format used for **new** graphs. The 0.18 offline upgrade of an existing graph stops at v19. |
+| `internal_schema.serves` | `[14, 20]` | Inclusive range the binary can open. Use `omnigraph snapshot --json` to see a graph’s own `internal_schema_version`. |
+| `channel`, `commit` | `"stable"`, `"e888cf7024ae97d9ae9d429ee10569954f1886bf"` | Identify the installed build. Release archives report `stable` or `edge`. Other builds report a null channel, and the commit can also be null. |
 
-`omnigraph-server --version` prints the same report under its own name, so a
-CLI and a server can be compared before either connects to the other.
-
-`omnigraph version --json` also reports the machine-readable CLI protocols:
-
-```json
-{
-  "version": "0.16.0",
-  "channel": "stable",
-  "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
-  "http_contract": "0.14",
-  "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
-  "internal_schema": {
-    "writes": 17,
-    "serves": [14, 17]
-  }
-}
-```
-
-An edge build reports a SemVer pre-release of the package version, such as
-`0.16.0-edge+9c2b367`. Edge builds are published only while the package version
-is above the latest stable release, so an edge version sorts after every
-published stable release and before the release it precedes. `channel` is `stable`
-or `edge` for a GitHub release archive and null for any other build. `commit`
-is the commit a packaged build was compiled from; a plain source build reports
-it as null and prints no `commit` line. `omnigraph --version` (`-v`) prints
-only the first line.
-
-A server older than 0.17.0 has no `--version` flag. A running server of any
-release reports its package version as `version`, its commit as
-`source_version` and the storage format it writes as `internal_schema_version`
-on `GET /healthz`.
-
-`internal_schema.writes` is the storage-format stamp of a graph this binary
-creates, the highest it writes, and the one `omnigraph upgrade` converts a
-graph to; `serves` is the inclusive range, lowest first, that normal open
-accepts. A graph it opens keeps its own format, apart from the v14 and v15
-stamps described in [upgrading](operations/upgrade.md). `snapshot --json`
-reports a graph's own stamp as `internal_schema_version`.
-
-`http_contract` is the `Omnigraph-Http-Api` value the CLI sends. A server
-accepts only an exact match and returns its own value on every response,
-including `HEAD /healthz` ([HTTP contract](operations/server.md#http-contract)).
-When several CLIs are installed, for example one in `~/.local/bin` and an
-older one from Homebrew, choose by this field, not by the package version.
-`protocols.target` and `protocols.credential` identify compatible generations of
-operator configuration/target administration and credential commands. Both are
-2 for profiles, targets with one inline `auth` provider, and credential sources.
-Match these numbers exactly when selecting a CLI for those contracts; they are
-independent of the operator document's `version: 1`. Protocol 1 was published
-with multiple incompatible 0.14 edge grammars, so that number alone cannot
-select one of them. Use protocol 2 for the [current format](cli/targets.md).
-An incompatible change to either contract requires its discovery number to change.
-`protocols.access` identifies the `omnigraph access --json` shape: protocol 2
-uses `actor_id` in place of protocol 1's `actor`. `protocols.studio` identifies
-the [Studio link](cli/studio.md#the-link), `studio --json`, and the `home` and
-`binding` digests `target inspect --json` reports for checking a link.
+Integrations that invoke the CLI can also match individual `protocols` fields.
+In 0.18, `target` and `credential` are both 2 for [profiles and credentials](cli/targets.md).
+`access` is 2 for the `actor_id` field in `access --json`, and `studio` is 1
+for [Studio links](cli/studio.md#the-link). To check a running server, read
+`version`, `source_version`, and `internal_schema_version` from `GET /healthz`.
+[HTTP contract](operations/server.md#http-contract) · [Storage upgrades](operations/upgrade.md)
 
 Release archives from v0.14.0 on, and every `edge-<date>-<commit>` build, carry
 a build provenance attestation. When the GitHub CLI (2.49 or later) is installed

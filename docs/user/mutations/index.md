@@ -192,30 +192,21 @@ Node ids derive from the `@key` as in a JSONL load; an edge's `from` and `to`
 are the canonical ids of its endpoints, so a single-property integer key is
 written as its decimal value. The statement never forks a branch.
 
-The source is a URI the engine reads under the graph's external Blob policy
-([External Blob references](../clusters/config.md#external-blob-references)):
-`s3://` objects beneath a configured base, and for an embedded run `file://`
-paths beneath an `embedded_only` base. A graph with no policy denies every
-source; a URI outside every base, an unsupported scheme, and an object over the
-[`load_source_max_bytes`](../queries/settings.md) setting (default 32 MiB) are
-refused before any byte is read, and every read of the object (each range an
-overwrite's partition reads, or the one read of an append or merge) is bounded
-by a 120-second deadline. A bucket with versioning enabled or suspended needs
-`s3:GetObjectVersion` beside `s3:GetObject` on the key, since the read is pinned
-to the object version the probe saw; a credential without it fails the first
-read with a `403`. A refused source names `csv_source_bytes`; raising the
-setting in the statement's `set` prefix (or the request's `settings` field)
-admits a larger object. A direct `omnigraph mutate` run installs an
-embedded-only base over a `file://` source's directory for that statement, so
-the file is admitted by the same rule, unless it overlaps the cluster's storage
-root (by default its config directory; a standalone graph's own root); a served
-run refuses a `file://` source. A refusal has `effects: none`, `action: fix`. A JSONL source (`omnigraph load`, `POST /load`, `POST /load/ndjson`, MCP `load`) is bounded by the same setting from its length, before it is read or parsed, at every door (`resource_limit`, resource `load_source_bytes`).
+Allow the source URI in the graph's [external Blob policy](../clusters/config.md#external-blob-references).
+For S3, use an object under an allowed base. A versioned or versioning-suspended
+bucket requires both `s3:GetObject` and `s3:GetObjectVersion`. A missing
+version grant causes HTTP 403 on the first read.
 
-`explain` before a `load csv` statement prints the load's plan, the same
-document a query's explain prints: the source, the one validation with each
-check and its access path, and the write. An overwrite runs that plan; append
-and merge run the keyed adapters. It reads the source's metadata and no payload
-byte. See [Explaining a load statement](../queries/explain-load.md).
+A direct CLI run accepts a local `file://` source and allows its directory for
+that statement. The directory must be separate from graph or cluster storage.
+An embedded host can configure an `embedded_only` base. A server accepts only
+server-safe bases and refuses local files.
+
+The `load_source_max_bytes` setting bounds CSV and JSONL sources (default
+32 MiB). A size refusal names `csv_source_bytes` for CSV or `load_source_bytes`
+for JSONL. Each CSV object read has a 120-second deadline. To inspect the source
+metadata and planned checks before reading CSV records, use
+[`explain load csv`](../queries/explain-load.md).
 
 #### CLI and HTTP requests
 
@@ -250,85 +241,44 @@ settles, including when the HTTP caller disconnects.
 
 ## Limits and conflicts
 
-Insert/update mutations and incremental keyed loads are bounded to 8,192
-entities per touched type. The [`write_max_bytes`](../queries/settings.md)
-setting (default 32 MiB) bounds retained row data per type and across all
-touched types. Blob payloads have a separate allowance of the same size,
-including inline bytes, copied external bytes and carried update values.
-A later write of an entity in one mutation replaces its pending version, so it
-counts once; an update's scan holds both, so rewriting N of them needs 2 × N.
-Keyed loads also bound their parser estimate independently. A strict JSONL
-load retains its projected input check, `strict_input_arrow_bytes`.
-A vector counts its full width (dimension × 4 bytes), present or null: 12 KiB for `Vector(3072)`.
-A CSV load has no whole-statement input check; it applies `write_max_bytes` to each staged-write input instead.
-An overwrite stages the reader's 8,192-row batches, and a batch over the
-allowance refuses as `staged_write_input_bytes`.
-An overwrite writes a fragment per parse partition, up to 1 Mi rows each, as
-the rows drain; nothing commits before the publish, a refusal deletes them all.
-An append or merge keeps the keyed adapter's ceilings
-(`retained keyed batch bytes per operation`, `keyed entities for <table>`,
-`keyed entity bytes for <table>`).
-The [`query_memory_bytes`](../queries/settings.md) setting bounds one
-`load csv` statement's tracked memory as a whole: the retained source, every
-decoded batch, validation state and the staging working set; a streaming
-overwrite's working set is its open fragments and the writers in flight.
-An overwrite admits that memory once, before any partition reads, one share per
-parse partition that only its own reader charges, so a refusal and its `actual`
-(the smallest admitting limit) are the same on every run (the shares: the
-settings reference); a statement it cannot hold refuses before any fragment write.
-An overwrite probes the object's metadata once, then each parse partition reads
-its own byte range in 8 MiB pieces, every read conditional on the etag and size
-the probe captured; a refusal of the partitioned run reads the ranges once more
-as one partition. An append or merge reads the object once per statement under
-the same validators, and every reprepare attempt reuses those bytes.
-An object replaced between the probe and the read refuses as an
-external-source error, and nothing is staged.
-Raising `write_max_bytes` lifts `strict_input_arrow_bytes` and
-`staged_write_input_bytes`; raising `query_memory_bytes` admits a larger
-statement; raising `load_source_max_bytes` lifts `csv_source_bytes`. No setting
-lifts a merge's [validation limit](../branching/merge.md#validation-limit),
-which counts a branch's commits together. See [Blob limits](../blobs.md#limits).
+Insert and update mutations and incremental keyed loads accept up to 8,192
+entities per touched type. A repeated write to an entity counts once in the
+pending data, but an update also needs room for the scanned rows. Each vector
+uses its full width, even when null (12 KiB for `Vector(3072)`).
 
-Deletes, including cascades, and overwrite loads collecting replaced IDs have
-a separate `write_max_bytes` allowance per operation for those IDs, summed over all
-touched types. Each removed ID is charged its UTF-8 length plus 24 bytes, so
-the default allowance holds 671,088 IDs of 26 bytes, the length of a generated ID. A
-delete and the edges it cascades to draw on the same allowance. An overwrite of
-entities loaded without a `@key` and without an explicit `id` removes every
-committed ID of that type, because those IDs are generated again on each load.
-An overwrite collects replaced IDs only when its plan's `removal` is `scan`, a
-node target with committed rows that an edge type references; an edge target,
-a node target no edge type references and an empty table collect none and draw
-nothing from this allowance.
+| If the error names | What to adjust |
+|---|---|
+| `strict_input_arrow_bytes` or `staged_write_input_bytes` | `write_max_bytes` (default 32 MiB) bounds projected JSONL input and each staged batch of a CSV load. |
+| `retained keyed batch bytes per operation` or `keyed entity bytes for <table>` | Reduce the append or merge batch, or increase `write_max_bytes`. This allowance applies per type and across the touched types. Blob payloads have a separate allowance of the same size. |
+| `keyed entities for <table>` | Split the keyed load into smaller commits. |
+| `query_memory_bytes` | Raise the memory budget for the CSV statement's parsing, validation and staging. |
+| `csv_source_bytes` or `load_source_bytes` | Raise `load_source_max_bytes` for the source file. |
 
-Oversized work returns a resource-limit error before its data is staged or
-published. These checks do not bound total engine memory. The setting can
-change each allowance from its 32 MiB default; a CSV overwrite stages its
-input as a vector of reader batches, each bounded by the allowance, under
-the statement's `query_memory_bytes`. Split larger inserts, updates, keyed
-loads and deletes into explicit commits. An overwrite replaces each
-represented type as one image and cannot be split: it keeps its bulk-input
-behavior and remains subject to its removed-ID check.
+During a CSV load, Omnigraph checks that the object version and size still
+match the source it opened. If the object changes, the load fails. Retry
+with a stable source. See [load limits](load-check-and-report.md#limits-and-refusals)
+for reading limit errors and the [settings table](../queries/settings.md) for
+server ceilings.
 
-Independent existing constructive datasets stage concurrently. The
-`stage_write_concurrency` [session setting](../queries/index.md#session-settings)
-controls that width for both Load and insert/update mutations (default 8,
-range `1..=64`); it is `process` scope, so the server takes it from
-`OMNIGRAPH_LOAD_CONCURRENCY` and a direct CLI run from that variable or from
-`--set` on `load` or `mutate` (a JSONL input carries no `set` line),
-and an invalid or `0` value refuses startup instead of running the default.
-The same width is the number of Lance writers a `load csv` overwrite runs at
-once: its batches are cut into runs of at most one Lance file (1 M rows), each
-run written by its own writer, and the files are published in input order, so
-the table's files are the ones a single writer would have produced. It is also
-the most streams that parse the overwrite's source: each parse partition owns
-an equal byte range of the source, reads it in 8 MiB pieces and cuts its
-records on record ends, neighbouring partitions meet at one record end, and
-the validation puts the slices back in source order, so the rows and their
-order are those of a single parser. A boundary the neighbours cannot agree on
-(inside a quoted field, or after an empty line) refuses that run, and the
-same plan reruns as one partition. Delete staging remains serial. This affects
-preparation only—one request still publishes exactly one graph commit.
+Deletes, cascading edge deletes and overwrites that must check incident edges
+also use a separate `write_max_bytes` allowance for removed IDs across all
+touched types. Each ID uses its UTF-8 length plus 24 bytes. For an overwrite,
+[`removal: scan`](../queries/explain-load.md) identifies the plans that need
+this allowance. Generated IDs change on overwrite unless the entity has a key
+or an explicit ID.
+
+Split large inserts, updates, keyed loads and deletes into separate commits
+when the application can accept them independently. Splitting an overwrite
+changes its meaning, since each batch replaces the represented types.
+Branch merges have a separate [validation limit](../branching/merge.md#validation-limit)
+that settings cannot raise. [Blob limits](../blobs.md#limits) apply to Blob writes.
+
+For concurrent staging, set the process setting `stage_write_concurrency`
+(default 8, range 1–64). A server reads `OMNIGRAPH_LOAD_CONCURRENCY`. A
+direct CLI `load` or `mutate` can also use `--set`. This setting bounds
+parallel writes to independent tables and parallel CSV overwrite workers.
+Deletes stage serially. Changing the setting preserves source order and atomic
+publication.
 
 A write overtaken before it takes effect, an update or delete included, reruns on the new head; it returns
 `read_set_conflict` only if the branch was recreated, the schema changed, or another process kept overtaking

@@ -1,16 +1,13 @@
 # Recorded operations
 
-A cluster server can run `optimize` on a graph's `main` itself, so a scheduler
-or an operator starts it with one HTTP request and looks the result up later
-by an id it chose. The run uses the same engine as
-[`omnigraph optimize`](maintenance.md#optimize) and publishes one graph commit.
-Every request and every outcome is kept in the cluster's durable operation
-record, so a caller that lost a response learns what happened instead of
-guessing. `optimize` is the first recorded kind; lookup and cancel serve every
-kind.
+Run `optimize` on a served graph’s `main` while the server stays online.
+Keep the operation ID. If the response is lost, look up that ID before
+submitting more work. A result of `unknown` means the server has no record
+of that ID, even if the work already ran.
 
-The routes are off by default. Without them, stop the server and run
-`omnigraph optimize` on the cluster root directly.
+The operation routes are off by default. Enable them to use the
+[CLI](#from-the-cli) or HTTP API. To optimize directly, stop the server
+and follow [the maintenance guide](maintenance.md#optimize).
 
 ## Enable it
 

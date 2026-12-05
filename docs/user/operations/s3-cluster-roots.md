@@ -1,33 +1,32 @@
 # S3 cluster roots
 
-A cluster whose server is stopped has no served route for deployment, recovery
-or maintenance. For that case `cluster plan`, `cluster apply`, `cluster status`,
-`cluster force-unlock`, `cluster upgrade-ledger` and the four
-[maintenance commands](maintenance.md) (`optimize`, `index build`, `index rebuild`
-and `cleanup`, and the deprecated `rebuild-full-text-indexes`) accept an
-inline `s3://` cluster root. Maintenance selects its graph with `--graph`. The
-direct reads and the writes that create and fill a graph take an inline `s3://`
-graph as well ([below](#inline-s3-graphs)). Every other command, and any `az://`
-address, refuses an inline cloud target.
+Pass a cluster’s `s3://` root to `cluster status` to inspect it directly.
+With the server stopped, use the same root for `cluster plan`, `cluster apply`,
+`cluster force-unlock` or `cluster upgrade-ledger`. The
+[maintenance commands](maintenance.md) take `--graph` to select a graph. For standalone
+graph reads and loads, see [inline S3 graphs](#inline-s3-graphs).
 
 ```bash
 omnigraph --target s3://bucket/company-brain cluster status --json
-omnigraph optimize --target s3://bucket/company-brain --graph knowledge --as act-operator
+omnigraph optimize --target s3://bucket/company-brain --graph knowledge --claim --as act-operator
 ```
 
 A direct write or maintenance command on a graph with an applied policy is
 judged by it, so `--as` names an actor the policy grants the command
-(`maintain` for `optimize`, `reclaim` for `cleanup`); see
-[direct writes](policy.md#actor-identity).
+(`maintain` for `optimize`, `reclaim` for `cleanup`). A direct write on a claimed
+`main` also needs `--claim` and the actor’s `branch_claim` permission.
+[Direct writes](policy.md#actor-identity)
 
 Every direct writer on a root takes the cluster's admission lock. A
 maintenance command keeps it after it finishes. A `cluster apply` releases it
 after convergence and settlement. If release is unconfirmed, follow
 [direct apply recovery](../clusters/index.md#bootstrap-a-cluster).
-A stopped server's lock blocks the first direct command,
-and each kept lock blocks the next command and the server's boot. Read the held `lock_id` from `cluster status --json`,
-establish that its owner has settled, and release that exact ID with
-`cluster force-unlock` before the next writer or the server starts.
+A clean server shutdown releases the S3 lock once writes have settled. A
+direct writer that finds a held lock refuses immediately. Before unlocking,
+read the held `lock_id` from `cluster status --json` and verify that its owner
+has stopped and its writes have settled. Pass that exact ID to
+`cluster force-unlock`. A replacement server can take over a silent server
+lease automatically. [Restart after a failure](storage-failures.md#restart-after-a-failure)
 
 The destination is captured once from the environment: the region from
 `AWS_REGION` or `AWS_DEFAULT_REGION` (required), the endpoint from
@@ -42,20 +41,18 @@ for any non-local target.
 
 ## Inline S3 graphs
 
-A graph that no server serves, written by one batch loader and read by anyone
-holding the bucket's credentials, needs no server between them. A benchmark
-harness publishing its run records beside its store is the case. For it the
-direct reads (`query`, `export`, `snapshot`, `diff`, `schema show`,
-`branch list`, `branch diff`, `branch merge-base`, `commit list`,
-`commit show`, `commit changes`, `blob get`, `blob stat`) and the three writes
-that create and fill a graph (`init`, `schema apply`, `load`) accept an inline
-`s3://` graph:
+To read a graph or load a batch directly, give the CLI the graph’s `s3://`
+URI and credentials for its bucket. Inline Azure graph URIs are unsupported.
+Supported commands are `init`, `schema
+apply`, `load`, `query`, `export`, `snapshot`, `diff`, `schema show`, `branch
+list`, `branch diff`, `branch merge-base`, `commit list`, `commit show`,
+`commit changes`, `blob get` and `blob stat`.
 
 ```bash
-omnigraph init s3://bucket/bench/main/graph --schema schema.pg
-omnigraph load --target s3://bucket/bench/main/graph --mode merge --data rows.jsonl
-omnigraph query --target s3://bucket/bench/main/graph -e 'query q() { match { $r: BenchmarkRun } return { $r.p50_us } limit 5 }'
-omnigraph query --target s3://bucket/cluster --graph results -e '…'
+omnigraph init s3://bucket/evidence --schema schema.pg
+omnigraph load --target s3://bucket/evidence --mode merge --data evidence.jsonl
+omnigraph snapshot --target s3://bucket/evidence
+omnigraph snapshot --target s3://bucket/company-brain --graph knowledge
 ```
 
 Without `--graph` the address is the graph itself. The reads and `load` also
