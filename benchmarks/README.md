@@ -202,7 +202,7 @@ operation prove the preparation. A prefix expected parameter error that never
 calls the engine cannot establish a warm treatment. Every repetition is a
 fresh process; the OS page cache remains uncontrolled or conditioned by the
 named GQT read program. No page-cache-cold or storage-cold claim is implied.
-[Served acquisition](#served-query-and-traversal-variants) uses a long-running
+[Served acquisition](#the-same-scenario-against-a-server) uses a long-running
 server with uncontrolled OS page-cache state.
 
 ### Preparing additional write history

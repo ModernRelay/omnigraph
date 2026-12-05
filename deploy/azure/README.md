@@ -1,19 +1,17 @@
 # Azure Container Apps reference deployment
 
 This directory is the OSS reference topology for one Azure Blob-backed
-OmniGraph cluster. It provisions a private Blob container, ACR, one
+Omnigraph cluster. It provisions a private Blob container, ACR, one
 user-assigned managed identity, Log Analytics, a Container Apps environment,
 one manual bootstrap Job, and one HTTPS Container App.
 
-> **Qualification status:** implementation, packaging, Azurite integration, the
-> checked-in infrastructure, and the safe live managed-identity smoke test are
-> complete. Adversarial lease, concurrency, and termination qualification is
-> still pending, so this is a preview deployment and not a production-support
-> claim.
+This deployment is in preview. A live smoke test covers managed identity.
+Concurrent writers, lease failures, and process termination still need live
+qualification.
 
-The Blob lease is a cooperative process-admission mutex. It protects only
-processes started through `omnigraph-azure-admission`; it is not an engine
-fencing token and does not make arbitrary parallel writers safe.
+Start every writer through `omnigraph-azure-admission`. The wrapper takes a
+Blob lease before starting the child. A writer started outside it can bypass
+that protection.
 
 ## Deploy
 
@@ -70,7 +68,7 @@ and an unlocked lease, then activate.
 On a first deployment, Azure RBAC grants may take time to reach the data plane.
 The script first runs the same Job resource in a read-only `readiness` mode. It
 may retry that phase up to three times because it only pulls the image and
-inspects the admission object; it does not acquire a lease or start OmniGraph.
+inspects the admission object; it does not acquire a lease or start Omnigraph.
 It then switches the Job to `apply` and runs that lease-capable phase exactly
 once. A failed or timed-out apply is never retried automatically: inspect the
 lease and use the recovery runbook below.

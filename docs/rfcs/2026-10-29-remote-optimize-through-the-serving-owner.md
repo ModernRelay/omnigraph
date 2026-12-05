@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - ragnorc
 created: 2026-10-29
-updated: 2026-11-29
+updated: 2026-12-05
 discussion: https://github.com/ModernRelay/omnigraph/pull/1214
 supersedes: []
 superseded_by: []
@@ -17,27 +17,17 @@ blocked_on:
 
 # RFC: Remote optimize through the serving owner
 
-> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the v3 ledger and operation record.
-> Historical: §2.1 and Compatibility describe how the operation record was introduced on ledger v2.
-> Current: this RFC owns operation identity, acceptance, settlement and retention. On a v3 root, the recovery RFC governs transfer of write authority over the record.
+> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) governs transfer of write authority over the operation record.
+> Historical: §2.1 and Compatibility describe the record on ledger v2 and the introduction of admission stamps in v3. For the supported ledger format, see [the recovery RFC’s compatibility section](2026-11-29-server-state-transitions-and-recovery.md#compatibility-and-reversibility).
+> Current: this RFC owns operation identity, acceptance, settlement and retention.
 
 ## Summary
 
-`optimize` runs only in a direct process (`cli_only("optimize", STORAGE)`,
-`crates/omnigraph-api-types/src/operations.rs`). A direct target can be a
-path, `file://`, `s3://` or `az://` (`crates/omnigraph-cli/src/targets.rs`),
-so direct optimize already works on local and object storage. The boundary is
-the cluster lock. For a graph in a cluster, the direct process takes that lock
-(`ensure_graph_with_binding`), and `acquire_lock` refuses with
-`state_lock_held` while a server holds it. A served graph can therefore be
-optimized only after its server stops. While the server runs, every small
-commit adds fragments, and nothing removes them.
-
-This RFC adds one operation: a **manually requested, bounded `optimize` of a
-served graph's main branch, executed by the process that already serves and
-publishes that graph**. Direct optimize stays for a stopped server, on local
-and object storage, and takes the engine changes below with it
-(§[Compatibility](#compatibility)).
+With operation routes enabled, an operator can request a bounded `optimize`
+on a served graph's `main` without stopping its server. The serving process
+runs the operation and records the outcome under the caller's operation ID.
+Direct optimize remains available on a stopped cluster, on local or object
+storage. For the commands and recovery steps, see [recorded operations](../user/operations/recorded-operations.md).
 
 - **Engine.** The run keeps today's writer gates and its one graph
   publication. It works table by table from a resumable position, stops
@@ -73,15 +63,16 @@ proposes the same operation as a synchronous call with no record. This RFC
 adapts #1186's ceilings, result rules and input-commit rule, and differs
 from it in several places, chiefly the durable record
 (§[Relationship to open work](#relationship-to-open-work) and
-§[Alternatives](#alternatives)). Only one of the two should be accepted.
+§[Alternatives](#alternatives)).
 
 ## Motivation
 
-The maintenance gap is real. Writes never build or fold indexes (invariant 7).
-`optimize` and `omnigraph index build`, which calls `ensure_indices_on_as`, are
-direct-only and meet the same cluster lock, so a served graph can be optimized
-or indexed only by stopping its server. This RFC serves `optimize`; the
-index-build route stays out of scope.
+Before this decision, `optimize` and `omnigraph index build` ran only in a
+direct process. On a cluster graph, both needed the lock that the server held,
+so operators had to stop the server to compact small fragments or build
+indexes. Writes themselves never built or folded indexes (invariant 7).
+This RFC adds a served route for `optimize`. A separate `index build` route
+remains outside its scope.
 
 The closed proposal failed as a system design for three reasons. This RFC
 answers each one:
@@ -1672,3 +1663,6 @@ dated pending entry in its decision log:
   late record PUT, and Compatibility's unchanged-ledger and ignored-record
   guarantees on v3 roots. The stamp in §2.1 transfers write authority
   independently of the four operation transitions in §2.3.
+- 2026-12-05. Clarified the Summary and Motivation statements that described
+  `optimize` as direct-only. They were the baseline before the served route.
+  The disposition now links to the recovery RFC for the current ledger format.

@@ -30,10 +30,9 @@ Who can change labels is controlled by repository permissions, not this workflow
 
 ## Pull-request gates
 
-`ci.yml` always classifies the diff (from the merge base with the base branch,
-so a branch behind `main` does not inherit `main`'s newer files as its own
-changes), and every job runs only when a path it reads changed. The classifier
-puts each changed path in one class:
+On a pull request, `ci.yml` compares the head with the merge base to select
+the path-dependent jobs. The guards in the first row run on every change.
+The classifier puts each changed path in one class:
 
 | Class | Paths | Jobs that run |
 |---|---|---|
@@ -67,8 +66,7 @@ file being a listed reader; comments are not read, and a path assembled from
 pieces at runtime is invisible to it, so a reader of that shape is the
 reviewer's to list. It runs in `Check Workflow Action Pins` with its
 self-test. A dispatch, a tag, an unknown base or
-an empty diff runs every job. The diff is taken from the merge base, so a
-branch behind `main` does not see `main`'s newer files as its own.
+an empty diff runs every job.
 Workflows that gate on the classification carry a verbatim copy of the
 `Classify Changes` job (a job cannot depend on another workflow's job);
 `scripts/check-classify-copy.py` discovers every copy under
@@ -92,22 +90,10 @@ there as a reporting context. Queue
 runs never publish releases or save the main branch's caches. Details:
 [branch-protection.md](branch-protection.md), Merge queue.
 
-Branch protection requires five contexts: `CI Gate`, `Check Workflow Action
-Pins`, `GQ Logic Tests`, `Fix Regression Gate` and `PR Title`. `CI Gate` is the `ci_gate`
-job of `ci.yml`: it needs `classify_changes`, `check_agents_md`,
-`workflow_action_pins`, `cargo_deny`, `graph_vocabulary_guard`, `fmt`,
-`lint`, `test`, `storage_upgrade_compatibility` and `test_aws_feature`, runs
-under `if: always()`, and `scripts/ci_gate.py` turns their results into the
-verdict: `failure` and `cancelled` are red, and `skipped` is accepted only
-where the job's own `if:` was false on that event, as the script's table
-restates it. Those ten jobs are what blocks `main`; a new blocking job joins
-`needs:` and the table in the same pull request, and
-`scripts/check-merge-group-triggers.py` holds the two equal and pins the
-gate's wiring. `Check Workflow Action Pins` is required on its own so a
-malformed gate cannot hide that validator's red. `GQ Logic Tests`, `Fix
-Regression Gate` and `PR Title` are their own workflows and keep their own
-names. Details and the recovery
-routes: [branch-protection.md](branch-protection.md), CI Gate.
+[Branch protection](branch-protection.md#ci-gate) lists the five required
+contexts and the jobs that feed `CI Gate`. When changing a blocking job,
+update both its workflow dependency and its entry in `scripts/ci_gate.py`.
+`Check Workflow Action Pins` validates the wiring independently of the gate.
 
 `Storage Upgrade Compatibility` (`storage_upgrade_compatibility` in `ci.yml`)
 runs on every change and in the merge queue. It provisions four rows of the
@@ -159,13 +145,7 @@ unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
 in the same flagless shape. Both of its engine invocations select those same
-three packages, so they resolve one feature graph and the engine builds once:
-each crate alone resolves a different graph (`omnigraph-gqt` enables the
-engine's `test-util` and depends on `omnigraph-dst`), and three selections
-cost three engine builds, about 20 minutes each warm. The guard is a source
-walk whose crate declares no workspace crate (its dev-dependencies are
-`yaml_serde`, `syn`, `tempfile` and `toml`), so it adds no second engine
-build. The benchmark units include the fixture parity test against the
+three packages, so the engine builds once. The seam guard runs without an engine build. The benchmark units include the fixture parity test against the
 generated branch-merge corpus case.
 The dispatch owner also checks external-store admission and persistence.
 Automatic corpus runs supply no `--store`, so schema-less query files are
@@ -421,36 +401,19 @@ so every independent failure stays attributable; a red run there is
 stop-the-line. The job compiles in one step (`cargo test --no-run`) and runs
 in the next, so compile and run wall clock read apart in the log.
 
-The run step uses `cargo-nextest` (binary version pinned in the job through
-the commit-pinned `taiki-e/install-action`) rather than `cargo test`: `cargo
-test` runs the workspace's test binaries one after another, so the run's wall
-clock is the sum of the binaries' durations, and a binary whose remaining
-tests are few and process-bound (the CLI, server and upgrade journeys) holds
-the machine while they finish. nextest schedules every test of every binary
-through one queue, a process per test, so another binary's tests fill that
-time. Which journeys form the tail is a matter for the suite's per-test
-timings, not asserted here. nextest runs no doctest, so the step keeps a
-`cargo test --doc` call on the same graph after it. The `ci` profile in
-`.config/nextest.toml` writes
-`target/nextest/ci/junit.xml` with captured output, and
-`scripts/check-workspace-test-owners.py` reads that report for the owners
-the job requires by name (the two upgrade journeys and the CLI/server/proxy
-journeys listed in the step) and for the upgrade journeys' captured notices.
-The same profile prints no line for
-a passing test (`status-level = "slow"`): the run's log holds the start line,
-the `SLOW` line of a test still running after a minute, each failure with its
-captured output as it happens and once more in the final summary, and the
-summary line, so a log of the workspace's tests opens in GitHub's viewer and
-reads as its failures. The local command in
-[test ownership](test-ownership.md#commands) stays `cargo test`; the two run the same binaries.
+nextest runs each test in a separate process and schedules tests across
+binaries. The job also runs `cargo test --doc` on the same feature graph.
+The [local test commands](test-ownership.md#commands) use `cargo test`.
 
-Every run, red or green, uploads that report as `test-workspace-junit` and
-the compile step's `--timings` page as `test-workspace-build-timings`, both
-kept 14 days: per-test durations and per-crate compile and link times on the
-hosted runner, which any change to this job's scheduling is sized from. The
-`ci` profile terminates a test that runs ten minutes (`slow-timeout`), so a
-hang fails as a named test instead of holding the job to its 60-minute limit,
-and a test still running after one minute is reported as `SLOW` in the log.
+For failures, read the named test and its captured output in the job log.
+The `ci` profile reports a slow test after one minute and terminates it at
+ten. `scripts/check-workspace-test-owners.py` reads the JUnit report at
+`target/nextest/ci/junit.xml` to verify that required journeys ran and that
+the upgrade tests reported their expected outcomes.
+
+The job retains two artifacts for 14 days, including on failure:
+`test-workspace-junit` gives per-test durations, and
+`test-workspace-build-timings` gives per-crate compile and link times.
 
 The `main` run also seeds the dependency cache that pull requests restore.
 Every `Swatinem/rust-cache` step in `ci.yml`, `gq-logic-tests.yml`, and
@@ -462,12 +425,9 @@ when red (`cache-on-failure`): dependency artifacts are valid
 whatever the test verdict, and a red seed run would otherwise leave every
 pull request cold until `main` is green again.
 
-The active PR-path Rust jobs, and the `Bench Binaries` build job (three
-release builds of the lab's binaries, one package per call, where the
-workspace crates `rust-cache` drops were about sixteen minutes of each
-call), also install `sccache` through the
-commit-pinned `mozilla-actions/sccache-action`, with the binary version
-pinned to `v0.16.0`. Each job sets `RUSTC_WRAPPER=sccache` and
+The Linux PR-path Rust jobs that use sccache and the `Bench Binaries`
+build install the pinned `v0.16.0` binary through
+`mozilla-actions/sccache-action`. Each job sets `RUSTC_WRAPPER=sccache` and
 `SCCACHE_GHA_ENABLED=true`. `SCCACHE_GHA_RW_MODE` is `READ_WRITE` on
 `refs/heads/main` and `READ_ONLY` on every other ref, including pull requests,
 merge-queue branches and tags. This keeps per-compilation uploads under
@@ -523,36 +483,23 @@ every cache key, so the pin is what keeps caches warm across Rust releases.
 The release and publish workflows still build on the floating `stable`
 action and save their caches from the tag ref; they are outside this rule.
 
-The remaining jobs own contracts that need special infrastructure. They run after merge, on tags, and by manual dispatch; five of them, the format fence, the RustFS S3 integration, the Azurite Azure integration, the AWS feature build, and the arm64 benchmark harness tests, also run on pull requests:
+The following jobs cover platforms, backends and build features.
 
-- **Graph vocabulary audit** checks OpenAPI, Rust presentation strings, and
-  public Rust against the reviewed terminology inventory (audit steps currently
-  disabled; see above).
-- **V5 ↔ V10 format fence** provisions the `stamp-5` predecessor (the final v5-writing commit, built from source) and proves mutual refusal plus the documented export/init/load rebuild. It also runs on every pull request that changes engine input, as a reporting context: the rebuild check compares the rebuilt export against the predecessor's, so a loss or a spelling change in what it compares reports on the pull request; wait for it before clicking Merge when ready. A red fence on a pull request that touched neither the export, the loader, nor the format is inherited from `main`: compare with the latest `main` run before reading it as the pull request's.
-- **Windows Local Roots** (`windows_local_roots` in `ci.yml`) runs the storage and cluster lib tests on `windows-latest` on every pull request that changes engine input, as a reporting context: the `cfg(windows)` code of `LocalRoot` (verbatim prefixes, drive letters, shares, reserved names) runs nowhere else. It is not part of `CI Gate`.
-- **RustFS S3 integration** runs configured S3 tests on each pull request that changes engine input and after merge. Wait for all three shards before merging. The default shard selects the engine, server, cluster, CLI and benchmark packages together for every Cargo invocation, so they share one cold dependency build. GQT's bucket clone test enables DST through its runner and builds separately. The failpoints shard builds the engine alone for the recovery tests. Running these builds in series previously exhausted a 60-minute job before the benchmark tests ran. Each shard keeps that ceiling and fails if an enrolled test is missing or emits its unconfigured skip. If a shard fails to pull the image, start RustFS, or finish within that budget, compare it with the latest `main` run. To reproduce locally, use the job's `env` block and the `Start RustFS` and `Create RustFS test bucket` steps in `ci.yml`.
-- **Azurite Azure integration** exercises configured storage, admission-lease,
-  recovery, cluster, server, and CLI owners against a digest-pinned Azurite
-  image, then verifies that control objects, Lance data, and the admission
-  object use the declared container. A configured test that skips is a
-  failure, and every owner it runs by name must report `ok`, so a deleted or
-  renamed owner fails the job rather than passing vacuously;
-  `scripts/check-ci-cells.py`, a step of `Check Workflow Action Pins`, refuses
-  such a name on the pull request without building any Rust. The job
-  runs on every pull request that changes engine input, as a reporting
-  context, and after merge, on tags, and by manual dispatch: the configured
-  Azure owners run nowhere else, so a change that removes or renames one
-  reports on the pull request instead of first appearing on `main`; wait for
-  it before clicking Merge when ready. Every owner runs under the `Test
-  Workspace` selection (`--workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude
-  omnigraph-dst --features "$FAILPOINT_FEATURES"`) and names only its
-  target, so the job builds one Lance graph. Its 90-minute ceiling is the
-  cold-cache envelope; a warm run takes minutes. A red run on a pull request that touched
-  no object-store code, or one that names no test (the image pull, Azurite
-  readiness), is inherited from `main` or from infrastructure: compare with
-  the latest `main` run before reading it as the pull request's.
-- **AWS feature** builds and tests `omnigraph-server` with `--features aws`; it also runs on every pull request and blocks `main` through `CI Gate`.
-- **Benchmark harness (arm64 Linux)** runs the unit tests of `omnigraph-bench` on the pinned `ubuntu-24.04-arm` runner. The harness captures the identity of the host it runs on from `/proc/cpuinfo`, the cgroup files and the memory total, the benchmark lab's machines are arm64 Linux, and every other test job is x86_64: a host read that differs between the two architectures fails here and nowhere else. It runs on every pull request that changes engine input, as a reporting context, and after merge, on tags, and by manual dispatch; wait for it before clicking Merge when ready on a pull request that touches `crates/omnigraph-bench`. The job prints the runner's CPU identification before the tests, so a red run shows the file the harness read.
+| Job | Coverage and how to interpret it |
+|---|---|
+| Graph Vocabulary Guard | The OpenAPI and Rust terminology audits are disabled. The guard runs its unit tests off PR and queue events. |
+| V5 ↔ V10 Format Fence | The `stamp-5` predecessor and the candidate must refuse each other's formats. Compare the rebuilt export with the predecessor's to detect lost data or changed field names. |
+| Windows Local Roots | Runs storage and cluster library tests on `windows-latest`, including drive letters, shares, verbatim prefixes and reserved names. |
+| RustFS S3 Integration | The default shard runs engine, server, cluster, CLI and benchmark tests together. GQT uses a separate DST build, and the failpoints shard exercises engine recovery. Each shard has 60 minutes and fails on a missing or skipped required case. To reproduce, use the job's environment, `Start RustFS` and `Create RustFS test bucket` steps. |
+| Azurite Azure Integration | Runs storage, admission-lease, recovery, cluster, server and CLI tests against the pinned Azurite image. Checks control objects, Lance data and admission objects in the configured container. Missing or skipped required cases fail. `scripts/check-ci-cells.py` validates enrolled names. All owners use the workspace failpoint feature graph within a 90-minute limit. |
+| Test omnigraph-server --features aws | The required job checks the server's AWS feature when engine input changes. Otherwise the job reports success without building. |
+| Benchmark Harness (arm64 Linux) | Tests the benchmark's host identification on `ubuntu-24.04-arm`, including CPU, cgroups and memory. The job logs the runner's CPU identification for diagnosis. Wait for its result before merging a change to `crates/omnigraph-bench`. |
+
+The fence, Windows, RustFS, Azurite and arm64 jobs report on PRs and pushes
+to `main` that change engine input, on release tags and by manual dispatch.
+They skip the merge queue. Wait for the fence, all three RustFS shards and
+Azurite before merging. If a backend fails to start or pull its image, compare
+with the latest `main` run before attributing the failure to the PR.
 
 Azure remains a qualification preview. Emulator coverage and the completed
 managed-identity smoke proof do not replace the pending adversarial live-Azure

@@ -39,11 +39,10 @@ graph, its branches included, stays under the root, and a copy of the root
 reads back. Lance opens an empty directory at the percent-encoded spelling of
 such a name (`h%23x` beside `h#x`); it never holds a file.
 
-An `http://` or `https://` URL addresses an Omnigraph server; it is not a graph
-storage URI. These are engine/server storage capabilities, not CLI target variants.
-Operator version 1 permits only local direct targets. Register a server or managed
-target to access remotely served graphs, including servers using cloud storage;
-see [operator configuration](../cli/targets.md).
+To connect to a serving cluster, register its HTTP endpoint as a server or
+managed target. For direct storage access the CLI accepts local paths and,
+for [specific commands](../operations/s3-cluster-roots.md), inline `s3://` roots.
+See [operator configuration](../cli/targets.md) for named targets.
 
 Azure support is a qualification preview: local Azurite validation and a live
 managed-identity smoke deployment are complete, but the adversarial live-Azure

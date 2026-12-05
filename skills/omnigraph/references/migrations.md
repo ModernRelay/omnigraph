@@ -1,10 +1,9 @@
 # Upgrading to the Current Release
 
-The rest of this skill describes the current CLI and HTTP contract. This page
-covers moving a 0.13 deployment to it and the offline conversion this binary
-performs. A graph in any other storage format is rebuilt by export and load
-with the binary that wrote it; the
-[upgrade guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md) owns that procedure.
+Check the graph’s storage format before choosing an upgrade. Omnigraph 0.18
+opens formats 14 through 20. The offline upgrade for older standalone graphs
+accepts v8, v9 and v13 and writes v19. For other older formats, export the graph
+with a compatible binary and load it into a new graph. [Storage upgrades](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md)
 
 Current HTTP integrations must use exactly `Omnigraph-Http-Api: 0.14`, including
 the current routes, shapes and credentials. A `0.13` peer is refused before data

@@ -26,9 +26,9 @@ flowchart TB
     POLICY[omnigraph-policy]
     STORAGE[omnigraph-storage]
     LANCE[Lance datasets]
-    OBJECTS[local FS / S3 / Azure Blob]
+    OBJECTS[local FS / S3 / Azure Blob / GCS]
 
-        CLI --> CLUSTER
+    CLI --> CLUSTER
     CLI --> ENGINE
     CLI --> HTTP
     CLI --> POLICY
@@ -37,7 +37,7 @@ flowchart TB
     HTTP --> CLUSTER
     HTTP --> POLICY
     HTTP --> MCP
-        CLUSTER --> ENGINE
+    CLUSTER --> ENGINE
     CLUSTER --> POLICY
     CLUSTER --> COMPILER
 
@@ -48,7 +48,7 @@ flowchart TB
     ENGINE --> STORAGE
     ENGINE --> CATALOG
     ENGINE --> CORE
-        CATALOG --> CORE
+    CATALOG --> CORE
     CATALOG --> STORAGE
     CATALOG --> COMPILER
     CORE --> STORAGE
@@ -66,12 +66,6 @@ These are separate libraries and binaries, not one monolithic process. An
 embedded caller may use the engine directly; the CLI may use an embedded store
 or the HTTP API; the server hosts multiple graphs from one applied cluster
 revision.
-
-The CLI's [scope resolver](../../crates/omnigraph-cli/src/scope.rs) selects one
-profile for account operations or target for resource operations. Explicit
-selectors override their respective declarative defaults. `InvocationConfig`
-captures one complete operator file; repository/folder state never selects it. Applicability is checked before credentials and backend access.
-The resolved destination is retained through storage and HTTP execution.
 
 ## Authority model
 
@@ -102,12 +96,12 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph` (`omnigraph-engine`) | The public facade (`Omnigraph`, `Snapshot`), the graph coordinator, query and mutation execution, the table store, graph topology, validation, and recovery. |
 | `omnigraph-catalog` | `__manifest` publication (multi-dataset publication), graph branch registrations and lineage, retention, and `commit_graph`. |
 | `omnigraph-core` | `OmniError`, Lance dataset access and instrumentation, native Lance branch ref control (`branch_control`), and dataset addressing. |
-| `omnigraph-storage` | Shared local/S3/Azure control-object access for cluster state, locks, immutable resources and legacy conversion evidence. |
+| `omnigraph-storage` | Control-object storage adapters. The cluster uses them for state, locks and immutable resources on its supported backends. |
 | Lance | Dataset files, transactions, versions, native refs, secondary indexes, compaction, and version cleanup. |
 | `omnigraph-policy` | Cedar compilation and the engine-facing action/scope/actor gate. |
 | `omnigraph-cluster` | Desired configuration, deployment ledger, plan/apply, exact recovery, and immutable serving snapshots. |
 | `omnigraph-api-types` | Shared HTTP contract identifiers, operation inventory and wire DTOs used by server and CLI. |
-| `omnigraph-cli` | Operator commands, target resolution, output, embedded/remote dispatch, and local credential selection. Client setup captures operator configuration for ordinary graph commands, aliases and served cluster commands; scope, endpoint, credential matching and direct-write actor selection use those captured values. Query and alias presentation uses the same captured configuration. |
+| `omnigraph-cli` | Operator commands, target and credential selection, embedded or HTTP dispatch, and output. |
 | `omnigraph-skill` | The `skills/omnigraph` agent skill, embedded byte for byte by its build script; the package root is `skills/`, so the skill tree stays its one copy. `omnigraph skill export` writes it. |
 | `omnigraph-mcp` | MCP SDK integration, boot settings, tool and resource catalog, argument decoding, result formatting and response deadlines. The server supplies execution through its adapter. |
 | `omnigraph-server` | HTTP authentication, read authorization, admission control, routing, OpenAPI, multi-graph serving and live deployment activation. |
@@ -120,154 +114,67 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-bench` | Declarative benchmark planning and execution. |
 | `tools/omnigraph-vocabulary-guard` | The audit tool CI's `Graph Vocabulary Guard` job runs. |
 
-The server mounts `omnigraph-mcp` at `/mcp` on its existing listener. Its adapter
-dispatches to the same handlers as HTTP and retains authentication, OAuth
-metadata, graph admission and execution ownership. The adapter projects both
-handler errors and protocol refusals through the server's canonical `ApiError`
-contract, preserving error codes and effect dispositions. The MCP crate bounds
-and wraps those bodies; it opens no graphs and owns no serving lifecycle.
+The server mounts MCP at `/mcp` on its HTTP listener. Both transports share
+authentication, admission, handlers and execution ownership. The MCP adapter
+preserves the server's error codes and effect dispositions. See [OIDC resource
+identity and MCP](control-plane.md#oidc-resource-identity-and-mcp).
 
-The CLI's [invocation parser](../../crates/omnigraph-cli/src/invocation.rs) owns
-command construction, explicit argument provenance and cross-level argument
-validation. It reads no operator configuration or command inputs. The
-[library](../../crates/omnigraph-cli/src/lib.rs) exposes the
-[application entry point](../../crates/omnigraph-cli/src/app.rs), which owns
-dispatch, invocation-scoped admission and outcome evidence, and completion
-reporting. A completion carries the exit status of an already handled invocation;
-an unrendered error remains a `Result` error. The
-[binary](../../crates/omnigraph-cli/src/main.rs) owns runtime startup, diagnostic
-hooks, process arguments and the final process exit status. After an already
-reported nonzero completion, runtime shutdown does not wait for lingering blocking
-tasks such as DNS lookups; successful completion keeps normal shutdown. Clap's
-help, version and argument-refusal statuses survive closed output streams.
-Completion flushes a returned result without appending a second machine response
-if flushing fails. Handlers flush nonzero reports before returning completion;
-completion does not touch their streams again. Failure rendering flushes only
-the stream carrying that failure, so an unused stream cannot invalidate a
-delivered refusal.
+**CLI invocation.** The [binary](../../crates/omnigraph-cli/src/main.rs) owns
+the runtime, diagnostic hooks and process exit. The [parser](../../crates/omnigraph-cli/src/invocation.rs)
+checks arguments and their provenance before reading configuration or inputs.
+The [application](../../crates/omnigraph-cli/src/app.rs) owns dispatch, admission
+and write-outcome evidence. It supplies the handlers' input and output streams.
+An already reported result carries its exit status, while an unrendered error
+returns to the application. Each handler flushes its nonzero report once.
+A failure renderer flushes only the stream carrying that failure.
+A delivery failure must preserve existing write evidence and never trigger a
+second response or execution. Help, version and argument refusals retain their
+statuses on a closed stream. Nonzero exits can shut down without waiting for
+background blocking work.
 
-Command handlers consume supplied input, terminal status and fallible output
-writers; the process-facing application wrapper supplies the actual standard
-streams. [`InvocationConfig`](../../crates/omnigraph-cli/src/operator.rs) captures
-the operator home once, then reads the strict versioned configuration lazily
-at its first consumer. Every consumer shares that result, including a failed
-load. [`operator_schema`](../../crates/omnigraph-cli/src/operator_schema.rs) owns
-strict `version: 1` grammar and whole-document validation; its published JSON
-Schema is a related contract, not a substitute for cross-reference validation.
-[`scope`](../../crates/omnigraph-cli/src/scope.rs) selects profile or resource
-by command class. [`operator_routing`](../../crates/omnigraph-cli/src/operator_routing.rs)
-resolves owner-local auth and transport into the invocation; source files never
-route execution. [`planes`](../../crates/omnigraph-cli/src/planes.rs) rejects
-unsupported command/backend combinations. Graph selection is explicit or target
-`default_graph`; discovery never selects one. Local tooling ignores defaults
-and rejects irrelevant routing flags. Diagnostics use stderr.
+**CLI routing and credentials.** [InvocationConfig](../../crates/omnigraph-cli/src/operator.rs)
+captures the operator home once and shares one lazy configuration read, including
+its errors. [operator_schema](../../crates/omnigraph-cli/src/operator_schema.rs)
+validates version 1 and its cross-references. [scope](../../crates/omnigraph-cli/src/scope.rs)
+selects the profile or target for the command, taking explicit selectors before
+defaults. Local tooling rejects irrelevant routing flags. Graph selection is
+explicit or comes from the target's `default_graph`. The working directory,
+command source and graph discovery have no routing authority.
 
-Managed profiles and standalone server targets each own one provider object.
-`login --create-profile` is the CLI profile-creation flow; ordinary login uses
-an explicit profile or the profile default. Private mutable authentication state
-is namespaced by the selected configuration path under the captured operator home,
-so reading YAML does not require writing beside it. Stable owner IDs, credential
-generations and compatible rename journals survive the state relocation.
-Incompatible old server-auth rename journals must be recovered with the previous
-CLI before flattening YAML. Conflicting legacy metadata refuses instead of
-replacing credential ownership.
+[operator_routing](../../crates/omnigraph-cli/src/operator_routing.rs) fixes the
+destination and auth provider. [planes](../../crates/omnigraph-cli/src/planes.rs)
+checks command/backend support before credential acquisition or backend access.
+Registered direct targets take `file://`. The inline `s3://` surface includes
+stopped-writer deployments, direct maintenance, clone roots and the direct graph
+reads and writes (`init`, `schema apply`, `load`) in `admits_inline_s3_graph`.
+[credential_sources](../../crates/omnigraph-cli/src/credential_sources.rs)
+acquires credentials for the fixed destination. Managed access exchanges a
+control credential for a verified cluster-bound data credential before
+constructing the shared served `GraphClient`. Dispatch checks credential expiry
+after public discovery and before recording submission. Control and data
+credentials expire independently. Expiry alone never authorizes a write replay.
 
-[`credential_sources`](../../crates/omnigraph-cli/src/credential_sources.rs)
-owns bounded token sources and the exec protocol. Providers acquire credentials
-for frozen destinations; they cannot return routing authority. Managed acquisition
-exchanges control access for a verified cluster-bound data credential before
-constructing the common served `GraphClient`. There is no per-command managed
-allowlist or control credential at a graph endpoint. Real direct-only capability
-boundaries remain in dispatch. Registered direct targets accept `file://` only; an inline `s3://` address reaches
-stopped-writer deployment commands, direct maintenance, clone roots under
-an `s3://` base and, as a graph, the direct reads and `init`, `schema apply`
-and `load` (`planes::admits_inline_s3_graph`);
-engine/server cloud-storage constructors retain their independent contracts.
-Acquired credentials retain their typed binding and expiry through client
-construction. HTTP dispatch checks expiry after public discovery and before
-recording submission; managed control and issued data credentials have independent
-lifetimes. An expiry refusal does not authorize replaying a mutation.
+[operator_transport](../../crates/omnigraph-cli/src/operator_transport.rs)
+captures declared proxy and CA settings once. Control, data and identity-provider
+traffic have independent routing, and direct connections ignore ambient proxies.
+Version 1 permits a custom destination CA with an HTTP CONNECT proxy and refuses
+it with an HTTPS proxy. For supported connections, credential sources, private
+state relocation and rename recovery, see the [operator reference](../user/cli/targets.md)
+and [operator RFC](../rfcs/2026-10-20-operator-connections-and-credential-providers.md).
 
-[`operator_transport`](../../crates/omnigraph-cli/src/operator_transport.rs)
-captures declared proxy/CA inputs once. Direct routing ignores ambient proxies;
-control and data settings are independent, and identity-provider traffic does
-not inherit either. Version 1 rejects custom destination CA combined with an
-HTTPS proxy; HTTP CONNECT proxies support custom destination CAs. Workload federation, cloud-direct
-schemas, BYOC private-route attestation and additional transports are not implied
-by the config rewrite. See the
-[operator RFC](../rfcs/2026-10-20-operator-connections-and-credential-providers.md)
-for rationale and [user reference](../user/cli/targets.md) for the supported contract.
+**CLI command owners.** The [command modules](../../crates/omnigraph-cli/src/commands)
+own these boundaries:
 
-`commands/query` owns `query`, `mutate` and alias execution. Its
-[pure preparation](../../crates/omnigraph-cli/src/commands/query/prepare.rs)
-classifies captured source and argument combinations without I/O. It enforces
-recognized statement restrictions while forwarding unrecognized source unchanged
-to its execution owner, preserving syntax supported by a newer server.
-[Read presentation](../../crates/omnigraph-cli/src/presentation.rs) captures the
-effective format and table options once; rendering does not reload configuration.
-The captured read format also selects structured execution-error output, while
-mutation error formatting remains tied to explicit `--json`.
-
-`commands/history` owns branch, commit, diff, change-feed and snapshot commands.
-Its preparation types distinguish a requested page from automatic pagination and
-preserve optional branch selection. Human and JSON renderers use fallible writers;
-streams flush each page before requesting another. Baseline capture holds its
-output-file lock through durable installation and resume-cursor delivery, including
-the cursor flush. Dedicated commit publication and drop share the application's
-write-outcome observation with their `mutate` statement forms.
-
-`commands/transfer` owns `load`, `export` and Blob commands. Blob input capture
-validates ranges and write preconditions before acquiring the graph client. Stdin comes
-from a supplied reader; file and stdin payloads retain the existing byte bound.
-Load retains its source path: `GraphClient` owns backend-specific input reads and managed limits,
-including the embedded writable open before the source read. Transfer handlers
-use supplied output writers; stream and receipt delivery failures return through
-application completion with any write evidence retained. Blob output files keep
-their existing deferred open and partial-transfer behavior.
-
-`commands/schema` owns initialization, schema commands and lint. The handlers
-receive the captured target and preserve cluster
-ownership refusals before init/apply source reads and offline lint without target
-resolution. They render through supplied writers. Schema apply keeps the existing
-client's write evidence; initialization and system-column upgrade retain their
-own execution paths and do not claim the data-write outcome envelope. The upgrade
-adapter keeps its separate read-only check and execution modes.
-
-`commands/maintenance` owns optimize (direct, and served as a recorded
-operation), index build and rebuild (full-text included), cleanup and storage upgrade
-arguments and dispatch. Supplied output writers keep delivery
-failures in application completion. Cleanup retains preview and consent before
-write admission; rebuild retains its actor and branch. The storage-upgrade adapter retains its existing
-conversion and recovery owner. These commands do not use the data-write outcome
-envelope or replay an operation after delivery failure.
-
-`commands/cluster` owns direct cluster arguments and dispatch; `cluster_remote`
-owns served deployment submission and observation. `commands/control` owns applied
-stored-query inspection, policy tooling and graph listing. Their reports use the
-application's supplied writers. Served apply writes and flushes its original ID
-before sending the POST. Direct apply's core identity callback cannot return an
-error: the CLI captures any diagnostic delivery failure, lets that one core call
-finish, then returns the failure with its original ID and root. An output error
-can follow a confirmed lock release. An unconfirmed release carries the
-original deployment and admission IDs.
-Neither path replays work to recover output. Deployment and recovery authority
-remain in the cluster crate.
-
-`commands/local` owns version and bundled skill/embedding dispatch.
-`commands/mcp` owns the stdio MCP bridge, and `commands/studio` the `studio`
-link.
-`commands/targets` owns offline configuration validation, target editing and
-credential commands, including journaled owner/profile renames that preserve
-binding IDs and explicit rename recovery. `managed` owns platform onboarding,
-verified principal replacement, session lifecycle and
-authenticated resource registration. Static installation is `credentials set
---stdin`, never login. Status must remain network/helper-free and noninteractive;
-export checks pipe-only output before acquiring any secret. Configuration,
-secret custody, derived data cache and unresolved operation journals have separate
-lifecycles. Skill export and embedding generation finish file work before reports;
-output failure does not undo or repeat it. `skill show` retains its narrow
-`BrokenPipe` exception. Managed handlers use the supplied output boundary,
-including identity diagnostics before dispatch.
+| Module | Boundary |
+|---|---|
+| `query` | Prepares query, mutate and alias input without I/O. Recognized statement restrictions are checked locally. Unrecognized source reaches the execution owner, including a newer server. Read errors use the captured presentation format. Mutation errors use explicit `--json`. |
+| `history` | Owns optional branch selection and pagination. A page is flushed before fetching the next. Baseline capture holds the output-file lock through installation and resume-cursor delivery. Commit publication and drop share the write-outcome reporting of their mutation forms. |
+| `transfer` | Checks Blob ranges and preconditions before client acquisition. The client owns load source reads and managed limits, including writable embedded open before reading a file. Blob inputs are bounded and output files open only at transfer time. Delivery failures retain write evidence. |
+| `schema` | Checks cluster ownership before reading init/apply sources. Lint is offline. Schema apply uses the client's write evidence. Initialization and system-column upgrade own their outcomes. |
+| `maintenance` | Owns optimize, index build/rebuild, cleanup and storage upgrade. Served optimize is recorded. Cleanup requires preview and consent before write admission. Rebuild carries its actor and branch. Offline upgrade owns its conversion and recovery. |
+| `cluster`, `cluster_remote`, `control` | Direct and served deployments, stored-query inspection, policy and graph listing. Served apply flushes its ID before POST. Direct apply lets its single core call finish after a diagnostic delivery failure, then reports the original ID and root. Unconfirmed release carries both deployment and admission IDs. The cluster crate owns recovery. |
+| `targets`, `managed` | Offline configuration, journaled renames, platform sessions, verified principal replacement and resource registration. Static credentials use `credentials set --stdin`. Status is noninteractive and invokes neither network nor helper. Export verifies pipe-only output before acquiring a secret. Secret custody, configuration, derived caches and operation journals have separate lifetimes. |
+| `local`, `mcp`, `studio` | Version, bundled skill and embedding tools, the stdio MCP bridge and the Studio link. Skill export and embedding generation finish file work before reporting. `skill show` handles a closed pipe. |
 
 ## Principal flows
 
@@ -279,10 +186,10 @@ including identity diagnostics before dispatch.
   transactions as unreachable detached table versions, and publishes every table
   pin, accepted schema and lineage change in one manifest CAS. See [writes.md](writes.md) and
   [recovery.md](recovery.md).
-- A merge performs a graph-level three-way comparison, validates the selected
-  result, stages its table effects, and uses the same publication boundary. A fast forward whose candidates are all proven pure inserts into node
-  types with no `@unique`, `@range`, `@check` or enum property, and no edge type
-  with a non-zero `@card` minimum from them, skips the validation. See [merge.md](merge.md).
+- A merge compares base, source and target at graph scope. Each table either
+  keeps or adopts an existing pin, or stages a detached delta. The target
+  publishes the selected pins together after the required checks.
+  See [per-table decisions](merge.md#per-table-decision).
 - Blob cells use an engine-owned, snapshot-bound facade; callers never receive
   a raw Lance `BlobFile` or physical placement. See [blob.md](blob.md).
 - Cluster apply converges definitions and graph topology into a CAS-protected
@@ -348,12 +255,16 @@ rationale and compatibility change.
 
 ## Storage backends
 
-Graph datasets and cluster control objects support local paths, S3-compatible
-URIs, and native Azure Blob `az://` roots. Azure remains a qualification
-preview while the adversarial live-Azure matrix is pending; the narrower
-managed-identity smoke proof is complete. Any mutation-capable
-Azure server must run through `omnigraph-azure-admission`; direct server boot is
-for read-only qualification and tests, not writer ownership.
+The engine can open graph datasets on local filesystems, S3-compatible storage,
+Azure Blob (`az://`) and, in preview through the embedded API, Google Cloud
+Storage (`gs://`). Cluster roots support
+local, S3 and Azure storage. The cluster refuses `gs://` roots because its
+serving lease and bootstrap handoff are unqualified there.
+
+Azure remains a qualification preview. The managed-identity smoke test covers a
+narrower case than the pending adversarial live-Azure matrix. Start a
+mutation-capable Azure server through `omnigraph-azure-admission`. Direct server
+boot is for read-only qualification and tests.
 
 Upstream behavior must be checked against the full matching Lance pages in
 [lance.md](lance.md) before changing a substrate-facing contract.

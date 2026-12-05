@@ -1,11 +1,8 @@
 # Testing
 
-**Audience:** anyone adding or changing a test
-**Authority:** the testing rules and the route to the owning suite; every
-owner, fixture and command is in [test ownership](test-ownership.md)
-
-Read this before changing code: find the existing owner, run it as a clean
-baseline, and extend it instead of creating a parallel fixture.
+Find the suite that owns the behavior in the [table below](#where-a-test-goes),
+then run its narrowest relevant test before making a change. [Test ownership](test-ownership.md)
+lists individual fixtures, commands and qualification requirements.
 
 ## Rules
 
@@ -182,24 +179,11 @@ are in [test ownership](test-ownership.md#cost-tests-and-benchmarks).
 
 ### DST storage-cost golden
 
-`crates/omnigraph-dst/cost_table.txt` records the exact object-store calls of
-each labeled operation, and `dst_bench_cost_count_golden` compares a seeded run
-with it, so a cost change fails as a named line. A change to what an operation
-reads or writes in storage adds or updates its row. A contract that a cost
-stays flat in something records the operation at two sizes under two labels.
-
-A changed line is a cost change. Regenerate only on purpose, and say in the
-pull request why each changed line moved; a line that moved for no stated
-reason is a regression to find, not a golden to refresh. Regenerate, then
-verify, from `crates/omnigraph-dst`:
-
-```bash
-DST_REGEN_COSTS=1 cargo test --locked --test scenarios dst_bench_cost_count_golden
-cargo test --locked --test scenarios dst_bench_cost_count_golden
-```
-
-How to label a scenario, and how the golden relates to the curve tests, is in
-[test ownership](test-ownership.md#dst-storage-cost-golden).
+A change to what an operation reads or writes in storage adds or updates a
+row in `crates/omnigraph-dst/cost_table.txt`. To claim cost stays flat as
+history or data grows, measure the operation at two sizes. Explain each
+changed row in the pull request. The [golden owner](test-ownership.md#dst-storage-cost-golden)
+describes the labels, regeneration command and verification run.
 
 ## Before every task
 

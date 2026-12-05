@@ -18,15 +18,11 @@ behavior:
 3. Check each assumption about Lance internals in the upstream source at the
    pinned version.
 
-Fetch full pages, never summaries:
+To read a full HTML page as Markdown, run
 
 ```bash
 curl -sL <url> | pandoc -f html -t markdown
 ```
-
-Summaries routinely omit default flags, visibility restrictions, nested specs,
-and compatibility details. The index is a router, not a substitute for the
-pages.
 
 ## Quick start
 
@@ -36,7 +32,7 @@ pages.
 | Vector search | https://lance.org/quickstart/vector-search/ |
 | Full-text search | https://lance.org/quickstart/full-text-search/ |
 | Versioning and time travel | https://lance.org/quickstart/versioning/ |
-| Lance's agent guide | https://lance.org/format/AGENTS/ |
+| Lance format documentation guidelines | [Upstream format guide at v15.0.0](https://github.com/lance-format/lance/blob/v15.0.0/docs/src/format/AGENTS.md) |
 
 ## Storage format and transactions
 

@@ -11,30 +11,16 @@ metadata:
 
 # Operating Omnigraph
 
-This skill captures the operational rules for working with a locally or remotely deployed Omnigraph. Follow them when authoring schema, writing queries, loading data, evolving schema, or automating graph operations.
+Check `omnigraph version` before connecting a client or opening a graph.
+Omnigraph 0.18 uses HTTP contract `0.14` and reports
+`internal-schema 20 (serves v14 to v20)`. New graphs use format 20.
+Before replacing a binary or opening a graph
+outside that range, consult the [migration guide](references/migrations.md).
 
-Check `omnigraph version` and the command's `--help` before using these
-instructions. This skill tracks the current CLI/server contract, including
-`Omnigraph-Http-Api: 0.14`; older HTTP contracts are unsupported, and a
-request across contracts is refused with `api_contract_mismatch` before any
-effect. The engine
-reports `internal-schema 20 (serves v14 to v20)`: the storage format of a
-graph it creates, then the range it serves. A v14 or v15 branch is served as
-it is and stamped v16 by its first publication; no publication stamps a
-branch v17, v18 or v19. Offline storage upgrade targets v19. A fresh graph starts at v20, with durable cleanup releases. New graphs use `__id`/`__src`/`__dst` system columns; a graph
-that already spells them `id`/`src`/`dst` keeps its physical columns. A
-standalone v8, v9 or v13 graph is converted in place by the offline
-`omnigraph upgrade`; any other format is rebuilt by export and load. See
-[converting a graph](references/migrations.md#convert-a-v8-v9-or-v13-graph).
-Read [migration guidance](references/migrations.md) before replacing a
-deployed binary.
-
-An `omnigraph` binary that has the `skill` command carries the copy of this
-skill written for it: `omnigraph skill export <dir> --force` writes it where
-your agent loads skills, and `omnigraph skill show [<path>]` prints one file.
-Prefer that copy when the installed CLI differs from the one this copy was
-written for (see
-[version-matched skill](references/commands.md#version-matched-skill)).
+Use the skill that ships with the installed CLI.
+`omnigraph skill show [<path>]` reads a file from that copy.
+`omnigraph skill export <dir>` writes it to the directory you specify, such as
+`~/.claude/skills/omnigraph`. Add `--force` to replace a previous copy.
 
 ## Edge selections in traversal
 
@@ -73,9 +59,7 @@ See [traversal](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/que
 
 ## Essentials: Queries, Mutations, Loads
 
-The patterns below cover the daily 80% — enough to write correct `.gq` and JSONL without leaving this file. The long tail (multi-hop, negation, aggregations, hybrid search, every decorator) is in [`references/queries.md`](references/queries.md) and [`references/schema.md`](references/schema.md).
-
-**Comments in `.pg` and `.gq` are `//`, never `#`** (the #1 parse error).
+Use `//` for comments in `.pg` and `.gq` files.
 
 ### Read query (`.gq`)
 
@@ -189,71 +173,41 @@ single source of truth.
 
 ## CLI Reference (condensed)
 
-Select one complete destination with `--target NAME|ADDRESS` or the operator
-file's `defaults.target`. Every backend invocation prints the resolved target to
-stderr; machine results remain on stdout. An unknown or unsupported target
-refuses without fallback. Source files and current directories never select a
-backend. `--config DIR` is source input only.
+Choose the destination before running a command. The CLI prints the selected
+target to stderr. Bare names select registered targets. Use `./` for a
+relative storage path. `--config DIR` selects the source bundle for deployment.
 
-- Direct graph: `--target ./graph.omni` or a registered `kind: direct, scope: graph` entry.
-- Direct cluster root: `--target ./cluster --graph knowledge`; registered root targets can set `default_graph`.
-- Server: `--target production --graph knowledge`; the registered target owns endpoint and one auth provider.
-- Managed: `--profile work` for account operations; a managed target references that profile and pins cluster ID/incarnation. Graph operations need its endpoint and `--graph` or `default_graph`.
-- Direct targets support local files, plus an inline `s3://` cluster root for `cluster plan/apply/status/force-unlock/upgrade-ledger` and `optimize`/`index build`/`index rebuild`/`cleanup --graph` while the server is stopped. Each direct writer on the root takes the admission lock. A converged local or S3 `cluster apply` releases it after its writes settle. Maintenance and an unconverged writable apply retain admission. If release is unconfirmed, compare the apply's admission ID with the current `lock_id` in `cluster status --json`. Only force-unlock a matching lock after its writer has stopped and its I/O has settled. An inline `s3://` graph (no `--graph`) also serves the direct reads (`query`, `export`, `snapshot`, `diff`, `schema show`, `branch list|diff|merge-base`, `commit list|show|changes`, `blob get|stat`) and the writes that create and fill a graph nobody serves (`init`, `schema apply`, `load`); `mutate`, `branch create|delete|merge`, `commit publish|drop`, `blob put|clear` and `changes` on cloud storage go through a server. Other cloud-direct, catalogue and Unix socket targets are unsupported. Remote inline URLs must be registered.
-
-Bare target names resolve from the operator file; use `./` for relative inline
-paths. `init --schema schema.pg ./graph.omni` is the sole positional backend
-address convenience. `--as ACTOR` attributes supported direct operations, is
-the actor a cluster graph's applied policy judges them by, and
-names the actor `access` reports for direct storage;
-served targets derive their actor from credentials and send `--as` as the
-`Omnigraph-If-Actor` assertion, refusing a mismatch with `actor_mismatch` and
-exit 4; managed targets refuse it. `--yes` supplies explicit
-consent for destructive nonlocal operations. There is no quiet switch for the
-destination line.
-
-| Family | Operations and applicability |
+| Destination | How to select it |
 |---|---|
-| Engine inventory | `catalogue -e '<gq>'` or `catalogue --query file.gq`, optionally `--json`; local, without operator configuration, credentials or storage |
-| Data | `query`, `mutate`, `load --mode overwrite\|append\|merge`, `branch`, `commit`, `snapshot`, `export`, `blob`, `diff`, `changes`; direct or served targets |
-| Managed data | `graphs list` and common served graph commands, subject to endpoint capabilities and policy; no direct maintenance fallback |
-| Direct schema | `schema plan`; `schema apply` and `schema upgrade-system-columns` require standalone graph targets |
-| Maintenance | `optimize` on a direct target, or on a cluster server as a recorded operation; `index build`, `index rebuild --kind full-text`, `cleanup` direct only; `upgrade --target ADDRESS` is standalone and offline |
-| Source-only | `lint --schema FILE --query FILE`, `cluster validate --config DIR`; no backend target |
-| Root control | `queries list/validate`, `policy validate/test/explain`, `cluster observe/force-unlock/upgrade-ledger`; direct root targets; `queries list` also reads one served graph |
-| Deployment | `cluster plan/apply --config DIR` on a direct root or server; `cluster status` uses only the target |
-| Managed account | `cluster create/list`, `organization list`, `organization members/invitations/m2m-applications`; `--profile NAME` |
-| Managed cluster | `cluster members/pull/push/plan/apply/status/operation/history/cancel/token/delete/undo-delete`; complete cluster target |
-| Local configuration | `config validate/rename-profile/rename-target/recover-rename/recover-operations`, `target list/inspect/add/refresh/remove`, `skill export/show`, `version`, `embed`; `alias NAME` owns its target and graph |
-| Authentication | `login --create-profile NAME`, `login --profile NAME`, or `logout --profile NAME` for platform sessions; `credentials set/status/remove/export` requires explicit profile or standalone target |
-| Access | `access [--branch B [--target-branch T]]`; the actor and the actions the graph's policy grants it, from a server or managed target's access route or, for a direct graph or root target, the installed policy; catalogue targets refuse |
-| Agent MCP | `mcp --target NAME [--graph G] [--write]` relays an agent's stdio MCP to an existing server or managed target's `/mcp` with that target's credential, bound to one graph, read-only tools unless `--write` (the server's policy still decides every call); a cancelled write gets no answer and may still have landed; direct targets refuse |
-| Studio | `studio --target NAME [--graph G] [--json]` opens Omnigraph Studio on an existing server target through an `omnigraph-studio://open` link and prints it, sending no request; direct and managed targets refuse; without Studio it refuses `studio_unavailable` |
+| Local standalone graph | `--target ./graph.omni` |
+| Direct cluster root | `--target ./cluster --graph knowledge` |
+| Registered server or managed cluster | `--target production --graph knowledge`. You can set `default_graph` on the target. |
+| Managed account | `--profile work` for sign-in or organization commands. A managed cluster target uses its own pinned profile. |
 
-`query` and `mutate` invoke stored queries by positional name, or accept
-`--query FILE` / `-e SOURCE`. Use `--params` or `--params-file`, never interpolate
-values into query source. Reads support `--format table|json|jsonl|csv|kv|toon`;
-`--format toon` encodes the same document as `--format json` in TOON;
-`query --format arrow` writes an Arrow IPC stream from a direct target to a
-redirected stdout ([`commands.md`](references/commands.md#output-formats-and-positions));
-`--json` preserves exact receipt/error structure. Inspect `commit` and
-`graph_commit_id` after uncertain writes; do not infer safe retry from a timeout.
+A registered direct target is local. Some commands also accept an inline
+`s3://` graph or cluster root. Check the [supported commands and lock recovery
+steps](references/cluster.md#source-and-destination) before writing directly
+to a stopped cluster. Register an HTTP server endpoint before using it.
 
-Managed source changes use `cluster push --config DIR --expected-revision REV
---message MSG`, then `cluster plan --rev REV`, then `cluster apply --plan
-PREVIEW_ID`, all with the same cluster target. Managed plan/apply reject local
-`--config`, wait until `--timeout` (default 300 seconds), and return on acceptance
-with `--no-wait`. A timeout cancels nothing and submits nothing new: resume
-by repeating `plan` with the same `--rev` and the printed `--idempotency-key`. Creation
-returns identity; it does not select a new target or bind a folder. Providers never
-fall back to each other. Preserve unresolved folder lifecycle evidence and
-reconcile it through explicit `config recover-operations --source DIR --profile NAME`.
+On direct writes that accept `--as`, supply the actor whose permissions the
+policy should check. On server targets, `--as` asserts the identity resolved
+from the credential. A mismatch produces `actor_mismatch` (exit 4). Managed
+targets refuse `--as`. In a script, pass `--yes` to confirm a destructive
+operation on a non-local target.
 
-For direct recovery, `cluster apply --target ROOT --deployment-id ID
---writers-stopped` has no `--config`: it reconciles an existing attempt. A fresh
-apply with a caller ID requires explicit `--config`, and reusing an existing ID
-only observes that attempt. Full command shapes and bounds live in
-[commands](references/commands.md) and [cluster operations](references/cluster.md).
+| Task | Commands |
+|---|---|
+| Read or change data | `query`, `mutate`, `load`, `export`, `blob`, `embed` |
+| Review history | `branch`, `commit`, `snapshot`, `diff`, `changes` |
+| Define and maintain a graph | `init`, `schema`, `lint`, `index`, `optimize`, `cleanup`, `upgrade` |
+| Operate a cluster | `cluster`, `graphs`, `queries`, `policy`, `organization` |
+| Configure access | `config`, `target`, `login`, `logout`, `credentials`, `access`, `alias` |
+| Connect tools and inspect the CLI | `mcp`, `studio`, `catalogue`, `skill`, `version` |
+
+The [command reference](references/commands.md) gives syntax, selectors, and
+output formats for each command. For a deployment interrupted
+after submission, reconcile the original deployment ID or managed operation
+before submitting another. [Cluster operations](references/cluster.md)
 
 ## Schema Design
 
@@ -340,65 +294,33 @@ Direct `init`/`schema apply`/`load` write local storage or an inline `s3://` gra
 
 ### The two config surfaces
 
-The team owns `cluster.yaml` and referenced schemas, queries and policies.
-The operator owns the `version: 1` document at `~/.omnigraph/config.yaml`.
-`OMNIGRAPH_HOME` changes the operator directory; `--operator-config FILE`
-selects one replacement file without merging. `--config DIR` is deployment source.
-The primary [operator reference](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md) owns the complete
-schema, providers, transport, defaults and upgrade procedure.
+Commit the team’s `cluster.yaml`, schemas, queries and policies. Pass that
+deployment directory with `--config DIR`. The operator’s `version: 1` file
+lives at `~/.omnigraph/config.yaml` or under `OMNIGRAPH_HOME`.
+`--operator-config FILE` selects one file without merging. It can be read-only
+as long as `OMNIGRAPH_HOME` is writable for credential state.
 
-Profiles pin API/organization and own one auth provider for one identity. Managed targets
-reference a profile and pin cluster ID/incarnation; standalone server targets
-own endpoint/auth. Direct graph/root targets use absolute local `file://` URIs.
-Every standalone target owns a single auth provider; use separate targets for
-different identities at the same endpoint. Managed
-targets use their pinned profile; default/global profiles cannot override it. `defaults.profile` and `defaults.target` apply only to their command
-classes. A graph selector overrides target `default_graph`; direct graphs reject
-it. Read output defaults to `table`. Whole-document validation is offline.
+Account commands use `--profile` or `defaults.profile`. Resource commands use
+`--target` or `defaults.target`. A managed target always uses its pinned
+profile, cluster ID and incarnation. Each profile binds one identity to its
+API and organization. A standalone server target has its own endpoint and
+authentication provider. Use separate profiles or server targets for different
+identities. A registered direct target uses an absolute local `file://` URI.
+`--graph` overrides a target’s `default_graph`. A direct graph rejects both.
+[Managed registration](references/cluster.md#managed-clusters) · [Address a server](references/remote-ops.md#address-the-graph)
 
-```bash
-omnigraph config validate
-omnigraph login --create-profile work
-omnigraph cluster list --profile work --json
-omnigraph target add production --profile work --cluster CLUSTER_ID
-omnigraph target inspect production --resolved --json
-omnigraph credentials status --profile work --json
-```
+`omnigraph config validate` checks the entire operator file offline.
+`omnigraph target inspect NAME --resolved --json` shows the selected target
+offline. Credentials and discovery cannot supply a destination. To rename a
+registration, use the [rename and recovery commands](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#rename-registrations-and-profiles).
 
-Never put secrets in configuration. Providers are `omnigraph` (managed device
-login), `token` (exactly one `store`, `env` or `file` source), `exec` (absolute
-argv, bounded JSON protocol), managed-only `oauth_client_credentials` (explicit
-HTTPS token endpoint, client ID and env/file client secret; `organization
-m2m-applications create --create-profile` writes one), and standalone-only
-`anonymous`. No fallback is allowed. Static installation uses
-`credentials set --stdin`, not login; existing
-entries require `--replace`. Managed credentials require `--profile NAME`; standalone
-credentials require `--target NAME`. Status never uses network/helpers or prompts; secure-store availability
-and identity remain unknown without reading secrets. Export is raw bearer-plus-newline to a pipe
-only, never terminal/file output; managed-target export releases data access; `--profile` exports control access.
-Neither exports refresh tokens. Read the reference before using credential commands.
-
-Use `config rename-profile FROM TO` or `config rename-target FROM TO` to preserve custody and update
-references/defaults. An interrupted rename needs `config recover-rename` against
-the same operator file; conflicting edits refuse. These commands have no `--json`.
-Changing a profile's principal requires `login --profile NAME
---replace-principal NEW_PRINCIPAL_ID`, matching the verified new identity and
-invalidating old derived credentials. See the primary operator reference.
-
-`login --create-profile NAME` explicitly creates a new profile, defaulting its API
-to `https://platform.omnigraph.dev`. Pass `--organization ID` when the person
-belongs to several organizations. An interactive login offers a choice.
-With `--json` or nonterminal input, it returns `organization_required` and
-the available organizations. `organization list --profile
-NAME` shows the IDs. Bare login uses `defaults.profile`; it never
-creates a missing profile. Neither form changes routing defaults. Operator YAML
-may be read-only; credential metadata stays in writable `OMNIGRAPH_HOME`.
-Credentials retain their expiry through discovery and are checked before dispatch.
-Transport defaults to verified system TLS and direct routing, ignoring proxy
-variables unless opted in. Custom CA plus HTTPS proxy is refused. This model
-qualifies neither BYOC private routing nor workload federation. Direct aliases
-cannot execute the server-owned stored-query registry. Credentials and
-discovery never supply a missing destination.
+Keep secrets out of YAML. Only the configured credential provider is used.
+For a stored static token, use `credentials set --stdin` with `--profile NAME`
+for control access or `--target NAME` for a standalone server. Replacing a
+stored token requires `--replace`. Credential status works offline. Export
+writes only a bearer token to a pipe. Exporting a managed target gives data
+access, while exporting its profile gives control access. Refresh tokens stay
+private. [Credential handling](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#manage-credentials) · [TLS and proxy settings](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#transport-and-capability-boundaries)
 
 ### What to commit
 
@@ -446,7 +368,7 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 | Blind retry after 504 | duplicate unkeyed nodes/edges or a repeated effect | compare the intended branch/entity state first; retry only after proving the attempt did not land |
 | Review branch left after a timed-out `load --from` | uncertain load result | Inspect its content and history; matching `main`'s head alone is not proof of abandonment or authorization to delete it |
 | `omnigraph schema apply` / `init` on a cluster-managed graph | refused — bypasses the cluster ledger | Evolve cluster graphs via `omnigraph cluster apply --target ROOT --config .`; `schema apply`/`init` are for a non-cluster store |
-| Assuming Blob-bearing data cannot compact | unnecessary skipped maintenance | Lance 13 Blob compaction is supported; `optimize` preserves null/empty/non-empty values |
+| Assuming Blob-bearing data cannot compact | unnecessary skipped maintenance | `optimize` compacts Blob-bearing data and preserves null, empty and non-empty values |
 | `@unique`/`@index` on a Blob column, `@unique` on a list or vector | schema parse/validation rejection | Blob properties cannot be keys, unique, or indexed; list and vector properties cannot be keys or unique |
 | Full-text search refused with `FullTextIndexRebuildRequired` | the index has no certified analyzer | Run `index rebuild --kind full-text --branch <b>` on every live branch that needs text search; `upgrade` does not rebuild indexes |
 | Opening a graph at a format below v14 | refused: `this omnigraph reads only v14 to v20` | A standalone v8, v9 or v13 graph is converted by `upgrade` (next row); any other format is rebuilt by export with the binary that wrote it, then `init` and `load --mode overwrite` |
