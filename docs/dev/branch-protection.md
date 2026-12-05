@@ -1,13 +1,18 @@
 # Branch protection on `main`
 
-`.github/branch-protection.json` is the reviewed policy. An administrator
-applies it with `scripts/apply-branch-protection.sh`; CI does not mutate branch
-protection.
+The [checked-in policy](../../.github/branch-protection.json) takes effect when
+an administrator applies it. GitHub enforces the live branch rule, which can
+differ from the file.
 
 ## Current policy
 
-`main` requires these five PR status contexts, names that do not change when
-CI changes:
+To see which checks the branch rule currently requires for a merge, run:
+
+```bash
+gh api repos/ModernRelay/omnigraph/branches/main/protection/required_status_checks --jq '.contexts[]'
+```
+
+The checked-in policy specifies these five status checks:
 
 - `CI Gate`
 - `Check Workflow Action Pins`
@@ -73,7 +78,7 @@ checks. Wait for them to finish on the PR and resolve a red result before
 selecting **Merge when ready**. A failing post-merge run on `main` stops
 merges until it is fixed or reverted.
 
-The remaining policy is:
+The file also specifies:
 
 - zero required approvals and no code-owner review gate;
 - all review conversations resolved;
@@ -82,8 +87,7 @@ The remaining policy is:
 - no administrator bypass (`enforce_admins: true`): the rule binds
   administrators too, and the pull request page offers no bypass checkbox.
 
-The JSON is authoritative for every exact setting it carries; the merge queue
-and its parameters below are set on the rule page and not carried by the JSON.
+Administrators configure the merge queue and its parameters on the rule page.
 
 ## Merge queue
 
@@ -149,13 +153,13 @@ the post-merge runs (`Test Workspace`, the fence, the shards, Azurite, the
 vocabulary guard) cover the whole group at once, and a
 revert picks the entry's own squash commit out of that push.
 
-Changing one of the five required context names still needs the rule page:
+Renaming a context required by the live branch rule also requires updating that rule:
 the old name never reports again, so loosen the live rule first, land the
 change (the JSON edit rides in the same pull request as the workflow edit;
 the validator refuses the pair split), then re-apply the JSON; other pull
 requests landing inside that window are not held to the loosened context.
-Jobs inside the gate need none of that: add, rename or retire a job in `needs:`
-and the script's table in one pull request.
+For a job required only through the gate, update `needs:` and the script's
+table in one pull request.
 
 When `main` is red, prefer a pull request that fixes the cause and keeps the
 job blocking. If a job the gate needs must stop blocking for a while (a
@@ -177,10 +181,10 @@ from the two lists either: its own context is required.
 If the gate or the validator cannot execute at all (the checkout action or
 the runners are down), no `needs:` edit helps, and the settings-based route
 remains: an administrator unticks the context that cannot report on the rule
-page, lands the fix, and re-applies the JSON. Unticking `CI Gate` relaxes
-every job inside it at once and leaves the other four contexts required;
-hold unrelated merges while it is unticked, and verify all five names and
-the queue values on the page afterwards. Unticking the queue alone changes
+page, lands the fix, and restores the prior settings. Removing `CI Gate`
+affects jobs required only through it. Jobs listed separately in the live rule
+remain required. Hold unrelated merges during the change, then verify the
+restored rule and queue settings. Unticking the queue alone changes
 nothing, because the status requirement binds with or without the queue.
 Untick the queue only for a queue-specific failure while the pull request's
 own checks are green; without the queue, strict checks require the branch to

@@ -22,11 +22,11 @@ maintenance command keeps it after it finishes. A `cluster apply` releases it
 after convergence and settlement. If release is unconfirmed, follow
 [direct apply recovery](../clusters/index.md#bootstrap-a-cluster).
 A clean server shutdown releases the S3 lock once writes have settled. A
-direct writer that finds a held lock refuses immediately. Before unlocking,
-read the held `lock_id` from `cluster status --json` and verify that its owner
-has stopped and its writes have settled. Pass that exact ID to
-`cluster force-unlock`. A replacement server can take over a silent server
-lease automatically. [Restart after a failure](storage-failures.md#restart-after-a-failure)
+direct writer that finds a held lock refuses immediately. To hand off a
+retained lock, follow the [writer handoff procedure](../deployment.md#writer-topology).
+Keep other writers and unlock attempts excluded from the lock ID check until
+the unlock finishes. A replacement server can take over a silent server lease
+automatically. [Restart after a failure](storage-failures.md#restart-after-a-failure)
 
 The destination is captured once from the environment: the region from
 `AWS_REGION` or `AWS_DEFAULT_REGION` (required), the endpoint from

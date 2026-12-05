@@ -233,9 +233,10 @@ Keep the wrapper even for a single replica. Azure requires both its lease and
 the cluster lock.
 
 The [Azure reference deployment](../../deploy/azure/README.md) describes
-the supported Container Apps topology, validation command and stuck-lease
-procedure. Identify and stop the lease owner before breaking its lease.
-Recover the Azure lease before running a wrapped cluster-unlock or
+the supported Container Apps topology and validation command. For a stranded
+infinite lease, follow the [Azure lease recovery procedure](../../deploy/azure/README.md#recovering-a-stranded-infinite-lease)
+to establish that the old runtime can no longer write. Recover the Azure
+lease before running a wrapped cluster-unlock or
 reconciliation job.
 
 ## Writer topology
@@ -263,8 +264,10 @@ Before handing a retained lock to another owner:
 1. Stop the prior owner and establish that its accepted graph and control-store
    writes have settled. A stopped process, old lock or lack of HTTP traffic
    alone cannot establish this.
-2. Exclude other writers and unlock attempts. Read the current lock ID from
-   the root, then [unlock that exact ID](clusters/index.md#inspect-and-recover-a-deployment).
+2. Exclude other writers, new admissions and other unlock attempts before
+   reading the current lock ID from the root. Keep them excluded until the
+   [unlock of that exact ID](clusters/index.md#inspect-and-recover-a-deployment) finishes.
+   The command checks the ID and then deletes the lock in a separate request.
 3. If a deployment is outstanding, reconcile its original ID before new writes.
    Reconciliation retains a new lock. Hand that lock off before starting the
    next owner.

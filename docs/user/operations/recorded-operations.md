@@ -59,9 +59,8 @@ optimize it, raise the budget, or stop the server and run `omnigraph optimize`
 on the cluster root directly, which applies neither. Give that run
 `--datasets <type key>` (for example `--datasets node:Document`) to optimize only
 the oversized table, so the server restarts sooner. A direct run keeps the
-root's admission lock: release it with `cluster force-unlock`, as after a
-[direct apply](../clusters/index.md#bootstrap-a-cluster), before the server
-starts again.
+root’s admission lock. Complete the [writer handoff](../deployment.md#writer-topology)
+before restarting the server.
 
 ## Submit, look up, cancel
 

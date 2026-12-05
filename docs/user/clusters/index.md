@@ -181,7 +181,7 @@ command produces ledger v2.
 
 If the command reports `cluster_stamp_contention` or
 `cluster_stamp_outcome_unknown`, check cluster status and the retained lock.
-Settle outstanding I/O before transferring an unleased lock by exact ID.
+For a retained unleased lock, follow the [writer handoff procedure](../deployment.md#writer-topology).
 A server that detects it has lost ownership stops admitting requests on every
 graph. Look up prior work by its original ID with the current owner.
 
@@ -224,8 +224,12 @@ omnigraph --target file:///srv/company-brain \
   cluster status --deployment-id '<DEPLOYMENT_ID>' --json
 ```
 
-Establish prior-owner and accepted-I/O quiescence, exclude concurrent admissions
-and unlocks, then reconcile that exact ID:
+To reconcile that deployment, stop its prior owner and verify that its accepted
+graph and control-store writes have settled. Exclude new writers and other
+unlock attempts. With that exclusion in place, read the held `lock_id` from
+`cluster status --target file:///srv/company-brain --json`. If a lock is
+held, unlock that ID. Keep other writers excluded through reconciliation.
+[Writer handoff procedure](../deployment.md#writer-topology)
 
 ```bash
 omnigraph --target file:///srv/company-brain cluster force-unlock '<LOCK_ID>'

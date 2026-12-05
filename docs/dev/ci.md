@@ -90,9 +90,10 @@ there as a reporting context. Queue
 runs never publish releases or save the main branch's caches. Details:
 [branch-protection.md](branch-protection.md), Merge queue.
 
-[Branch protection](branch-protection.md#ci-gate) lists the five required
-contexts and the jobs that feed `CI Gate`. When changing a blocking job,
-update both its workflow dependency and its entry in `scripts/ci_gate.py`.
+[Branch protection](branch-protection.md#current-policy) lists the checks in the
+repository policy and shows how to inspect the live rule. When changing a job
+that feeds `CI Gate`, update its workflow dependency and its entry in
+`scripts/ci_gate.py`.
 `Check Workflow Action Pins` validates the wiring independently of the gate.
 
 `Storage Upgrade Compatibility` (`storage_upgrade_compatibility` in `ci.yml`)

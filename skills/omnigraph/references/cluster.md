@@ -46,11 +46,22 @@ it after the command exits. A converged `cluster apply` on local storage or S3
 releases it once writes settle. On S3, a clean server shutdown can also release
 the lock, and a replacement server can take over a silent server’s lease.
 
-Use `cluster status --json` to read the current holder’s `lock_id`. If an apply
-could not confirm release, compare its admission ID with that lock. Before
-using `cluster force-unlock`, verify that the matching owner has stopped and
-its I/O has settled. Pass that exact lock ID. Checking status or looking up a
-deployment leaves the lock in place.
+### Hand off a retained lock
+
+Stop the previous owner and verify that its accepted graph and control-store
+writes have settled. Exclude other writers, including new server admissions,
+and other unlock attempts. Keep them excluded until the unlock finishes.
+
+With that exclusion in place, read the held `lock_id` using
+`cluster status --target ROOT --json`. If an apply reported an unconfirmed
+release, only its matching admission ID belongs to that apply. Once you
+have verified the owner and current ID, run
+`cluster force-unlock LOCK_ID --target ROOT`. The command checks the ID
+and then deletes the lock in a separate request. Reconcile any outstanding
+deployment by its original ID before starting another writer. On Azure,
+recover a stranded Blob lease first and run the cluster unlock under the
+[Azure admission wrapper](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/deployment.md#azure-blob-preview).
+[Writer handoff procedure](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/deployment.md#writer-topology)
 
 ## Direct bootstrap
 
@@ -71,11 +82,10 @@ plan and apply default that source path to `.`.
 
 Direct apply creates graphs, not rows; use `load` or `mutate` for data. It
 releases its admission lock after convergence and settlement on local storage
-and S3. An unconverged writable apply or a writable apply on Azure retains admission. Before an
-exact-ID unlock of a kept lock, exclude other writers and establish prior I/O
-settlement. A lock is cooperative exclusion,
-not fencing for older binaries or raw storage tools. Azure writers also require
-`omnigraph-azure-admission` and remain a qualification preview.
+and S3. An unconverged writable apply or a writable apply on Azure retains
+admission. [Hand off a retained lock](#hand-off-a-retained-lock) before starting
+the server. Older binaries and raw storage tools can bypass the cluster lock.
+Azure writers also require `omnigraph-azure-admission` and remain a qualification preview.
 
 ## Live server deployment
 
@@ -120,8 +130,15 @@ new deployments still require current permission.
 
 ```bash
 omnigraph cluster status --target file:///srv/company-data --deployment-id ID --json
-# Only after prior-owner and native/control-I/O quiescence:
-omnigraph cluster force-unlock LOCK_ID --target file:///srv/company-data
+```
+
+Before using `--writers-stopped`, verify that the prior owner has stopped
+and all its accepted graph and control-store writes have settled. Exclude
+other writers and unlock attempts. If the owner retained its lock,
+[complete the handoff](#hand-off-a-retained-lock). Reconcile the original
+deployment ID while other writers remain excluded.
+
+```bash
 omnigraph cluster apply --target file:///srv/company-data --deployment-id ID --writers-stopped --json
 ```
 
