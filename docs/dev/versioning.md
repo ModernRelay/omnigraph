@@ -15,14 +15,14 @@ version axes. Never derive one axis from another.
 
 ## Current storage contract
 
-The current binary serves **internal manifest schema v14 to v20**, with v20
-current. `MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION` is 14 and
-`INTERNAL_MANIFEST_SCHEMA_VERSION` is 20. A branch below 19 is served as it
-is: the first publish of this binary stamps a v14 or v15 branch 16, a publish
-on any other branch writes back the stamp it loaded, and no publish stamps a
-branch 17, 18 or 19. A graph this binary creates starts at 20; an existing v14 to v18 graph
-reaches 19 only by the stamp-only route of `omnigraph upgrade`. Each live branch's `__manifest`
-carries one `schema_contract` row containing the accepted schema source,
+Normal open accepts manifest formats v14–v20. A fresh graph starts at v20.
+Publishing to a v14 or v15 branch advances its stamp to v16. Every other
+served branch keeps its stamp. The offline upgrade for existing standalone
+graphs stops at v19. See the [support matrix](#storage-upgrade-support-matrix)
+for eligible source formats and the coverage for each route.
+
+Each live branch's `__manifest` carries one `schema_contract` row containing
+the accepted schema source,
 compiled IR and identity. Fresh initialization writes it in the genesis
 Create; schema apply and the system-column upgrade replace it in the same
 publication as their table references. Normal serving has no root-file
@@ -32,12 +32,7 @@ Both system-column vintages of [RFC 0040](../rfcs/0040-system-column-namespace.m
 `id`/`src`/`dst` and `__id`/`__src`/`__dst`, remain supported. The schema IR's
 feature set determines the vintage, never the storage stamp.
 `omnigraph schema upgrade-system-columns` converts the spellings on a
-supported standalone graph without changing its storage stamp. Normal open
-refuses a graph at any other stamp. The one in-place storage conversion is
-the offline `omnigraph upgrade`, from stamps 8 and 9 (release 0.11.x) and
-from stamp 13. The same command stamps a v14 to v18 graph to v19 in
-place, rewriting no row: main's stamp commit carries the branch rows and the
-native refs remain available to Lance.
+supported standalone graph without changing its storage stamp.
 
 - v4 was the last released pre-identity format, used by Omnigraph 0.8.x.
 - v5 was an unreleased development format that introduced SchemaIR v2,
@@ -385,21 +380,15 @@ still carries a sidecar until the build that wrote it has resolved it. See
 
 ## Lance contract
 
-The workspace resolves the unmodified crates.io Lance package family to
-**13.0.0** and explicitly writes stable data storage version **V2_2**.
-Engine adapters and compatibility boundaries are documented in
-[Lance compatibility fences](lance-fences.md). A dependency bump alone
-does not change the Omnigraph manifest format. Adopting a new Lance file format
-or a behavior that changes persisted graph meaning does. The Lance 13 bump moved no graph stamp: a format-16
-graph written under Lance 11 is served as it is.
-Experimental V2_3, spilled row lineage and stable-row-ID fragment-reuse indexes
-remain outside the graph contract. Retaining V2_2 alone is not a general rollback
-guarantee: qualify old readers against actual new writes using the predecessor
-journey in [test ownership](test-ownership.md#lance-compatibility).
+The workspace pins the crates.io Lance family to **15.0.0** and explicitly
+writes stable data storage version **V2_2**. A dependency bump alone keeps
+the Omnigraph manifest format. A change to the file format or the meaning of
+persisted data needs a graph-format decision. Experimental V2_3, spilled row
+lineage and stable-row-ID fragment-reuse indexes remain outside the contract.
 
-Current compatibility fences are in
-[Lance compatibility fences](lance-fences.md); the required upstream reading
-set is in [lance.md](lance.md).
+Qualify older readers against actual candidate writes before claiming rollback
+support. See the [predecessor journey](test-ownership.md#lance-compatibility),
+[upstream reading](lance.md) and [compatibility fences](lance-fences.md).
 
 ## Rebuild
 
@@ -502,9 +491,6 @@ GitHub Releases, and the TypeScript SDK ships through npm. Do not document
 4. Add genuine predecessor evidence for every declared direct or migration route,
    plus refusal and rebuild fallback evidence.
 5. Update the upgrade guide and release notes.
-
-No publication raises a branch's stamp, so a stamp above 16 reaches a served
-branch only by an explicit `omnigraph upgrade` route.
 
 ### Pins and schema contracts
 

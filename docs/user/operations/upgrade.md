@@ -334,9 +334,10 @@ the same ID again creates an empty graph at a new root. Choose a cutover below.
   [cluster bootstrap and ownership transfer](../clusters/index.md#bootstrap-a-cluster).
   Validate the bundle, then for a local root plan and apply with
   `--target ./cluster-new --config ./new-bundle`; any `storage:` assertion must
-  match that selected root, and changing `storage:` alone never selects it. After direct apply, establish
-  that its owner and accepted I/O have settled, then release its exact retained
-  lock as that procedure requires. Start the new server against the new root,
+  match that selected root. A converged local apply releases the lock after its
+  writes settle. If it retains a lock or reports an unconfirmed release,
+  follow the [writer handoff procedure](../deployment.md#writer-topology).
+  Start the new server against the new root,
   load through its server target, verify, and move clients to it. This preserves
   the public graph ID while changing the whole deployment artifact.
 

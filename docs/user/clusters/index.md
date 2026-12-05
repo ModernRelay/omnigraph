@@ -1,12 +1,10 @@
 # Operating a cluster
 
-An Omnigraph cluster is a declarative bundle of graphs, schemas, stored queries
-and authorization policies. Apply converges graph inventory, schemas, queries,
-policies and provider/Blob settings. Submit to the running server to activate
-changes without a restart.
-
-Use a cluster for a multi-graph server or shared operational configuration. For
-one local graph, the [quickstart](../quickstart.md) is simpler.
+Use a cluster to serve several graphs or manage their schemas, stored queries
+and policies together. Start here to bootstrap a storage root and deploy to
+the server you run. For a service-managed target, follow
+[the managed cluster guide](../cli/managed-lifecycle.md). For a single local
+graph, start with [the quickstart](../quickstart.md).
 
 ## Create a bundle
 
@@ -37,14 +35,11 @@ policies:
     applies_to: [knowledge]
 ```
 
-Paths are relative to `cluster.yaml`. Its configuration version is independent
-of the deployment ledger version. A declared `storage:` is an equality assertion:
-it must match the selected root, and never redirects the command. For direct
-operations, relative storage paths resolve against the source directory;
-server submission requires an absolute assertion or no `storage:`. Omitting
-`--config` on source-bearing direct/server plan or apply uses the current
-directory (`.`). `cluster validate` reads source only and needs no target. The [configuration reference](config.md)
-covers storage roots, embedding providers, external Blob policy and limits.
+Paths in the bundle are relative to `cluster.yaml`. `--config DIR` selects
+the source directory (default `.`), and `--target` selects the destination.
+If you include `storage:`, it must match the selected root. Use an absolute
+value or omit it when deploying through the server. See the
+[configuration reference](config.md) for storage, providers, Blob policy and limits.
 
 For server-owned deployment, the applied policy must grant the operator
 `config_manage` at cluster scope. Schema changes and graph deletions additionally
@@ -63,15 +58,10 @@ omnigraph cluster plan --target ./company-data --config ./company-brain
 omnigraph cluster apply --target ./company-data --config ./company-brain --as act-alice --json
 ```
 
-`--config` names the source directory containing `cluster.yaml`; `--target`
-selects the destination independently. Here `./company-data` is an inline direct
-root target. A configured target name or `defaults.target` works too. No folder
-file or `storage:` declaration selects a target. Every backend command reports
-its resolved target on stderr before execution.
-
-Fresh apply creates the ledger and declared graphs in the selected root, captures
-source bytes before execution and prints the original `Deployment-ID` with exact
-outcomes. Use `load` or `mutate` for rows.
+In this example, `./company-data` is the new cluster root. A registered
+direct-root target also works. Check the destination printed on stderr.
+Keep the `Deployment-ID` printed by apply to look up its result. Use `load`
+or `mutate` to add data to the new graphs.
 
 A writable direct apply on local storage or S3 releases admission after convergence and write settlement.
 If release is unconfirmed, compare the diagnostic's admission ID with the current `lock_id`
@@ -112,35 +102,21 @@ all other writers excluded; it is not a restart, recovery or fencing mechanism.
 
 ## Deploy without restarting
 
-Edit and validate the bundle, then submit it to the running owner:
+Use a [registered server target](../cli/targets.md), shown here as
+`production`. Edit the bundle, validate its files and preview the changes
+against the running server. Review any graph removals. Then apply the same
+bundle to that target.
 
 ```bash
 omnigraph cluster validate --config ./company-brain
-omnigraph cluster apply \
-  --target production --config ./company-brain --json
+omnigraph cluster plan --target production --config ./company-brain --json
+omnigraph cluster apply --target production --config ./company-brain --timeout 1800 --json
 ```
 
-`production` names a server target with its own `auth` provider.
-Configure it and install a token or declare an external source using the
-[operator reference](../cli/targets.md). No implicit token environment override
-or static-token login remains.
-
-With a server target, omitted `storage` binds the bundle to the selected server’s
-canonical root. An explicit absolute `storage` must match that root; relative
-storage paths refuse. The CLI reads only local source files and needs no local
-mount or storage credentials for the server’s root.
-
-Preview the same local configuration through the server before applying:
-
-```bash
-omnigraph cluster plan --target production --config . --json
-omnigraph cluster apply --target production --config . --timeout 1800 --json
-```
-
-The served plan lists resource changes and schema migrations, including the exact
-managed root and history that a graph removal deletes. It writes nothing and keeps
-serving admission open. Its ledger CAS and input digest identify an observation;
-apply rechecks current authority and physical execution eligibility.
+The server target supplies the storage root and authentication. The CLI needs
+access only to the local bundle. The preview lists the managed root and history
+that each graph removal would delete. It reserves nothing, so apply checks the
+configuration and cluster state again.
 
 The CLI prints the deployment ID before submission. The server keeps its PID,
 listener and writer ownership. It closes admission on affected graphs,
@@ -150,33 +126,25 @@ keep serving.
 Graph additions and removals use the same deployment; see
 [deletion semantics](#deployment-boundaries) before removing a declaration.
 
-The response separates the durable deployment result from `active`, which means
-that result's affected bindings are installed in this process. An unrelated
-blocked graph does not invalidate that activation. Default apply waits for
-convergence and activation by polling the original ID. `--no-wait` instead returns
-after durable acceptance; drain and preparation may precede that acknowledgment.
-`--timeout SECONDS` bounds caller waiting, including acceptance (default 300,
-maximum 3600). Expiry exits 5 with the original ID and last observation; it does
-not cancel execution or prove failure. After reporting expiry, the CLI does not
-wait for an unfinished background DNS lookup before exiting. A failed recovery
-hint also preserves the server's original refusal, including an outstanding
-deployment ID. Resume observation with:
+By default, apply polls the deployment ID until its affected graphs have
+activated. Other blocked graphs can remain unavailable. `--no-wait` returns
+once the server has durably accepted the deployment. `--timeout SECONDS`
+bounds the wait, including acceptance (default 300, maximum 3600). On expiry,
+the CLI exits 5 and reports the ID and last observation. Keep following that
+ID. A timeout or lost response can occur after acceptance.
 
 ```bash
 omnigraph cluster status --target production --deployment-id ID --wait --timeout 1800 --json
 ```
 
-The exact response contains `deployment`, `active` and `in_progress`. Default
-apply and status `--wait` return at activation, which can precede release of
-deployment admission. Repeat exact-ID status reads until `in_progress: false`
-before submitting another deployment; this confirms the observed deployment has
-released its admission. General cluster status retains its aggregate `status` object. An authenticated submitter
-can read its own durable receipt even after its deployment removes its management
-permission; general status and later deployments still require current permission.
-Lost submission responses are followed only by original-ID reads, never automatic
-resubmission. While waiting, observation retries transient HTTP 429/503 responses
-and interrupted response bodies within the same budget; malformed receipts fail immediately.
-Expired receipts and unknown outcomes require investigation.
+The status for one ID contains `deployment`, `active` and `in_progress`.
+Before submitting another deployment, wait for `in_progress: false`. It can
+remain true briefly after activation. The submitter can read its own receipt
+even if the deployed policy removed its management permission.
+
+If a submission loses its response, the CLI looks up the same ID. It retries
+temporary 429/503 responses and interrupted response bodies within the wait
+budget. Investigate malformed, expired or unknown receipts before taking further action.
 
 Each graph publishes atomically; deployment
 across multiple graphs is not one transaction. Query-only changes create no graph
@@ -187,10 +155,9 @@ Policies, provider definitions and graph bindings, and external-Blob rules can
 change on existing graphs. Current permissions authorize the deployment; proposed
 permissions cannot authorize themselves. Provider changes do not re-embed stored
 vectors. Roots, format and credential/trust configuration stay fixed.
-A refusal before effects restores unchanged serving views, including after a
-drain timeout. That timeout bounds draining admitted requests; once drained,
-the server owns preparation, completion and activation through the existing
-shutdown boundary. There is one deployment protocol and no legacy execution fallback.
+If the affected graphs cannot drain within the drain timeout, the server can
+refuse before changing them and restore their previous serving state. Once
+the drain completes, preparation and activation can continue past that timeout.
 
 Upgrade the CLI, server and cluster tools together. Finish outstanding deployments
 with the build that accepted their exact inputs before upgrading.
@@ -212,16 +179,11 @@ Bootstrap a fresh storage root with ledger v5. Existing v1 to v4 roots remain
 usable with their original build. The historical `cluster upgrade-ledger`
 command produces ledger v2.
 
-Serving stamps `state.json` and then `operations.json`, even with recorded operations
-disabled. A successor preserves an operation update that landed between stamps.
-Direct graph commands stamp the ledger once per cluster root. Stamping preserves
-`state_revision`.
-
-On `cluster_stamp_contention` or `cluster_stamp_outcome_unknown`, inspect cluster
-status and the retained lock. Settle outstanding I/O before transferring an unleased
-lock by exact ID. A serving process that observes its lock or stamp has been replaced
-closes admission for all graphs, including when a preview or operation lookup detects
-the change. Look up prior work by its original ID with the current owner.
+If the command reports `cluster_stamp_contention` or
+`cluster_stamp_outcome_unknown`, check cluster status and the retained lock.
+For a retained unleased lock, follow the [writer handoff procedure](../deployment.md#writer-topology).
+A server that detects it has lost ownership stops admitting requests on every
+graph. Look up prior work by its original ID with the current owner.
 
 A completed read-only preflight refusal releases a newly acquired direct lock.
 Accepted work, cancellation and uncertain effects retain it for reconciliation.
@@ -237,12 +199,10 @@ omnigraph cluster status \
   --target production --deployment-id '<DEPLOYMENT_ID>' --json
 ```
 
-An output failure also returns nonzero without proving that deployment failed.
-Served apply must write and flush its deployment ID before submitting. Direct
-apply finishes its one deployment attempt even if its identity diagnostic cannot
-be written, then returns the output error with the original ID, root and lock
-information. Observe that identity before taking further action; failed output
-does not cause automatic resubmission.
+If writing the CLI output fails, use the deployment ID to check what happened.
+A server submission first prints and flushes its ID. A direct apply can finish
+even if printing failed. Its output error includes the original ID, root and
+lock information.
 
 Status never reads source files. `cluster apply --deployment-id ID` without
 `--config` is also source-free: on a direct root it observes the recorded ID,
@@ -264,8 +224,12 @@ omnigraph --target file:///srv/company-brain \
   cluster status --deployment-id '<DEPLOYMENT_ID>' --json
 ```
 
-Establish prior-owner and accepted-I/O quiescence, exclude concurrent admissions
-and unlocks, then reconcile that exact ID:
+To reconcile that deployment, stop its prior owner and verify that its accepted
+graph and control-store writes have settled. Exclude new writers and other
+unlock attempts. With that exclusion in place, read the held `lock_id` from
+`cluster status --target file:///srv/company-brain --json`. If a lock is
+held, unlock that ID. Keep other writers excluded through reconciliation.
+[Writer handoff procedure](../deployment.md#writer-topology)
 
 ```bash
 omnigraph --target file:///srv/company-brain cluster force-unlock '<LOCK_ID>'
@@ -284,19 +248,15 @@ An S3 root works the same way inline, for example
 `--target s3://bucket/company-brain`; see
 [S3 cluster roots](../operations/s3-cluster-roots.md).
 
-Reconciliation uses captured input and exact publication evidence; it never
-replays an uncertain schema or graph-creation invocation. Unstarted schema or
-graph-creation work can be recorded as not attempted. A partial graph birth can
-be abandoned only when its exact unpublished, empty artifacts belong to that
-attempt. A foreign or committed graph is never reset. Unknown outcomes stay
-outstanding and block new writes. A later creation may reuse an empty local
-directory tree left by that cleanup; files, symlinks and cloud markers still refuse.
+Reconciliation checks whether each step of the original deployment took effect.
+It can mark unstarted work as not attempted or abandon empty, unpublished
+storage created by that attempt. It preserves existing commits. If an outcome
+remains unknown, new writes stay blocked. Keep the original ID and investigate.
+An evicted receipt also leaves the outcome unknown. [Result retention limits](config.md#limits)
 
-A settled partial result permits a corrective successor from achieved state;
-it does not roll back graphs that committed. Recovery retains a new admission
-lock, so perform ownership transfer before starting another owner. Never
-allocate a new ID to retry an unknown outcome. Result eviction reports acceptance
-and outcome as unknown; it never authorizes replay. See [limits](config.md#limits).
+A settled partial result shows which graphs changed. Use that result to plan
+a corrective deployment. Recovery retains a new lock, so complete the
+[ownership transfer](../deployment.md#writer-topology) before starting another owner.
 
 ## Deployment boundaries
 

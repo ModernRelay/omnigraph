@@ -1,11 +1,9 @@
 # Discover, configure and retire a managed cluster
 
-These commands use your managed service identity and permissions. They do not
-open graph storage or require cloud credentials. The service must support
-cluster creation and lifecycle operations; an older service returns a refusal.
-Account commands select a profile and resource commands select a target.
-Configure `work` as a managed profile and `production` as its target; see
-[managed target configuration](reference.md#managed-cluster-commands).
+Use a managed profile to sign in to the service, list clusters and create one.
+Register a cluster as a target to change its configuration or retire it. The
+examples use the profile `work` and target `production`.
+[Managed target configuration](reference.md#managed-cluster-commands)
 
 ## Find a cluster and recover its configuration
 
@@ -95,9 +93,9 @@ CLI returns the operation ID so you can resume the wait.
 
 Profiles can observe creation before a cluster target exists. A cluster
 target can observe only an operation for its pinned cluster and incarnation.
-A `ready` cluster does not imply a reachable endpoint. The selected service must
-attest the route; this configuration rewrite does not qualify private/BYOC routes
-or tunnel transports.
+Before running graph commands, check that the managed target has a data
+endpoint verified by the service. A cluster can be ready without a reachable
+endpoint. [Managed data access](managed-data.md)
 
 ## Prepare and apply configuration
 
@@ -152,8 +150,7 @@ they do not recurse. Unrelated files, folder context and credentials are not
 uploaded. Paths must stay within the config directory, with no symlinks or
 special files. Files must be UTF-8, at most 2 MiB each, with at most 4096 files
 and a 32 MiB request. Path length is limited to 512 bytes and capture to
-120 seconds. Managed upload currently requires a Unix platform with
-descriptor-relative file traversal; other platforms refuse before submission.
+120 seconds. Run the upload on a supported Unix platform. Other platforms refuse before submission.
 
 The expected revision is a full 40-character lowercase Git commit ID. A stale
 head is refused; pull into another new directory and reconcile your edit before

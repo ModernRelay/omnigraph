@@ -22,7 +22,7 @@ confirmed against is below.
 npm install -g everystate@0.4.6
 docs/dev/tla/check.sh           # every configuration, compared with its expected exit status
 docs/dev/tla/check.sh --full    # also the large ones (WriterFence_3procs: 70M states)
-everystate -workers auto -config WriterFence_main.cfg WriterFence.tla   # one configuration
+(cd docs/dev/tla && everystate -workers auto -config WriterFence_main.cfg WriterFence.tla)
 ```
 
 A `.cfg` starts with `\* expect: N` (0 holds, 12 an invariant fails, 13 a

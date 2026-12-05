@@ -288,11 +288,7 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > loads and branches use the same data commands with a registered server or
 > managed target and `--graph ID` (or its default graph). For direct local
 > access, stop the server, select the cluster root with `--target ROOT --graph
-> ID`, and before restarting the server release the lock the direct write
-> keeps: once that write has finished and its I/O has settled, read its
-> `lock_id` from `cluster status --target ROOT --json`, then
-> `cluster force-unlock <LOCK_ID> --target ROOT`. Data commands refuse an
-> inline cloud URI; an `s3://` root reaches only cluster and maintenance
-> commands, except a graph shallow clone: `--base s3://BASE` with an inline
-> `s3://` clone root reaches graph reads and writes, and every reopen of the
-> clone passes the same `--base`.
+> ID`, and pass `--claim` when publishing to a claimed `main`. After a direct
+> write retains the lock, complete the [writer handoff](cluster.md#hand-off-a-retained-lock)
+> before restarting. See [supported inline S3 commands](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md#inline-s3-graphs).
+> When working on a shallow clone, pass the same `--base` every time you reopen it.

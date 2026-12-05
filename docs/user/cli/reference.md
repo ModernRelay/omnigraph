@@ -28,25 +28,21 @@ Register remote endpoints; every other cloud-direct address, `az://` included, a
 relative filesystem address; a bare name selects a registered target.
 `init --schema graph.pg` takes the graph URI positionally (`./graph.omni`) or with `--target`, and refuses both together.
 
-`--base URI` opens a direct graph target as a graph shallow clone of the graph
-at `URI`: a read falls through to the base where the target has no object of its
-own, every write lands in the target, and the base is never written. Both are
-local directories or `s3://` prefixes of one endpoint (an S3 pair reads the
-standard `AWS_*` environment, and the clone's `s3://` prefix is named inline as
-the target, the one inline `s3://` graph the CLI admits); a target that contains
-its base, or lies inside it, is refused, also when the two `s3://` bucket names
-address one bucket or the target's bucket holds a copy of the base under the
-base's key. An `s3://` target or base must name one object key in one
-spelling, as every `s3://` root must ([storage](../clusters/config.md#storage)).
-The option applies to `query`, `mutate`, `load`, `branch`,
-`commit`, `changes`, `diff`, `snapshot`, `export`, `blob` and `schema show`;
-maintenance and schema changes keep the one root they are given. A fresh target
-directory or prefix is a new clone; the same target again shows the clone's own
-state. Nothing in the target records its base, so pass the same `--base` on
-every open of that target; a clone root opened without `--base` is refused,
-since its marker says it is a clone and not which base it was cloned from.
-A target that already holds objects but no clone marker, an ordinary graph
-for example, is refused under `--base` before anything is written.
+Use `--base URI` to open a writable shallow clone. Reads of unchanged objects
+come from the base and writes go to the target. Use two disjoint local paths
+or two disjoint S3 prefixes on the same endpoint. For S3, pass the clone target
+inline and supply the usual [S3 settings](../operations/s3-cluster-roots.md).
+The target cannot overlap the base, including aliases for the same S3 objects.
+S3 paths must satisfy the [root naming rules](../clusters/config.md#storage).
+
+Start with an empty target directory or prefix. Keep the base unchanged
+while the clone exists. Cleanup on the base could delete files the clone
+still reads. Reopen the clone with the same target and `--base` every time. Opening a clone without `--base`, or
+selecting an existing ordinary graph as the clone target, is refused.
+
+`--base` applies to `query`, `mutate`, `load`, `branch`, `commit`, `changes`,
+`diff`, `snapshot`, `export`, `blob` and `schema show`. Maintenance and
+schema changes operate on one root.
 
 `--as ACTOR` attributes supported direct operations; on a cluster graph the
 applied graph policy judges them by it ([direct writes](../operations/policy.md#actor-identity)).
@@ -262,10 +258,9 @@ reads `--file <PATH>` or stdin; `put` and `clear` accept `--branch`,
 
 ## Operator configuration
 
-[Operator configuration](targets.md) owns the version-1 grammar, defaults,
-provider protocols, transport limits, credential custody and upgrade procedure.
-Use `--operator-config FILE` to select one file; `--config DIR` selects source.
-There is no backward compatibility or `target import`. No secrets belong in YAML.
+Use `--operator-config FILE` to select the file that holds your profiles,
+targets and defaults. `--config DIR` selects a deployment bundle. Configure a
+credential provider for secrets. [Operator configuration](targets.md)
 
 ## Managed cluster commands
 

@@ -159,10 +159,10 @@ inputs and results. Only a definite version conflict permits another logical
 stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
-returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v5. Ordinary serving and writes refuse earlier ledger versions.
-The historical stopped-writer converter handles v1 and v2 and writes v2.
-Unknown versions and `state.lock: false` refuse. There is no offline/online
+returning, including for read-only observations. Ordinary serving and writes
+refuse earlier ledger versions. The stopped-writer converter handles v1 and v2
+and writes v2 for read-only inspection. Unknown versions and `state.lock: false`
+refuse. There is no offline/online
 mode field or legacy apply, import, refresh or approval executor.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
@@ -174,10 +174,11 @@ references or delete peer roots. Adoption, missing-root recreation and catalog
 repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.14.
 
 The applied revision and every achieved base retain each graph's exact source/IR
-digests and identity domain/version, captured coherently during conversion and
-advanced by successful schema outcomes. Serving and preparation of every affected graph compare
-this identity even after receipt eviction, rejecting a recreated graph with
-identical schema text. Unaffected graph opens are skipped. Ordinary apply never
+digests and identity domain/version. Successful schema outcomes advance this
+identity. At boot the server checks the graphs it opens. During a deployment
+it checks the affected graphs and skips opening unchanged siblings. These
+checks survive receipt eviction and refuse a recreated graph even when its
+schema text matches. Ordinary apply never
 adopts foreign schema identity as an implicit correction.
 
 Config capture reads each source once, preserving exact bytes by digest.
@@ -305,7 +306,7 @@ Clean native shutdown closes logical admission, drains its existing operation
 owners, then closes and drains an explicit `StorageIoScope` shared by control
 adapters and graph Lance sessions. The wrappers count actual mutating requests
 and multipart lifetimes. Physical settlement depends on the operation and the
-key it names. The wrapper recognizes Lance 13's fresh `data/*.lance` files,
+key it names. The wrapper recognizes fresh Lance `data/*.lance` files,
 their `data/<file-key>/*.blob` sidecars, `_transactions/*.txn`,
 `_deletions/*.arrow|*.bin`, flat files in `_indices/<uuid>/`, detached
 `_versions/d*.manifest`, and numbered manifests created only if absent.
@@ -564,7 +565,6 @@ authentication and before graph resolution. CLI discovery and response validatio
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.
 
-
 Bearer authentication is a server concern. Cedar mutation enforcement also lives in the engine's `_as` APIs so embedded and CLI writers cannot bypass it. Cluster policy application publishes the bundles and bindings; it does not replace either enforcement layer.
 
 The optional [offline signed-token trust](../rfcs/0053-offline-data-token-verification.md)
@@ -585,8 +585,7 @@ serving registry (loading, ready, transitioning or blocked), as last installed
 by boot or a deployment activation. It neither scans storage nor discloses availability, paths, policy,
 schema, or query definitions. It needs no policy membership. The separate
 `GET /graphs` uses the same registry with a `graph_list` gate and returns one
-list containing runtime availability, sanitized failure and action. Neither inventory synthesizes graph
-entries from the boot witness. Discovery still discloses no availability.
+list containing runtime availability, sanitized failure and action. Both inventories use the live registry.
 
 HTTP and MCP graph resolution atomically capture a serving view with its graph-epoch lease. A loading, blocked or
 transitioning graph yields 503 to a caller that may know the graph exists: an

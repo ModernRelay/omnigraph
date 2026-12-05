@@ -1,14 +1,11 @@
 # Governance
 
-How change enters OmniGraph: who decides, what each change needs before code
-lands, and what reviewers and CI enforce. It exists so an outside contributor
-can answer, without asking: *where does my report or idea go, who decides, and
-what has to happen before code lands?* The practical how-to lives in
-[CONTRIBUTING.md](CONTRIBUTING.md); this file is the rules behind it.
+Maintainers decide which changes land in Omnigraph. For issue reports, test
+commands, and pull request instructions, see [Contributing](CONTRIBUTING.md).
 
 ## Roles
 
-OmniGraph is maintained by EQTR, Inc.
+Omnigraph is maintained by EQTR, Inc.
 
 - **Maintainers** — triage issues, accept or decline proposals and RFCs,
   review and merge PRs, and set direction. Final decision authority.
@@ -44,9 +41,9 @@ The lane is set by **blast radius and design impact**, not line count.
   dependency, anything irreversible, or anything touching an accepted RFC.
   Path: **issue → `accepted` → draft RFC → RFC `accepted` → code PRs**.
 
-If you cannot tell S from M, it is M. A reviewer who reclassifies a change
-upward closes the PR and restarts it on the correct path — that is about
-process, not the merit of the change.
+When the impact of a proposed correction is unclear, use size M. If a reviewer
+moves a change to a larger size, they close the PR and direct the author to
+the required issue or RFC.
 
 ## Issue lifecycle
 
@@ -67,10 +64,9 @@ change should exist. An accepted issue with no assignee is open to anyone.
 
 ## RFCs
 
-An RFC lives in two vessels: its **issue** (discussion, then implementation
-tracking) and its **document** (`docs/rfcs/NNNN-title.md`). Numbering,
-statuses, and the template live in
-[docs/rfcs/README.md](docs/rfcs/README.md).
+The issue tracks discussion and implementation. The RFC file records the
+decision. New filenames use `YYYY-MM-DD-kebab-title.md`. The [RFC guide](docs/rfcs/README.md)
+covers filenames, statuses, and the template.
 
 - **RFC lifecycle is explicit.** A draft may merge so review and evidence have
   one durable home; merge alone is not acceptance. Code starts only after a
@@ -87,12 +83,9 @@ statuses, and the template live in
 
 ### Draft vs ready
 
-A **draft** PR is work shared for visibility: nobody is expected to review
-it, gates need not be green, and no backing issue is required. Use drafts
-freely — prototyping an approach, exploring a design space, cross-checking a
-measurement, sharing direction before it is right. A **ready** PR requests
-review and must meet everything below. Do not leave finished work in draft:
-draft means unfinished, not unreviewed.
+Use a draft to share unfinished work. Drafts need no backing issue or passing
+checks, and reviewers can wait. Mark the PR ready when you want review and
+can meet the requirements below.
 
 ### A ready PR must
 
@@ -113,7 +106,7 @@ reviewable. Reclassified changes restart on the correct path rather than
 being renegotiated in the thread. Low-effort PRs with no evident mental model
 and no testing beyond the happy path may be closed without detailed review.
 
-Review enforces issue linkage. CI also validates RFC location, numbering,
+Review enforces issue linkage. CI also validates RFC location, filenames,
 metadata, lifecycle values, registry entries, and documentation links with
 `scripts/check-docs.py`.
 

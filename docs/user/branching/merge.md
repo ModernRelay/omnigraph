@@ -22,17 +22,14 @@ identifier such as `main` is not. The answer is a `ChangeOutput` with
 `outcome.kind = "merged"` and `outcome.merge` one of `already_up_to_date`,
 `fast_forward`, or `merged`; after a `fast_forward` or `merged` result,
 `commit` identifies that merge's own publication, even if another writer has
-since advanced the target. The statement has no `--delete-branch`
-composition: follow it with `branch delete <source>`. A merge statement takes
-no commit precondition -- `POST /mutate/if-graph-commit` and `--if-commit`
-refuse one beside it -- and no front offers a conditional merge today.
+since advanced the target. To delete the source after a GQ merge, run
+`branch delete <source>` separately. All merge requests reject commit
+preconditions, including `--if-commit` and `POST /mutate/if-graph-commit`.
 
 A merge preserves changes already integrated into a branch when you later
 merge that branch back. For example, after merging a new edge from `main`
 into `review`, editing only a node on `review` and merging it into `main`
-preserves that edge. A merge whose source and target tables reached the same
-version count on different branches fast-forwards; earlier releases refused
-it with a `table version … already exists` error.
+preserves that edge.
 
 ## Outcomes
 
@@ -59,24 +56,13 @@ CLI does not resubmit it automatically. Inspect the intended target changes and
 relevant history before deciding what to do next; a later head alone cannot
 identify the missing merge receipt.
 
-Against a managed target, every merge request has a 300-second deadline, the
-same as a bulk load, rather than the 30-second deadline of other requests:
-`branch merge` and the GQ `branch merge` statement, published or `as commit`,
-and the dry run of each (`branch merge --dry-run`, `branch merge … dry run`).
-A merge whose response does not arrive within that time may still have
-committed, as above; a dry run that times out changed nothing.
+On a managed target, the CLI waits up to 300 seconds for a merge or dry run.
+This includes CLI and GQ merges and merges requested `as commit`. A timed-out
+dry run made no changes.
 
-When only the source changed a table since the merge base, a merge into a
-named branch can adopt that exact table snapshot without copying its rows.
-This also works when the target already has its own table history. Tables
-changed on both sides still use the normal three-way merge and constraint
-checks.
-
-The target can continue writing after adoption. Other live branches keep their
-current table snapshots through those target writes and cleanup;
-creating a replacement branch is unnecessary. Cleanup retains the underlying
-histories they still need. Avoiding a table copy does not eliminate the reads
-needed to validate a merge.
+If only the source changed a table, a merge into a named branch can adopt
+that snapshot without copying its rows. Validation may still read the table.
+Other live branches keep their snapshots as the target changes or runs cleanup.
 
 The source branch is unchanged by the merge. Use `--delete-branch` for the
 normal review-branch lifecycle:

@@ -1,12 +1,9 @@
 # CLI guide
 
-This guide covers everyday use of the `omnigraph` CLI: choosing where a
-command runs, then creating, querying, branching and maintaining a graph.
-
-Select resources with `--target NAME|LOCAL_PATH`, or `defaults.target` when
-omitted. Account operations use `--profile NAME` or `defaults.profile`.
-These selectors are mutually exclusive. Source files select what to run; they
-never choose where to run it.
+Use `--target` to choose a graph, cluster root or registered server. Use
+`--profile` for managed account commands. On commands that need a destination,
+choose the applicable selector or configure `defaults.target` or `defaults.profile`.
+A schema, query file or deployment bundle supplies input to that destination.
 
 ```bash
 # Open a graph directly; no registration needed.
@@ -16,9 +13,6 @@ omnigraph query sources_for_claim --query queries.gq \
 # Run a stored query through a registered server target.
 omnigraph query sources_for_claim --target prod --graph knowledge \
   --params '{"claim":"lower-latency"}'
-
-# Remote endpoints require a registered target.
-omnigraph graphs list --target prod
 ```
 
 A bare word is a registered name. Write `./local` for a relative path named
@@ -31,14 +25,9 @@ The CLI prints its resolved destination to stderr before mutations. An invalid
 explicit target fails; it never falls back to the default. Folder context,
 credentials and discovery responses cannot change the destination.
 
-Run `omnigraph <command> --help` for available flags. The
-[CLI reference](reference.md) covers the complete command surface, and
-[operator configuration](targets.md) is the primary reference for profiles,
-targets, authentication providers and the breaking format change.
-
-Upgrading an existing installation? Start with the
-[0.13 → 0.14 checklist](../operations/upgrade-0.14.md) for before/after YAML
-and command examples.
+See the [CLI reference](reference.md) for commands, [operator configuration](targets.md)
+for profiles, targets and credentials, or run `omnigraph <command> --help`.
+Follow the [upgrade guide](../operations/upgrade.md) when changing versions.
 
 ## Create, load, and query a graph
 
@@ -61,8 +50,8 @@ Other graph commands take their destination through `--target`.
 - `append` inserts new entities and rejects duplicate IDs.
 - `merge` inserts new IDs and updates existing IDs.
 
-For a stored query, omit `--query`; the positional name selects the query from
-the selected backend's registry.
+With a server or managed target, omit `--query` to run a stored query by name.
+With direct storage, supply the source using `--query FILE` or `-e`.
 
 ## Work with branches
 
@@ -132,10 +121,11 @@ omnigraph cleanup --target ./graph.omni --keep 10 --older-than 7d
 omnigraph cleanup --target ./graph.omni --keep 10 --older-than 7d --confirm
 ```
 
-Maintenance uses direct storage. For a graph in a direct root, use
-`--target ./cluster-root --graph knowledge`. Recovery effects that require an
-explicit destination refuse a default-only selection. Read the
-[maintenance guide](../operations/maintenance.md) before cleanup.
+On a running cluster, submit `optimize` through the server as a
+[recorded operation](../operations/recorded-operations.md). For direct
+maintenance on a cluster graph, stop the server and follow the
+[maintenance guide](../operations/maintenance.md) before taking ownership.
+Select the root and graph explicitly with `--target ./cluster-root --graph knowledge`.
 
 ## Use a server
 
@@ -154,20 +144,19 @@ The server target's declared `auth` is the only credential source. There is no
 implicit environment override or plaintext credential fallback. `login` and `logout`
 manage platform sessions; static tokens use `credentials set/remove`.
 The server resolves the actor from authentication; on a served write `--as`
-only asserts it. Register remote endpoints rather than passing inline URLs.
+only asserts it. Register remote endpoints before using them.
+
 ### Use a server through a Unix socket
 
-Operator version 1 does not accept `unix://` targets. Register an HTTPS server
-endpoint instead; anonymous loopback HTTP is the only plain-HTTP exception.
-Other clients with Unix socket support may use a
-[TCP relay gateway](../deployment.md#unix-socket-access). This does not enable
-Unix socket access in the current CLI.
+Register an HTTPS endpoint for CLI access. The CLI cannot connect to a
+`unix://` target. Clients that support Unix sockets can use a
+[TCP relay gateway](../deployment.md#unix-socket-access).
 
 ## Manage a cluster
 
-`--config DIR` selects a directory containing `cluster.yaml`; it defaults to
-`.` for direct and server source operations. `.` means the current directory.
-`--target` independently selects the direct root, server or managed cluster.
+For a cluster you operate, `--config DIR` selects the folder containing
+`cluster.yaml`. Validate the bundle locally, then preview and apply it against
+the same destination:
 
 ```bash
 omnigraph cluster validate --config ./company-brain
@@ -176,27 +165,13 @@ omnigraph cluster apply --config ./company-brain --target ./cluster-root
 omnigraph cluster status --target ./cluster-root
 ```
 
-Validation is local and takes no target. Plan reads the selected destination
-without acquiring writer admission. Apply owns exclusive admission for direct
-storage or submits to the selected server. It manages graph definitions,
-schemas, stored queries, policies, embedding providers and external Blob rules.
-An optional `storage` in the bundle must agree with the target. See
-[deployment boundaries](../clusters/index.md#deployment-boundaries).
+These examples bootstrap a local root. To update a running cluster, use its
+registered server target. Review the plan before applying: removing a graph
+declaration deletes its managed data and history. Keep the deployment ID for
+[status or recovery](../clusters/index.md#inspect-and-recover-a-deployment).
 
-An explicit source path distinguishes a fresh direct apply with a caller-chosen
-ID from source-free observation of that ID:
-
-```bash
-omnigraph cluster apply --target ./cluster-root --config . --deployment-id ID
-omnigraph cluster apply --target ./cluster-root --deployment-id ID
-```
-
-Reusing an existing ID only observes its original invocation. It never executes
-it again. Recovery that needs proof of stopped writers additionally requires
-`--writers-stopped` and an explicit target.
-
-For managed operations, register a profile and then a target using
-service-attested cluster identity:
+For a service-managed cluster, sign in, register its ID as a target, and
+preview the configuration already pushed to the service:
 
 ```bash
 omnigraph login --create-profile work
@@ -239,10 +214,9 @@ omnigraph skill export ~/.claude/skills/omnigraph --force --json
 omnigraph skill show references/queries.md
 ```
 
-Running `omnigraph` or `omnigraph help` says to call that skill before a first schema or query. The binary carries the agent skill matching its commands and HTTP contract.
-For a first setup, point the agent at the skill's onboarding guide
-(`omnigraph skill show references/onboarding.md`): it goes from nothing
-installed to a queried, branched and merged local graph.
+The binary includes the skill for its CLI version. For a first setup, run
+`omnigraph skill show references/onboarding.md` to walk an agent through
+creating, querying, branching and merging a local graph.
 Export refuses existing files unless `--force`; a later forced export removes
 obsolete recorded files only while their bytes remain unchanged. Neither
 command reads operator configuration or contacts a server.

@@ -1,10 +1,8 @@
 # Diagnostics
 
-Every refusal of a query carries four things: a stable code, where the failure
-is, what was expected or violated, and one concrete fix. The reader is often
-an agent that treats an error as the documentation it acts on, so the fix
-names the construct to use, not the rule that was broken. A refusal with no
-fix names the decision instead.
+Use the diagnostic code to identify a query error. The location points to the
+problem, `expected` describes it, and `fix` gives a correction when one is
+available.
 
 | Field | Meaning |
 |---|---|
@@ -15,11 +13,11 @@ fix names the decision instead.
 | `fix` | One concrete fix, absent when `expected` names the decision. |
 | `suggestion` | Optional source edits with `applicability`, plus `start`, `end` and `replacement` for each edit. |
 
-The one-line `error` text is the code and the expectation in the legacy form
-(`parse error: …`, `type error: T33: …`, `plan error: P002: …`); the other
-fields travel beside it.
+The one-line `error` field contains the human-readable parse, type or plan error.
 
-## The measured case
+<a id="the-measured-case"></a>
+
+## Example: missing parameter list
 
 A declaration without its parameter list:
 
@@ -32,9 +30,6 @@ error[Q002]: parse error: expected `(`: a query declares its parameters even whe
   --> line 1, column 11
   fix: query name()
 ```
-
-Earlier releases reported this at the file's first position as `expected
-query_file`.
 
 ## Typed suggestions
 
@@ -64,10 +59,8 @@ correction. `needs_review` means the caller must review the proposed change.
 Neither value guarantees that the corrected query will pass every check;
 validate it again. The compiler does not apply suggestions automatically.
 
-Q002 offers the `()` insertion only when the edited file matches the grammar
-without another missing-parameter recovery. Incomplete or ambiguous input can
-still receive textual guidance while omitting `suggestion`. Missing suggestions
-do not mean there is no possible fix.
+Q002 offers the `()` edit only when the resulting file parses. For incomplete
+or ambiguous input, use the text in `fix` and validate the file again.
 
 ## Where the fields appear
 
