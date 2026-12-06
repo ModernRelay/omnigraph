@@ -2206,7 +2206,10 @@ fn managed_plan_omitted_revision_captures_public_source_head_once() {
     for state in ["ready", "capturing", "failed", "expired"] {
         let temp = tempdir().unwrap();
         let source = serde_json::json!({"data":{"revision":MANAGED_REVISION},"meta":{"cluster_id":"managed-test","incarnation":"inc-one"}});
-        let expected = managed_preview(state);
+        let mut expected = managed_preview(state);
+        if state == "failed" {
+            expected["data"]["failure_code"] = "native_plan_refused".into();
+        }
         let api = lifecycle_fixture(vec![
             IntentReply::json(200, source),
             IntentReply::json(200, expected.clone()),
@@ -2258,20 +2261,57 @@ fn managed_plan_replay_reads_only_the_original_authorized_preview() {
     for case in [
         "ready",
         "denied",
+        "failed",
+        "failed-withheld",
+        "failed-denied",
+        "failed-changed-state",
+        "failed-contradictory-withholding",
+        "failed-unavailable",
         "other-id",
         "other-revision",
         "other-deadline",
         "missing-plan",
     ] {
         let temp = tempdir().unwrap();
-        let mut accepted = managed_preview("ready");
+        let state = if case.starts_with("failed") {
+            "failed"
+        } else {
+            "ready"
+        };
+        let mut accepted = managed_preview(state);
+        if state == "failed" {
+            accepted["data"]["failure_code"] = "native_plan_refused".into();
+        }
         accepted["data"]
             .as_object_mut()
             .unwrap()
             .remove("native_plan");
-        let mut observed = managed_preview("ready");
+        let mut observed = managed_preview(state);
+        observed["data"]["failure_code"] = accepted["data"]["failure_code"].clone();
         let (status, exit) = match case {
-            "denied" => {
+            "failed-withheld" => {
+                observed["data"]["details_withheld"] = true.into();
+                (200, 1)
+            }
+            "failed-unavailable" => {
+                observed = serde_json::json!({"type":"service_unavailable","detail":"Observation unavailable"});
+                (503, 1)
+            }
+            "failed-contradictory-withholding" => {
+                observed["data"]["details_withheld"] = true.into();
+                observed["data"]["failure_detail"] =
+                    serde_json::json!({"diagnostics":[{"message":"concealed"}]});
+                (200, 1)
+            }
+            "failed-changed-state" => {
+                observed = managed_preview("ready");
+                (200, 2)
+            }
+            "failed" => {
+                observed["data"]["failure_detail"] = serde_json::json!({"diagnostics":[{"code":"invalid_schema","severity":"error","message":"Unknown type","path":"example.pg"}],"omitted":1});
+                (200, 1)
+            }
+            "denied" | "failed-denied" => {
                 observed = serde_json::json!({"type":"native_authorization_denied","detail":"Current policy denies this preview"});
                 (403, 2)
             }
@@ -2314,8 +2354,12 @@ fn managed_plan_replay_reads_only_the_original_authorized_preview() {
             .unwrap();
         assert_eq!(output.status.code(), Some(exit), "{case}: {output:?}");
         let body = parse_stdout_json(&output);
-        if exit == 0 {
+        if matches!(case, "ready" | "failed" | "failed-withheld") {
             assert_eq!(body, observed);
+        } else if case == "failed-unavailable" {
+            assert_eq!(body["data"]["state"], "failed");
+            assert_eq!(body["data"]["preview_id"], "saved-plan");
+            assert_eq!(body["idempotency_key"], "original-plan-key");
         } else {
             assert_eq!(body["accepted_preview"]["preview_id"], "saved-plan");
             assert_eq!(body["accepted_preview"]["revision"], MANAGED_REVISION);
@@ -2323,8 +2367,8 @@ fn managed_plan_replay_reads_only_the_original_authorized_preview() {
             assert_eq!(
                 body["type"],
                 match case {
-                    "denied" => "native_authorization_denied",
-                    "missing-plan" => "api_response_invalid",
+                    "denied" | "failed-denied" => "native_authorization_denied",
+                    "missing-plan" | "failed-contradictory-withholding" => "api_response_invalid",
                     _ => "context_mismatch",
                 }
             );
@@ -2345,6 +2389,89 @@ fn managed_plan_replay_reads_only_the_original_authorized_preview() {
         );
         api.assert_complete();
         assert_no_core_effects(temp.path());
+    }
+}
+
+#[test]
+fn managed_plan_human_diagnostics_are_bounded_and_terminal_safe() {
+    let temp = tempdir().unwrap();
+    let mut failed = managed_preview("failed");
+    failed["data"]["failure_code"] = "native_plan_refused".into();
+    let mut detailed = failed.clone();
+    let sample = serde_json::json!({
+        "severity": "error", "code": "schema_change_blocked",
+        "message": "Review\nold\u{001b}[31m schema\u{202e}".to_owned() + &"x".repeat(500),
+        "path": "schemas/example.pg"
+    });
+    detailed["data"]["failure_detail"] = serde_json::json!({
+        "diagnostics": vec![sample; 34], "omitted": 2
+    });
+    let api = lifecycle_fixture(vec![
+        IntentReply::json(200, failed),
+        IntentReply::json(200, detailed),
+    ]);
+    write_managed_target(temp.path(), &api.origin);
+    let output = managed_cli(temp.path(), &api.origin)
+        .args([
+            "plan",
+            "--rev",
+            MANAGED_REVISION,
+            "--idempotency-key",
+            "retained",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout.contains("saved-plan"));
+    assert!(stdout.contains("native_plan_refused"));
+    assert_eq!(stdout.matches("error schema_change_blocked:").count(), 32);
+    assert_eq!(stdout.lines().count(), 34);
+    assert!(stdout.contains(r"Review\nold\u{1b}[31m schema\u{202e}"));
+    assert!(!stdout.contains(['\u{1b}', '\u{202e}']));
+    assert!(stdout.contains("… (schemas/example.pg)"));
+    assert!(stdout.contains("4 more diagnostics omitted"));
+    api.assert_complete();
+}
+
+#[test]
+fn managed_plan_expiry_explains_the_reason_without_fetching_again() {
+    for (state, reason, explanation) in [
+        (
+            "failed",
+            "insufficient_credential_lifetime",
+            "credential had too little time",
+        ),
+        (
+            "expired",
+            "first_attempt_deadline_elapsed",
+            "time limit for the first preview attempt expired",
+        ),
+    ] {
+        let temp = tempdir().unwrap();
+        let mut expired = managed_preview(state);
+        expired["data"]["failure_code"] = "native_intent_expired".into();
+        expired["data"]["failure_detail"] = serde_json::json!({"reason":reason});
+        let api = lifecycle_fixture(vec![IntentReply::json(200, expired)]);
+        write_managed_target(temp.path(), &api.origin);
+        let output = managed_cli(temp.path(), &api.origin)
+            .args([
+                "plan",
+                "--rev",
+                MANAGED_REVISION,
+                "--idempotency-key",
+                "retained",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains(explanation)
+        );
+        assert_eq!(api.workflow_requests().len(), 1);
+        api.assert_complete();
     }
 }
 

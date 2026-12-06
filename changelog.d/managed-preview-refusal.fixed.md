@@ -1,0 +1,1 @@
+- Managed `cluster plan` now shows authorized diagnostics when replaying a failed preview and explains expiry when the service supplies a reason.
