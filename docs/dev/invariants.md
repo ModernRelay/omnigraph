@@ -108,7 +108,9 @@ five more changes like this one?**
    through strings, transport flags, global state, or side tables.
    Expressions and parameter declarations retain the compiler's type.
    Numeric comparison conversions are explicit Cast nodes; execution and scan
-   pushdown never select a domain from values. The internal exact integer
+   pushdown never select a domain from values. A Cast over a literal is
+   evaluated from the literal's members as written, never by casting the
+   literal's array at its unified type. The internal exact integer
    carrier cannot appear in a declared property, parameter or public result.
    Mutation statements retain the compiler-selected node or edge target;
    execution does not choose again when both namespaces contain the same name.
