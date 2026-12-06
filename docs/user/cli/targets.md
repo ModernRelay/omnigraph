@@ -51,8 +51,8 @@ a direct graph may not.
 Names match `[A-Za-z][A-Za-z0-9_.-]*` and are case-sensitive. The
 [JSON Schema](operator-config.schema.json) describes the fields;
 `omnigraph config validate` also checks references and cross-field constraints.
-The whole document must be valid, including unselected entries. Unknown fields,
-versions, duplicate keys, YAML tags, anchors, aliases, merge keys and implicit null defaults refuse.
+The whole document must be valid, including unselected entries. Duplicate keys, YAML tags, anchors, aliases, merge
+keys and implicit null defaults refuse; on [compatibility](#compatibility), other versions and unknown fields.
 
 Organization IDs contain 1–128 ASCII letters, digits, underscores or hyphens;
 cluster IDs and incarnations use the same characters with a 256-character limit.
@@ -120,20 +120,16 @@ may remove one terminal LF or CRLF; environment values must contain only the
 token. Installation does not verify server acceptance or establish the principal
 of an opaque standalone token. A new invocation can observe source rotation.
 
-Exec uses an absolute executable path and argv, never a shell. Timeout is
-`1s`–`120s`, default `30s`; stdout and stderr are each bounded to 64 KiB.
-The helper receives one version-1 JSON request on stdin with purpose, endpoint,
-`interactive: false` and applicable identity constraints. It returns one object
-with `version: 1`, `credential: {type: bearer, token: ...}` and optional RFC 3339
-`expires_at`. Unknown fields, expired results and unsupported types refuse.
-Expiry is rechecked before authenticated dispatch, including after discovery.
-Renewal can precede submission but never replay a mutation. Managed control and
-data credentials have independent expiry times.
-Without expiry the result is not cached across invocations. Timeout terminates
-the helper process group; stderr is not echoed in routine errors.
-Output cannot change routing or prove identity. Helpers inherit the process
-environment and are trusted programs, not sandboxed plugins. Inspection and
-validation never execute them.
+Exec uses an absolute executable path and argv, never a shell. Timeout is `1s`–`120s`, default `30s`; stdout and
+stderr are each bounded to 64 KiB. The helper receives one version-1 JSON request on stdin with purpose, endpoint,
+`interactive: false` and applicable identity constraints. It returns one object with `version: 1`,
+`credential: {type: bearer, token: ...}` and optional RFC 3339 `expires_at`. Unknown fields, expired results and
+unsupported types refuse.
+Expiry is rechecked before authenticated dispatch, including after discovery. Renewal can precede submission but never
+replay a mutation. Managed control and data credentials have independent expiry times. Without expiry the result is
+not cached across invocations. Timeout terminates the helper process group; stderr is not echoed in routine errors.
+Output cannot change routing or prove identity. Helpers inherit the process environment and are trusted programs, not
+sandboxed plugins. Inspection and validation never execute them.
 
 The exec adapter currently requires Unix process-group support; other platforms
 refuse it rather than launch a helper without bounded cancellation.
@@ -279,43 +275,47 @@ separators refuse. TLS verifies certificates and hostnames with system roots by 
 `mode: replace` replaces destination roots. There is no insecure mode.
 
 Proxy defaults to `{mode: direct}`, ignoring ambient proxy variables.
-`{mode: url, url: http://proxy.example.com:8080}` selects a proxy explicitly;
-`{mode: environment}` opts into captured variables. HTTPS uses
-`https_proxy`/`HTTPS_PROXY`; loopback HTTP uses lowercase `http_proxy` only.
-Conflicting spellings refuse. `no_proxy`/`NO_PROXY` supports `*`, exact hosts/IPs
-and leading-dot DNS suffixes with optional ports; CIDR is unsupported.
-Empty proxy values mean direct; bracket IPv6 literals in bypass entries.
-`ALL_PROXY` is unsupported. Proxy URLs accept only HTTP/HTTPS and forbid credentials, non-root paths,
-queries and fragments. Version 1 rejects custom destination CA plus HTTPS proxy.
-HTTP CONNECT proxies support custom destination CAs. Identity-provider
-traffic does not inherit API transport settings.
+`{mode: url, url: http://proxy.example.com:8080}` selects a proxy explicitly; `{mode: environment}` opts into captured variables. HTTPS
+uses `https_proxy`/`HTTPS_PROXY`; loopback HTTP uses lowercase `http_proxy` only. Conflicting spellings refuse.
+`no_proxy`/`NO_PROXY` supports `*`, exact hosts/IPs and leading-dot DNS suffixes with optional ports; CIDR is
+unsupported. Empty proxy values mean direct; bracket IPv6 literals in bypass entries. `ALL_PROXY` is unsupported.
+Proxy URLs accept only HTTP/HTTPS and forbid credentials, non-root paths, queries and fragments. Version 1 rejects
+custom destination CA plus HTTPS proxy. HTTP CONNECT proxies support custom destination CAs. Identity-provider traffic
+does not inherit API transport settings.
 
 Standalone requests stay within the selected endpoint prefix. Requests cannot
 borrow credentials from, or carry the parent's token into, a more-specific
 registered endpoint. Targets at the same root do not override the selected
 owner. These boundaries are captured for the invocation.
 
-Version 1 does not support other cloud-direct targets, catalogue targets, Unix sockets,
-mTLS, tunnels or arbitrary private identity-provider transport. Server storage
-and deployment retain separate contracts. This rewrite does not qualify BYOC
-private routes or workload federation. Managed and standalone targets share
-served graph operations subject to capabilities and policy; maintenance, schema
-changes and direct-root administration keep their storage restrictions. Remote
-failures never trigger direct storage fallback.
-The old standalone `--target og_catalog` shorthand is not a built-in target;
-catalogue reads through a registered server still use `--graph og_catalog`.
+Version 1 does not support other cloud-direct targets, catalogue targets, Unix sockets, mTLS, tunnels or arbitrary
+private identity-provider transport. Server storage and deployment retain separate contracts. This rewrite does not
+qualify BYOC private routes or workload federation. Managed and standalone targets share served graph operations
+subject to capabilities and policy; maintenance, schema changes and direct-root administration keep their storage
+restrictions. Remote failures never trigger direct storage fallback. The old standalone `--target og_catalog`
+shorthand is not a built-in target; catalogue reads through a registered server still use `--graph og_catalog`.
 
 ## Read aliases
 
-An alias has `target`, `query`, optional `params`, and required explicit `graph`
-for multi-graph targets. A direct-graph alias must omit `graph`, but execution
-still refuses because the stored-query registry is served-only. Aliases never
-inherit `default_graph`, contain source code or mutate data. Caller target/graph
-overrides refuse. Aliases use their target's authentication; managed aliases keep
-the target's pinned profile. `--params`
-and `--params-file` must contain a JSON object. Its fields shallowly replace
-defaults as typed values, never source interpolation. Arrays, scalars and null
-are refused. Alias `args` and `format` fields and positional arguments are unsupported.
+An alias has `target`, `query`, optional `params`, and required explicit `graph` for multi-graph targets. A
+direct-graph alias must omit `graph`, but execution still refuses because the stored-query registry is served-only.
+Aliases never inherit `default_graph`, contain source code or mutate data. Caller target/graph overrides refuse.
+Aliases use their target's authentication; managed aliases keep the target's pinned profile. `--params` and
+`--params-file` must contain a JSON object. Its fields shallowly replace defaults as typed values, never source
+interpolation. Arrays, scalars and null are refused. Alias `args`/`format` fields and positional arguments are unsupported.
+
+## Compatibility
+
+`version` is the file's compatibility contract; the `omnigraph-config` crate is its one reader. A reader refuses a
+`version` it does not read before any other rule, naming the version it reads, and ignores fields it does not know at
+any depth, so a field a newer release added does not break an older one. A change an older reader must understand,
+such as a new target kind or provider or a new meaning for a field, changes `version`; a field it can skip does not.
+`config validate` refuses and names each unknown field. So does every command that rewrites the file
+(`target add/refresh/remove`, `login --create-profile`, `config rename-*`, M2M application profiles), before any
+change, as it would drop them, as does a target piped to `target add`. Update the CLI or remove the fields. Fields of
+earlier formats (`operator`, `connections`, `servers`, `default_auth`, `credential`, `connection`) are retired, not
+unknown, and always refuse. The [JSON Schema](operator-config.schema.json) describes version 1 as `config validate`
+checks it.
 
 ## Upgrade from the old format
 

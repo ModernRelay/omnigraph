@@ -7120,18 +7120,15 @@ fn target_list_and_inspect_have_the_same_versioned_binding() {
     assert_eq!(shown["target"]["uri"], "file:///data/dev.omni");
     assert_eq!(&shown["target"], local);
     assert_eq!(shown["identity"]["status"], "unknown");
-    // Every inspection names its operator home by digest; only a server
-    // target has the binding digest a Studio link carries.
-    assert!(shown["home"].as_str().unwrap().starts_with("sha256:"));
-    assert!(shown.get("binding").is_none(), "{shown}");
     let server = parse_stdout_json(&output_success(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
             .args(["target", "inspect", "staging", "--json"]),
     ));
-    assert_eq!(&server["target"], &list["staging"]);
-    assert_eq!(server["home"], shown["home"]);
-    assert!(server["binding"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(
+        server,
+        json!({"name": "staging", "target": list["staging"]})
+    );
     let missing = output_failure(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
@@ -7255,20 +7252,23 @@ impl FakeOpeners {
     }
 }
 
-/// `studio` validates a server target offline and hands the platform one
-/// link, which names the target, the `--graph` given and the digests
-/// `target inspect --json` reports; it reads no credential. On other Unix
-/// desktops the link goes to the program Studio's registered desktop entry
-/// runs, never to `xdg-open`, so a browser on `PATH` cannot stand in for
-/// Studio. Without anything that opens Studio's links it prints the link and
-/// refuses with `studio_unavailable`. Direct and managed targets refuse
-/// before the platform is asked or any endpoint contacted.
+/// `studio` reads a server or managed target offline and hands the platform
+/// one link, which names the graph (`--graph`, else the target's
+/// `default_graph`) by its address: a server's endpoint, or a managed
+/// target's control plane, organization, cluster and incarnation. It reads no
+/// credential. On other Unix desktops the link goes to the program Studio's
+/// registered desktop entry runs, never to `xdg-open`, so a browser on `PATH`
+/// cannot stand in for Studio. Without anything that opens Studio's links it
+/// prints the link and refuses with `studio_unavailable`. A direct target,
+/// and a target with no graph to name, refuse before the platform is asked
+/// or any endpoint contacted.
 #[cfg(unix)]
 #[test]
-fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
+fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     probe.set_nonblocking(true).unwrap();
     let endpoint = format!("https://{}", probe.local_addr().unwrap());
+    let encoded = |url: &str| url.replace(':', "%3A").replace('/', "%2F");
     let temp = tempdir().unwrap();
     let absent = temp.path().join("absent");
     let document = format!(
@@ -7278,23 +7278,13 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
          local:\n    kind: server\n    endpoint: 'http://127.0.0.1:9'\n    auth: {{provider: anonymous}}\n  \
          scratch:\n    kind: direct\n    scope: graph\n    uri: 'file://{graph}'\n  \
          managed:\n    kind: managed\n    profile: work\n    cluster_id: c\n    cluster_incarnation: i\n    \
-         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n",
+         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n  \
+         control:\n    kind: managed\n    profile: work\n    cluster_id: c2\n    cluster_incarnation: i2\n",
         graph = absent.join("graph.omni").display(),
     );
-    let homes: Vec<_> = (0..2)
-        .map(|_| {
-            let home = tempdir().unwrap();
-            fs::write(home.path().join("config.yaml"), &document).unwrap();
-            home
-        })
-        .collect();
-    let inspect = |home: &std::path::Path, name: &str| {
-        parse_stdout_json(&output_success(
-            cli()
-                .env("OMNIGRAPH_HOME", home)
-                .args(["target", "inspect", name, "--json"]),
-        ))
-    };
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("config.yaml"), &document).unwrap();
+    let home = home.path();
     let opened = |openers: &FakeOpeners, link: &str| {
         let expected: Vec<Vec<String>> = if cfg!(target_os = "macos") {
             vec![vec![
@@ -7322,44 +7312,43 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     };
 
     let installed = FakeOpeners::new(StandInStudio::Installed);
-    let mut links = Vec::new();
-    for home in &homes {
-        let output =
-            output_success(&mut installed.studio(home.path(), &["--target", "staging", "--json"]));
-        let report = parse_stdout_json(&output);
-        let inspected = inspect(home.path(), "staging");
-        let (binding, home_digest) = (
-            inspected["binding"].as_str().unwrap(),
-            inspected["home"].as_str().unwrap(),
-        );
-        let link =
-            format!("omnigraph-studio://open?target=staging&binding={binding}&home={home_digest}");
+    let staging = format!(
+        "omnigraph-studio://graph?server={}&graph=knowledge",
+        encoded(&format!("{endpoint}/graph"))
+    );
+    let managed = format!(
+        "omnigraph-studio://graph?api={}&organization=org&cluster=c&incarnation=i&graph=notes",
+        encoded(&endpoint)
+    );
+    for (args, target, graph, link) in [
+        (
+            vec!["--target", "staging"],
+            "staging",
+            "knowledge",
+            &staging,
+        ),
+        (
+            vec!["--target", "managed", "--graph", "notes"],
+            "managed",
+            "notes",
+            &managed,
+        ),
+    ] {
+        let report = parse_stdout_json(&output_success(
+            &mut installed.studio(home, &[args.as_slice(), &["--json"]].concat()),
+        ));
         assert_eq!(
             report,
-            json!({"protocol": 1, "target": "staging", "binding": binding, "home": home_digest, "link": link})
+            json!({"protocol": 2, "target": target, "graph": graph, "link": link})
         );
-        opened(&installed, &link);
-        links.push((binding.to_owned(), home_digest.to_owned()));
+        opened(&installed, link);
     }
-    // The same target in another home: the same binding, another home.
-    assert_eq!(links[0].0, links[1].0);
-    assert_ne!(links[0].1, links[1].1);
-
-    // `--graph` rides in the link; an anonymous server opens too, with its
-    // own binding.
-    let home = homes[0].path();
-    let report = parse_stdout_json(&output_success(
-        &mut installed.studio(home, &["--target", "local", "--graph", "notes", "--json"]),
-    ));
-    let local = inspect(home, "local");
-    assert_ne!(local["binding"], links[0].0.as_str());
-    let link = format!(
-        "omnigraph-studio://open?target=local&binding={}&home={}&graph=notes",
-        local["binding"].as_str().unwrap(),
-        links[0].1
-    );
-    assert_eq!(report["link"], link.as_str());
-    opened(&installed, &link);
+    // Without --json the link is the only line on stdout.
+    let output =
+        output_success(&mut installed.studio(home, &["--target", "local", "--graph", "notes"]));
+    let link = "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A9&graph=notes";
+    assert_eq!(stdout_string(&output), format!("{link}\n"));
+    opened(&installed, link);
 
     // Without Studio the link is still printed, and nothing else is run. A
     // handler named without a desktop entry to run leaves the generic opener
@@ -7377,14 +7366,7 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
             refusal["install"],
             "https://github.com/ModernRelay/omnigraph-studio/releases"
         );
-        assert_eq!(
-            refusal["link"],
-            format!(
-                "omnigraph-studio://open?target=staging&binding={}&home={}",
-                links[0].0, links[0].1
-            )
-            .as_str()
-        );
+        assert_eq!(refusal["link"], staging.as_str());
         let calls = missing.take_calls(1);
         let asked = if cfg!(target_os = "macos") {
             "open"
@@ -7400,17 +7382,18 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     }
 
     let inline = absent.join("inline.omni");
-    for target in ["scratch", "managed", inline.to_str().unwrap()] {
+    for (target, code) in [
+        ("scratch", "target_kind_unsupported"),
+        (inline.to_str().unwrap(), "target_kind_unsupported"),
+        ("local", "graph_required"),
+        ("control", "graph_required"),
+    ] {
         let output = installed
             .studio(home, &["--target", target, "--json"])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{target}: {output:?}");
-        assert_eq!(
-            parse_stdout_json(&output)["code"],
-            "target_kind_unsupported",
-            "{target}"
-        );
+        assert_eq!(parse_stdout_json(&output)["code"], code, "{target}");
         assert!(installed.take_calls(0).is_empty(), "{target}");
     }
     assert!(!absent.exists(), "a direct target's storage was touched");

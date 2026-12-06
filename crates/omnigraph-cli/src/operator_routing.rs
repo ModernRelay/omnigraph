@@ -1156,7 +1156,9 @@ pub(crate) fn rename(
     let bindings_path = input.auth_state_path()?;
     let before_config = crate::operator::read_operator_file(&path, "operator configuration")?
         .ok_or_else(|| eyre!("operator configuration is missing"))?;
-    let mut config = schema::parse(&before_config, path.parent().unwrap())?;
+    // A rename rewrites the file from the types this CLI knows, so a field it
+    // does not know refuses before any change rather than being dropped.
+    let mut config = schema::parse_file_strict(&before_config, &path)?;
     let (before_bindings, mut state) = binding_state(&path, &bindings_path)?;
     let owner_move = match kind {
         Rename::Profile => {
@@ -1192,7 +1194,7 @@ pub(crate) fn rename(
         }
     }
     let after_config = yaml_serde::to_string(&config)?;
-    schema::parse(&after_config, path.parent().unwrap())?;
+    schema::parse_strict(&after_config, path.parent().unwrap())?;
     let journal = RenameJournal {
         before_config,
         after_config,
