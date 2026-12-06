@@ -492,6 +492,15 @@ Full rules: [queries](../user/queries/index.md),
    refused with `overwrite`. Every JSONL door answers one report: how the load
    ended, counts per type, the commit, the rejected records by line, the
    index states and stage timings.
+9. `write:9` A write reads and writes only the cells it assigns. A Blob cell
+   of a row it rewrites without assigning it keeps its stored value as
+   stored, whatever the write's shape (a statement beside others on the
+   type, a `blob put` or `blob clear` of another cell, a branch merge's row
+   effects): a stored external reference keeps its descriptor, the URI and
+   the range it names, and its object is never authorized, probed or read
+   for the write, so neither the external Blob policy nor the object's
+   presence decides it; a managed value is neither read nor rewritten
+   `G17`.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 
@@ -677,6 +686,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
+| `G17` | `write:9` | A stored external reference that names its whole object is kept unread on every path. A managed value the write does not assign, in a row it rewrites, is read and rewritten and counts toward `write_max_bytes`, so for a large one the byte limit depends on the write's shape. A row rewrite through the keyed upsert writer that would carry a stored ranged external reference is refused before any effect, naming the cell, since that writer would store the whole object; an update alone that assigns no Blob keeps it | Lance's merge-insert carries no stored descriptor as it is: lance-format/lance#9984, or a preserve option on its refill; [blob](blob.md) |
 
 ## Decisions
 

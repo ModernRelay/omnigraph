@@ -7,7 +7,7 @@ implementation: partial
 authors:
   - OmniGraph maintainers
 created: 2026-08-09
-updated: 2026-10-11
+updated: 2026-12-03
 discussion: null
 supersedes: []
 superseded_by: []
@@ -575,19 +575,16 @@ be moved into a new one. The write therefore replaces the whole row through the
 keyed update path, with a full-schema source and the whole-row merge-insert, and
 carries every untouched Blob cell by value under the rule a `.gq` `update`
 already follows. A managed sibling is re-materialized byte-identical through the
-one batched `read_blobs` call. An external sibling is admitted by the graph's
-current external-Blob policy, read, and stored as managed bytes: Lance's
-merge-insert writes with default `WriteParams`, which refuse an external URI
-outside the dataset's own bases, so the reference cannot be re-sent as one.
-Under a denying policy the write fails with `StoredExternalBlobDenied` naming
-the sibling. A row holding two external cells under a denying policy therefore
-cannot have one of them replaced or cleared alone. The V1 escape is a `merge`
-load of the whole row, which replaces a node or an edge from its input without
-reading its stored cells; for a node, a `.gq` `update` that assigns both cells
-also works, while an edge has no `.gq` `update` (T16). Keeping a sibling's reference needs a Lance
-merge-insert that accepts the external mode and outside-base admission of
-`WriteParams`, plus a surface guard; that belongs to the descriptor-preserving
-item of Phase 4, not to Phase 3.
+one batched `read_blobs` call. An external sibling keeps its descriptor and is
+never authorized, probed or read, whatever the graph's current external-Blob
+policy: the keyed writer hands its stored URI back to Lance's merge-insert,
+which Lance 15 lets the engine build with `WriteParams`
+(`MergeInsertBuilder::with_params`, `allow_external_blob_outside_bases`), so
+it stores the same descriptor. That merge-insert cannot store a range in the
+column (it stores the whole object), so a write that would carry a ranged
+external sibling is refused, naming it; a `merge` load of the whole row
+replaces it without reading its stored cells, and for a node so does a `.gq`
+`update` that assigns it, while an edge has no `.gq` `update` (T16).
 
 The raw managed payload limit is the session's `write_max_bytes` (32 MiB by
 default, at most 32 MiB), inclusive, counted in payload bytes. The engine
@@ -1031,9 +1028,7 @@ and run with at most eight concurrent metadata requests. Scalar table
 preparation may precede this plan; admission still completes before any external
 payload read, recovery arm, target HEAD or branch-ref movement, or graph-visible
 effect. A predicate mutation that carries an existing persisted external
-descriptor discovers it through bounded materialization scans: equivalent
-spellings deduplicate within each scan batch, but a source may be probed again
-in a later batch. A malformed, disallowed, missing, or unreadable object fails
+descriptor neither admits, probes nor reads it (§4.3). A malformed, disallowed, missing, or unreadable object fails
 loudly before its batch can stage a payload-bearing effect. Cost tests include
 external references so the implementation cannot regress to a new registry and
 sequential HEAD per row.
@@ -1325,7 +1320,7 @@ depends on typed code and fields, not an opaque Lance string.
 | Non-Blob property, invalid selector, non-nullable clear | `bad_request` | 400 |
 | Branch and snapshot together / snapshot on write | `bad_request` | 400 |
 | Disallowed or malformed external URI | `bad_request` with policy reason | 400 |
-| Update must carry a stored external reference the graph's policy refuses | `StoredExternalBlobDenied`, naming type, id, and property | 400 |
+| Row rewrite would carry a stored ranged external reference, which merge-insert would widen | `bad_request`, naming type, id, and property | 400 |
 | External source missing/unreadable | typed external source error | 424 Failed Dependency; never generic 500 |
 | Upload/rewrite budget exceeded | `resource_limit` with limit/observed | 413 |
 | PUT body is not `application/octet-stream` | route refusal before the body is read | 415 |
@@ -1438,13 +1433,11 @@ The implementation extends existing owners before creating new fixtures, per
   `consistency.rs` and `merge_fast_forward.rs`. `writes.rs` owns the put's
   bound: an exact-limit put is accepted at the default and under a lowered
   `write_max_bytes`, one more byte is refused as `Blob write payload bytes`, and
-  a carried sibling shares the payload allowance. It owns the sibling carry rule
-  too: an external sibling becomes managed under an admitting policy (visible
-  through `stat`), fails with `StoredExternalBlobDenied` naming the sibling under
-  a denying one, and on a row with two external cells under a denying policy a
-  PUT or clear of either is refused, for a node and for an edge, while a
-  `merge` load of the whole row succeeds for both and a `.gq` update assigning
-  both cells succeeds for the node.
+  a carried managed sibling shares the payload allowance. It owns the sibling
+  carry rule too: an external sibling keeps its descriptor unread under an
+  admitting and a denying policy, its object deleted, for a node and for an
+  edge, and a `merge` load of the whole row and a `.gq` update assigning both
+  cells replace both without reading them.
 - Phase 3 extends the existing Mutation rendezvous owner: a competing write
   forces fresh If-Match evaluation and a re-carry of the siblings from the fresh
   base within the bounded attempt count, a post-publication write cannot alter
@@ -1938,6 +1931,22 @@ publisher architecture.
 
 ## Decision log
 
+- 2026-12-03: A write keeps a stored external reference it does not assign,
+  unread, whatever its shape or the graph's policy (#1274): Lance 15's
+  `MergeInsertBuilder::with_params` lets every keyed writer store the carried
+  URI as the same descriptor. Lance 15's merge-insert stores a range as the
+  whole object, so a row rewrite that would carry a ranged reference is
+  refused instead; carrying a managed sibling still reads and rewrites it.
+  `StoredExternalBlobDenied` is removed. Superseded: §4.3's "An external
+  sibling is admitted by the graph's current external-Blob policy, read, and
+  stored as managed bytes", its sentences on `StoredExternalBlobDenied` and on a
+  row holding two external cells under a denying policy, and its "Keeping a
+  sibling's reference needs a Lance merge-insert that accepts … not to Phase
+  3."; §7.2's "A predicate mutation that carries an existing persisted
+  external descriptor discovers it through bounded materialization scans: …
+  probed again in a later batch."; §11's `StoredExternalBlobDenied` row; and
+  §12.2's sentence on the sibling carry rule (an external sibling becoming
+  managed, or refused under a denying policy).
 - 2026-10-11: Phase 3 is implemented: the engine writes (#908), `PUT` and
   `DELETE /blob` (#922) and `blob put` / `blob clear` (#928). The Phase 4
   benchmark waits for a harness that can drive Blob reads and export, which are

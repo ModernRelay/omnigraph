@@ -59,7 +59,7 @@ The write envelope is bounded before staging. Keyed work is limited to 8,192 ret
 
 ## Blob and index behavior
 
-External Blob references pass the graph's deny-by-default source policy. Overwrite may retain an allowed reference; keyed modes materialize selected external bytes within the same bounded preflight. See [blob.md](blob.md).
+External Blob references pass the graph's deny-by-default source policy. Overwrite may retain an allowed reference; keyed modes materialize the external bytes a record supplies within the same bounded preflight, and keep a stored reference a write carries unread. See [blob.md](blob.md).
 
 Load publishes logical data only. Declared physical indexes are derived and reconciled by `ensure_indices` or `optimize`; ingestion does not synchronously train ANN or FTS indexes.
 
