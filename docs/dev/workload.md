@@ -1,20 +1,14 @@
 # The work
 
-**Audience:** everyone who designs or reviews a change to Omnigraph
-**Authority:** a dated hypothesis of the work Omnigraph is built for, what
-that work asks of the shared state, and the evidence for and against it; what
-each operation promises is in [the contract](contract.md)
-**Written for:** agents first. Designs are checked against this page, so
-precision comes before ease of reading. People start at
-[For human readers](#for-human-readers)
+This is the workload hypothesis used to evaluate changes to Omnigraph. Start
+with the [plain-language summary](#for-human-readers), then use the tables
+for estimates, design targets and evidence. [The contract](contract.md)
+defines what each operation promises.
 
 ## Editing this page
 
-A database is an observable contract, implemented by physical mechanisms,
-serving a distribution of work ([systems](systems.md)). This page is the
-third of the three: the distribution of work Omnigraph is optimized for.
-[The contract](contract.md) is the first. The mechanisms follow from the two
-and live in the area guides, never here.
+Use the [system evaluation method](systems.md) to distinguish a workload
+estimate from an implementation choice.
 
 - **Describe the work, not the engine.** Derive every row from what agents,
   people and programs do to a shared model, never from what Omnigraph has
@@ -49,9 +43,7 @@ and live in the area guides, never here.
 
 ## For human readers
 
-This section is for a person who reads the hypothesis for the first time. It
-is written in ASD-STE100 Simplified Technical English. If this section and a
-table in a later section are different, the table is correct.
+The tables give the exact assumptions and estimates.
 
 Omnigraph is made for one type of work. In this work, many agents share one
 typed model of a domain. They read the model, change it, and use it to

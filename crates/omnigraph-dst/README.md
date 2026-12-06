@@ -1,14 +1,11 @@
 # omnigraph-dst
 
-Deterministic simulation testing for omnigraph. One **universe** = one seeded,
-single-threaded, in-memory world driving a real `Omnigraph` through its
-production write path. Everything — scheduler tie-breaks, identity (ULIDs),
-the wall clock, the workload, storage faults, crash timing — derives from one
-root seed, so a failing seed replays exactly (compared at report grain; see
-Deferred work) — in the pinned suite and the deterministic nightly arms. The
-`wild` concurrent arms and the real-process-death instruments (lane B, defined
-under Failure models below) deliberately trade exact replay for real timing;
-their failures are evidence (seed row, oplog, judge dump), not transcripts.
+A simulation runs the Omnigraph write path on one seeded, single-threaded,
+in-memory graph. In the pinned suite and deterministic nightly tests, the same
+seed reproduces the same report. The seed controls the scheduler, IDs, clock,
+workload, storage faults and crash timing. For concurrent `wild` runs and real
+process crashes, use the recorded seed, operation log and judge dump to
+investigate a failure. Their timing can vary between runs.
 
 The engine keeps only three passthrough seams (`omnigraph::dst_ids`,
 `omnigraph::dst_clock`, `omnigraph::dst_gate`); this crate owns everything
@@ -103,7 +100,7 @@ Three distinct instruments, complementary — none subsumes another:
    each verb needs a workload that reaches its supported methods. Seeded
    engine-effect failures use existing pre-publication decision seams.
    Lance-call weather retains the semantic oracles but is outside strict replay.
-2. **Crash-window hunt**: a named failpoint (53 in `catalog::CRASH_WINDOWS`)
+2. **Crash-window hunt**: a named failpoint from the [crash-window catalog](src/catalog.rs)
    armed at a seeded op index. Aimed — guarantees a specific dangerous
    moment is exercised.
 3. **Crash-state enumeration** (ALICE-style): kill at completion #k for
@@ -120,8 +117,8 @@ and `tests/integration/lane_b.rs`.
 ## Fault axes
 
 - **Crash windows**: `Scenario::crash_at` arms a named engine failpoint at a
-  seeded op index. The ignored `dst_hunt_crash_window_sweep` test sweeps the
-  53 windows in `catalog::CRASH_WINDOWS`. A window
+  seeded op index. The ignored `dst_hunt_crash_window_sweep` test sweeps
+  `catalog::CRASH_WINDOWS`. A window
   inside `cleanup`'s per-table pass defers that table instead of failing the
   op; the universe records `deferred:<window>@op<i>` and runs the obligation
   pass a crashed cleanup gets. A window whose precondition is an earlier

@@ -113,6 +113,11 @@ History proof follows the source's chain one `read_version` link at a time,
 reading each version's transaction record and opening its parent version,
 within a 1,024-version limit. Missing or unprovable history falls back.
 
+The merge-input tag retains the captured source pin. A later write to the
+same source table leaves the proof valid. Under the final gates,
+`revalidate_proven_pure_insert_source` refuses a missing table or a change to
+its identity, dataset path or native branch ref.
+
 The route stages bounded immutable fragments, then commits the same certified
 filter-bearing Update shape. It performs no target MergeInsert join or target
 ID preflight. The marker is not a signature and raw Lance writers remain

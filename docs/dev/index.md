@@ -1,12 +1,11 @@
 # Developer guide
 
-These pages describe the system that exists now: its architecture, invariants,
-change boundaries, and test ownership. Design history and proposals belong in
-[RFCs](../rfcs/); user behavior belongs in the [user guide](../user/).
+Use these guides to find which component owns a guarantee and which suite tests it.
+For supported commands and operator instructions, see the [user guide](../user/).
 
 ## Before every change
 
-1. Read [Architectural invariants](invariants.md).
+1. Read [the contract](contract.md) and [architectural invariants](invariants.md).
 2. Use the domain map in [Lance alignment](lance.md), read the complete
    upstream pages relevant to the task, then read the matching
    [compatibility fences](lance-fences.md).

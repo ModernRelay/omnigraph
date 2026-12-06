@@ -16,14 +16,15 @@ blocked_on: []
 
 # RFC: Short descriptive title
 
-Delete every instruction paragraph when it has been answered. Keep the RFC
-focused on the decision and evidence; implementation walkthroughs belong in
-developer docs unless they are necessary to define the contract.
+Replace the prompts with the decision and its evidence. Link to developer
+guides for implementation walkthroughs.
 
 ## Summary
 
-State the decision in one or two paragraphs. Name the behavior or contract that
-will exist if accepted and the boundary that will not change.
+State the decision in one or two paragraphs. Name the observable behavior
+and its boundaries. Include the required `Contract:` line identifying which
+statements this RFC keeps, closes, decides or changes.
+[How to cite the contract](../dev/contract.md#citing)
 
 ## Motivation
 
@@ -41,7 +42,7 @@ changes the contract.
 
 Specify the durable architecture, data or protocol shapes, authority boundaries,
 and important sequencing. Separate inherited Lance behavior from behavior
-OmniGraph adds.
+Omnigraph adds.
 
 ## Invariants
 
@@ -62,7 +63,7 @@ liability that ruled each one out.
 ## Evidence and tests
 
 Name existing test owners to extend, new evidence that is genuinely required,
-fixed acceptance thresholds, and upstream surfaces that were surveyed. Follow
+fixed acceptance thresholds, and upstream interfaces or behavior you checked. Follow
 [the testing map](../dev/testing.md) and, for Lance-dependent work,
 [the Lance reading protocol](../dev/lance.md).
 

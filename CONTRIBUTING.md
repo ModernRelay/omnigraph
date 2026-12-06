@@ -1,33 +1,21 @@
 # Contributing
 
-Thanks for your interest in OmniGraph. This page is the practical how-to; the
-rules and decision authority behind it live in [GOVERNANCE.md](GOVERNANCE.md).
+Start with an existing GitHub issue or use one of the forms below. Maintainers
+triage reports, accept changes, and decide when a design needs an RFC.
+[Governance](GOVERNANCE.md) describes those decisions.
 
 ## Start in the right place
 
-| I want to… | Go to | Notes |
-|---|---|---|
-| **Report broken existing functionality**, incorrect results, or a regression | **[Bug report](../../issues/new?template=bug_report.yml)** | Include a concrete reproduction. Maintainers review classification and decide acceptance. |
-| **Request a new capability or change to intended behavior or architecture** | **[Feature or design proposal](../../issues/new?template=feature_request.yml)** | Includes RFC ideas and amendments. Maintainers decide whether the same issue needs an RFC. |
-| **Fix something / implement a change** | **A pull request** | Must link an `accepted` issue or accepted RFC — unless it's trivial (below). |
-| **Report a security vulnerability** | **[SECURITY.md](SECURITY.md)** | Do **not** open a public Issue. |
+| What you want to do | Where to start |
+|---|---|
+| Report incorrect results, a regression, or another bug | [Bug report](https://github.com/ModernRelay/omnigraph/issues/new?template=bug_report.yml) |
+| Propose a capability, behavior change, or RFC amendment | [Feature or design proposal](https://github.com/ModernRelay/omnigraph/issues/new?template=feature_request.yml) |
+| Implement a change | Open a PR against an accepted issue or accepted RFC. [Small corrections](#when-can-i-just-open-a-pr) can go straight to a PR. |
+| Report a vulnerability | [Report it privately](SECURITY.md). |
 
-GitHub Discussions are not used — Issues are the only inbound channel.
-
-Choose one form for the underlying problem; a suggested fix does not turn a bug
-report into a feature proposal. If an issue already covers the problem or idea,
-add details there. If unsure which form applies, describe the behavior and
-expectation once; maintainers review its classification during triage.
-
-Both forms automatically apply `needs-triage`. The bug form also applies `bug`,
-and the feature or design proposal form applies `feature`. These initial labels
-do not imply acceptance; maintainers can correct them during triage.
-
-An RFC is a later design step, not a separate intake form. Wait for maintainer
-agreement before writing one. Maintainers apply `needs-rfc` to the existing issue,
-which then tracks the RFC and implementation. Do not open a second issue for it.
-Implementation requires the RFC's explicit `status: accepted`; merging a draft
-does not accept it. See the [RFC process](docs/rfcs/README.md).
+If someone has already reported the problem, add your evidence to their issue.
+If a maintainer marks it `needs-rfc`, use that same issue to track the design.
+Implementation starts once the RFC has `status: accepted`. [RFC process](docs/rfcs/README.md)
 
 ### Bug reports
 
@@ -41,17 +29,11 @@ steps and commands. Maintainers decide whether an exception is appropriate.
 Running GQT before filing is optional because the runner requires a source
 checkout. If you ran it, include the command and failure output.
 
-A reproduction does not automatically accept a report; maintainers decide acceptance.
-
 ### When can I just open a PR?
-The **trivial fast-lane** — open directly, no prior issue/RFC needed, when the
-change is clearly broken-fixing with small blast radius and no design impact:
-typo and wording fixes, doc corrections, dependency bumps, comment fixes,
-obvious one-line CI tweaks. **If you cannot tell trivial from real, it is real
-— open the issue.** Anything more substantial needs a backing `accepted` issue
-or accepted RFC first, so the *why* is agreed before the *how* is reviewed. A PR
-that turns out to be non-trivial will be redirected — that's about process, not
-the merit of the change.
+
+Open a PR directly for a small correction with no design impact, such as a
+typo, documentation correction, dependency bump, or one-line CI fix. When the
+impact is unclear, open an issue first. [Change sizes](GOVERNANCE.md#change-sizes)
 
 ## Development
 
@@ -63,39 +45,23 @@ brew install protobuf                                  # macOS
 sudo apt-get install -y protobuf-compiler libprotobuf-dev   # Debian/Ubuntu
 ```
 
-The first clean build compiles the Arrow/Lance storage stack and can take many
-minutes depending on hardware and network cache state. For the shortest edit
-loop, check or test only the package you changed before running the workspace
-gate:
+Test the package you changed first. For example, to check an engine change
+and run its indexed traversal tests:
 
 ```bash
 cargo check -p omnigraph-engine --locked
 cargo test -p omnigraph-engine --test integration traversal_indexed::
 ```
 
-Substitute the owning package and existing test target; the coverage map in
-[`docs/dev/testing.md`](docs/dev/testing.md) identifies them. Before merging a
-non-trivial change, run the canonical feature-superset gate:
-
-```bash
-cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked \
-  --features omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-```
-
-The embedded and served GQT suites and the DST suite are excluded by name;
-their commands and process environments are listed in
-[`docs/dev/test-ownership.md`](docs/dev/test-ownership.md#commands).
-
-If you touch S3-backed flows, the CI model uses a local RustFS instance for
-integration tests.
+Before merging a substantial change, run the [workspace test gate](AGENTS.md#build-and-test).
+GQT and deterministic simulations have separate commands and environments.
+Use [test ownership](docs/dev/test-ownership.md#commands) to find them and the
+tests for the component you changed.
 
 ### OpenAPI spec
 
-`openapi.json` is a committed artifact generated from the Utoipa annotations in
-`crates/omnigraph-server`. CI never regenerates or commits it — it only checks
-for drift and fails the build if the committed copy disagrees with the source.
-When your change touches the server API surface, regenerate locally and commit
-the result in the same PR:
+When you change the server API, regenerate `openapi.json` from its Utoipa
+annotations and commit it with the change. CI checks for drift.
 
 ```bash
 OMNIGRAPH_UPDATE_OPENAPI=1 cargo test -p omnigraph-server --test integration openapi::openapi_spec_is_up_to_date
@@ -103,19 +69,14 @@ OMNIGRAPH_UPDATE_OPENAPI=1 cargo test -p omnigraph-server --test integration ope
 
 ### Cargo features
 
-`omnigraph-server` has an optional `aws` feature that pulls in the AWS
-Secrets Manager SDK for a bearer-token backend. Default builds omit it —
-most contributors never compile the AWS code path.
-
-When you touch `crates/omnigraph-server/src/auth.rs` or any AWS-conditional
-code, verify both configurations:
+If you change server authentication or AWS-specific code, test both the default
+build and the optional AWS Secrets Manager backend.
 
 ```bash
 cargo test -p omnigraph-server                  # default
 cargo test -p omnigraph-server --features aws   # AWS enabled
 ```
 
-CI runs both.
 
 ## Pull Requests
 

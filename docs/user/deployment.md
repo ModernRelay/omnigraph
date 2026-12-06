@@ -1,14 +1,10 @@
 # Deployment
 
-Omnigraph can keep a cluster on a local filesystem, S3-compatible object
-storage, or Azure Blob Storage. The server always boots from one cluster root
-and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
-`--require-all-graphs` when any blocked graph must fail startup.
-
-Servers use the v0.14 HTTP contract and open graph storage formats v14 to v20. The
-cluster ledger has a separate version. Fresh bootstrap creates ledger v5.
-Start with [Operating a cluster](clusters/index.md) to
-create and apply a deployment bundle.
+Run one server over an applied cluster root on a local filesystem, S3-compatible
+storage or Azure Blob Storage (preview). To create the root, follow
+[Operating a cluster](clusters/index.md#bootstrap-a-cluster). If you already have
+a cluster from an earlier release, check the [upgrade guide](operations/upgrade.md)
+before switching binaries.
 
 ## Binary
 
@@ -29,99 +25,76 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-service":"secret"}' \
     --bind 0.0.0.0:8080
 ```
 
-Use `GET /healthz` for process health and `GET /readyz` for readiness:
-`/readyz` reports `loading` (startup is still pending), `serving`,
-`degraded` (some graphs unavailable), `blocked` (none ready), or `draining`.
-It includes the applied `config_digest` it booted from
-(`booted_serving_digest`), the ledger revision, and `served_graph_count`,
-`ready_graph_count`, `loading_graph_count` and `blocked_graph_count`.
-Once its background probe has run it also reports `index_counts`, the declared indexes of the ready graphs' `main` counted by state ([index status](operations/index-status.md)).
-`served_graph_count` counts the whole registry. Graphs closed for a transition also
-contribute to `blocked_graph_count`. Readiness stays 503 while any graph is
-loading. Once startup finishes, it returns 200 when at least one graph is ready
-or the applied inventory is empty, and 503 when all graphs are unavailable or
-shutdown has begun. The listener opens after configuration and
-authorization validation. A serving admission claims each graph's `main` before making it writable. Healthy graphs become available
-as they finish loading, while readiness holds aggregate traffic until loading
-finishes. A nonempty cluster with no healthy graph exits with a
-startup error after its opening attempts finish. With `--require-all-graphs`,
-all graphs remain unavailable until every graph opens successfully; any failure
-stops the server. Wait for readiness before sending data requests: the printed
-listening address and `/healthz` confirm only that the listener is live.
+### Check readiness
 
-Readiness is unauthenticated and names no graph. Authorized `GET /graphs`
-returns one `graphs` list, including blocked entries, with each graph's `state`
-(`loading`, `ready`, `blocked`, `transitioning` or `stopping`), `read_available`, `write_available` and
-`action`. Availability describes the runtime, not the caller's permissions.
-Blocked entries include a sanitized `failure`: `invalid_configuration`,
-`invalid_policy`, `invalid_external_blob_policy`, `open_failed` or
-`invalid_stored_queries`. Details remain in server logs.
-`apply_correction_or_restart` means deploy corrected queries, policies or provider
-configuration, or restore damaged storage from a verified backup and restart.
-It never authorizes adopting a different graph identity. `wait_for_restart` means
-shutdown. `wait_for_startup` means the single startup admission is incomplete;
-it promises no retry time or additional open.
-`wait_for_transition` means that graph's admissions are closed while its owner
-finishes a transition. Wait for that owner, or restart if the transition was
-abandoned or expired; there is no promised retry time. Other ready graphs can
-continue serving and transitioning. Server-owned deployments activate schema and
-stored-query changes through this transition; a proved pre-effect refusal restores
-the unchanged views. See [live deployment](clusters/index.md#deploy-without-restarting).
-Ready entries use `none`. There is no separate `quarantined` list or automatic startup retry.
+Use `GET /healthz` to check that the process is listening. Send traffic when
+`GET /readyz` returns 200. Both routes work without credentials.
 
-`GET /cluster/deployments/{deployment_id}` reports `active` only when this process has installed
-the exact deployment and all its graph bindings are ready. Loading, blocked graphs,
-partial convergence and shutdown keep it false; a restart must verify its bindings
-again. Successful apply alone is not activation, which never rewrites the durable
-achieved result or receipt.
+| Readiness status | HTTP | Meaning |
+|---|---|---|
+| `loading` | 503 | Startup is still opening graphs. |
+| `serving` | 200 | All graphs are ready, or the applied inventory is empty. |
+| `degraded` | 200 | At least one graph is ready and others are unavailable. |
+| `blocked` | 503 | The inventory is nonempty and no graph is ready. |
+| `draining` | 503 | The server is shutting down. |
 
-Known loading, blocked or transitioning graphs return 503 (`graph_unavailable`) to an admitted identity
-and to a caller holding any permission on the graph or `graph_list`. Any other caller gets 404, as for
-an unknown graph, so it cannot use the response to discover them. A 503 does not authorize replaying a write.
-`omnigraph graphs list --target NAME` displays graph ID, state and URI for a
-registered server or managed target. `--json` preserves the full inventory
-fields. Minimal discovery remains IDs/names only.
+By default, a graph can accept requests as soon as it opens and the server
+claims its `main` branch. A nonempty cluster exits if startup finishes without
+a healthy graph. Start with `--require-all-graphs` to hold traffic to every
+graph until all have opened and to exit if any fails.
 
-Admitted writes and reads with fully accepted request bodies retain capacity
-until execution finishes, even after client disconnect. Writes include optional
-source deletion after a merge. A lost response leaves the write's outcome
-uncertain; follow [failure outcome](operations/troubleshooting.md#failed-data-write-commands)
-before resubmitting. MCP cancellation and its 30-second response deadline stop
-waiting; the admitted read continues and retains its tool slot until completion.
+The readiness response includes the applied configuration digest
+(`booted_serving_digest`), ledger revision and graph counts.
+`served_graph_count` counts the full inventory and `blocked_graph_count`
+includes graphs closed for a transition. After the first background check,
+`index_counts` summarizes declared indexes on ready graphs’ `main` branches.
+[Index status](operations/index-status.md)
 
-SIGTERM closes operation admission and stops accepting connections. The server
-waits for entered graph opens, admitted writes, executing reads, read bodies and
-stream producers for at most `--shutdown-grace-seconds` (else
-`OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25), then logs unfinished work and exits 2.
-A thread enforces the deadline even if the runtime stalls. Signal handling starts
-after configuration loading, before graph opening. Disconnected work remains in
-the wait; a graph finishing startup during shutdown cannot become available.
-A panic, or an uncertain outcome the engine cannot scope to one write's keys,
-closes admission for every graph and starts the same shutdown without renewing
-its deadline; a storage failure alone never does ([storage failures](operations/storage-failures.md)).
-Once HTTP connections and other known logical owners finish, it exits 2
-immediately; the watchdog is the upper bound. Unresolved reservations stay
-charged until exit. This contains the process; it does not prove native I/O
-settled or the engine can be reused.
-A clean native shutdown exits 0. Set the orchestrator's own
-termination grace longer than this value; a cutoff is crash-equivalent for the
-work it interrupts, and the next open recovers it as after any crash.
-On local storage and S3, the server also closes its storage scope, waits for
-accepted graph and control writes, and releases its own cluster admission.
-The next server can start normally with the same `--cluster` root. An initial
-`--bootstrap-handoff` receipt is only for the first process; omit it on later
-starts. The data, history and applied configuration remain in place.
+### Diagnose an unavailable graph
 
-Uncertain or interrupted work retains admission and exits nonzero; on S3 roots
-a restarted server takes it over through the lock's lease
-([restart after a failure](operations/storage-failures.md#restart-after-a-failure)). S3 release
-uses a conditional marker, so a lost release response cannot delete a later
-owner's lock. A nonclean exit is still a reason to inspect the original outcome,
-not to replay writes. Azure keeps its existing shutdown behavior: even a clean
-exit retains admission and requires the independent Azure recovery procedure.
-If `OBJECT_STORE_CLIENT_MAX_RETRIES` is set, it must be `0` ([retries](operations/storage-failures.md#retries)).
-A clean shutdown that leaves a reused key unsettled retains admission.
-Other direct writers still follow the [ownership-transfer procedure](#writer-topology).
+Run `omnigraph graphs list --target NAME --json` with a credential allowed to
+read the catalog, or call `GET /graphs`. Each entry reports its state, runtime
+read/write availability and a suggested action. Check the actor's permissions
+separately. Names-only discovery returns graph IDs and names.
+
+| Action | What to do |
+|---|---|
+| `none` | The graph is ready. |
+| `wait_for_startup` | Wait for this opening attempt and check readiness again. |
+| `wait_for_transition` | Wait for the current deployment. Restart if the transition was abandoned or expired. |
+| `apply_correction_or_restart` | Read the failure category and server logs. Correct the configuration or restore damaged storage from a verified backup, then apply the correction or restart. |
+| `wait_for_restart` | The server is stopping. Check the next server's readiness. |
+
+A blocked entry reports `invalid_configuration`, `invalid_policy`,
+`invalid_external_blob_policy`, `invalid_stored_queries` or `open_failed`.
+An admitted identity, or a caller with a graph permission or `graph_list`,
+gets HTTP 503 `graph_unavailable` for a known loading, blocked or transitioning
+graph. Other callers receive 404. To check whether a particular deployment is
+active, [look up its deployment ID](clusters/index.md#inspect-and-recover-a-deployment).
+
+### Shut down or replace a server
+
+Send SIGTERM and wait for the process to exit. It stops accepting connections
+and new graph work, then waits for admitted work, including requests whose
+clients disconnected. Set `--shutdown-grace-seconds` or
+`OMNIGRAPH_SHUTDOWN_GRACE_SECONDS` to change the 25-second default. Give
+your orchestrator a longer termination grace period.
+
+- **Clean exit (0).** On local storage and S3, the server waits for accepted
+  graph and control writes to settle and releases cluster admission. Restart
+  with the same `--cluster` root. Omit the initial `--bootstrap-handoff`
+  receipt. On Azure, even a clean shutdown retains admission. Follow the
+  [Azure recovery procedure](#azure-blob-preview).
+- **Unclean exit.** If the deadline expires, the server logs unfinished work
+  and exits 2. A panic or a storage outcome that cannot be isolated to one
+  write also closes admission on every graph. Check the original operation
+  before resubmitting any write whose response was lost. On S3, the successor
+  can take over the retained lock through its lease. Follow the procedure for
+  your storage backend before transferring ownership.
+  [Restart after a failure](operations/storage-failures.md#restart-after-a-failure)
+
+If you set `OBJECT_STORE_CLIENT_MAX_RETRIES`, use `0`.
+[Storage retries](operations/storage-failures.md#retries)
 
 ## Admission limits
 
@@ -142,49 +115,36 @@ warn and use the default; zero capacity refuses the corresponding lane.
 | `OMNIGRAPH_READ_INGRESS_BYTES_MAX` | 67108864 (64 MiB) | Reserved/retained read/MCP body bytes |
 | `OMNIGRAPH_BODY_TIMEOUT_SECONDS` | 30 | Time allowed to collect one complete request body |
 
-The default ingress allowances total 320 MiB across the independent lanes;
-configure both byte limits when setting an instance's input budget.
-Body timeouts above 86400 seconds also warn and use the 30-second default.
-Ingress reserves the route's maximum before reading, then reduces the reservation
-to the actual body size. Body collection limits remain 1 MiB for ordinary JSON
-requests, 32 MiB for bulk load and 64 KiB for MCP. Cluster deployment POSTs
-allow 16 MiB plus 1 KiB for the request envelope; the captured bundle itself is
-limited to 16 MiB. MCP uses the read-body lane after authentication. Only registered
-bulk routes receive the larger limit; a stored query named `load` or `ingest` keeps the
-ordinary JSON limit. Stored-query admission uses the registry's typed read/write
-kind. Disconnect does not release capacity held by executing work; the body timeout
-ends at complete collection and cannot cancel admitted execution. Input limits do
-not bound process RSS or all engine memory and I/O. Size instances for graph,
-workload and concurrency as well as request bytes.
+The default read and write input allowances total 320 MiB. Each request
+initially reserves its route's maximum body size. For a smaller process-wide
+input budget, adjust both byte limits and leave room for graph data, queries
+and concurrent work.
 
-The server allows 128 read-response observers and, independently, 64 write-response
-observers. Executing reads, pending results, bodies, yielded bytes and their server
-producers retain the slot until their final owner releases it. Bodyless reads
-consume only a read observer; slow reads cannot exhaust write-body or write-response
-capacity. Status routes bypass
-ordinary admission so they remain callable during saturation.
+| Request body | Maximum |
+|---|---|
+| Ordinary JSON, including stored queries named `load` or `ingest` | 1 MiB |
+| Bulk load | 32 MiB |
+| MCP | 64 KiB (read allowance) |
+| Cluster deployment | 16 MiB captured bundle plus 1 KiB for its envelope |
 
-Export and change-baseline responses reserve 256 KiB each from a fixed 2 MiB
-process allowance, permitting eight simultaneous reservations. Each response
-allows three outstanding 64 KiB chunks plus one pending producer chunk; at most
-two chunks wait in its queue. Yielded chunks, including retained clones and
-slices, keep their reservation until released. A new response waits at most
-250 ms for process capacity before HTTP 413. Once admitted, a producer waits
-for chunk capacity or disconnect without a per-chunk deadline; ordinary queue
-backpressure has no additional deadline. An interrupted baseline supplies no
-usable terminal cursor. Consumers must release each received server buffer to
-continue; an in-process consumer retaining every buffer can exhaust its lane.
-An HTTP client may still collect its received response: those client buffers are
-separate from the server's transport buffers. These limits cover transport
-payload buffers, not engine row/Arrow encoding, native work or total process RSS.
+The body timeout applies until the server has collected the whole request.
+Values above 86,400 seconds use the 30-second default. After that, admitted
+work holds its capacity until it finishes, even if a client disconnects or
+an MCP caller stops waiting.
 
-The engine separately limits retained keyed batches, keyed parse estimates
-and removed-ID collections across each operation's tables; see
-[mutation limits](mutations/index.md#limits-and-conflicts). These fixed limits
-return HTTP 413 with structured `resource_limit` details before the operation's
-data fragments or publication, and leave the server available for smaller work.
-They do not undo an implicitly created load branch or earlier command effects,
-and do not establish a process memory ceiling or automatic retry safety.
+The server allows up to 128 simultaneous read responses and 64 write
+responses. The two limits are independent. Status routes remain available
+when ordinary requests fill these slots.
+
+Exports and change baselines share a 2 MiB transport allowance. Up to eight
+streams can reserve 256 KiB each. When capacity is full, a new stream waits up
+to 250 ms, then returns HTTP 413. Consume streamed buffers as they arrive so
+the server can produce the next chunk. An interrupted baseline has no usable
+terminal cursor.
+
+A write that exceeds an engine batch limit receives HTTP 413 with
+`resource_limit` details. Reduce the batch before retrying and check the
+target if the load created a branch. See [mutation limits](mutations/index.md#limits-and-conflicts).
 
 ## Container
 
@@ -249,12 +209,8 @@ deployment artifact. Direct apply requires ownership transfer before serving.
 
 ## Azure Blob preview
 
-Native `az://<container>/<prefix>` roots are implemented and tested with
-Azurite. A live managed-identity smoke deployment is complete, but Azure
-remains a qualification preview until the adversarial live-Azure matrix is
-complete.
-
-Every mutation-capable Azure process must be admitted under the cluster root:
+Azure Blob Storage is a preview. Run every process that can write under an
+`az://<container>/<prefix>` cluster root through the Azure admission wrapper:
 
 ```bash
 AZURE_STORAGE_ACCOUNT_NAME=companygraph \
@@ -272,56 +228,54 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-service":"secret"}' \
 Use the same wrapper with `--mode job` and the same canonical `--root` for
 bootstrap/apply jobs, `cluster upgrade-ledger`, root-addressed reconciliation,
 `cluster force-unlock`, direct graph writers, and maintenance. Root-addressed
-deployment status is read-only and does not need the lease. The cluster's persisted
-lock is additional admission; it does not replace the Azure lease or its
-qualification boundary. The container entrypoint wraps an `az://` cluster automatically.
-Replica-count settings are not a correctness fence: the admission lease is.
+deployment status is read-only and does not need the lease. The container entrypoint wraps an `az://` cluster automatically.
+Keep the wrapper even for a single replica. Azure requires both its lease and
+the cluster lock.
 
-The checked-in [Azure reference deployment](../../deploy/azure/README.md)
-contains the supported Container Apps topology, validation command, and
-stuck-lease runbook. A stranded Azure lease and a retained cluster lock are
-separate: complete the lease recovery procedure before starting a wrapped
-cluster-unlock or reconciliation job. Do not break a lease until the owner has
-been identified and stopped.
+The [Azure reference deployment](../../deploy/azure/README.md) describes
+the supported Container Apps topology and validation command. For a stranded
+infinite lease, follow the [Azure lease recovery procedure](../../deploy/azure/README.md#recovering-a-stranded-infinite-lease)
+to establish that the old runtime can no longer write. Recover the Azure
+lease before running a wrapped cluster-unlock or
+reconciliation job.
 
 ## Writer topology
 
-Run one mutation-capable writer process per cluster. This includes servers,
-direct CLI writes, deployments, branch controls, and maintenance. On a v5
-cluster, supported servers and direct CLI writers acquire the same exclusive
-cluster admission before writable graph work and recheck the applied inventory.
-CLI queries, exports, schema inspection/planning, lint and stored-query
-validation check the applied identity without acquiring or changing that lock;
-they refuse outstanding deployments or schema drift. Native maintenance
-uses writer admission. An outstanding deployment
-admits only reconciliation of its exact original ID.
-Keep older binaries, raw storage tools and embedded writers outside this
-cooperating boundary stopped; the lock cannot fence their native storage I/O.
+Run one writer process per cluster. This includes the server, direct CLI
+writes, deployments, branch operations that change state, and maintenance.
+Stop the current writer before starting its replacement. Read replicas and
+overlapping writer replicas are unsupported.
 
-Ordinary direct writes retain admission. A converged local or S3 direct `cluster apply` closes its storage scope
-and waits for accepted writes to settle before releasing admission. A clean server shutdown bounds that wait by its deadline.
-For an unconfirmed release, see [direct apply recovery](clusters/index.md#bootstrap-a-cluster). Writable Azure operations retain admission.
-A completed read-only preflight refusal during new deployment, conversion or admission construction
-releases its admission. Recovery of accepted work, cancellation and uncertain
-effects retain it. A finished response, zero active HTTP
-requests, lock age or a stopped PID alone does not prove that previously
-accepted storage writes have settled. Before transferring ownership, stop the
-prior owner and establish that its graph work and control-store I/O are terminal.
-Exclude new admissions and other unlock attempts until the exact-ID unlock
-finishes. Then start the next owner. Use the root-addressed
-[status and recovery commands](clusters/index.md#inspect-and-recover-a-deployment)
-to obtain the lock ID; unlocking never resolves an uncertain deployment.
+On a v5 cluster, the server and direct CLI writers take the same exclusive lock.
+A direct read checks the applied graph identity, and can refuse if the schema
+has changed outside a deployment or a deployment is outstanding. Only the
+original deployment ID can be reconciled. Stop embedded writers, older binaries
+and raw storage tools separately. They can modify files outside the lock.
 
-Use the same current toolchain for restart. Older binaries refuse the released
-S3 lock record; do not delete that record to bypass the version check.
+A converged local or S3 direct `cluster apply` releases its lock after its
+writes settle. A clean server shutdown does the same within the shutdown
+deadline. Ordinary direct writes, writable Azure operations, recovery of accepted work,
+cancellation and uncertain effects retain the lock. A new deployment, conversion or admission
+attempt that refuses at read-only preflight releases its newly acquired lock.
+[Direct apply recovery](clusters/index.md#bootstrap-a-cluster)
 
-Serving and writing require a v5 ledger created on a fresh storage root.
-Use the originating build to operate an existing v1 to v4 cluster.
-[Cluster deployment](clusters/index.md#direct-deployments-and-conversion)
+Before handing a retained lock to another owner:
 
-Read replicas and zero-downtime overlapping writer replicas are not currently a
-supported topology. Prefer stop-then-start replacement for a mutation-capable
-server.
+1. Stop the prior owner and establish that its accepted graph and control-store
+   writes have settled. A stopped process, old lock or lack of HTTP traffic
+   alone cannot establish this.
+2. Exclude other writers, new admissions and other unlock attempts before
+   reading the current lock ID from the root. Keep them excluded until the
+   [unlock of that exact ID](clusters/index.md#inspect-and-recover-a-deployment) finishes.
+   The command checks the ID and then deletes the lock in a separate request.
+3. If a deployment is outstanding, reconcile its original ID before new writes.
+   Reconciliation retains a new lock. Hand that lock off before starting the
+   next owner.
+
+For restart, use the same current toolchain. Older binaries refuse a released
+S3 lock record. Preserve that record. For a v1–v4 cluster, use the binary that
+created it and follow the [cluster cutover guide](operations/upgrade.md#cluster-cutover)
+to move to v5.
 
 ## Authentication and policy
 

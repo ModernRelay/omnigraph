@@ -7,20 +7,19 @@ instead of running the load:
 explain load csv "s3://imports/knows.csv" into edge:Knows mode overwrite delimiter "|" header
 ```
 
-The statement accepts every load option. It reads metadata, but no payload,
-and publishes nothing. HTTP and MCP require `change` on the target branch
-before the external Blob policy check or metadata probe. A source over
-`load_source_max_bytes` refuses as `csv_source_bytes`, as a load would.
+Use the same options as for the load. Omnigraph checks source metadata, including
+size, without reading the CSV records or publishing a commit. HTTP and MCP
+require `change` on the target branch. A source over `load_source_max_bytes`
+raises `csv_source_bytes`.
 
-The answer is the planner's document, in the same rows a query's
-[explain](explain.md) uses: trees `logical_initial`, `logical` and `physical`
-in pre-order, then the `plan` rows. A load plan has three nodes, from the
-root down:
+Read the three nodes in the `physical` tree from the root down. The result
+also includes the `logical_initial`, `logical` and `plan` rows described
+in [Explain](explain.md).
 
 | `node` | `detail` fields |
 |---|---|
 | `FragmentWrite` | `table`, `version`, `mode`, `adapter`; the physical row adds `max_input_bytes`, `max_workers` |
-| `Validate` | `table` and `checks`, every check of the load in the order it runs, which is the refusal precedence; the physical row adds `removal` and `max_workers`. The node is a pipeline breaker only while a check reads the whole delta after the rows are in (`retained_edges`, a `judged` `edge_ri`, a `scan` removal); otherwise every check is swept as the rows pass and settled in the judgment after the drain, the node streams, and `pipelines` holds one pipeline from the source through the write instead of two |
+| `Validate` | `table` and `checks` in the order in which errors are reported. The physical row adds `removal` and `max_workers`. A check that needs the complete batch creates a separate pipeline. |
 | `CsvSource` | `format`, `source`, `source_bytes`, `estimated_rows`, `delimiter`, `header`, `columns`, `table`, `version`; the physical row adds `max_partitions` (the streams that parse the source: one per 8 MiB of it, at most `stage_write_concurrency`), `max_workers`, `fallback` |
 
 Each entry of `checks` carries `check` (`value`, `unique`, `edge_ri`,
@@ -44,43 +43,22 @@ node, `access`:
 | `probe` | a filtered key lookup; uniqueness uses chunks of 8,192 keys |
 | `scan` | one projected scan of the key columns, matched in memory |
 
-Overwrite endpoint checks cost probes and scans using estimated input rows,
-the consulted table's row count, and usable BTREE coverage at the accepted
-version. A probe first pays its key list, one entry per input row, so an
-unindexed endpoint check scans, and a partially or fully indexed table keeps
-`probe` only while the key list is small against it. Unknown counts and equal
-costs keep `probe`; statistics record `index_coverage` and both costs.
-`retained_edges` and `source_cardinality` always use `probe`, and so does
-`cardinality` except on an overwrite under a non-zero minimum: there it uses
-`scan`, one projected scan of the replaced table's source column for a source
-the new edges leave without one. An `edge_ri` check
-also carries `probe`, where it reads the committed ids: `swept` when both
-endpoint checks of the edge use `scan` and both node types carry one
-`I32`, `I64` or `U32` `@key`, so the committed sets load while the source
-parses and each parse partition probes its own rows; `judged` otherwise,
-after every row is in. Either way the first missing endpoint in row order, `from` before `to`
-within a row, is the refusal. The node's `removal`
-says whether the committed ids an overwrite removes are found at all: `scan`,
-one projected scan of the committed id column, when a `retained_edges` check
-reads them; `none` when no planned check does. A node target whose committed
-table holds no rows removes nothing, so its plan carries neither the
-`retained_edges` checks nor the scan; a node target no edge type references,
-an edge overwrite, an append and a merge carry `none` as well. Under `none`
-no removed id is found, so the removed-id allowance of `write_max_bytes`
-charges nothing. Retained-edge access describes the lookup in the incident
-edge table. Its plan always says `probe`, because the removed ids are known
-only when the overwrite runs. At run time the engine pushes them, 8,192 per
-endpoint per filter, to the edge fragments that a BTREE on each probed
-endpoint covers, and reads each other fragment once, whole, matching its rows
-in memory. When such a BTREE covers every fragment, or when one filter with
-every removed id, copied to each uncovered fragment, holds at most 8,192 ids
-per endpoint, every fragment gets the filter. Append and merge keep the
-consulted table, so their `edge_ri` and non-key `@unique` checks use `probe` only when every
-looked-up column carries a BTREE covering every fragment of that table (the
-`@key` column's own index, or an `@index` on an orderable scalar; an `@index`
-on a String is a full-text index and does not count) and `scan` otherwise, a
-partly covered index included: an unindexed probe hands the store one filter
-of every key, copied per fragment for the whole read.
+For an overwrite, use the endpoint check's `statistics` to compare the estimated
+cost of a probe with a scan. The choice takes input size, committed table size
+and B-tree coverage into account. For append and merge, endpoint and non-key
+uniqueness checks use `probe` only when the index covers every fragment of
+each column being looked up. Otherwise they scan. String full-text indexes
+cannot serve a key lookup. [Check index coverage](../operations/index-status.md)
+
+An endpoint check's `probe` field tells you when it checks the keys. With
+`swept`, both endpoint scans use single-column `I32`, `I64` or `U32` keys
+and check endpoints as the rows arrive. With `judged`, the check runs after
+the batch is in. A load reports the first missing endpoint in source row
+order, checking `from` before `to` within each row.
+
+If a node overwrite could strand edges, `removal: scan` finds the IDs it
+removes and `retained_edges` checks those IDs against the edge table.
+`removal: none` means no removed-ID scan or allowance is needed.
 
 The `FragmentWrite` row's `mode` pairs with its `adapter`: an overwrite writes
 `fragments`, an append uses `strict_insert`, and a merge uses `upsert`.
@@ -91,18 +69,14 @@ The `plan` rows are the query explain's, with these values for a load:
 |---|---|
 | `datafusion` | `unavailable`: a load's operators are lowered at execution, under the statement's transaction |
 | `route` | `engine` for overwrite, which runs the plan; `executor` for append and merge, which the plan describes while the keyed adapters run them (`reason` then says `mode_on_executor`) |
-| `explain_version` | the shared counter, `8` since a write's plan has the `DeltaSource` leaf |
+| `explain_version` | format version of the explain document |
 | `operation` | `kind` (`load`), `mode`, and `tables`: the target and each consulted committed table with its `type_key` and `version` |
 
 ## A staged write's document
 
-Every other write the engine validates is planned the same way, one plan
-per table it stages: a JSONL load (`POST /load`, `omnigraph load`), a
-`load csv` append or merge (whose one plan is the statement's own, above),
-a GQ `insert`, `update` or `delete`, a Blob cell write and a `branch
-merge`. The write's receipt carries one document per table it validated,
-and the engine's judge executes exactly the `Validate` node each document
-shows while the keyed adapters write. Such a document has two nodes:
+A JSONL load, a GQ mutation, a Blob cell write or a branch merge can report a
+validation plan for each table it stages. A CSV append or merge uses the
+statement plan above. A per-table plan has two nodes.
 
 | `node` | `detail` fields |
 |---|---|
@@ -130,19 +104,11 @@ The `plan` rows differ from a `load csv` statement's in two values:
 transaction's pinned base (a load); `live`, the base for existence and
 uniqueness with `@card` counted on the live branch (a mutation and a Blob
 cell write); `merge_target`, the merge target's pinned base (a branch
-merge). The access rule is the one above: a kept table's `edge_ri` and
-non-key `@unique` lookups `probe` only under full BTREE coverage of the
-consulted table and `scan` otherwise, so a mutation inserting edges into a
-Person table whose key index does not cover every fragment scans the
-table's id column once, and probes it again once the table is optimized.
-An `edge_ri` check's `probe` follows the same rule as a load's: under
-`swept` the judge loads the committed key sets, one per endpoint node type,
-before it sweeps the staged rows, and under `judged` it looks the endpoints
-up after the sweep. A load and a mutation refuse on the first missing
-endpoint; a branch merge lists every one among its conflicts.
+merge). The same endpoint and uniqueness lookup rules apply. A load or mutation
+reports the first missing endpoint. A merge lists every missing endpoint among
+its conflicts.
 
-An executed load's receipt carries the same document and an `executed`
-object with `partitions` (the widest operator's), `rows`, `source_bytes` and
+After a CSV overwrite, the receipt also includes an `executed` object with `partitions` (the widest operator's), `rows`, `source_bytes` and
 `operators`: one entry per node of the plan in post-order (the source
 first), each with the node's `id` and `node` kind, the `operator` it built,
 the `rows` it emitted (the sink counts the rows it staged),

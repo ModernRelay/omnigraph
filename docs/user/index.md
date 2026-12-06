@@ -1,25 +1,22 @@
 # Omnigraph user guide
 
-Omnigraph is a typed property-graph engine with atomic graph commits,
-versioned branches, full-text and vector search, and local or object-storage
-deployment.
+Use Omnigraph locally to query and change a graph, or connect to a cluster
+to work on a graph with other people.
 
 ## Get started
 
-- [Install](install.md)
-- [Quickstart](quickstart.md): schema → load → query → branch → merge
-- [Core concepts](concepts/index.md)
+- [Install the CLI](install.md).
+- [Build your first graph](quickstart.md). Load data, query it, and merge a change from a branch.
+- [Learn how graphs, schemas and commits fit together](concepts/index.md).
 
 ## Model and data
 
-- [Schema language](schema/index.md)
-- [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
-- [Traversal patterns and edge selections](queries/traversal.md)
-- [Diagnostics](queries/diagnostics.md)
-- [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md) and [load check, skip and report](mutations/load-check-and-report.md)
-- [Search](search/index.md) and [embeddings](search/embeddings.md)
-- [Blob values](blobs.md)
-- [Storage and durability](concepts/storage.md)
+- [Define a schema](schema/index.md) and [store blobs](blobs.md).
+- [Load or mutate data](mutations/index.md), [check a batch](mutations/load-check-and-report.md), or [apply a conditional change](mutations/conditional.md).
+- [Write a query](queries/index.md), [traverse edges](queries/traversal.md), or [search](search/index.md) with text and [embeddings](search/embeddings.md).
+- [Read a query plan](queries/explain.md), [inspect its cost decisions](queries/cost-decisions.md), or [explain a load](queries/explain-load.md).
+- Look up [session settings](queries/settings.md), [diagnostic codes](queries/diagnostics.md), or [operators in the engine catalogue](queries/catalogue.md).
+- [Choose a storage backend](concepts/storage.md).
 
 ## History and collaboration
 
@@ -45,21 +42,12 @@ deployment.
 
 ## Operate a deployment
 
-- [Operating a cluster](clusters/index.md)
-- [`cluster.yaml` reference](clusters/config.md)
-- [Deployment](deployment.md)
-- [Storage failures and restart](operations/storage-failures.md)
-- [Server logs and traces](operations/observability.md)
-- [Authorization and actors](operations/policy.md)
-- [Maintenance](operations/maintenance.md)
-- [Index status](operations/index-status.md)
-- [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
-- [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
-- [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
-- [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
-- [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
-- [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements
-- [Storage-format upgrades](operations/upgrade.md)
+- [Deploy a server](deployment.md), [operate a cluster](clusters/index.md), or look up [`cluster.yaml` settings](clusters/config.md).
+- [Run on one machine](operations/one-machine.md), [use S3 for cluster storage](operations/s3-cluster-roots.md), or [serve a shallow clone](operations/shallow-clone-server.md).
+- [Grant access to graphs and branches](operations/policy.md).
+- [Check index status](operations/index-status.md), [run maintenance](operations/maintenance.md), or [track an optimize operation](operations/recorded-operations.md).
+- [Inspect logs and traces](operations/observability.md), [recover from a storage failure](operations/storage-failures.md), or [interpret foreign versions in cleanup output](operations/cleanup-foreign-versions.md).
+- [Upgrade a graph or cluster](operations/upgrade.md). For the older CLI and configuration changes, see [the 0.13 to 0.14 checklist](operations/upgrade-0.14.md).
 
 ## Releases and internals
 

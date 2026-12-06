@@ -1,22 +1,16 @@
 # Cost decisions
 
-A cost rule chooses between two ways to run one part of a query, from row
-estimates. The explain document records each decision with the numbers it
-was made from, and names the plan node whose rows its estimate stands for.
-The run's profile makes each again from the rows it counted for that node, so
-one run shows which decisions rest on a wrong estimate.
+Use `explain` to see which row estimates shaped a read query’s plan. If
+you run the query in an embedded host, its [profile](explain.md#profile)
+shows whether the planner would have chosen differently using observed counts.
 
 ## In the explain document
 
-The document's `decisions` holds one record per decision a cost rule of a
-query made. The row form of [explain](explain.md) carries the same list as
-the `plan` row `decisions`. A record carries `pass` (the pass whose rule
-decided), `chosen`, every number the rule read (`null` where the snapshot
-holds none) and `rows_of`: the `id` of the physical node whose output rows
-the rule's row estimate stands for. That node's row of the run's
-[profile](explain.md#profile) holds the rows that flowed, its `actual_rows`.
-The second arm of an `rrf` plan is a copy of the first: a decision made
-under the fusion has one record, which names the first arm's node.
+Find the `decisions` list in the [explain output](explain.md). Each entry
+names the rule (`pass`), its choice (`chosen`), and the inputs available
+at planning time. An unavailable input is `null` unless the rule below
+specifies another value. When present, `rows_of` identifies the physical
+node whose output provides the observed count in the profile.
 
 | `pass` | `chosen` | Decided for | Row estimate | Other inputs |
 |---|---|---|---|---|
@@ -55,10 +49,11 @@ is the record's own keys, then:
 Here the planner chose `csr` from an estimate of 20 input rows, one row
 flowed, and from one row the same rule chooses `indexed_scan`.
 
-A row whose `chosen_from_actual_rows` differs from `chosen` names a decision
-that rests on a wrong estimate. It does not say the other choice would have
-cost less, and each decision is made again alone: a different choice upstream
-does not reach the rows after it. When `drained` is not `true` the count is a
-lower bound, and so is what the rule chooses from it. An `anti_join_strategy`
-decision has no row, since a run executes one of the block's two inner trees.
-A decision under an `rrf` fusion is made again from its first arm's rows.
+If `chosen_from_actual_rows` differs from `chosen`, the estimate affected
+the choice. Compare actual runtimes separately to see which plan is faster.
+Each rule is evaluated with all its other inputs held fixed. When `drained`
+is false the count is a lower bound, so the choice can still change.
+
+An `anti_join_strategy` decision has no profile row because the run executes
+only one of the alternatives. An `rrf` fusion records a shared decision once
+and uses the first arm’s rows.

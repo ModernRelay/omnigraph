@@ -21,14 +21,10 @@ stored-query, policy, provider and Blob-rule changes, new graphs and graph
 removals without a restart; a direct `cluster apply` needs the server stopped.
 There is no single-graph server mode. On local and S3 roots a clean shutdown
 releases the server's cluster lock, and on S3 a restarted server takes over a
-crashed predecessor's lock through its lease. A local server that exited
-uncertainly, any Azure server, and every direct CLI writer on the cluster
-root (`load`, maintenance, a `cluster apply` that fails or does not
-converge, and any `cluster apply` on Azure; a standalone graph takes no
-cluster lock) keep the lock: once that
-owner's writes have settled,
-clear it with `cluster force-unlock <LOCK_ID>` before the next start (see
-[cluster mode](cluster.md)).
+crashed predecessor's lock through its lease. An uncertain local shutdown, a writable Azure operation, or direct
+maintenance can leave the cluster locked. If a lock is retained, follow the
+[writer handoff](cluster.md#hand-off-a-retained-lock) before starting a new
+owner. Azure writers also need the [Azure admission wrapper](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/deployment.md#azure-blob-preview).
 
 `--base <URI>` beside a URI `--cluster` starts the server on an empty root as
 a graph shallow clone of the cluster at the base: it serves the base's graphs,

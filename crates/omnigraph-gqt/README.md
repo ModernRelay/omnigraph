@@ -445,15 +445,11 @@ whole step, including batch generation; a benchmark selecting an engine-only
 load measurement must require exactly one call. Expectations run afterward.
 Every engine load error reaches the host as a typed fault before formatting.
 
-`benchmarks/fixtures/branch_merge_d50.gqt` declares the full synthetic merge
-dataset. `cases/generated_branch_merge_dataset.gqt` is its small parity
-fixture; tests compare its schema, rows, keys, payloads, branch divergence and
-publication history with the previous fixture builder, including reversible
-history preparation. A scaled D50 fixture also compares full content across
-four edge tables, including the `[5, 4, 4, 4]` update distribution. The full
-800000-row D50 recipe has a static check for 200 base publications and 12
-divergence publications per side, or 213 reachable commits per branch;
-that static check does not execute or verify the full-size dataset.
+For a runnable generated load on diverging branches, see the
+[small branch-merge case](cases/generated_branch_merge_dataset.gqt).
+The [D50 benchmark recipe](../../benchmarks/fixtures/branch_merge_d50.gqt) uses
+the same pattern at scale. The [fixture tests](../omnigraph-bench/src/branch_merge.rs)
+compare results on smaller datasets and check the full recipe without running it.
 
 ## Seam placement
 

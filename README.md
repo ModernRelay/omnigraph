@@ -24,32 +24,25 @@
 
 <hr>
 
-Omnigraph is engineered for the new workload introduced by long-horizon agents: multiple agents sharing a typed world model to continuously retrieve and update context and coordinate work. Agents and UIs can become thin stateless consumers of durable state.
+Omnigraph lets agents and people query the same graph and review changes on a
+branch before merging them. Each commit records a version of the whole graph.
 
-Omnigraph Cloud is in private preview: [join the waitlist](https://www.omnigraph.dev/cloud?utm_source=github&utm_medium=readme&utm_campaign=cloud-waitlist).
-
-Join the [Omnigraph Slack community](https://join.slack.com/t/omnigraphworkspace/shared_invite/zt-3wfpglyxj-lHvJGhuySPfqLtN35uJZNw) to ask questions, share feedback, and follow development.
+Omnigraph Cloud is in private preview. [Join the waitlist](https://www.omnigraph.dev/cloud?utm_source=github&utm_medium=readme&utm_campaign=cloud-waitlist).
 
 ## Capabilities
 
-| Capability | What it gives you |
+| Feature | What you can do |
 |---|---|
-| **Typed ontology** | Agents share one enforceable model of the domain. `.pg` schemas declare node and edge types, keys and constraints, and the engine enforces them on every write. |
-| **Multimodal retrieval** | Agents assemble high-precision & recall context in one query: graph traversal + vector ANN + full-text + Reciprocal Rank Fusion in **one** runtime, with filtering. |
-| **Branching** | Agents propose reviewable changes instead of writing to main: a branch per agent or task, three-way merge, time travel across the whole graph. |
-| **Declared as code** | A `cluster.yaml` declares graphs, schemas, stored queries, embedding providers and policies. `cluster plan` previews, `cluster apply` converges, Terraform-style. |
-| **Security as code** | Cedar policy enforced **server-side on every mutation**, per graph or server-wide; bearer auth, server-resolved actors, audit tracking. |
-| **Object-storage native, open format** | Decoupled storage and compute. Store graphs on local disk or S3-compatible storage: RustFS / MinIO, AWS S3 / R2, or Azure preview. Graph data uses open, versioned [Lance](https://github.com/lance-format/lance), including Blob values. |
+| Typed schema | Declare node and edge types, keys, and constraints in a `.pg` file. Omnigraph checks writes against that schema. |
+| Search and traversal | Follow edges, filter rows, and combine vector and full-text rankings in one query. |
+| Branches and history | Work on a branch, inspect a previous commit, and merge changes across the graph. |
+| Cluster configuration | Declare graphs, schemas, stored queries, embedding providers, and policies in `cluster.yaml`. Preview changes with `cluster plan` and deploy them with `cluster apply`. |
+| Authorization | Grant access to graphs and branches with Cedar policies. The server resolves the caller from its credentials. |
+| Storage | Keep a graph on local disk or in object storage. Graph data uses versioned [Lance](https://github.com/lance-format/lance) datasets. See [supported backends](docs/user/concepts/storage.md#supported-graph-uris). |
 
 ## What you can build
 
-| Use case | What it's for |
-|---|---|
-| **Company brain** | Org knowledge unified into one graph every agent can query |
-| **Agentic memory** | Durable, versioned memory: a branch per agent or per task, merged on review |
-| **Context graph** | Decision traces and codified tribal knowledge for retrieval |
-| **Dev graph** | Issues & dependency model that coding agents read and write |
-| **R&D / ML data layer** | Experiments and trials written into branches, versioned for training & eval |
+The [cookbooks](https://github.com/ModernRelay/omnigraph-cookbooks) include runnable graphs with seed data for company knowledge, venture capital, and industry research.
 
 ## Install
 
@@ -58,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/ModernRelay/omnigraph/main/scripts/
 ```
 
 This installs `omnigraph` (CLI) and `omnigraph-server` into `~/.local/bin` from
-published release binaries. Or with Homebrew:
+published release binaries. On macOS you can also use Homebrew.
 
 ```bash
 brew tap ModernRelay/tap
@@ -67,10 +60,8 @@ brew install ModernRelay/tap/omnigraph
 
 ## Studio
 
-[Omnigraph Studio](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) is the desktop app for your graphs. Browse each type as
-a table, follow relationships on a canvas, write queries with the compiler's
-errors as you type, and review what a branch changes before you merge it. It is
-a native Rust app on GPUI, the framework behind Zed, for macOS, Windows and Linux.
+Use Omnigraph Studio to browse graph data, follow relationships, write queries,
+and review a branch before merging it.
 
 <a href="https://www.omnigraph.dev/studio?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=studio"><img alt="Omnigraph Studio showing what a branch adds, changes and removes, inline in a table" src="https://www.omnigraph.dev/studio/studio-demo-poster.jpg" width="800"></a>
 
@@ -84,83 +75,34 @@ omnigraph studio --target <server> --graph <graph>
 
 ## Set it up with an AI agent
 
-Omnigraph is built to be run by coding agents. Two ways in:
-
-**Teach your agent the playbook.** The `omnigraph` binary carries the
-[**`omnigraph` agent skill**](skills/omnigraph) written for it: the operational
-playbook covering cluster mode, the two config surfaces, schema evolution, query
-linting, data writes, branches, Cedar policy, and the common gotchas. Export it
-where your agent loads skills, so the skill always matches the installed CLI:
+The CLI includes the [agent skill](skills/omnigraph) for its version. To install
+it for Claude Code, run the following command. For another agent, use its
+skills directory.
 
 ```bash
 omnigraph skill export ~/.claude/skills/omnigraph --force
 ```
 
-With an older CLI that has no `skill` command, or none installed,
-`npx skills add ModernRelay/omnigraph@omnigraph` installs the copy on the
-default branch instead.
+If your CLI lacks `skill export`, install the copy from the repository with
+`npx skills add ModernRelay/omnigraph@omnigraph`.
 
-**Or have an agent set it up from scratch.** Paste this into Claude Code,
-Codex, or any agent that can read a URL and run a shell command:
+To have an agent install the CLI and build a first local graph, give it this prompt.
 
 ```text
 Read https://github.com/ModernRelay/omnigraph/blob/main/skills/omnigraph/references/onboarding.md and follow it to set up Omnigraph for me.
 ```
 
-The agent installs the CLI, asks what the graph is for, builds and queries a
-small local graph, and then points to the cookbooks, a cluster or Omnigraph
-Cloud.
-
-For ready-to-run graphs with real seed data (company brain, VC operating system,
-pharma & industry intel),
-[`ModernRelay/omnigraph-cookbooks`](https://github.com/ModernRelay/omnigraph-cookbooks)
-is the fastest way to see Omnigraph shaped to a real domain.
-
 ## Deploy
 
-A **cluster** declares graphs, schemas, stored queries, and policies in a
-configuration bundle. `cluster plan` previews changes and `cluster apply`
-submits them to the selected destination. The cluster-only HTTP server exposes
-graphs at `/graphs/{id}/…` and activates applied changes without a restart.
+Keep schemas, stored queries, and policies alongside your `cluster.yaml`.
+For a first deployment, follow [Bootstrap a cluster](docs/user/clusters/index.md#bootstrap-a-cluster)
+to transfer writer ownership and configure authentication. For containers or
+object stores, see the [deployment guide](docs/user/deployment.md).
 
-Keep desired configuration separate from its destination:
-
-```
-company-brain/
-├── cluster.yaml
-├── people.pg          # schema for the "knowledge" graph
-├── queries/           # stored queries: the .gq files ARE the declaration
-│   └── people.gq
-├── cluster.policy.yaml # deployment permissions
-└── graph.policy.yaml   # graph permissions
-```
-
-```yaml
-# cluster.yaml
-version: 1
-metadata:
-  name: company-brain
-graphs:
-  knowledge:
-    schema: people.pg
-    queries: queries/                          # every `query <name>` in queries/*.gq registers
-policies:
-  cluster-access:
-    file: cluster.policy.yaml
-    applies_to: [cluster]
-  graph-access:
-    file: graph.policy.yaml
-    applies_to: [knowledge]
-```
-
-For first boot, follow the [cluster guide](docs/user/clusters/index.md#bootstrap-a-cluster),
-including writer ownership transfer and authentication. The
-[deployment guide](docs/user/deployment.md) covers containers and object stores;
-Azure writers require its admission wrapper.
-
-The applied cluster policy must grant the authenticated operator `config_manage`.
-Schema changes also require `read` and `schema_apply` on the affected graphs.
-With those grants and a server target named `production`, deploy local edits:
+To update a running cluster, select its registered server target. This example
+uses a configuration directory named `company-brain` and a target named
+`production`. The caller needs `config_manage`. Changing schemas or deleting
+graphs also requires `read` and `schema_apply` on the affected graphs.
 
 ```bash
 omnigraph cluster validate --config ./company-brain
@@ -168,11 +110,8 @@ omnigraph cluster plan --target production --config ./company-brain
 omnigraph cluster apply --target production --config ./company-brain
 ```
 
-`--config` names the source bundle; `--target` names the destination. Omitting
-`storage` from the bundle uses the selected destination's root. If present,
-`storage` must match that root; it never selects or redirects the target.
-Apply prints a deployment ID. If delivery is interrupted, inspect that ID
-before submitting again; see [deployment recovery](docs/user/clusters/index.md).
+Apply prints a deployment ID. If the response is lost, check that deployment
+before submitting again. [Cluster configuration and recovery](docs/user/clusters/index.md)
 
 ## Query and mutate
 
@@ -200,13 +139,10 @@ and organization operations use `--profile`; see [operator configuration](docs/u
 
 ## Security & governance
 
-- **Engine-wide enforcement:** every write path goes through the same Cedar gate, so the HTTP server, the CLI, and the embedded SDK obey identical rules.
-- **Declared in the cluster:** a policy bundle is bound to graphs (or the whole server) via `policies:` → `applies_to`.
-- **Scoped:** rules apply per graph, per branch, or server-wide.
-- **Static server credentials:** static bearer tokens are hashed at startup and compared in constant time.
-- **Forge-proof identity:** the actor is resolved server-side from the token; clients can't set it.
-
-See the [policy guide](docs/user/operations/policy.md).
+Declare Cedar policies in the cluster configuration and bind them to the server
+or individual graphs. Policies can restrict access to a branch. The server
+gets the caller’s identity from the bearer token. Direct CLI and embedded
+writes also enforce any policy installed on the graph. [Policy guide](docs/user/operations/policy.md)
 
 ## Clients & SDKs
 
@@ -218,9 +154,8 @@ See the [policy guide](docs/user/operations/policy.md).
 | **Omnigraph Studio** | browse, query and review a graph in a desktop app | [download](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) · [source](https://github.com/ModernRelay/omnigraph-studio) |
 | **HTTP / OpenAPI** | use the wire contract from any language | [HTTP guide](docs/user/operations/server.md) · [OpenAPI](openapi.json) |
 
-Match the client's HTTP contract to the server's. The 0.14 server requires
-contract `0.14`; see [client availability](docs/user/install.md#client-compatibility)
-before selecting an npm or PyPI package.
+Match the client to the HTTP contract reported by `omnigraph-server --version`.
+The [client compatibility guide](docs/user/install.md#client-compatibility) lists the npm and PyPI packages.
 
 ## Docs
 
@@ -230,25 +165,16 @@ before selecting an npm or PyPI package.
 
 ## Build and test
 
-```bash
-cargo build --workspace --locked
-cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked \
-  --features omnigraph-engine/failpoints,omnigraph-cluster/failpoints
-```
-
-Notes:
-
-- Rust stable toolchain, edition 2024
-- The GQT corpus (`cargo test -p omnigraph-gqt`) and the DST suite (`cargo test` from `crates/omnigraph-dst`, which supplies its process environment) run separately; a plain `cargo test --workspace` starts the DST binaries without that environment and they refuse. Commands and CI gates: [docs/dev/testing.md](docs/dev/testing.md)
-- Full CI and some local test flows require `protobuf-compiler`
-- S3 integration tests expect an S3-compatible endpoint such as RustFS
+Install Rust stable and the Protocol Buffers compiler (`protoc`), then run
+`cargo build --workspace --locked`. The [testing guide](docs/dev/testing.md)
+lists the workspace, GQT, and deterministic simulation commands.
+[Local builds](docs/dev/local-builds.md) covers reuse of build artifacts.
 
 ## Contributing
 
-Please open an issue before sending large code changes — a maintainer triages
-it, and the `accepted` label is the green light for a PR (see
-[GOVERNANCE.md](GOVERNANCE.md)). Concrete problem statements are the fastest
-way to collaborate on the roadmap.
+Open an issue before starting a substantial change. A maintainer marks accepted
+work with the `accepted` label. For bug reports, documentation corrections,
+and pull requests, see [Contributing](CONTRIBUTING.md).
 
 ## Community
 
