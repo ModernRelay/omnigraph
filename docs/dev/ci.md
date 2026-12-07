@@ -154,7 +154,7 @@ The complete current-version live-apply CLI journey runs in `Tests slow nightly`
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 
 `GQ Logic Tests` (`gq-logic-tests.yml`) owns the complete `.gqt` corpus as a
-required context aggregating four qualification jobs. `GQT (ordinary)` checks
+required context aggregating five qualification jobs. `GQT (ordinary)` checks
 unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
@@ -174,6 +174,13 @@ refused there; schema-and-seed datasets with zero steps are admitted.
 `GQT (dst)` runs the whole package, on engine v2, the one engine; a step's
 `--- expect same as v1` comparison runs inside it, so no job selects an
 engine. `GQT (dst-clippy)` checks all package targets with Clippy.
+`GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
+time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
+worker installs a second publisher on the publisher seam before it opens a
+graph: the forwarder, which hands each call to the `__manifest` publisher. A
+worker whose seed loaded rows and that counts no publication through it fails
+its case, so the job cannot pass with the variable unread. It selects the
+packages `GQT (dst)` selects.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`:
 every corpus case that declares the `omnigraph-server` target runs again
 through an in-process server, its in-process verdict must be green and its
@@ -191,7 +198,7 @@ same dev-dependency feature world (`cargo build --bins` would compile
 `omnigraph-cluster` again without `failpoints` and `test-util`).
 This is the one job that builds the tests-only `omnigraph-gqt-served` crate,
 so `Test Workspace` excludes it beside `omnigraph-gqt`. All
-four run from the repository root. `dst` and `dst-clippy` build under the
+five run from the repository root. `dst`, `dst-clippy` and `second` build under the
 workspace Cargo configuration, which enables the seeded Tokio runtime; every
 `ordinary` and `served` step clears `RUSTFLAGS`.
 Each job has its own 60-minute budget and cache key. The budget is at least
@@ -200,9 +207,9 @@ twice the observed 27-minute cold `ordinary` build. See the cache rule under
 Matrix fail-fast cancels the remaining jobs when one fails; Cargo retains
 its default fail-fast between test targets.
 The required context fails if classification or any qualification fails,
-is cancelled, or is skipped. A successful run still requires all four jobs
+is cancelled, or is skipped. A successful run still requires all five jobs
 to pass; fail-fast never turns incomplete qualification into success.
-Test jobs upload invocation reports, and all four jobs upload available
+Test jobs upload invocation reports, and all five jobs upload available
 Cargo build timings separately, including on failure.
 Every corpus case is enrolled, including cases whose required graph
 behavior currently fails. `Test Workspace` excludes this separately tested
@@ -576,7 +583,7 @@ list):
   the concurrent fleet's `wild` mode makes no replay claim.
 
 `gq-logic-tests.yml` separately owns authored GQT execution through DST. Every
-step runs from the repo root; the `dst` and `dst-clippy` cells build under
+step runs from the repo root; the `dst`, `dst-clippy` and `second` cells build under
 the workspace Cargo configuration, the refusal step clears `RUSTFLAGS` to
 build the one flagless shape, and the seam guard step runs under the same
 empty `RUSTFLAGS` to share its artifacts. An
@@ -691,7 +698,7 @@ release that reports it must agree with that source.
 | `package.yml` / `omnigraph-package.yml` | Manual AWS CodeBuild packaging for default and AWS-feature artifacts, with checksums, digests, and attestations. |
 | `refresh-docs-site.yml` | Documentation changes on `main` or manual dispatch; requests a docs-site redeploy. |
 | `nix.yml` | A change to `flake.nix`, `flake.lock`, `rust-toolchain.toml` or the workflow, weekly, and by manual dispatch; builds the flake on each of its three systems and checks the binaries run and report their commit. Nothing waits on it. The flake sets `RUSTFLAGS` and the release packages and features as `build-release-archives.yml` does, and reads the toolchain from `rust-toolchain.toml` with that channel manifest's hash, which a toolchain bump updates in `flake.nix`. |
-| `bench-binaries.yml` | A push to `main` or a `bench/**` branch, a `v*` tag, a pull request labelled `benchmark`, and manual dispatch; builds `omnigraph`, `omnigraph-bench` and `omnigraph-server` for arm64 Linux on the arm64 runner inside the Amazon Linux 2023 container the benchmark lab's machines run (glibc 2.34, where the release archives need 2.39), one package per build with `RUSTFLAGS` empty, and uploads them as the workflow artifact `bench-binaries-<commit>` with their checksums, the `benchmarks/` catalog and a `build.json` naming the toolchain and the image, kept 90 days. The commit is a pull request's head, never the merge commit. A second job, `harness_from_artifact`, downloads the artifact into the same image with no checkout, no `git` and no toolchain, as the lab's machine holds it, and runs `omnigraph-bench run` with `--at <commit>=<path>`, plain and with `--server-product`, then `report`. The harness measures only on a disk it has proved (on Linux, XFS on EC2 instance-store NVMe) and a GitHub runner has none, so the job accepts two ends of a run: the harness's refusal of the disk, or a completed run with its row in the report; a stop before the disk, such as a step that needs `git` or a repository, fails it. Nothing waits on the workflow: the lab shelves the artifact when the build job uploads it, whatever the second job reports, and its machines measure without compiling. |
+| `bench-binaries.yml` | A push to `main` or a `bench/**` branch, a `v*` tag, a pull request labelled `benchmark`, and manual dispatch; builds `omnigraph`, `omnigraph-bench` and `omnigraph-server` for arm64 Linux on the arm64 runner inside the Amazon Linux 2023 container the benchmark lab's machines run (glibc 2.34, where the release archives need 2.39), one package per build with `RUSTFLAGS` empty, and uploads them as the workflow artifact `bench-binaries-<commit>` with their checksums, the `benchmarks/` catalog and a `build.json` naming the toolchain and the image, kept 90 days. The commit is a pull request's head, never the merge commit. A second job, `harness_from_artifact`, downloads the artifact into the same image with no checkout, no `git` and no toolchain, as the lab's machine holds it, and runs `omnigraph-bench run` with `--at <commit>=<path>`, plain and with `--server`, then `report`. The harness measures only on a disk it has proved (on Linux, XFS on EC2 instance-store NVMe) and a GitHub runner has none, so the job accepts two ends of a run: the harness's refusal of the disk, or a completed run with its row in the report; a stop before the disk, such as a step that needs `git` or a repository, fails it. Nothing waits on the workflow: the lab shelves the artifact when the build job uploads it, whatever the second job reports, and its machines measure without compiling. |
 
 Release archives and containers include the CLI, server, and Azure admission wrapper where their packaging contract requires all three. Keep the reusable package workflow, Dockerfile, and binary-contract check aligned.
 

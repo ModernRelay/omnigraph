@@ -96,17 +96,14 @@ route.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the operation did not start, a read or a write. A compute refusal
-  carries `compute_refusal` (`class` `serving` or `bulk`, `cap`, `waited_ms`, `retry_after_ms`)
-  and a `Retry-After` from that class's recent hold times: a serving refusal is immediate and
-  worth retrying in about a second; a bulk refusal (`export`, change baseline) came after a wait
-  of up to 10 seconds, so back off for the `Retry-After`. A recorded `optimize` that cannot get
-  its weight ends its record `failed` with a reason starting `[bulk_compute_unavailable]` and is
-  submitted again under a new operation id. With `class: bulk` and `cap: 0` no bulk operation is
-  admitted until the operator sets `bulk_compute_max`: that refusal has no `retry_after_ms` and
-  no `Retry-After` (an `optimize` record says `[bulk_compute_disabled]`); do not retry.
-  Honor `Retry-After`, then retry. The CLI marks this case with exit `75` and a `disposition` whose
+- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
+  retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
+- A managed NDJSON `load` automatically retries a native HTTP `408`
+  `request_timeout` up to twice when the server confirms `effects: none`,
+  `action: retry`. If uploads routinely exceed the server's 30-second default
+  body deadline, use smaller append or merge batches. After a lost response,
+  inspect the target branch before resubmitting a batch.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A
   write merely overtaken by another write, an update or delete included,

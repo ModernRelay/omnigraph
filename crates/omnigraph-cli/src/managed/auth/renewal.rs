@@ -680,34 +680,6 @@ pub(super) fn unknown() -> Failure {
     )
 }
 
-fn retry_delay(
-    retry_after: &[reqwest::header::HeaderValue],
-    mut delay: Duration,
-) -> Option<Duration> {
-    match retry_after {
-        [] => {}
-        [value] => {
-            let Ok(value) = value.to_str() else {
-                return None;
-            };
-            let provider_delay = if let Ok(seconds) = value.trim().parse::<u64>() {
-                Duration::from_secs(seconds)
-            } else if let Ok(date) =
-                OffsetDateTime::parse(value.trim(), &time::format_description::well_known::Rfc2822)
-            {
-                (date - OffsetDateTime::now_utc())
-                    .max(time::Duration::ZERO)
-                    .unsigned_abs()
-            } else {
-                return None;
-            };
-            delay = delay.max(provider_delay);
-        }
-        _ => return None,
-    }
-    Some(delay)
-}
-
 async fn retry_pause(
     attempt: usize,
     retry_after: &[reqwest::header::HeaderValue],
@@ -770,13 +742,21 @@ async fn refresh_tokens(
     Err(unknown())
 }
 
+pub(in crate::managed) fn verification_unavailable() -> Failure {
+    Failure::new(
+        "identity_verification_unavailable",
+        "could not verify the session with the managed API",
+        1,
+    )
+}
+
 // A successful rotation must never be repeated to recover a failed read. Reuse
 // the returned bearer for bounded verification; only accept() installs the pair.
 async fn verify_session_response(api: &Api) -> Result<Value> {
     let deadline = Instant::now() + VERIFY_BUDGET;
     for attempt in 0..3 {
         if Instant::now() + VERIFY_ATTEMPT > deadline {
-            return Err(unknown());
+            return Err(verification_unavailable());
         }
         let outcome = tokio::time::timeout(
             VERIFY_ATTEMPT,
@@ -789,7 +769,7 @@ async fn verify_session_response(api: &Api) -> Result<Value> {
                     timeout: VERIFY_ATTEMPT,
                     max_body: MAX_BODY,
                     preserved: None,
-                    auth_verification_status: true,
+                    observe_status: true,
                 },
             ),
         )
@@ -813,17 +793,19 @@ async fn verify_session_response(api: &Api) -> Result<Value> {
                 )
             }
             Ok(Err(error)) => {
-                let transient =
-                    error.response_status.is_none() && error.body["type"] == "transport_failed";
+                let transient = error.body["type"] == "identity_verification_unavailable"
+                    && error
+                        .response_status
+                        .is_none_or(|status| status.is_success());
                 (error, Vec::new(), transient)
             }
-            Err(_) => (unknown(), Vec::new(), true),
+            Err(_) => (verification_unavailable(), Vec::new(), true),
         };
         if !transient || !retry_pause(attempt, &headers, deadline, VERIFY_ATTEMPT).await {
             return Err(failure);
         }
     }
-    Err(unknown())
+    Err(verification_unavailable())
 }
 
 async fn refresh(

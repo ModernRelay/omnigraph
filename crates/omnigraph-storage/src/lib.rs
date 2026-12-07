@@ -3048,6 +3048,24 @@ pub fn storage_handle_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result
     })
 }
 
+/// A concrete backend for the control plane of the root `root_uri` read
+/// through the base `base_uri`
+/// ([`ObjectStorageAdapter::durable_read_through_scoped`]): what the root
+/// never wrote is the base's, and every write lands under the root.
+pub async fn storage_handle_read_through_scoped(
+    base_uri: &str,
+    root_uri: &str,
+    scope: StorageIoScope,
+) -> Result<StorageHandle> {
+    let kind = storage_kind_for_uri(root_uri)?;
+    let adapter =
+        ObjectStorageAdapter::durable_read_through_scoped(base_uri, root_uri, scope).await?;
+    Ok(StorageHandle {
+        adapter: Arc::new(adapter),
+        kind,
+    })
+}
+
 /// Logged with the error class alone: paths and messages can carry
 /// bucket names and credentials-adjacent detail.
 fn log_conditional_reissue(op: &'static str, reissue: u32, error: &object_store::Error) {

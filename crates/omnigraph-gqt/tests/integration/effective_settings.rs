@@ -259,3 +259,127 @@ fn plan_expectations_hold_under_every_engine_selection() {
         }
     }
 }
+
+/// `dst_restart_preserves_rows.gqt` on one environment: a seed row, an
+/// insert, a restart and a read.
+fn seeded_case(path: &std::path::Path, dst: bool) {
+    let text = include_str!("../../cases/dst_restart_preserves_rows.gqt");
+    let dropped = if dst {
+        "  - target: omnigraph-engine\n    storage: local-filesystem\n"
+    } else {
+        "  - target: omnigraph-engine-dst\n    storage: in-memory-object-store\n    seeds: [0, 42]\n"
+    };
+    assert!(text.contains(dropped));
+    std::fs::write(path, text.replace(dropped, "")).unwrap();
+}
+
+/// The `io` evidence rows of every attempt: under `--measure`, the request
+/// counts of each of its steps.
+fn request_counts(summary: &serde_json::Value) -> Vec<Vec<serde_json::Value>> {
+    summary["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|attempt| {
+            attempt["outcome"]["Ok"]["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["kind"] == "io")
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
+fn assert_worker_second_publisher(dst: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let case = directory.path().join("second_publisher.gqt");
+    seeded_case(&case, dst);
+    let mut measured = Vec::new();
+    for value in [None, Some("off"), Some("forwarder")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        command.arg(&case);
+        if dst {
+            command
+                .arg("--measure")
+                .arg("--artifacts")
+                .arg(directory.path());
+        }
+        match value {
+            Some(value) => command.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+            None => command.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+        };
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{value:?}: {output:?}");
+        let summary = report(&output);
+        measured.push(request_counts(&summary));
+        let attempts = summary["attempts"].as_array().unwrap();
+        assert!(!attempts.is_empty());
+        for attempt in attempts {
+            let evidence = attempt["outcome"]["Ok"]["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["kind"] == "second_publisher")
+                .map(|event| &event["value"])
+                .collect::<Vec<_>>();
+            if value == Some("forwarder") {
+                assert_eq!(attempt["input"]["second_publisher"], "forwarder");
+                assert_eq!(evidence.len(), 1);
+                assert_eq!(evidence[0]["value"], "forwarder");
+                assert!(
+                    evidence[0]["publications"].as_u64().unwrap() >= 2,
+                    "the seed and the insert each publish: {evidence:?}"
+                );
+            } else {
+                assert!(
+                    attempt["input"].get("second_publisher").is_none(),
+                    "{value:?}"
+                );
+                assert!(evidence.is_empty(), "{value:?}: {evidence:?}");
+            }
+        }
+    }
+    if dst {
+        assert!(measured[0].iter().all(|steps| !steps.is_empty()));
+        assert_eq!(
+            measured[2], measured[0],
+            "the forwarder makes the requests of the `__manifest` publisher it wraps"
+        );
+    }
+}
+
+#[test]
+fn direct_worker_publishes_through_the_forwarder() {
+    assert_worker_second_publisher(false);
+}
+
+#[cfg(tokio_unstable)]
+#[test]
+fn dst_worker_publishes_through_the_forwarder() {
+    assert_worker_second_publisher(true);
+}
+
+#[test]
+fn invalid_second_publisher_is_refused_before_a_worker_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let case = directory.path().join("invalid_second_publisher.gqt");
+    seeded_case(&case, false);
+    for value in ["typo", "graph"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("invalid_case: OMNIGRAPH_GQ_SECOND_PUBLISHER"),
+            "{output:?}"
+        );
+        let summary = report(&output);
+        assert_eq!(summary["code"], "invalid_case");
+        assert!(summary["attempts"].as_array().unwrap().is_empty());
+    }
+}

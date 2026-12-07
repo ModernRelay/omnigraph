@@ -1089,6 +1089,188 @@ fn cluster_e2e_payload_drift_requires_authoritative_restore() {
     );
 }
 
+/// A server on a clone root (`--base`) serves its base's cluster under the
+/// base's policies and stored queries, keeps its writes across a clean restart,
+/// takes no deployment and never writes the base; a bad start takes no lock.
+#[cfg(unix)]
+#[test]
+fn cluster_e2e_server_on_a_clone_root_serves_its_base_and_takes_no_deployment() {
+    let base = tempdir().unwrap();
+    write_cluster_config_fixture(base.path());
+    fs::write(
+        base.path().join("live.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [config_manage]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("graph.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [read, change, invoke_query]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("cluster.yaml"),
+        "version: 1\nmetadata:\n  name: clone-base\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\npolicies:\n  operators:\n    file: ./live.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n",
+    )
+    .unwrap();
+    bootstrap_cluster_fixture(base.path(), &format!("file://{}", base.path().display()));
+    seed_as_storage_owner(
+        &applied_graph_path(base.path(), "knowledge"),
+        "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":31}}\n",
+    );
+    let before = tree_bytes(base.path());
+
+    let clone = tempdir().unwrap();
+    let tokens = [(
+        "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
+        r#"{"act-live":"live-token","act-reader":"reader-token"}"#,
+    )];
+    let find = |server: &TestServer, token: &str, name: &str| {
+        let mut command = live_policy_cli(server, token);
+        command.args([
+            "query",
+            "find_person",
+            "--target",
+            KEYED_SERVER_NAME,
+            "--graph",
+            "knowledge",
+            "--params",
+            &serde_json::json!({ "name": name }).to_string(),
+            "--json",
+        ]);
+        command
+    };
+    let found = |server: &TestServer, name: &str| {
+        parse_stdout_json(&output_success(&mut find(server, "live-token", name)))["row_count"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Alice"),
+        1,
+        "the base's stored query answers from the base's rows"
+    );
+    live_policy_expect_forbidden(&mut live_policy_mutation(&server, "Mallory"));
+    output_success(live_policy_cli(&server, "live-token").args([
+        "mutate",
+        "add_person",
+        "--target",
+        KEYED_SERVER_NAME,
+        "--graph",
+        "knowledge",
+        "-e",
+        "query add_person($name: String) { insert Person { name: $name } }",
+        "--params",
+        r#"{"name":"Bob"}"#,
+        "--json",
+    ]));
+    assert_eq!(found(&server, "Bob"), 1);
+
+    let status = live_policy_status(&server, "live-token");
+    assert!(
+        status.is_object(),
+        "the cluster's status reads its policies through the base: {status}"
+    );
+    for verb in ["plan", "apply"] {
+        let mut command = live_policy_cli(&server, "live-token");
+        command
+            .args(["cluster", verb, "--target", KEYED_SERVER_NAME, "--config"])
+            .arg(base.path())
+            .arg("--json");
+        let refused = output_failure(&mut command);
+        let text = format!(
+            "{}{}",
+            stdout_string(&refused),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            text.contains("takes no deployment"),
+            "cluster {verb} through a server on a clone root: {text}"
+        );
+    }
+
+    server.stop_cleanly();
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    assert!(clone.path().join("__clone/created").exists());
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a clean stop releases the clone root's lock"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "a second start finds the clone's own write"
+    );
+    assert_eq!(found(&server, "Alice"), 1);
+    server.stop_cleanly();
+
+    let uri =
+        |path: &std::path::Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let (clone_uri, base_uri) = (uri(clone.path()), uri(base.path()));
+    let other = tempdir().unwrap();
+    let other_uri = uri(other.path());
+    let clone_dir = clone.path().to_str().unwrap();
+    let refusals: [(&[&str], &str); 5] = [
+        (
+            &["--cluster", &clone_uri, "--unauthenticated"],
+            "start the server with --base",
+        ),
+        (
+            &[
+                "--cluster",
+                clone_dir,
+                "--base",
+                &base_uri,
+                "--unauthenticated",
+            ],
+            "not by a config directory",
+        ),
+        (
+            &[
+                "--cluster",
+                &other_uri,
+                "--base",
+                &clone_uri,
+                "--unauthenticated",
+            ],
+            "it is a clone root",
+        ),
+        (&["--base", &base_uri, "--unauthenticated"], "--cluster"),
+        (
+            &[
+                "--cluster",
+                &clone_uri,
+                "--base",
+                &base_uri,
+                "--bootstrap-handoff",
+                "handoff.json",
+            ],
+            "--bootstrap-handoff",
+        ),
+    ];
+    for (args, needle) in refusals {
+        let refusal = server_start_refusal(args);
+        assert!(refusal.contains(needle), "{args:?}: {refusal}");
+    }
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a refused start takes no lock on the clone root"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "the refused starts left the clone root startable with its base"
+    );
+}
+
 fn live_apply(config_dir: &std::path::Path, server: &TestServer, token: &str) -> serde_json::Value {
     let mut command = cli();
     command

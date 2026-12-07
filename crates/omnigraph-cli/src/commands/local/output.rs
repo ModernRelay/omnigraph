@@ -25,8 +25,6 @@ pub(crate) struct VersionOutput {
     /// Versions of the machine-readable CLI command contracts.
     pub(crate) protocols: ProtocolVersionsOutput,
     pub(crate) internal_schema: InternalSchemaOutput,
-    /// The process CPU budget and the size of every pool derived from it.
-    pub(crate) cpu_budget: Option<omnigraph_api_types::CpuBudgetOutput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,8 +60,6 @@ impl VersionOutput {
                 writes: omnigraph_api_types::build::INTERNAL_SCHEMA_WRITES,
                 serves: omnigraph_api_types::build::INTERNAL_SCHEMA_SERVES,
             },
-            cpu_budget: omnigraph::cpu_budget::installed()
-                .and_then(omnigraph_api_types::CpuBudgetOutput::from_report),
         }
     }
 }

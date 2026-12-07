@@ -5,10 +5,19 @@
 //! with `Omnigraph::open_clone`; a record is one immutable object; a binary is
 //! keyed by the commit it was built from and its target triple.
 //!
-//! Layout under the store root: `bases/<key>/root/` with `base-manifest.json`
-//! beside it (`building.json` while a build holds the entry), `clones/<run>-<rep>/`,
-//! `records/<sha256>.json`, `builds/<commit>/<triple>/<product>` with
-//! `<product>.sha256` beside it.
+//! Layout under the store root: `bases/format-<n>/<key>/root/` with
+//! `base-manifest.json` beside it (`building.json` while a build holds the
+//! entry), `clones/<run>-<rep>/`, `servers/<run>-<rep>/`, `records/<sha256>.json`,
+//! `builds/<commit>/<triple>/<product>` with `<product>.sha256` beside it.
+//! `<n>` is the internal schema version the base was written in. A frozen
+//! cluster root, the base of a server the run starts, is an entry of the same
+//! shape with `cluster-manifest.json` beside its `root/`, keyed by the frozen
+//! base it was loaded from and the cluster's declaration.
+//!
+//! A run may look its bases up elsewhere ([`RunStores`]): a bases location
+//! holds `format-<n>/<key>/` straight under its root. The clone roots, the
+//! cluster roots of the repetitions, the records and the builds stay in the
+//! store.
 use crate::dataset_cache::GQT_ENGINE_DIGEST;
 use crate::dataset_identity::DatasetLogicalV1;
 use crate::gqt_case::{DatasetBuildPlan, DatasetRecipe};
@@ -31,6 +40,10 @@ pub const BASE_MANIFEST: &str = "base-manifest.json";
 pub const BASE_LEASE: &str = "building.json";
 /// The prefix the engine reserves inside a clone root for its own state.
 pub const CLONE_MARKER: &str = "__clone";
+/// The key algorithm of a frozen cluster root; a term of every cluster key.
+pub const CLUSTER_KEY_ALGORITHM: &str = "gqt-cluster-v1";
+/// The manifest object beside a published frozen cluster root.
+pub const CLUSTER_MANIFEST: &str = "cluster-manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LEASE_BYTES: u64 = 16 * 1024;
 const MAX_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
@@ -206,6 +219,72 @@ pub struct FrozenBase {
     pub cache_hit: bool,
 }
 
+#[derive(Serialize)]
+struct ClusterKeyTerms<'a> {
+    algorithm: &'static str,
+    base_key: &'a str,
+    declaration_sha256: &'a str,
+}
+
+/// The key of a frozen cluster root: the frozen base its one graph was loaded
+/// from and the digest of the cluster's declaration, which names the
+/// workload's actors; never the commit of the product that built it.
+pub fn cluster_key(base_key: &str, declaration_sha256: &str) -> RunnerResult<String> {
+    typed_sha256(&ClusterKeyTerms {
+        algorithm: CLUSTER_KEY_ALGORITHM,
+        base_key,
+        declaration_sha256,
+    })
+    .map_err(|e| RunnerError::new("dataset_store_key_failed", e.message))
+}
+
+/// The digest of a cluster's declaration, the files the harness writes for
+/// `cluster apply` by name and text: a term of the frozen cluster root's key,
+/// since the policy names the workload's actors.
+pub fn cluster_declaration_sha256(files: &[(&str, &str)]) -> RunnerResult<String> {
+    typed_sha256(&files).map_err(|e| RunnerError::new("dataset_store_key_failed", e.message))
+}
+
+/// The published description of a frozen cluster root: the listing it must
+/// match on every later acquisition, the base whose manifest holds the rows
+/// the load left in it, and the product that built it, recorded and not keyed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterManifestV1 {
+    pub format_version: u32,
+    pub key: String,
+    pub base_key: String,
+    /// The digest of the base's manifest: its summary is the row count of
+    /// every table the load left in the root.
+    pub base_manifest_sha256: String,
+    pub declaration_sha256: String,
+    pub storage_format: StorageFormatV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_commit: Option<String>,
+    pub builder_product_sha256: String,
+    pub builder_server_sha256: String,
+    pub objects: Vec<ObjectWitnessV1>,
+    pub built_at_unix_ms: u64,
+}
+
+/// A frozen cluster root this process acquired: verified against its manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FrozenCluster {
+    pub key: String,
+    pub root_uri: String,
+    pub manifest: ClusterManifestV1,
+    pub cache_hit: bool,
+}
+
+/// What the build of a frozen cluster root reports once the server that
+/// loaded it has stopped: the product that built it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterBuilt {
+    pub builder_commit: Option<String>,
+    pub builder_product_sha256: String,
+    pub builder_server_sha256: String,
+}
+
 /// One repetition's clone root: empty when handed out, deleted after.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -314,19 +393,33 @@ pub struct FixtureStore {
     location: StoreLocation,
     storage: Arc<dyn StorageAdapter>,
     content_verified: ContentVerified,
+    /// The directory of the bases under the root; none where bases lie straight under it.
+    bases_dir: Option<&'static str>,
 }
 
 impl std::fmt::Debug for FixtureStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FixtureStore")
             .field("location", &self.location)
+            .field("bases_dir", &self.bases_dir)
             .finish()
     }
 }
 
+/// The entry of one base in one location: its key there and the objects of its entry.
+struct BaseEntry {
+    key: String,
+    format: StorageFormatV1,
+    entry: String,
+    root_uri: String,
+    manifest_uri: String,
+    lease_uri: String,
+}
+
 impl FixtureStore {
-    /// The store with a content-verified set of its own: every base it
-    /// acquires is digested once by this store.
+    /// A whole store: bases under `bases/`, clone roots under `clones/`,
+    /// records under `records/`, binaries under `builds/`. Its content-verified
+    /// set is its own: every base it acquires is digested once by this store.
     pub fn open(text: &str) -> RunnerResult<Self> {
         Self::open_with(text, ContentVerified::default())
     }
@@ -334,6 +427,20 @@ impl FixtureStore {
     /// The store sharing `content_verified` with the run's other stores: a base
     /// digested by any of them is listed, not re-read, by this one.
     pub fn open_with(text: &str, content_verified: ContentVerified) -> RunnerResult<Self> {
+        Self::open_at(text, Some("bases"), content_verified)
+    }
+
+    /// A location that holds bases alone, straight under its root (`run
+    /// --bases`), sharing `content_verified` as [`Self::open_with`] does.
+    pub fn open_bases(text: &str, content_verified: ContentVerified) -> RunnerResult<Self> {
+        Self::open_at(text, None, content_verified)
+    }
+
+    fn open_at(
+        text: &str,
+        bases_dir: Option<&'static str>,
+        content_verified: ContentVerified,
+    ) -> RunnerResult<Self> {
         let location = StoreLocation::parse(text)?;
         let storage = storage_for_uri(&location.uri()).map_err(|e| {
             RunnerError::new(
@@ -345,6 +452,7 @@ impl FixtureStore {
             location,
             storage,
             content_verified,
+            bases_dir,
         })
     }
 
@@ -369,8 +477,38 @@ impl FixtureStore {
         &self.storage
     }
 
-    fn entry_uri(&self, key: &str) -> String {
-        self.location.join(&["bases", key])
+    /// The entry of a base: its key under the storage format it was written in,
+    /// so a listing and a lifecycle rule tell formats apart.
+    fn entry_uri(&self, key: &str, format: &StorageFormatV1) -> String {
+        let format = format!("format-{}", format.internal_schema_version);
+        let under: Vec<&str> = self.bases_dir.into_iter().chain([&*format, key]).collect();
+        self.location.join(&under)
+    }
+
+    fn base_entry(
+        &self,
+        plan: &DatasetBuildPlan,
+        binding: Option<&str>,
+    ) -> RunnerResult<BaseEntry> {
+        plan.revalidate()
+            .map_err(|e| RunnerError::new("invalid_case", e))?;
+        let registered = crate::dataset_cache::registered_physical(plan, binding)?;
+        let format = StorageFormatV1::current();
+        let key = base_key(
+            plan,
+            &self.location,
+            &format,
+            registered.as_ref().map(|tree| tree.tree_sha256.as_str()),
+        )?;
+        let entry = self.entry_uri(&key, &format);
+        Ok(BaseEntry {
+            root_uri: format!("{entry}/root"),
+            manifest_uri: format!("{entry}/{BASE_MANIFEST}"),
+            lease_uri: format!("{entry}/{BASE_LEASE}"),
+            key,
+            format,
+            entry,
+        })
     }
 
     /// The base for `plan`: the published one when its manifest is up and the
@@ -386,100 +524,85 @@ impl FixtureStore {
         binding: Option<&str>,
         no_build: bool,
     ) -> RunnerResult<FrozenBase> {
-        plan.revalidate()
-            .map_err(|e| RunnerError::new("invalid_case", e))?;
-        let registered = crate::dataset_cache::registered_physical(plan, binding)?;
-        let format = StorageFormatV1::current();
-        let key = base_key(
-            plan,
-            &self.location,
-            &format,
-            registered.as_ref().map(|tree| tree.tree_sha256.as_str()),
-        )?;
-        let entry = self.entry_uri(&key);
-        let root_uri = format!("{entry}/root");
-        let manifest_uri = format!("{entry}/{BASE_MANIFEST}");
-        let lease_uri = format!("{entry}/{BASE_LEASE}");
-        if let Some(text) = self
-            .storage
-            .read_text_if_exists_bounded(&manifest_uri, MAX_MANIFEST_BYTES)
-            .await
-            .map_err(|e| storage_error(&manifest_uri, e))?
-        {
-            let manifest: BaseManifestV1 =
-                serde_json::from_str(&text).map_err(|e| corrupt(format!("{manifest_uri}: {e}")))?;
-            if manifest.format_version != 1 || manifest.key != key {
-                return Err(corrupt(format!(
-                    "{manifest_uri} describes key {} under entry {key}",
-                    manifest.key
-                )));
-            }
-            let base = FrozenBase {
-                key,
-                root_uri,
-                manifest,
-                cache_hit: true,
-            };
-            self.verify_base_once(&base).await?;
+        if let Some(base) = self.published_base(plan, binding).await? {
             return Ok(base);
         }
         if no_build {
             return Err(RunnerError::new(
                 "dataset_store_miss",
-                format!("--no-build requires a published base under {entry}"),
-            ));
-        }
-        if self
-            .storage
-            .read_text_if_exists_bounded(&lease_uri, MAX_LEASE_BYTES)
-            .await
-            .map_err(|e| storage_error(&lease_uri, e))?
-            .is_some()
-        {
-            return Err(RunnerError::new(
-                "dataset_store_busy",
-                format!("another build holds {lease_uri}"),
-            ));
-        }
-        let present = self.witness(&entry).await?;
-        if !present.is_empty() {
-            return Err(RunnerError::new(
-                "dataset_store_unpublished",
                 format!(
-                    "{} object(s) under {entry} with no {BASE_MANIFEST}: an interrupted build; delete the entry explicitly before building again",
-                    present.len()
+                    "--no-build requires a published base under {}",
+                    self.base_entry(plan, binding)?.entry
                 ),
             ));
         }
+        self.build_base(plan, scratch, binding).await
+    }
+
+    /// The published base for `plan` in this location, verified as
+    /// [`Self::acquire_base`] verifies it; none when no manifest is up.
+    pub async fn published_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        binding: Option<&str>,
+    ) -> RunnerResult<Option<FrozenBase>> {
+        let BaseEntry {
+            key,
+            root_uri,
+            manifest_uri,
+            ..
+        } = self.base_entry(plan, binding)?;
+        let Some(text) = self
+            .storage
+            .read_text_if_exists_bounded(&manifest_uri, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| storage_error(&manifest_uri, e))?
+        else {
+            return Ok(None);
+        };
+        let manifest: BaseManifestV1 =
+            serde_json::from_str(&text).map_err(|e| corrupt(format!("{manifest_uri}: {e}")))?;
+        if manifest.format_version != 1 || manifest.key != key {
+            return Err(corrupt(format!(
+                "{manifest_uri} describes key {} under entry {key}",
+                manifest.key
+            )));
+        }
+        let base = FrozenBase {
+            key,
+            root_uri,
+            manifest,
+            cache_hit: true,
+        };
+        self.verify_base_once(&base).await?;
+        Ok(Some(base))
+    }
+
+    /// Build the base for `plan` in this location under a lease and publish
+    /// it, with the refusals [`Self::acquire_base`] names.
+    pub async fn build_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        scratch: &Path,
+        binding: Option<&str>,
+    ) -> RunnerResult<FrozenBase> {
+        let entry = self.base_entry(plan, binding)?;
         if matches!(plan.dataset, DatasetRecipe::Registered { .. }) && self.location.is_s3() {
             return Err(RunnerError::new(
                 "unsupported_runner_axis",
                 "a registered dataset is built on a local store only: its bundle is copied into the base root",
             ));
         }
-        let lease = BaseLeaseV1 {
-            format_version: 1,
-            key: key.clone(),
-            holder_pid: std::process::id(),
-            started_unix_ms: unix_time_millis()?,
-        };
-        let lease_text = serde_json::to_string(&lease).map_err(|e| corrupt(e.to_string()))?;
-        if !self
-            .storage
-            .write_text_if_absent(&lease_uri, &lease_text)
-            .await
-            .map_err(|e| storage_error(&lease_uri, e))?
-        {
-            return Err(RunnerError::new(
-                "dataset_store_busy",
-                format!("another build took {lease_uri} first"),
-            ));
-        }
-        if let StoreLocation::Local { .. } = self.location {
-            std::fs::create_dir_all(&root_uri).map_err(|e| io_error(&root_uri, e))?;
-        }
+        self.claim_entry(&entry, BASE_MANIFEST).await?;
+        let BaseEntry {
+            key,
+            format,
+            root_uri,
+            lease_uri,
+            ..
+        } = &entry;
         let (summary, registered_source_identity) =
-            crate::dataset_worker::build_dataset(plan, &root_uri, scratch, binding)
+            crate::dataset_worker::build_dataset(plan, root_uri, scratch, binding)
                 .await
                 .map_err(|e| {
                     RunnerError::new(
@@ -487,7 +610,7 @@ impl FixtureStore {
                         format!("{e}; {lease_uri} stays until the entry is deleted explicitly"),
                     )
                 })?;
-        let objects = self.witness(&root_uri).await?;
+        let objects = self.witness(root_uri).await?;
         if objects.is_empty() {
             return Err(corrupt(format!(
                 "the base built under {root_uri} lists no object"
@@ -499,39 +622,268 @@ impl FixtureStore {
             recipe_sha256: plan.recipe_sha256.clone(),
             engine_digest: GQT_ENGINE_DIGEST.to_owned(),
             needs_indices: plan.needs_indices,
-            storage_format: format,
+            storage_format: format.clone(),
             summary,
             registered_source_identity,
             objects,
             built_at_unix_ms: unix_time_millis()?,
         };
-        let text = serde_json::to_string(&manifest).map_err(|e| corrupt(e.to_string()))?;
+        self.publish_manifest(&entry, &manifest, "base").await?;
+        Ok(FrozenBase {
+            key: key.clone(),
+            root_uri: root_uri.clone(),
+            manifest,
+            cache_hit: false,
+        })
+    }
+
+    /// Takes the build lease of `entry`, whose manifest is `manifest`: refused
+    /// as busy while another build holds it, and as unpublished while objects
+    /// lie under the entry with no manifest. A local root is created.
+    async fn claim_entry(&self, entry: &BaseEntry, manifest: &str) -> RunnerResult<()> {
+        let BaseEntry {
+            key,
+            entry,
+            root_uri,
+            lease_uri,
+            ..
+        } = entry;
+        if self
+            .storage
+            .read_text_if_exists_bounded(lease_uri, MAX_LEASE_BYTES)
+            .await
+            .map_err(|e| storage_error(lease_uri, e))?
+            .is_some()
+        {
+            return Err(RunnerError::new(
+                "dataset_store_busy",
+                format!("another build holds {lease_uri}"),
+            ));
+        }
+        let present = self.witness(entry).await?;
+        if !present.is_empty() {
+            return Err(RunnerError::new(
+                "dataset_store_unpublished",
+                format!(
+                    "{} object(s) under {entry} with no {manifest}: an interrupted build; delete the entry explicitly before building again",
+                    present.len()
+                ),
+            ));
+        }
+        let lease = BaseLeaseV1 {
+            format_version: 1,
+            key: key.clone(),
+            holder_pid: std::process::id(),
+            started_unix_ms: unix_time_millis()?,
+        };
+        let lease_text = serde_json::to_string(&lease).map_err(|e| corrupt(e.to_string()))?;
+        if !self
+            .storage
+            .write_text_if_absent(lease_uri, &lease_text)
+            .await
+            .map_err(|e| storage_error(lease_uri, e))?
+        {
+            return Err(RunnerError::new(
+                "dataset_store_busy",
+                format!("another build took {lease_uri} first"),
+            ));
+        }
+        if let StoreLocation::Local { .. } = self.location {
+            std::fs::create_dir_all(root_uri).map_err(|e| io_error(root_uri, e))?;
+        }
+        Ok(())
+    }
+
+    /// Publishes `manifest` at the entry's manifest object and releases the
+    /// lease: the one put that freezes the entry.
+    async fn publish_manifest<M: Serialize>(
+        &self,
+        entry: &BaseEntry,
+        manifest: &M,
+        what: &str,
+    ) -> RunnerResult<()> {
+        let BaseEntry {
+            manifest_uri,
+            lease_uri,
+            ..
+        } = entry;
+        let text = serde_json::to_string(manifest).map_err(|e| corrupt(e.to_string()))?;
         if text.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(corrupt(format!(
-                "the base manifest is {} bytes; the bound is {MAX_MANIFEST_BYTES}",
+                "the {what} manifest is {} bytes; the bound is {MAX_MANIFEST_BYTES}",
                 text.len()
             )));
         }
         if !self
             .storage
-            .write_text_if_absent(&manifest_uri, &text)
+            .write_text_if_absent(manifest_uri, &text)
             .await
-            .map_err(|e| storage_error(&manifest_uri, e))?
+            .map_err(|e| storage_error(manifest_uri, e))?
         {
             return Err(corrupt(format!(
                 "{manifest_uri} appeared while this process held the lease"
             )));
         }
         self.storage
-            .delete(&lease_uri)
+            .delete(lease_uri)
             .await
-            .map_err(|e| storage_error(&lease_uri, e))?;
-        Ok(FrozenBase {
+            .map_err(|e| storage_error(lease_uri, e))
+    }
+
+    /// The entry of the frozen cluster root loaded from `base` under the
+    /// cluster declaration `declaration_sha256` names, in this location.
+    fn cluster_entry(
+        &self,
+        base: &FrozenBase,
+        declaration_sha256: &str,
+    ) -> RunnerResult<BaseEntry> {
+        let format = base.manifest.storage_format.clone();
+        let key = cluster_key(&base.key, declaration_sha256)?;
+        let entry = self.entry_uri(&key, &format);
+        Ok(BaseEntry {
+            root_uri: format!("{entry}/root"),
+            manifest_uri: format!("{entry}/{CLUSTER_MANIFEST}"),
+            lease_uri: format!("{entry}/{BASE_LEASE}"),
+            key,
+            format,
+            entry,
+        })
+    }
+
+    /// The root this location addresses for a server: the local directory
+    /// or the `s3://` prefix of `uri`.
+    pub fn server_root(&self, uri: &str) -> ServerRoot {
+        match self.location {
+            StoreLocation::Local { .. } => ServerRoot::Local(PathBuf::from(uri)),
+            StoreLocation::S3 { .. } => ServerRoot::S3(uri.to_owned()),
+        }
+    }
+
+    /// The published frozen cluster root for `base` and the declaration, its
+    /// listing verified against the manifest; none when no manifest is up.
+    pub async fn published_cluster(
+        &self,
+        base: &FrozenBase,
+        declaration_sha256: &str,
+    ) -> RunnerResult<Option<FrozenCluster>> {
+        let BaseEntry {
+            key,
+            root_uri,
+            manifest_uri,
+            ..
+        } = self.cluster_entry(base, declaration_sha256)?;
+        let Some(text) = self
+            .storage
+            .read_text_if_exists_bounded(&manifest_uri, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| storage_error(&manifest_uri, e))?
+        else {
+            return Ok(None);
+        };
+        let manifest: ClusterManifestV1 =
+            serde_json::from_str(&text).map_err(|e| corrupt(format!("{manifest_uri}: {e}")))?;
+        let base_manifest_sha256 = typed_sha256(&base.manifest)
+            .map_err(|e| corrupt(format!("{}: {}", base.root_uri, e.message)))?;
+        if manifest.format_version != 1
+            || manifest.key != key
+            || manifest.base_key != base.key
+            || manifest.base_manifest_sha256 != base_manifest_sha256
+            || manifest.declaration_sha256 != declaration_sha256
+            || manifest.storage_format != base.manifest.storage_format
+        {
+            return Err(corrupt(format!(
+                "{manifest_uri} describes key {} over base {} under declaration {} under entry {key} of base {} under declaration {declaration_sha256}, or another storage format than the base's",
+                manifest.key, manifest.base_key, manifest.declaration_sha256, base.key
+            )));
+        }
+        let cluster = FrozenCluster {
             key,
             root_uri,
             manifest,
+            cache_hit: true,
+        };
+        self.verify_cluster_listing(&cluster).await?;
+        Ok(Some(cluster))
+    }
+
+    /// Builds the frozen cluster root for `base` and the declaration in this
+    /// location under a lease and publishes it: `build` applies the cluster,
+    /// loads the fixture through the product's server and stops it, on the
+    /// empty root it is handed; the listing taken after it is the manifest's.
+    pub async fn build_cluster(
+        &self,
+        base: &FrozenBase,
+        declaration_sha256: &str,
+        build: impl FnOnce(&ServerRoot) -> RunnerResult<ClusterBuilt>,
+    ) -> RunnerResult<FrozenCluster> {
+        let entry = self.cluster_entry(base, declaration_sha256)?;
+        self.claim_entry(&entry, CLUSTER_MANIFEST).await?;
+        let BaseEntry {
+            key,
+            format,
+            root_uri,
+            lease_uri,
+            ..
+        } = &entry;
+        let leased = |mut e: RunnerError| {
+            e.message.push_str(&format!(
+                "; {lease_uri} stays until the entry is deleted explicitly"
+            ));
+            e
+        };
+        let built = build(&self.server_root(root_uri)).map_err(leased)?;
+        if !valid_digest(&built.builder_product_sha256)
+            || !valid_digest(&built.builder_server_sha256)
+        {
+            return Err(leased(corrupt(format!(
+                "the build of {root_uri} names binaries by `{}` and `{}`, not by sha256 digests",
+                built.builder_product_sha256, built.builder_server_sha256
+            ))));
+        }
+        let objects = self.witness(root_uri).await?;
+        if objects.is_empty() {
+            return Err(leased(corrupt(format!(
+                "the cluster root built under {root_uri} lists no object"
+            ))));
+        }
+        let manifest = ClusterManifestV1 {
+            format_version: 1,
+            key: key.clone(),
+            base_key: base.key.clone(),
+            base_manifest_sha256: typed_sha256(&base.manifest)
+                .map_err(|e| corrupt(format!("{}: {}", base.root_uri, e.message)))?,
+            declaration_sha256: declaration_sha256.to_owned(),
+            storage_format: format.clone(),
+            builder_commit: built.builder_commit,
+            builder_product_sha256: built.builder_product_sha256,
+            builder_server_sha256: built.builder_server_sha256,
+            objects,
+            built_at_unix_ms: unix_time_millis()?,
+        };
+        self.publish_manifest(&entry, &manifest, "cluster").await?;
+        Ok(FrozenCluster {
+            key: key.clone(),
+            root_uri: root_uri.clone(),
+            manifest,
             cache_hit: false,
         })
+    }
+
+    /// The listing of the frozen cluster root against its manifest, as
+    /// [`Self::verify_base_listing`] checks a base. Any difference is
+    /// corruption, never silently rebuilt.
+    pub async fn verify_cluster_listing(&self, cluster: &FrozenCluster) -> RunnerResult<()> {
+        let listed = self.witness(&cluster.root_uri).await?;
+        if listed != cluster.manifest.objects {
+            let differing = first_difference(&listed, &cluster.manifest.objects);
+            return Err(corrupt(format!(
+                "{} lists {} object(s) against {} in its manifest; first difference at `{differing}`",
+                cluster.root_uri,
+                listed.len(),
+                cluster.manifest.objects.len()
+            )));
+        }
+        Ok(())
     }
 
     /// The base as it stands against its manifest: the listing with its
@@ -681,10 +1033,7 @@ impl FixtureStore {
         let uri = self
             .empty_root("servers", run, repetition, "server_root_not_empty")
             .await?;
-        Ok(match self.location {
-            StoreLocation::Local { .. } => ServerRoot::Local(PathBuf::from(uri)),
-            StoreLocation::S3 { .. } => ServerRoot::S3(uri),
-        })
+        Ok(self.server_root(&uri))
     }
 
     /// `<store>/<kind>/<run>-<repetition>`, created when the store is local
@@ -946,6 +1295,148 @@ impl FixtureStore {
             .await
             .map_err(|e| storage_error(&product_uri, e))?;
         Ok(created)
+    }
+}
+
+/// The places one run addresses. Its clone roots, records and binaries live
+/// in the store. A base is looked up in every bases location in the order
+/// named, and one that is in none is built in the last. A run that names no
+/// bases location keeps its bases in the store too.
+#[derive(Debug)]
+pub struct RunStores {
+    store: FixtureStore,
+    bases: Vec<FixtureStore>,
+}
+
+impl RunStores {
+    /// The store with its bases locations, in order, all sharing
+    /// `content_verified`. All are of one kind, local paths or `s3://`
+    /// prefixes: a run declares one backend.
+    pub fn open(
+        store: &str,
+        bases: &[String],
+        content_verified: ContentVerified,
+    ) -> RunnerResult<Self> {
+        let s3 = store.starts_with("s3://");
+        if let Some(other) = bases.iter().find(|other| other.starts_with("s3://") != s3) {
+            return Err(invalid(format!(
+                "`{other}` and the store `{store}` are not of one kind: a run's store and its bases locations are all local paths or all s3:// prefixes"
+            )));
+        }
+        Ok(Self {
+            store: FixtureStore::open_with(store, content_verified.clone())?,
+            bases: bases
+                .iter()
+                .map(|text| FixtureStore::open_bases(text, content_verified.clone()))
+                .collect::<RunnerResult<_>>()?,
+        })
+    }
+
+    /// The store of the run's clone roots, records and binaries.
+    pub fn store(&self) -> &FixtureStore {
+        &self.store
+    }
+
+    /// Where a base is looked up, in order: the bases locations, else the store.
+    pub fn homes(&self) -> Vec<&FixtureStore> {
+        if self.bases.is_empty() {
+            vec![&self.store]
+        } else {
+            self.bases.iter().collect()
+        }
+    }
+
+    /// The base for `plan` from the first location that publishes it, else
+    /// built in the last one named, as [`FixtureStore::acquire_base`] builds.
+    pub async fn acquire_base(
+        &self,
+        plan: &DatasetBuildPlan,
+        scratch: &Path,
+        binding: Option<&str>,
+        no_build: bool,
+    ) -> RunnerResult<FrozenBase> {
+        let homes = self.homes();
+        for home in &homes {
+            if let Some(base) = home.published_base(plan, binding).await? {
+                return Ok(base);
+            }
+        }
+        if no_build {
+            let looked: Vec<String> = homes.iter().map(|home| home.uri()).collect();
+            return Err(RunnerError::new(
+                "dataset_store_miss",
+                format!(
+                    "--no-build requires a published base; none under {}",
+                    looked.join(", ")
+                ),
+            ));
+        }
+        self.bases
+            .last()
+            .unwrap_or(&self.store)
+            .build_base(plan, scratch, binding)
+            .await
+    }
+
+    /// The location `base` lies in: the one its root is under, the deepest
+    /// where one location lies inside another.
+    pub fn home_of(&self, base: &FrozenBase) -> RunnerResult<&FixtureStore> {
+        self.home_of_root(&base.root_uri)
+    }
+
+    fn home_of_root(&self, root_uri: &str) -> RunnerResult<&FixtureStore> {
+        self.homes()
+            .into_iter()
+            .filter(|home| root_uri.starts_with(&format!("{}/", home.uri())))
+            .max_by_key(|home| home.uri().len())
+            .ok_or_else(|| invalid(format!("{root_uri} lies under no location of this run")))
+    }
+
+    /// The check after a scenario's last repetition, in the location that
+    /// holds `base`, as [`FixtureStore::verify_base_once`] checks it.
+    pub async fn verify_base_once(&self, base: &FrozenBase) -> RunnerResult<()> {
+        self.home_of(base)?.verify_base_once(base).await
+    }
+
+    /// The frozen cluster root for `base` and the declaration from the first
+    /// location that publishes it, else built in the last one named, as
+    /// [`FixtureStore::build_cluster`] builds; `--no-build` refuses a miss.
+    pub async fn acquire_cluster(
+        &self,
+        base: &FrozenBase,
+        declaration_sha256: &str,
+        no_build: bool,
+        build: impl FnOnce(&ServerRoot) -> RunnerResult<ClusterBuilt>,
+    ) -> RunnerResult<FrozenCluster> {
+        let homes = self.homes();
+        for home in &homes {
+            if let Some(cluster) = home.published_cluster(base, declaration_sha256).await? {
+                return Ok(cluster);
+            }
+        }
+        if no_build {
+            let looked: Vec<String> = homes.iter().map(|home| home.uri()).collect();
+            return Err(RunnerError::new(
+                "dataset_store_miss",
+                format!(
+                    "--no-build requires a published frozen cluster root; none under {}",
+                    looked.join(", ")
+                ),
+            ));
+        }
+        self.bases
+            .last()
+            .unwrap_or(&self.store)
+            .build_cluster(base, declaration_sha256, build)
+            .await
+    }
+
+    /// The check after a scenario's last repetition, in the location that
+    /// holds `cluster`, as [`FixtureStore::verify_cluster_listing`] checks it.
+    pub async fn verify_cluster_listing(&self, cluster: &FrozenCluster) -> RunnerResult<()> {
+        self.home_of_root(&cluster.root_uri)?
+            .verify_cluster_listing(cluster)
+            .await
     }
 }
 
@@ -1217,9 +1708,23 @@ mod tests {
         assert!(!base.manifest.objects.is_empty());
         assert_eq!(base.manifest.engine_digest, GQT_ENGINE_DIGEST);
         assert_eq!(base.manifest.storage_format, StorageFormatV1::current());
+        let format = &base.manifest.storage_format;
+        assert_eq!(
+            base.root_uri,
+            format!(
+                "{}/bases/format-{}/{}/root",
+                store.uri(),
+                format.internal_schema_version,
+                base.key
+            ),
+            "a base lies under the format it was written in"
+        );
         assert!(
             runtime
-                .block_on(store.witness(&format!("{}/{BASE_LEASE}", store.entry_uri(&base.key))))
+                .block_on(store.witness(&format!(
+                    "{}/{BASE_LEASE}",
+                    store.entry_uri(&base.key, format)
+                )))
                 .unwrap()
                 .is_empty(),
             "the lease is gone once the manifest is up"
@@ -1352,7 +1857,7 @@ mod tests {
             "no repetition's branch reached the base"
         );
 
-        let entry = store.entry_uri(&base.key);
+        let entry = store.entry_uri(&base.key, format);
         let manifest_uri = format!("{entry}/{BASE_MANIFEST}");
         let mut other_harness = base.manifest.clone();
         other_harness.engine_digest = "b".repeat(64);
@@ -1561,7 +2066,10 @@ mod tests {
             .unwrap();
         let held = store.content_verified();
         assert_eq!(held.len(), 1);
-        let manifest_uri = format!("{}/{BASE_MANIFEST}", store.entry_uri(&base.key));
+        let manifest_uri = format!(
+            "{}/{BASE_MANIFEST}",
+            store.entry_uri(&base.key, &base.manifest.storage_format)
+        );
         let published = serde_json::to_string(&base.manifest).unwrap();
         let mut lying = base.manifest.clone();
         lying.summary.logical_content_sha256 = "0".repeat(64);
@@ -1609,6 +2117,352 @@ mod tests {
         exercise(directory.path().join("store").to_str().unwrap());
     }
 
+    /// A run that names where its bases live, over locations under `root`: a
+    /// base is built in the one named, found there from another store, and
+    /// built in the last location named when it is in none.
+    fn exercise_locations(root: &str) {
+        let runtime = runtime();
+        let scratch = tempfile::tempdir().unwrap();
+        let plan = tiny_plan();
+        let at = |name: &str| format!("{root}/{name}");
+        let nothing_under = |store: &FixtureStore, uri: String| {
+            assert!(
+                runtime.block_on(store.witness(&uri)).unwrap().is_empty(),
+                "{uri}"
+            );
+        };
+
+        let first =
+            RunStores::open(&at("store-a"), &[at("shared")], ContentVerified::default()).unwrap();
+        let base = runtime
+            .block_on(first.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        let shared = first.home_of(&base).unwrap();
+        assert!(!base.cache_hit);
+        assert_eq!(
+            shared.uri(),
+            FixtureStore::open(&at("shared")).unwrap().uri()
+        );
+        assert_eq!(
+            base.root_uri,
+            format!(
+                "{}/format-{}/{}/root",
+                shared.uri(),
+                base.manifest.storage_format.internal_schema_version,
+                base.key
+            ),
+            "a bases location holds bases alone, straight under its root"
+        );
+        let store_a = first.store();
+        let clone = runtime.block_on(store_a.empty_clone("01JRUN", 1)).unwrap();
+        assert_eq!(
+            clone.uri,
+            format!("{}/clones/01JRUN-00000001", store_a.uri()),
+            "the store keeps the clone roots of a base that lies elsewhere"
+        );
+        runtime.block_on(async {
+            let db = Omnigraph::open_clone(&base.root_uri, &clone.uri)
+                .await
+                .unwrap();
+            db.branch_create("rep").await.unwrap();
+        });
+        assert!(
+            !runtime
+                .block_on(store_a.witness(&clone.uri))
+                .unwrap()
+                .is_empty(),
+            "the write landed under the clone, in the store"
+        );
+        runtime.block_on(store_a.delete_clone(&clone)).unwrap();
+        runtime.block_on(first.verify_base_once(&base)).unwrap();
+        assert_eq!(
+            store_a.content_verified().len(),
+            1,
+            "the run's locations share one set: the store holds the digest taken in the bases location"
+        );
+        nothing_under(store_a, format!("{}/bases", store_a.uri()));
+
+        let second = RunStores::open(
+            &at("store-b"),
+            &[at("shared"), at("own")],
+            ContentVerified::default(),
+        )
+        .unwrap();
+        let found = runtime
+            .block_on(second.acquire_base(&plan, scratch.path(), None, true))
+            .unwrap();
+        assert!(
+            found.cache_hit,
+            "a run of another store finds the shared base"
+        );
+        assert_eq!(
+            (&found.root_uri, &found.key, &found.manifest),
+            (&base.root_uri, &base.key, &base.manifest)
+        );
+        let own = second.homes()[1];
+        nothing_under(own, own.uri());
+
+        let third = RunStores::open(
+            &at("store-b"),
+            &[at("empty"), at("own")],
+            ContentVerified::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(third.acquire_base(&plan, scratch.path(), None, true))
+                .unwrap_err()
+                .code,
+            "dataset_store_miss"
+        );
+        let built = runtime
+            .block_on(third.acquire_base(&plan, scratch.path(), None, false))
+            .unwrap();
+        assert!(!built.cache_hit);
+        assert!(
+            built
+                .root_uri
+                .starts_with(&format!("{}/format-", third.homes()[1].uri())),
+            "a base in no location is built in the last one named: {}",
+            built.root_uri
+        );
+        assert_ne!(
+            built.key, base.key,
+            "the key names the location a base lies in"
+        );
+        nothing_under(third.homes()[0], third.homes()[0].uri());
+        assert!(
+            runtime
+                .block_on(third.acquire_base(&plan, scratch.path(), None, true))
+                .unwrap()
+                .cache_hit
+        );
+    }
+
+    #[test]
+    fn a_run_looks_its_base_up_in_each_bases_location_and_builds_it_in_the_last() {
+        let directory = tempfile::tempdir().unwrap();
+        exercise_locations(directory.path().to_str().unwrap());
+    }
+
+    /// The frozen cluster root beside its base: built once by the run's
+    /// closure, found by the next run and listed, keyed by the base and the
+    /// declaration, refused on a stray object, built in the last location.
+    #[test]
+    fn a_frozen_cluster_root_is_built_once_beside_its_base_and_listed_on_every_later_run() {
+        let runtime = runtime();
+        let directory = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let at = |name: &str| format!("{root}/{name}");
+        let stores = RunStores::open(&at("store"), &[], ContentVerified::default()).unwrap();
+        let base = runtime
+            .block_on(stores.acquire_base(&tiny_plan(), scratch.path(), None, false))
+            .unwrap();
+        let declaration = "a".repeat(64);
+        let built_by = |commit: &'static str| {
+            move |root: &ServerRoot| {
+                let ServerRoot::Local(path) = root else {
+                    panic!("a local store hands a local root");
+                };
+                std::fs::create_dir_all(path.join("__cluster")).unwrap();
+                std::fs::write(path.join("__cluster/state.json"), commit).unwrap();
+                Ok(ClusterBuilt {
+                    builder_commit: Some(commit.to_string()),
+                    builder_product_sha256: "b".repeat(64),
+                    builder_server_sha256: "c".repeat(64),
+                })
+            }
+        };
+        let refused = runtime
+            .block_on(stores.acquire_cluster(&base, &declaration, true, built_by("none")))
+            .unwrap_err();
+        assert_eq!(refused.code, "dataset_store_miss", "{}", refused.message);
+        let unbuilt = runtime
+            .block_on(
+                stores.acquire_cluster(&base, &"9".repeat(64), false, |_: &ServerRoot| {
+                    Ok(ClusterBuilt {
+                        builder_commit: None,
+                        builder_product_sha256: "b".repeat(64),
+                        builder_server_sha256: "c".repeat(64),
+                    })
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(unbuilt.code, "dataset_store_corrupt", "{}", unbuilt.message);
+        assert!(
+            unbuilt.message.contains(BASE_LEASE),
+            "a build that left no object names the lease it leaves behind: {}",
+            unbuilt.message
+        );
+        let undigested = runtime
+            .block_on(
+                stores.acquire_cluster(&base, &"8".repeat(64), false, |root: &ServerRoot| {
+                    let ServerRoot::Local(path) = root else {
+                        panic!("a local store hands a local root");
+                    };
+                    std::fs::create_dir_all(path.join("__cluster")).unwrap();
+                    std::fs::write(path.join("__cluster/state.json"), "x").unwrap();
+                    Ok(ClusterBuilt {
+                        builder_commit: None,
+                        builder_product_sha256: "not-a-digest".to_owned(),
+                        builder_server_sha256: String::new(),
+                    })
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            undigested.code, "dataset_store_corrupt",
+            "{}",
+            undigested.message
+        );
+        let built = runtime
+            .block_on(stores.acquire_cluster(&base, &declaration, false, built_by("first")))
+            .unwrap();
+        assert!(!built.cache_hit);
+        assert_eq!(built.key, cluster_key(&base.key, &declaration).unwrap());
+        assert_eq!(
+            built.root_uri,
+            format!(
+                "{}/bases/format-{}/{}/root",
+                stores.store().uri(),
+                base.manifest.storage_format.internal_schema_version,
+                built.key
+            ),
+            "a frozen cluster root lies where a base lies, under its own key"
+        );
+        assert_eq!(built.manifest.base_key, base.key);
+        assert_eq!(built.manifest.builder_commit.as_deref(), Some("first"));
+        assert_eq!(
+            built.manifest.objects.len(),
+            1,
+            "{:?}",
+            built.manifest.objects
+        );
+        let found = runtime
+            .block_on(stores.acquire_cluster(&base, &declaration, true, built_by("second")))
+            .unwrap();
+        assert!(found.cache_hit, "the next run finds the published root");
+        assert_eq!(found.manifest, built.manifest, "and builds nothing");
+        let reopened = RunStores::open(&at("store"), &[], ContentVerified::default()).unwrap();
+        let base_again = runtime
+            .block_on(reopened.acquire_base(&tiny_plan(), scratch.path(), None, true))
+            .unwrap();
+        let found_again = runtime
+            .block_on(reopened.acquire_cluster(&base_again, &declaration, true, built_by("later")))
+            .unwrap();
+        assert!(
+            found_again.cache_hit && found_again.manifest == built.manifest,
+            "a fresh process reading the base manifest back from disk finds the root"
+        );
+        let manifest_uri = format!(
+            "{}/{CLUSTER_MANIFEST}",
+            built.root_uri.strip_suffix("/root").unwrap()
+        );
+        let mut rewritten: ClusterManifestV1 =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_uri).unwrap()).unwrap();
+        rewritten.declaration_sha256 = "7".repeat(64);
+        std::fs::write(&manifest_uri, serde_json::to_string(&rewritten).unwrap()).unwrap();
+        let refused = runtime
+            .block_on(stores.acquire_cluster(&base, &declaration, true, built_by("none")))
+            .unwrap_err();
+        assert_eq!(
+            refused.code, "dataset_store_corrupt",
+            "a manifest naming another declaration than the one it is looked up by: {}",
+            refused.message
+        );
+        std::fs::write(
+            &manifest_uri,
+            serde_json::to_string(&built.manifest).unwrap(),
+        )
+        .unwrap();
+        runtime
+            .block_on(stores.verify_cluster_listing(&built))
+            .unwrap();
+        std::fs::write(format!("{}/__cluster/state.json", built.root_uri), "fixed").unwrap();
+        let refused = runtime
+            .block_on(stores.verify_cluster_listing(&built))
+            .unwrap_err();
+        assert!(
+            refused.code == "dataset_store_corrupt"
+                && refused.message.contains("__cluster/state.json"),
+            "a same-size rewrite inside the frozen root is caught by its content token: {}",
+            refused.message
+        );
+        std::fs::write(format!("{}/__cluster/state.json", built.root_uri), "first").unwrap();
+        let other = runtime
+            .block_on(stores.acquire_cluster(&base, &"d".repeat(64), false, built_by("other")))
+            .unwrap();
+        assert_ne!(
+            other.key, built.key,
+            "another declaration, another frozen cluster root"
+        );
+        runtime
+            .block_on(
+                stores
+                    .store()
+                    .storage
+                    .write_bytes(&format!("{}/__cluster/lock.json", built.root_uri), b"{}"),
+            )
+            .unwrap();
+        let refused = runtime
+            .block_on(stores.acquire_cluster(&base, &declaration, true, built_by("third")))
+            .unwrap_err();
+        assert_eq!(refused.code, "dataset_store_corrupt", "{}", refused.message);
+        assert!(
+            refused.message.contains("`__cluster/lock.json`"),
+            "{}",
+            refused.message
+        );
+
+        let shared = RunStores::open(
+            &at("store-b"),
+            &[at("store/bases"), at("own")],
+            ContentVerified::default(),
+        )
+        .unwrap();
+        let base_elsewhere = runtime
+            .block_on(shared.acquire_base(&tiny_plan(), scratch.path(), None, false))
+            .unwrap();
+        let built_elsewhere = runtime
+            .block_on(shared.acquire_cluster(
+                &base_elsewhere,
+                &"e".repeat(64),
+                false,
+                built_by("elsewhere"),
+            ))
+            .unwrap();
+        assert!(
+            built_elsewhere
+                .root_uri
+                .starts_with(&format!("{}/format-", shared.homes()[1].uri())),
+            "a frozen cluster root in no location is built in the last one named: {}",
+            built_elsewhere.root_uri
+        );
+        runtime
+            .block_on(shared.verify_cluster_listing(&built_elsewhere))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_locations_of_a_run_are_all_local_or_all_s3() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+        for (store, bases) in [
+            (local("store"), vec!["s3://bucket-1/fixtures".to_owned()]),
+            ("s3://bucket-1/store".to_owned(), vec![local("bases")]),
+        ] {
+            let refused = RunStores::open(&store, &bases, ContentVerified::default()).unwrap_err();
+            assert_eq!(refused.code, "invalid_store", "{}", refused.message);
+        }
+        for name in ["store", "bases"] {
+            assert!(
+                !directory.path().join(name).exists(),
+                "a refused run opens nothing: `{name}` was created"
+            );
+        }
+    }
+
     #[test]
     fn rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds() {
         let Ok(bucket) = std::env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
@@ -1625,12 +2479,16 @@ mod tests {
             .as_nanos();
         let location = format!("s3://{bucket}/{prefix}/bench-store/AROA:i-{unique}");
         exercise(&location);
+        let locations = format!("s3://{bucket}/{prefix}/bench-locations/AROA:i-{unique}");
+        exercise_locations(&locations);
         runtime().block_on(async {
-            storage_for_uri(&location)
-                .unwrap()
-                .delete_prefix(&location)
-                .await
-                .unwrap();
+            for root in [&location, &locations] {
+                storage_for_uri(root)
+                    .unwrap()
+                    .delete_prefix(root)
+                    .await
+                    .unwrap();
+            }
         });
     }
 }

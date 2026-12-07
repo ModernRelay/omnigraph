@@ -62,6 +62,7 @@ pub mod migrations;
 #[cfg(any(test, feature = "test-util"))]
 pub mod namespace;
 pub mod publisher;
+pub mod publisher_seam;
 #[cfg(feature = "test-util")]
 pub mod read_executor;
 pub mod retention;
@@ -1815,11 +1816,21 @@ impl ManifestCoordinator {
         control_session: Arc<lance::session::Session>,
         admission: Option<u64>,
     ) -> Arc<dyn ManifestBatchPublisher> {
-        let mut publisher =
-            GraphNamespacePublisher::new_with_session(root_uri, active_branch, control_session);
+        let mut publisher = GraphNamespacePublisher::new_with_session(
+            root_uri,
+            active_branch,
+            Arc::clone(&control_session),
+        );
         publisher.admission = admission;
         publisher.captured_native = native.map(str::to_owned);
-        Arc::new(publisher)
+        publisher_seam::decorate(
+            Arc::new(publisher),
+            root_uri,
+            active_branch,
+            native,
+            &control_session,
+            admission,
+        )
     }
 
     /// The cluster admission this coordinator's publications must assert.
