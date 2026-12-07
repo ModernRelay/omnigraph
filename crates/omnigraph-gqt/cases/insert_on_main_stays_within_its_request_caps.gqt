@@ -1,6 +1,6 @@
 # issue: none
-# notes: One insert on main after a first write warmed the process makes fifteen store requests: the
-# notes: table's own commit (three puts, two gets, two probes that its staged objects are still on the
+# notes: One insert on main after a first write warmed the process makes fourteen store requests: the
+# notes: table's own commit (three puts, one get, two probes that its staged objects are still on the
 # notes: store) and the catalog's publication (three puts and five probes of `__manifest`). The total and
 # notes: the catalog's share are bounds, so a write that starts costing more fails here; the one data file
 # notes: put is exact, so a write that stops making it fails too.
