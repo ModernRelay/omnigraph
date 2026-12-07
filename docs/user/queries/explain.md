@@ -173,11 +173,8 @@ table the plan read. Selector statements also capture
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate`
-while a check reads the whole delta,
-a costed multi-hop `Expand`) and at each side input a node drains first (a
-hash join's build, the collected left side of a cross join or a contains join,
-an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
+`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate` while a check reads the whole delta, a costed multi-hop `Expand`) and at each side input a node drains first (a
+hash join's build, the collected left side of a cross join or a contains join, an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
 right arm, every fusion arm after the first): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
 `max_partitions`, 1 for every other source), its streaming `operators` in run
