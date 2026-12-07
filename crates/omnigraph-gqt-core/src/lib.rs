@@ -36,6 +36,7 @@ use omnigraph_planner::{BoundPlan, PhysicalNode};
 use serde_json::Value;
 
 mod bench;
+mod capability;
 pub mod concurrent;
 pub mod diagnostic;
 mod generate;
@@ -45,6 +46,7 @@ pub mod runner_config;
 mod served;
 mod yaml;
 pub use bench::{BenchSection, MAX_DURATION_SECONDS, MAX_WARMUP_SECONDS, Sweep};
+pub use capability::{Capability, NEED_TABLE, Need, SERVER_OFFERS, admit_capabilities};
 pub use concurrent::{
     ConcurrentStep, Dealt, MergeOp, Pass, SessionExpect, SessionKind, SessionOp, Worker,
 };
@@ -98,6 +100,8 @@ pub struct Case {
     input_text: String,
     pub runner: RunnerConfig,
     pub seams: BTreeMap<usize, Vec<SeamDirective>>,
+    /// `--- expect requests` sections, by the ordinal of the step each bounds.
+    pub requests: BTreeMap<usize, RequestExpect>,
     pub source_lines: BTreeMap<usize, usize>,
     pub fixture: Option<Fixture>,
     /// The harness-only traversal setting; any header requests index preparation.
@@ -125,6 +129,162 @@ pub struct Case {
     pub bench: Option<BenchSection>,
     /// The value this parse bound the section's swept name to.
     swept: Option<u64>,
+}
+
+/// The key under which the request ledger reports a step's request total,
+/// beside its `<class>.<verb>` counts.
+pub const TOTAL_REQUESTS: &str = "total";
+
+/// How a line of `--- expect requests` compares the step's count to its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBound {
+    /// `<=`: the step may make that many requests or fewer.
+    AtMost,
+    /// `=`: the step makes that many requests, no more and no fewer.
+    Exactly,
+}
+
+/// What a line of `--- expect requests` counts: every request of the step,
+/// one class as the ledger spells it, or every class under a prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPattern {
+    Total,
+    Class(String),
+    Prefix(String),
+}
+
+impl RequestPattern {
+    /// `total`, a class of lowercase letters, digits, `_` and `.`, or such a
+    /// prefix ending in `*`; anything else is no pattern.
+    fn parse(text: &str) -> Option<Self> {
+        let shape = !text.is_empty()
+            && text.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '*')
+            })
+            && text.find('*').is_none_or(|at| at == text.len() - 1);
+        shape.then(|| match text.strip_suffix('*') {
+            Some(prefix) => Self::Prefix(prefix.to_string()),
+            None if text == TOTAL_REQUESTS => Self::Total,
+            None => Self::Class(text.to_string()),
+        })
+    }
+
+    /// The step's count under the pattern; a class the ledger never spelled counts 0.
+    fn count(&self, counts: &BTreeMap<String, u64>) -> u64 {
+        match self {
+            Self::Total => counts.get(TOTAL_REQUESTS).copied().unwrap_or(0),
+            Self::Class(class) => counts.get(class).copied().unwrap_or(0),
+            Self::Prefix(prefix) => counts
+                .iter()
+                .filter(|(class, _)| *class != TOTAL_REQUESTS && class.starts_with(prefix))
+                .map(|(_, count)| *count)
+                .sum(),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Total => f.write_str(TOTAL_REQUESTS),
+            Self::Class(class) => f.write_str(class),
+            Self::Prefix(prefix) => write!(f, "{prefix}*"),
+        }
+    }
+}
+
+/// One line of `--- expect requests`: the pattern, the comparison, the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLine {
+    pub pattern: RequestPattern,
+    pub bound: RequestBound,
+    pub number: u64,
+}
+
+/// What an `--- expect requests` section holds one step's store requests to,
+/// one [`RequestLine`] per pattern.
+#[derive(Debug, Clone)]
+pub struct RequestExpect {
+    pub lines: Vec<RequestLine>,
+}
+
+impl RequestExpect {
+    /// The lines `counts` breaks, `<pattern>: <count> above <n>` for `<=` and
+    /// `<pattern>: <count>, not <n>` for `=`; `counts` holds the step's
+    /// classes and [`TOTAL_REQUESTS`].
+    pub fn broken(&self, counts: &BTreeMap<String, u64>) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter_map(|line| {
+                let count = line.pattern.count(counts);
+                let (pattern, number) = (&line.pattern, line.number);
+                match line.bound {
+                    RequestBound::AtMost => {
+                        (count > number).then(|| format!("{pattern}: {count} above {number}"))
+                    }
+                    RequestBound::Exactly => {
+                        (count != number).then(|| format!("{pattern}: {count}, not {number}"))
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// The body of `--- expect requests`: one `<pattern> <= <N>` or
+/// `<pattern> = <N>` line per pattern.
+fn parse_requests_body(body: &[(usize, &str)]) -> Result<RequestExpect, CaseError> {
+    let mut lines: Vec<RequestLine> = Vec::new();
+    for (index, line) in body {
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let split = text
+            .split_once("<=")
+            .map(|(pattern, number)| (pattern, RequestBound::AtMost, number))
+            .or_else(|| {
+                text.split_once('=')
+                    .map(|(pattern, number)| (pattern, RequestBound::Exactly, number))
+            });
+        let parsed = split.and_then(|(pattern, bound, number)| {
+            let pattern = RequestPattern::parse(pattern.trim())?;
+            let number = parse_plain_count(number.trim())? as u64;
+            Some(RequestLine {
+                pattern,
+                bound,
+                number,
+            })
+        });
+        let Some(parsed) = parsed else {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!(
+                    "`--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{text}`"
+                ),
+            )
+            .fix("write `total`, `<realm>_<kind>.<verb>` or `<prefix>*`, then `<= <N>` for at most or `= <N>` for exactly, one per line")
+            .at_line(index + 1));
+        };
+        if lines
+            .iter()
+            .any(|earlier| earlier.pattern == parsed.pattern)
+        {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!("`{}` appears twice", parsed.pattern),
+            )
+            .at_line(index + 1));
+        }
+        lines.push(parsed);
+    }
+    if lines.is_empty() {
+        return Err(CaseError::new(
+            CaseErrorCode::BodyShape,
+            "`--- expect requests` expects nothing; give at least one `<class> <= <N>` or `<class> = <N>` line",
+        ));
+    }
+    Ok(RequestExpect { lines })
 }
 
 #[derive(Debug)]
@@ -1234,7 +1394,7 @@ fn record_binding(
 }
 
 /// The words an `--- expect` header may start with, for a near miss.
-const EXPECT_MODE_WORDS: [&str; 9] = [
+const EXPECT_MODE_WORDS: [&str; 10] = [
     "ok",
     "unordered",
     "ordered",
@@ -1244,6 +1404,7 @@ const EXPECT_MODE_WORDS: [&str; 9] = [
     "shape",
     "plan",
     "same as v1",
+    "requests",
 ];
 
 fn parse_expect_header(rest: &str) -> Result<ExpectHeader, CaseError> {
@@ -2645,6 +2806,7 @@ pub fn grammar_text() -> String {
     for code in CaseErrorCode::ALL {
         out.push_str(&format!("  {}: {}\n", code.name(), code.rule()));
     }
+    out.push_str(&capability::grammar_lines());
     out
 }
 
@@ -2781,6 +2943,8 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     let mut cursor = StepCursor::default();
     let mut ordinal = 0usize;
     let mut seams = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut loop_closed_at: Option<usize> = None;
     let mut source_lines = BTreeMap::new();
     let mut csv_sections: BTreeMap<String, String> = BTreeMap::new();
     let mut substitutable_lines: HashSet<usize> = HashSet::new();
@@ -3417,6 +3581,36 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         push_step(&mut items, &mut loops, Step::Concurrent(step));
                         return Ok(());
                     }
+                    if rest.trim() == "requests" {
+                        if cursor.pending.is_some() {
+                            return Err(missing_previous_expect());
+                        }
+                        if ordinal == 0 || loops.open.is_some() || loop_closed_at == Some(ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectWithoutStep,
+                                "`--- expect requests` bounds the step before it, after that step's own expect, outside any loop",
+                            )
+                            .fix("write it under the `--- expect` of a step outside a loop"));
+                        }
+                        if matches!(items.last(), Some(Item::Step(Step::Concurrent(block))) if block.ordinal == ordinal)
+                        {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectModeForStep,
+                                "a concurrent block takes no `--- expect requests`; its sessions' requests are in the block's detail",
+                            )
+                            .fix("bound a single step; a block's requests are read from its measured detail"));
+                        }
+                        if requests.contains_key(&ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::SectionOrder,
+                                "one `--- expect requests` per step",
+                            ));
+                        }
+                        let expect = parse_requests_body(&section.body)
+                            .map_err(|e| e.line_or(section.header_line + 1))?;
+                        requests.insert(ordinal, expect);
+                        return Ok(());
+                    }
                     if rest.trim() == "shape" {
                         let Some(mut step) = cursor.awaiting_shape.take() else {
                             return Err(CaseError::new(
@@ -3734,6 +3928,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         .fix("write at least one `--- query` or `--- mutate` step between the loop header and `--- endloop`"));
                     }
                     loops.refused_inside = false;
+                    loop_closed_at = Some(ordinal);
                     items.push(Item::Loop { var, values, steps });
                 }
                 _ => {
@@ -3856,6 +4051,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         input_text: text.into(),
         runner,
         seams,
+        requests,
         source_lines,
         fixture,
         traversal: header.traversal,
@@ -4484,6 +4680,8 @@ fn check_planned_results(bound: &BoundPlan, result: &QueryResult) -> Result<(), 
 struct Inspection {
     plan: BoundPlan,
     explain: Value,
+    /// The run's profile rows, printed beside the explain document.
+    profile: Result<Vec<Value>, String>,
     report: Result<report::Report, String>,
 }
 
@@ -4538,19 +4736,36 @@ async fn run_query_step(
         match outcome {
             Ok(run) => {
                 let explain = run.explain.to_value();
-                let report = report::read_report(&run.report).and_then(|report| {
-                    let profile = run
-                        .profile()
-                        .map_err(|error| format!("profile failed: {error}"))?;
-                    report.validate_ann(&explain, &profile)?;
+                let profile = run
+                    .profile()
+                    .map_err(|error| format!("profile failed: {error}"));
+                let rows = profile
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(report::profile_rows);
+                let report = report::read_report(&run.report).and_then(|mut report| {
+                    report.validate_ann(&explain, profile.as_ref().map_err(String::clone)?)?;
                     plan::validate_decisions(&explain, &report)?;
+                    report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });
                 let inspection = Inspection {
                     plan: run.plan,
                     explain,
+                    profile: rows,
                     report,
                 };
+                observer.document(step.ordinal, || {
+                    serde_json::json!({
+                        "step": step.ordinal,
+                        "query": step.name,
+                        "explain": &inspection.explain,
+                        "profile": match &inspection.profile {
+                            Ok(rows) => Value::Array(rows.clone()),
+                            Err(error) => serde_json::json!({"error": error}),
+                        },
+                    })
+                });
                 (Ok(run.result), counts, Some(inspection))
             }
             Err(error) => (Err(error), counts, None),
@@ -4588,15 +4803,26 @@ async fn run_query_step(
             if let (
                 Some(plan),
                 Some(Inspection {
-                    explain, report, ..
+                    explain,
+                    profile,
+                    report,
+                    ..
                 }),
             ) = (&step.plan, &inspection)
             {
                 validate_plan_columns(&plan.lines, &session.catalog()).map_err(&fail)?;
                 let report = report.as_ref().ok();
                 if let Some(mismatch) = plan_mismatch(&plan.lines, explain, report) {
+                    let profile = match profile {
+                        Ok(rows) => rows
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(error) => error.clone(),
+                    };
                     return Err(fail(format!(
-                        "{mismatch}\nexplain document:\n{}",
+                        "{mismatch}\nprofile:\n{profile}\nexplain document:\n{}",
                         serde_json::to_string_pretty(explain).unwrap_or_default()
                     )));
                 }
@@ -6044,6 +6270,38 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                 };
                 let seam_result = host.finish_seams(armed);
                 observer.measure_step_end(ordinal as u64);
+                let outcome = match (outcome, case.requests.get(&ordinal)) {
+                    (Ok(()), Some(expect)) => {
+                        let label = step_label(ordinal, "requests", binding);
+                        match observer.step_requests(ordinal as u64) {
+                            None => Err(StepFail {
+                                label,
+                                message: "unsupported_environment: `--- expect requests` needs the DST runner's request ledger".to_string(),
+                                bless_lines: None,
+                            }),
+                            Some(counts) => {
+                                let broken = expect.broken(&counts);
+                                match broken.is_empty() {
+                                    true => Ok(()),
+                                    false => Err(StepFail {
+                                        label,
+                                        message: format!(
+                                            "requests outside the expectation: {}; the step made {}",
+                                            broken.join(", "),
+                                            counts
+                                                .iter()
+                                                .map(|(class, count)| format!("{class} {count}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        bless_lines: None,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                    (outcome, _) => outcome,
+                };
                 let lifetime_after = observer.lifetime_counts();
                 observer.record(
                     "engine_lifetime",

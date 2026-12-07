@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - Azim Afroozeh (@azimafroozeh)
 created: 2026-08-19
-updated: 2026-12-03
+updated: 2026-12-04
 discussion: "https://github.com/ModernRelay/omnigraph/issues/539"
 supersedes: []
 superseded_by: []
@@ -83,7 +83,9 @@ end-to-end benchmark: one instrument, two profiles
 │   │   │                                under a server the harness starts, over the
 │   │   │                                frozen cluster root)
 │   │   │                              · rebuild (a graph loaded through a server the
-│   │   │                                harness starts for the repetition)
+│   │   │                                harness started for the repetition; the
+│   │   │                                records before the clone level, planned
+│   │   │                                no more)
 │   │   ├── timer ················· monotonic
 │   │   └── record contents ········ the run-record contract below
 │   └── acquisition quantity ······· requested repetitions
@@ -247,8 +249,10 @@ embedded points are never pooled, and their timings are not comparable beyond
 that difference. With zero warm-up reads the measured request also carries the
 client's connection setup (TCP, and TLS over HTTPS).
 
-Under the `rebuild` reset the harness starts the server itself, once per
-repetition, and nothing is provisioned beforehand. A repetition applies a
+The `rebuild` reset is the level of the records written before a server the
+harness starts ran at `clone`; the harness plans no new run under it, and its
+records keep their meaning. Under it the harness started the server itself,
+once per repetition, and nothing was provisioned beforehand. A repetition applies a
 cluster of one graph with the fixture's schema onto an empty root in the
 store, a directory of a local store or a prefix of an object store, with
 the product's own `omnigraph cluster apply`, starts the build's
@@ -395,8 +399,8 @@ and selected ordinal plus the exact operation header/body echo. The
 Environment levels are the run's: the store names the backend, the target
 names the execution surface and the network position, and the repetition
 reset follows them (`clone` on a store and under a server the harness starts
-on a clone root, `none` against a provisioned server, `rebuild` under a server
-the harness starts on an empty root and loads); the harness
+on a clone root, `none` against a provisioned server; `rebuild`, under a server
+the harness started on an empty root and loaded, is planned no more); the harness
 materializes every one before identity, so a case definition carries no
 environment and one case is one point per environment it runs under. The adapter
 refuses moved/changed selectors, ambiguous repeated selections, prefix writes,
@@ -478,3 +482,4 @@ Three alternatives were considered and rejected. **No rules:** Motivation docume
 - 2026-11-23: **The `rebuild` reset level over an object store**, from the implementation of the server the harness starts over an `s3://` store. Rewritten sentences, each named by the text it replaces: the paragraph "Under the `rebuild` reset the harness starts the server itself …" replaces "onto an empty local root" with a root in the store of either kind, replaces "Machine and backend are observed on the harness's host" with the two ways a backend is observed, and gains the sentence on the lease at its end; Backends gains "The served surface reaches them through the `rebuild` reset …" after the sentence on the embedded surface; Definitions, Run record, replaces "the clone roots of the repetitions in flight" with the clone roots and the cluster roots. No field is added: the backend is already a factor of the point, so a served point over an object store is a new `point_id` by its backend alone. Rejected: the first boot from a bootstrap receipt, a library call that would write the cluster with the engine linked into the harness, where the System under test definition asks for the measured commit's own binary, and that deploys the graph in a second step through the running server.
 - 2026-12-02: **Bases in places of their own, and the format in a fixture's path**, from runs that must read fixtures they may not write. Rewritten sentences, each named by the text it replaces: Definitions, Run record, replaces "that holds the frozen fixtures, the clone roots and the cluster roots of the repetitions in flight, the records and the product binaries per commit" with the clone roots, the records and the binaries first and the fixtures "unless the run names another place for them"; the paragraph "A frozen fixture lives in the store …" gains the bases location, the directory for the internal schema version, the place among the key's terms, the sentence "A run may name several bases locations …", and the store as the place of a clone root in its clone sentence; Backends replaces "the frozen fixture a prefix inside it, and each repetition an empty clone prefix beside it" with the bases location, the clone prefix inside the store and the one-kind clause. Rejected: copying a built fixture into each run's store, which the key's place term and a branch's absolute source references forbid; building in the first location that takes a write, which has the harness read a storage refusal as an answer where the order of the locations already says it; a location or an id of their own for the clone roots, which only the run that opens them reads and deletes: a run that wants them apart, or under an id, names a store of its own.
 - 2026-12-03: **The `clone` reset level under a server the harness starts**, from the cost of the `rebuild` level, whose every repetition applies a cluster and loads the fixture through the server, so that a repetition's setup follows the fixture's size. Rewritten sentences, each named by the text it replaces: the contract tree's `repetition reset` line gains the frozen cluster root in its `clone` entry; Definitions, Fixture, gains "Under a server the harness starts at that level …" at its end; the factor classes gain the paragraph "Under the `clone` reset a server the harness starts loads nothing …" after the `rebuild` paragraph; Backends replaces "through the `rebuild` reset: each repetition's cluster root is an empty prefix" with the two levels; Adding a case replaces "`rebuild` against a server the harness starts" with the two levels of a started server; Reversibility gains "The `clone` reset under a server the harness starts is that kind of change again …". The level needs a server that takes a base at its start, which the graph shallow clone RFC's amendment of the same day decides (its Rollout, phase 3); the harness selects the level once that server and its own route have landed, and a server it starts runs at `rebuild` until then. Rejected: a branch per repetition on a provisioned server, which writes the fixture's own root, so a repetition does not start from the bytes the one before it started from, and which cannot carry a scenario that names its own branches; a clone of the frozen fixture as the one graph of a new cluster, which needs a cluster that declares a graph as a clone, the product operation the graph shallow clone RFC leaves to an RFC of its own; a frozen cluster root keyed by the commit that built it, which would give every commit a root of its own and no two commits the same bytes. Left for later: removing the `rebuild` level's route, since a load can be a measured step on a clone root; a provisioned server keeps `none` and its refusals.
+- 2026-12-04: **The harness's served route at `clone`, and the `rebuild` route retired**, from the landing of the server that takes a base (the graph shallow clone RFC's Rollout, phase 3) and of the harness's route over it. Rewritten sentences, each named by the text it replaces: the contract tree's `rebuild` entry gains "the records before the clone level, planned no more"; the paragraph "Under the `rebuild` reset the harness starts the server itself …" opens with the sentence that names it the level of the records before `clone` and moves to the past tense; Adding a case replaces "`rebuild` under a server the harness starts on an empty root and loads" with the level as planned no more. The harness's one server flag is `--server`: a URL names a provisioned server, no value or a path the build's `omnigraph-server` the run starts; `--server-product` is removed. The frozen cluster root is an entry of a base's shape beside the bases, keyed by the base's key and the declaration's digest, with the row counts named by the base manifest's digest it carries; the record's `base` field carries it as `cluster`. Rejected: keeping the `rebuild` route for a load measured through the server, since the catalog's load scenarios measure the load as a step, which a clone root admits; removing the `rebuild` spelling from the run-record contract, which would orphan the records of 2026-11-20 to 2026-12-03, where "every record of a restore level keeps its meaning" holds for them as well. Not changed: the `rebuild` paragraph's definition, so those records read as written.

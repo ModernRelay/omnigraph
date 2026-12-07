@@ -189,7 +189,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     assert!(
         omnigraph_gqt_core::admit_served(&parsed)
             .unwrap_err()
-            .contains("no door for step 3 (restart), step 5 (restart)"),
+            .contains("no door for step 3 (restart: reopen), step 5 (restart: reopen)"),
         "a conformance case has no measured step to place a restart after"
     );
     let early = p
@@ -207,7 +207,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     )
     .unwrap_err();
     assert!(
-        error.contains("no door for step 1 (restart)"),
+        error.contains("no door for step 1 (restart: reopen)"),
         "a restart before the measured step claims a reopened engine: {error}"
     );
     for (suffix, refusal) in [
@@ -618,8 +618,18 @@ async fn a_deployment_receipt_does_not_validate_under_reset_rebuild() {
     rehash_record(&mut r);
     let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
     assert!(
-        refusal.contains("a deployment receipt") && refusal.contains("reset: rebuild"),
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
         "{refusal}"
+    );
+    let mut r = served_record().await;
+    r.run.run_spec.protocol.reset = ResetMode::Clone;
+    r.run.run_spec.cache_condition.process = ProcessLifecycle::FreshPerRepetition;
+    r.run.run_spec.cache_condition.engine = EnginePreparation::PreparationOnly;
+    rehash_record(&mut r);
+    let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
+    assert!(
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
+        "a clone-level server point names a server the run starts: {refusal}"
     );
 }
 

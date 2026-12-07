@@ -1,6 +1,6 @@
 # issue: none
 --- runner
-timeout_ms: 4000
+timeout_ms: 8000
 environments:
   - target: omnigraph-engine-dst
     storage: in-memory-object-store

@@ -80,13 +80,13 @@ fn refuses_unknown_or_unobserved_faults() {
 fn concurrent_block_refusals() {
     let expected = if cfg!(tokio_unstable) {
         [
-            "omnigraph-engine/local-filesystem without seams or scripted concurrent blocks",
+            "has no door for step 1 (concurrent: gates)",
             "finished without its entry 2 `put no_such_object_is_ever_written`",
-            "starved: neither an entry nor a request arrived for 2.0 s of wall time after entry 2 `start`",
+            "starved: neither an entry nor a request arrived for 4.0 s of wall time after entry 2 `start`",
         ]
     } else {
         [
-            "omnigraph-engine/local-filesystem without seams or scripted concurrent blocks",
+            "has no door for step 1 (concurrent: gates)",
             "DST runner is unavailable",
             "DST runner is unavailable",
         ]
@@ -492,7 +492,7 @@ fn trace_flag_requires_a_selected_dst_environment() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--trace requires a selected DST environment")
+            .contains("has no door for --trace (request ledger)")
     );
     assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
     assert!(!dir.path().join("trace").exists());
@@ -670,7 +670,7 @@ fn measure_requires_a_selected_dst_environment() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--measure requires a selected DST environment")
+            .contains("has no door for --measure (request ledger)")
     );
     assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
 }
@@ -769,9 +769,9 @@ fn server_target_admission_refuses_before_workers() {
     for (fixture, expected) in [
         (
             "--- csv people.csv\nid\n1\n",
-            "`--- csv` fixtures (engine execution only)",
+            "has no door for `--- csv` fixtures (csv fixtures)",
         ),
-        ("", "load csv source without an absolute URI"),
+        ("", "load csv source without an absolute URI: local files"),
     ] {
         std::fs::write(
             &csv_case,
@@ -984,7 +984,7 @@ fn prepared_store_under_dst_runs_a_concurrent_block_and_leaves_the_root_unchange
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
         .arg(&path)
-        .args(["--store", &uri, "--measure"])
+        .args(["--store", &uri, "--measure", "--jobs", "2"])
         .arg("--artifacts")
         .arg(dir.path())
         .output()
@@ -1539,8 +1539,29 @@ fn selecting_engine_does_not_allow_blessing_a_shared_case() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// The measured counts are report output, not case evidence: the case format
-/// has no expect mode for them.
+/// A case that bounds a step's requests is refused under a direct engine
+/// environment before any worker: the ledger the section reads runs under DST.
+#[test]
+fn expect_requests_requires_dst_environments() {
+    const CASE: &str = "# issue: none\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Person { name: String @key }\n--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n--- mutate\nquery add_bob() { insert Person { name: \"bob\" } }\n--- expect affected: nodes=1 edges=0\n--- expect requests\ntotal <= 100\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capped_on_the_engine.gqt");
+    std::fs::write(&path, CASE).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("has no door for step 1 (expect requests: request ledger)"),
+        "{error}"
+    );
+    assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
+}
+
+/// The measured counts of a run are report output; a case that pins them
+/// bounds a step with `--- expect requests`.
 #[cfg(tokio_unstable)]
 #[test]
 fn measure_counts_schema_contract_requests_issue_817() {
@@ -2153,4 +2174,211 @@ fn a_dealt_row_tampered_after_dealing_fails_the_block_naming_the_order() {
     ] {
         assert!(stderr.contains(needle), "missing `{needle}` in {stderr}");
     }
+}
+
+/// `--jobs` is the worker processes in flight: a positive integer, given once.
+#[test]
+fn jobs_takes_a_positive_integer_once() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");
+    for (arguments, expected) in [
+        (vec!["--jobs"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "0"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "two"], "--jobs requires a positive integer"),
+        (
+            vec!["--jobs", "2", "--jobs", "2"],
+            "unknown or repeated option",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(&arguments)
+            .output()
+            .expect("run the runner with a --jobs spelling");
+        assert!(!output.status.success(), "accepted {arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+}
+
+/// A seed's two executions at once (`--jobs 2`) write the report that one
+/// after the other (`--jobs 1`) writes, for a passing case and for one whose
+/// assertion fails in every execution.
+#[cfg(tokio_unstable)]
+#[test]
+fn both_executions_at_once_write_the_report_of_one_after_the_other() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/two_seeds.gqt");
+    let text = std::fs::read_to_string(fixture).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, passes) in [("passing", true), ("failing", false)] {
+        let path = dir.path().join(format!("{name}.gqt"));
+        let bob = "{\"p.name\":\"bob\"}\n";
+        std::fs::write(
+            &path,
+            if passes {
+                text.clone()
+            } else {
+                text.replacen(bob, "", 1)
+            },
+        )
+        .unwrap();
+        let run = |jobs: &str| {
+            let artifacts = tempfile::tempdir().unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+                .arg(&path)
+                .args(["--jobs", jobs, "--artifacts"])
+                .arg(artifacts.path())
+                .output()
+                .expect("run the two-seed fixture");
+            assert_eq!(
+                output.status.success(),
+                passes,
+                "{name} at --jobs {jobs}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut summary = report(&output).1;
+            summary.as_object_mut().unwrap().remove("invocation_id");
+            for attempt in summary["attempts"].as_array_mut().unwrap() {
+                attempt.as_object_mut().unwrap().remove("documents");
+            }
+            summary
+        };
+        let (one_after_the_other, at_once) = (run("1"), run("2"));
+        assert_eq!(
+            one_after_the_other["attempts"].as_array().map(Vec::len),
+            Some(4),
+            "{name}: two seeds, two executions each: {one_after_the_other}"
+        );
+        assert_eq!(one_after_the_other, at_once, "{name}");
+    }
+}
+
+/// A seed whose executions outlast the file budget: the first is the timeout,
+/// and the second has no attempt and is reported not run, whether it was in
+/// flight beside the first or not.
+#[cfg(tokio_unstable)]
+#[test]
+fn file_deadline_ends_a_second_execution_in_flight() {
+    let case =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/outlasts_its_budget.gqt");
+    for jobs in ["1", "2"] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(["--jobs", jobs, "--artifacts"])
+            .arg(artifacts.path())
+            .output()
+            .expect("run the fixture that outlasts its budget");
+        let elapsed = started.elapsed();
+        assert!(
+            !output.status.success(),
+            "--jobs {jobs} finished 5000 commits in 5 s"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "--jobs {jobs}: the runner returned {elapsed:?} after a 5 s budget"
+        );
+        let summary = report(&output).1;
+        assert_eq!(summary["code"], "timeout", "--jobs {jobs}: {summary}");
+        let attempts = summary["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(attempts[0]["replay"], 0, "--jobs {jobs}: {summary}");
+        assert!(
+            attempts[0]["outcome"]["Err"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("timeout: worker exceeded wall-time budget")),
+            "--jobs {jobs}: {summary}"
+        );
+        let not_run = summary["not_run"].as_array().unwrap();
+        assert_eq!(not_run.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(
+            not_run[0]["execution"]["replay"], 1,
+            "--jobs {jobs}: {summary}"
+        );
+        assert_eq!(
+            not_run[0]["reason"]["kind"], "suppressed",
+            "--jobs {jobs}: {summary}"
+        );
+    }
+}
+
+/// A case cannot read the runner's own output directory.
+#[test]
+fn artifacts_hold_a_document_per_inspected_query_step() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt");
+    let artifacts = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .arg("--artifacts")
+        .arg(artifacts.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, summary) = report(&output);
+    let attempts = summary["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let dir = Path::new(attempts[0]["documents"].as_str().unwrap());
+    assert_eq!(
+        dir,
+        artifacts
+            .path()
+            .join("documents/cost_decisions_made_again_from_counted_rows/attempt-1")
+    );
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "001-step-1.json",
+            "002-step-2.json",
+            "003-step-3.json",
+            "004-step-4.json"
+        ]
+    );
+    for (index, name) in names.iter().enumerate() {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(document["step"], index as u64 + 1, "{name}");
+        assert!(document["query"].is_string(), "{name}: {document}");
+        assert!(
+            document["explain"]["physical_plan"].is_object(),
+            "{name}: {document}"
+        );
+        assert!(
+            !document["explain"]["decisions"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{name}: {document}"
+        );
+        let profile = document["profile"].as_array().unwrap();
+        assert!(
+            profile.iter().any(|row| row["node"] == "Scan"),
+            "{name}: {document}"
+        );
+        if index < 3 {
+            assert!(
+                profile.iter().any(|row| row["node"] == "decision"),
+                "{name}: {document}"
+            );
+        }
+    }
+    let plain = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(report(&plain).1["attempts"][0].get("documents").is_none());
 }

@@ -172,7 +172,7 @@ full-text index); and
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `RankFuse`, a load's `Validate`, a costed multi-hop `Expand`) and
+`AntiJoin`, `RankFuse`, a load's `Validate` while a check reads the whole delta, a costed multi-hop `Expand`) and
 at a join's build side (a hash join's build, the collected left side of a
 cross join or a contains join): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
@@ -289,6 +289,10 @@ pass that spilled:
 
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
+
+The profile ends with one `node` `decision` row per
+[cost decision](cost-decisions.md#in-the-profile) the run made again from
+the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

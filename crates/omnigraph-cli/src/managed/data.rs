@@ -524,13 +524,15 @@ fn resolve_resource(
     resolve_loaded(graph, context, credential)
 }
 
-fn load_resource(graph: Option<&str>, context: &Context, store: &impl Store) -> Result<Credential> {
-    if context.endpoint.is_none() {
-        return Err(Failure::refused(
+fn target_endpoint(context: &Context) -> Result<&str> {
+    context.endpoint.as_deref().ok_or_else(|| Failure::refused(
             "data_endpoint_required",
-            "complete the managed target's endpoint before data operations; cluster token reports the issuer endpoint",
-        ));
-    }
+            "once the cluster is ready, run omnigraph target refresh <TARGET> to save its data endpoint",
+    ))
+}
+
+fn load_resource(graph: Option<&str>, context: &Context, store: &impl Store) -> Result<Credential> {
+    target_endpoint(context)?;
     if let Some(graph) = graph {
         graph_id(graph)?;
     }
@@ -543,7 +545,7 @@ fn resolve_loaded(
     credential: Credential,
 ) -> Result<GraphClient> {
     credential.validate(context)?;
-    let endpoint = context.endpoint.as_deref().ok_or_else(|| Failure::refused("data_endpoint_required", "complete the managed target's endpoint before data operations; cluster token reports the issuer endpoint"))?;
+    let endpoint = target_endpoint(context)?;
     use crate::credential_sources::{
         AcquiredCredential, CredentialRequest, OwnerBinding, OwnerKind, Purpose, ResourceIdentity,
     };
