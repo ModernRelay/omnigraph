@@ -255,8 +255,11 @@ pub(super) enum WindowSize {
     Rows(usize),
     /// A number of rows set again from each input batch as it is fed, for a
     /// body whose window follows what the query pool has free.
-    PerBatch(Box<dyn FnMut(&RecordBatch) -> Result<usize> + Send + Sync>),
+    PerBatch(Box<WindowRows>),
 }
+
+/// The rows a window holds, read from the input batch about to be fed.
+pub(super) type WindowRows = dyn FnMut(&RecordBatch) -> Result<usize> + Send + Sync;
 
 /// The memory labels a window and its pending input are held under.
 #[derive(Clone, Copy)]

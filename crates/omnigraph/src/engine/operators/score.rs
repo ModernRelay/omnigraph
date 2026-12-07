@@ -54,8 +54,8 @@ use futures::future::BoxFuture;
 use omnigraph_planner::Bm25Pass;
 
 use super::Switch;
-use super::external;
 use super::expand_stream::{SourceWindows, WindowLabels, WindowSize};
+use super::external;
 use super::memory::WorkMemory;
 use super::shape::{BatchSender, Flow, Mapped, Streamed, Streaming, work};
 use crate::engine::lexical_scan::Bm25Answer;
