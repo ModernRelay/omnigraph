@@ -145,7 +145,7 @@ impl Authentication {
     }
 
     pub(crate) fn ensure_current(&self) -> Result<()> {
-        let _lock = lock_state(&self.ids.path)?;
+        let _lock = lock_state_shared(&self.ids.path)?;
         check_rename_pending(&self.ids.config_path)?;
         check_state_rename_pending(&self.ids.path)?;
         let (text, state) = binding_state(&self.ids.config_path, &self.ids.path)?;
@@ -168,7 +168,7 @@ impl Authentication {
         Ok(())
     }
     pub(crate) fn invalidate(&self) -> Result<()> {
-        let _lock = lock_state(&self.ids.path)?;
+        let _lock = lock_state_exclusive(&self.ids.path)?;
         check_rename_pending(&self.ids.config_path)?;
         check_state_rename_pending(&self.ids.path)?;
         let (text, mut state) = binding_state(&self.ids.config_path, &self.ids.path)?;
@@ -978,7 +978,7 @@ fn binding_state(config: &Path, path: &Path) -> Result<(Option<String>, BindingS
     Ok((text, state))
 }
 
-fn lock_state(path: &Path) -> Result<crate::targets::ConfigEditLock> {
+fn ensure_private_state_dir(path: &Path) -> Result<()> {
     let directory = path
         .parent()
         .ok_or_else(|| eyre!("credential state path has no parent"))?;
@@ -1002,13 +1002,23 @@ fn lock_state(path: &Path) -> Result<crate::targets::ConfigEditLock> {
             bail!("credential state directory must be owned by the current user and private");
         }
     }
-    crate::targets::ConfigEditLock::acquire(path)
+    Ok(())
+}
+
+fn lock_state_shared(path: &Path) -> Result<crate::targets::ConfigEditLock> {
+    ensure_private_state_dir(path)?;
+    crate::targets::ConfigEditLock::acquire_shared(path)
+}
+
+fn lock_state_exclusive(path: &Path) -> Result<crate::targets::ConfigEditLock> {
+    ensure_private_state_dir(path)?;
+    crate::targets::ConfigEditLock::acquire_exclusive(path)
 }
 
 pub(crate) fn lock_auth_state(
     input: &crate::operator::InvocationConfig,
 ) -> Result<crate::targets::ConfigEditLock> {
-    lock_state(&input.auth_state_path()?)
+    lock_state_exclusive(&input.auth_state_path()?)
 }
 
 #[derive(Debug)]
@@ -1030,6 +1040,38 @@ pub(crate) fn journal_owner() -> Option<String> {
     .flatten()
 }
 
+fn read_existing_owner_ids(
+    config_path: &Path,
+    path: &Path,
+    key: &str,
+    profile_name: &str,
+) -> Result<Option<BindingIds>> {
+    let (text, state) = binding_state(config_path, path)?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let Some(owner) = state.owners.get(key) else {
+        return Ok(None);
+    };
+    let Some(profile) = owner.profiles.get(profile_name) else {
+        return Ok(None);
+    };
+    if uuid::Uuid::parse_str(&owner.id).is_err() || uuid::Uuid::parse_str(&profile.id).is_err() {
+        bail!("invalid owner/profile binding metadata");
+    }
+    if serde_json::to_string(&state)? != text {
+        return Ok(None);
+    }
+    Ok(Some(BindingIds {
+        config_path: config_path.to_path_buf(),
+        owner: owner.id.clone(),
+        profile: profile.id.clone(),
+        epoch: profile.epoch,
+        path: path.to_path_buf(),
+        key: key.to_string(),
+    }))
+}
+
 fn owner_ids(
     input: &crate::operator::InvocationConfig,
     kind: OwnerKind,
@@ -1040,14 +1082,6 @@ fn owner_ids(
         .config_path()
         .ok_or_else(|| eyre!("owner binding requires an operator configuration path"))?;
     let path = input.auth_state_path()?;
-    let _lock = lock_auth_state(input)?;
-    input.check_rename_pending()?;
-    let captured = input.get(&mut std::io::sink())?;
-    let current = crate::operator::load_operator_config_at(&config_path)?;
-    if current.schema != captured.schema {
-        bail!("configuration changed after invocation capture; retry with a fresh binding");
-    }
-    let (text, mut state) = binding_state(&config_path, &path)?;
     let key = format!(
         "{}:{name}",
         if kind == OwnerKind::Profile {
@@ -1056,6 +1090,21 @@ fn owner_ids(
             "server"
         }
     );
+    let captured = input.get(&mut std::io::sink())?;
+    let current = crate::operator::load_operator_config_at(&config_path)?;
+    if current.schema != captured.schema {
+        bail!("configuration changed after invocation capture; retry with a fresh binding");
+    }
+    {
+        let _shared = lock_state_shared(&path)?;
+        input.check_rename_pending()?;
+        if let Some(ids) = read_existing_owner_ids(&config_path, &path, &key, profile)? {
+            return Ok(ids);
+        }
+    }
+    let _lock = lock_state_exclusive(&path)?;
+    input.check_rename_pending()?;
+    let (text, mut state) = binding_state(&config_path, &path)?;
     let record = state
         .owners
         .entry(key.clone())
@@ -1155,7 +1204,7 @@ pub(crate) fn rename(
     let path = input
         .config_path()
         .ok_or_else(|| eyre!("no operator configuration path"))?;
-    let _config_lock = crate::targets::ConfigEditLock::acquire(&path)?;
+    let _config_lock = crate::targets::ConfigEditLock::acquire_exclusive(&path)?;
     let _bindings_lock = lock_auth_state(input)?;
     input.check_rename_pending()?;
     let bindings_path = input.auth_state_path()?;
@@ -1260,7 +1309,7 @@ pub(crate) fn recover_rename(input: &crate::operator::InvocationConfig) -> Resul
     let path = input
         .config_path()
         .ok_or_else(|| eyre!("no operator configuration path"))?;
-    let _config_lock = crate::targets::ConfigEditLock::acquire(&path)?;
+    let _config_lock = crate::targets::ConfigEditLock::acquire_exclusive(&path)?;
     let _bindings_lock = lock_auth_state(input)?;
     let state_path = input.auth_state_path()?;
     let journal_path = adjacent(&state_path, ".rename.json");
@@ -1293,7 +1342,7 @@ pub(crate) fn recover_rename(input: &crate::operator::InvocationConfig) -> Resul
                 )
             })?;
             let old_bindings = adjacent(&path, ".bindings.json");
-            let _old_lock = crate::targets::ConfigEditLock::acquire(&old_bindings)?;
+            let _old_lock = crate::targets::ConfigEditLock::acquire_exclusive(&old_bindings)?;
             finish_rename(&path, &old_bindings, &old_journal_path, &journal, true)
         }
         (None, None) => bail!("no pending rename"),
@@ -1803,5 +1852,36 @@ mod tests {
             journal_text
         );
         assert!(!input.auth_state_path().unwrap().exists());
+    }
+
+    #[test]
+    fn readonly_owner_ids_and_ensure_current_share_the_auth_state_lock_issue_1166() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "version: 1\ntargets:\n  srv:\n    kind: server\n    endpoint: https://data.example\n    default_graph: knowledge\n    auth:\n      provider: token\n      source:\n        env: OMNIGRAPH_ISSUE_1166_TOKEN\n",
+        )
+        .unwrap();
+        let input = crate::operator::InvocationConfig::at(Some(directory.path().to_owned()), None)
+            .with_path(Some(config_path.to_str().unwrap()), directory.path());
+        let cli =
+            crate::invocation::parse_from(["omnigraph", "query", "report", "--target", "srv"])
+                .unwrap()
+                .cli;
+        let target =
+            crate::scope::resolve(&cli, &input, directory.path(), false, &mut std::io::sink())
+                .unwrap();
+        let initial = authentication(&cli, &input, target.as_ref())
+            .unwrap()
+            .unwrap();
+        let state_path = input.auth_state_path().unwrap();
+        let _shared = crate::targets::ConfigEditLock::acquire_shared(&state_path).unwrap();
+        let reread = authentication(&cli, &input, target.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reread.ids.owner, initial.ids.owner);
+        assert_eq!(reread.ids.profile, initial.ids.profile);
+        reread.ensure_current().unwrap();
     }
 }

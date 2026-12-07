@@ -48,7 +48,7 @@ impl<'a> Editable<'a> {
     ) -> Result<()> {
         let input = self.input;
         let path = path(input)?;
-        let _lock = targets::ConfigEditLock::acquire(&path)?;
+        let _lock = targets::ConfigEditLock::acquire_exclusive(&path)?;
         let _state_lock = crate::operator_routing::lock_auth_state(input)?;
         input.check_rename_pending()?;
         let before = crate::operator::read_operator_file(&path, "operator config")?
