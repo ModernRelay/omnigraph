@@ -1,4 +1,4 @@
-# OmniGraph benchmark harness
+# Omnigraph benchmark harness
 
 `omnigraph-bench run tiny-read` runs a named GQT benchmark in a supervised
 release worker. One [`benchmarks.yaml`](../../benchmarks/benchmarks.yaml)
@@ -423,49 +423,16 @@ physical tree identity:
 }
 ```
 
-Keep the descriptor beside, not inside, the graph root. The local bundle
-convention is deliberately small:
+Keep `fixture-source.json` beside the quiescent `root/`. Follow the
+[catalog commands](../../benchmarks/README.md#validate-and-inspect) to fingerprint
+the source, verify a later copy, and run `fixture preflight-copy` with
+`--fixture ID=BUNDLE` and a scratch directory.
 
-```text
-BUNDLE/
-  fixture-source.json
-  root/
-```
+A successful `fixture verify` reports `source_descriptor_sha256`, the canonical
+local path, and the observed physical identity. These fields identify the copy for
+audit. The separate logical fixture manifest supplies the identity used for `point_id`.
 
-After an operator has quiesced a local snapshot tree, fingerprint its complete
-bytes into the small descriptor:
-
-```bash
-target/release/omnigraph-bench fixture fingerprint \
-  --id monarch-main-20260829 \
-  --root /mnt/nvme/fixtures/monarch/root \
-  > /mnt/nvme/fixtures/monarch/fixture-source.json
-```
-
-The command only prints JSON; it does not modify the tree or write a registry.
-Bind any later local copy to that descriptor and re-read its complete bytes with:
-
-```bash
-target/release/omnigraph-bench fixture verify fixture-source.json \
-  --root /mnt/nvme/fixtures/monarch/root --json
-```
-
-Success returns the canonical typed `source_descriptor_sha256`, the canonical
-local path, and the observed physical identity. The local path and descriptor
-digest are transport/audit evidence, not the harness's stamped logical fixture
-manifest and, per RFC 0039, must not become `point_id` input.
-
-Exercise the same-invocation binding and copy seam with a repeatable
-`ID=BUNDLE` mapping:
-
-```bash
-target/release/omnigraph-bench fixture preflight-copy \
-  --fixture monarch-main-20260829=/mnt/nvme/fixtures/monarch \
-  --scratch-root /mnt/nvme/omnigraph-bench-scratch \
-  --json
-```
-
-The command resolves the two required direct bundle entries, checks that the
+`fixture preflight-copy` resolves the two required direct bundle entries, checks that the
 binding id matches the typed source descriptor, verifies the source while
 copying it into a private disposable workspace, re-digests the copy, and
 explicitly removes the workspace. Duplicate/malformed mappings, symlinked required

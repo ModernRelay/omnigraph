@@ -1,15 +1,9 @@
 # Explain
 
-`explain` before a read declaration returns the query's v2 plan instead of
-its rows, regardless of the selected execution engine; before a `load csv`
-statement it returns the load's plan ([explaining a load statement](explain-load.md)).
-It is a statement:
-one per file, never beside a declaration. The query is compiled and planned
-against the target's schema and snapshot without executing it. Planning
-may read metadata for byte estimates and index planning, including row-ID
-and deletion metadata for overlays or index-detail discovery on legacy tables;
-it does not execute query rows
-or invoke the embedding client.
+Prefix a read query with `explain` to see its plan for the target graph’s
+schema and snapshot. Put the statement in its own file. Planning can read
+metadata to estimate sizes and check index coverage. It leaves query rows
+unread and makes no embedding requests. You can also [explain a CSV load](explain-load.md).
 
 ```gq
 explain query adults() {

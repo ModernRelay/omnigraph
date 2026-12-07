@@ -6,8 +6,6 @@ A property name that survived schema parsing, lint, and lowering once changed ca
 No field named reponame. Column names are case sensitive.
 ```
 
-The fix is small; the useful lesson is that two superficially similar filter consumers had different identifier rules.
-
 ## Reproduction
 
 ```pg
@@ -23,7 +21,7 @@ query find($repoName: String) {
 }
 ```
 
-The compiler correctly preserved `repoName`. The corruption happened in execution, after static validation had finished.
+The compiler preserved `repoName` in the IR. The spelling changed when the executor built the storage filter.
 
 ## Two boundaries, two parsers
 
@@ -55,11 +53,9 @@ The predicate is now rendered with backticks:
 `interval` = 1
 ```
 
-Lance reads a backtick-quoted identifier as a case-preserving column (its documented escape for non-standard names), and the generic SQL dialect DataFusion parses the pending query with delimits identifiers with backticks as well, so a quoted identifier is exempt from normalization and the override is gone. The pending side matters only when a multi-statement mutation re-reads a pending row, which explains why ordinary single-statement mutation tests did not expose the second consumer.
+Both Lance and DataFusion's generic SQL dialect treat backticks as identifier delimiters and preserve case inside them. This handles camelCase and reserved words without overriding normalization on the pending DataFusion context. A regression test must re-read a pending row in a multi-statement mutation to exercise both consumers.
 
 ## Regression ownership
-
-The protection is intentionally layered:
 
 - the expression unit test proves `repoName` reaches DataFusion unchanged;
 - `integration/literal_filters.rs` proves a camelCase indexed match returns the right row;

@@ -6,7 +6,16 @@
 
 ### Abstract
 
-Database terminology mixes logical models, execution guarantees, implementation techniques, workload patterns, and commercial packaging. These descriptors are useful individually but unsuitable as mutually exclusive classes: a system can expose relational and graph operations, maintain both row and column representations, and serve transactional and analytical work through different execution paths. This paper proposes a structured evaluation model built around three descriptions: an observable contract, its physical realization, and the distribution of work it serves. Contracts specify state, operations, execution guarantees, and interfaces at a declared system boundary. Implementations are evaluated against those contracts under explicit environmental assumptions; performance, quality, and cost are measured under specified workloads. Composition records how obligations pass among components, while a constrained design space distinguishes improvements enabled by architectural change from trade-offs within a fixed design. Examples drawn from transactional stores, lakehouse architectures, open table formats, incremental computation, and approximate retrieval test the separation boundaries. The contribution is an integrated method for constructing and comparing system profiles, rather than a new classification of database products or a claim of a unique mathematical basis.
+To compare two designs, fix the operation, the caller and the deployment
+boundary. State the contract each design must satisfy, identify the physical
+mechanisms that provide it, and measure their cost under the same distribution
+of work. For a system assembled from several components, identify who owns
+publication, recovery and other end-to-end guarantees.
+
+Use the [six-step evaluation](#81-constructing-a-system-profile) and
+[record template](#appendix-c-reusable-evaluation-record) to apply the method.
+The worked examples include transactions, table formats and approximate search.
+Omnigraph's inputs are [the contract](contract.md) and [the work](workload.md).
 
 ## 1. The classification problem
 

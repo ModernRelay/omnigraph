@@ -1,47 +1,32 @@
 # Storage failures and restart
 
-A served write sends many storage requests: data files, a transaction file,
-and last the conditional create of the graph's next manifest version, which
-publishes the commit. This page describes what a
-client and an operator see when one of those requests fails or gets no answer.
-A request's outcome belongs to the write that sent it: one failed or unanswered
-request never stops the server. Process shutdown and admission are described
-under [Deployment](../deployment.md#binary).
+If a write loses its response, check whether it committed before sending it
+again. The server can keep serving while one write’s outcome is unknown.
+[Server shutdown](#when-the-server-stops) and [restart](#restart-after-a-failure)
+have separate recovery steps.
 
 ## Publication outcomes
 
-A graph commit becomes visible only when its manifest version is created,
-put-if-absent. A failure before that request is definite: nothing was
-published, the write answers its error, and the server keeps serving once the
-write's own storage requests have settled. That includes a failed put of the
-transaction file Lance writes just before the manifest, for example one the
-store throttled with `SlowDown`, and a manifest request the store refused
-outright.
+| What the server reports | What to do |
+|---|---|
+| A definite storage error before publication | That step published nothing. Check the [command's `effects`](troubleshooting.md#failed-data-write-commands) for earlier changes, such as a branch the load created. |
+| A commit conflict | Another commit took the branch version. Read the current branch before deciding whether to retry. |
+| HTTP 500 `outcome_unknown` (also reported through MCP) | The write may already have committed. Look up the attempted commit before repeating the operation. |
 
-A manifest request whose answer was lost, timed out or throttled is re-issued
-unchanged, up to four times with about three seconds of pauses in total, plus
-the time spent on each storage request. A re-issue that creates the version
-publishes the commit once. A version that already exists is read
-back: it holds either this commit, and the write succeeds, or another commit,
-and the write meets an ordinary conflict. Re-issuing the same conditional
-request never publishes a duplicate. When a re-issue meets a version already
-held and the read-back then finds it missing, the outcome stays unknown rather
-than failed: on S3 that conflict can answer the first request, still landing.
+Omnigraph can retry the final publication request up to four times with about
+three seconds of pauses in total, plus storage request time. Each attempt is
+conditional on the same branch version, so the retries cannot create duplicate
+commits. If Omnigraph can read back the version, it reports success for its
+own commit or a conflict for another writer’s commit.
 
 ## Unknown publications
 
-The outcome stays unknown if no re-issue settles the request or the committed
-version cannot be read back reliably. On Windows local storage, for example,
-the rename can publish the manifest before the read that retrieves its ETag
-fails. Reopening the exact version can still confirm the write. When the
-outcome remains unknown, the write answers 500
-`outcome_unknown` on HTTP and MCP alike, and the server keeps serving. Each
-manifest version is created only if absent, so the request lands before the
-branch's next publication or never: the branch's next write either finds it and
-builds on it, or takes that version first, after which the late request can no
-longer land. A read that does not show the write is therefore not proof that it
-failed until another commit follows its base; read the branch's commits before
-repeating it.
+When the server logs an uncertain publication, its `publication` field gives
+the attempted commit ID. Look for that ID in the [branch’s commit history](../branching/index.md#commits).
+If you find it, the write succeeded. If the branch is still at its original
+commit, the write could still publish. Once a different commit follows that
+original commit, the earlier attempt can no longer take its place. On Windows,
+a local write can report an unknown outcome if its final read failed after publishing.
 
 The same rule applies when creating a proposal or an unattached snapshot: if
 its final authority check fails, deleting its tag does not prove that an earlier

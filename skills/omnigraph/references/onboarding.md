@@ -428,18 +428,13 @@ graphs:
     queries: queries.gq
 ```
 
-Create a served copy in `./served` and load the seed again, since
-`cluster apply` creates the graph empty. A finished `cluster apply` releases
-its lock, but a direct `load` keeps the cluster locked: once it has finished,
-release that lock with the `lock_id` from
-`omnigraph cluster status --target ./served --json` before the server starts.
+Create a served copy in `./served`. When local apply reports success and
+releases its lock, start the server. If apply reports an unconfirmed release
+or retains the lock, follow the [writer handoff](cluster.md#hand-off-a-retained-lock).
 
 ```bash
 mkdir served
 omnigraph cluster apply --target ./served --config . --json
-omnigraph load --data seed.jsonl --mode merge --target ./served --graph knowledge
-omnigraph cluster status --target ./served --json   # note lock_id
-omnigraph cluster force-unlock <LOCK_ID> --target ./served
 ```
 
 The server must come from the same release as the CLI: an older
@@ -454,12 +449,14 @@ terminal), on loopback only, because `--unauthenticated` lets every request in:
 omnigraph-server --cluster "file://$PWD/served" --bind 127.0.0.1:8080 --unauthenticated
 ```
 
-Register it and open Studio. Tell the user first: `target add` rewrites
-`~/.omnigraph/config.yaml` and drops its comments.
+Register the local server, then load the seed through it into the empty
+`knowledge` graph and open Studio. Tell the user first that `target add`
+rewrites `~/.omnigraph/config.yaml` and drops its comments.
 
 ```bash
 echo '{"kind":"server","endpoint":"http://127.0.0.1:8080","auth":{"provider":"anonymous"}}' \
   | omnigraph target add local
+omnigraph load --data seed.jsonl --mode merge --target local --graph knowledge
 omnigraph studio --target local --graph knowledge
 ```
 

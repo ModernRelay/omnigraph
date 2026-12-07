@@ -1,21 +1,14 @@
 # The contract
 
-**Audience:** everyone who changes or reviews Omnigraph, coding agents included
-**Authority:** what each operation promises its caller, and where the engine
-differs today; the rules that keep the promises are in
-[invariants](invariants.md), the mechanisms in the area guides, and the work
-the promises serve in [the work](workload.md)
-**Written for:** agents first. Every session loads this page and checks
-designs against it, so precision comes before ease of reading. People start
-at [For human readers](#for-human-readers)
+This page defines what an operation promises its caller. Start with the
+[plain-language summary](#for-human-readers), then use the numbered
+statements when designing or reviewing a change. [Gaps](#gaps) identify
+where the engine differs today.
 
 ## Editing this page
 
-A database is an observable contract, implemented by physical mechanisms,
-serving a distribution of work ([systems](systems.md)). This page is the
-first of the three: the observable contract Omnigraph wants to guarantee,
-in exact terms. [The work](workload.md) is the third. The mechanisms follow
-from the two and live in the area guides, never here.
+[The work](workload.md) describes the workload behind these promises.
+[Invariants](invariants.md) and the area guides describe their implementation.
 
 - **Write what a caller can observe.** Two tests for every sentence: could
   a caller tell the difference from outside, and would the sentence still
@@ -61,10 +54,7 @@ from the two and live in the area guides, never here.
 
 ## For human readers
 
-This section is for a person who reads the contract for the first time. It
-is written in ASD-STE100 Simplified Technical English. It adds no promise. If
-this section and a statement in a later section are different, the statement
-is correct.
+The numbered statements give the exact promises.
 
 Omnigraph is one graph that many agents read and change. A schema gives the
 types and the rules of the graph. Each change is a commit, which is a new
@@ -122,12 +112,9 @@ storage must satisfy. Two tables show where the software is today.
 
 ## How this page is organized
 
-This page is organized by operation. Operations fall into seven kinds, and
-the page asks the same questions of each kind. Each statement is in plain
-words, and where the literature has an exact name for it a *Named* line
-gives the name and its source. [Position](#position) places the whole
-contract against the standard anomalies and models. The page says what a caller can observe,
-never how the engine does it.
+The contract covers seven kinds of operation. A *Named* line cites the
+source for a formal property. [Position](#position) relates the statements
+to standard anomalies and consistency models.
 
 ## Addresses and marks
 

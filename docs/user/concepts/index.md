@@ -23,8 +23,9 @@ Schemas use the [`.pg` language](../schema/index.md). Reads and mutations use th
 Every query reads one consistent snapshot of the whole graph. A concurrent
 write cannot become visible halfway through a query.
 
-One mutation query or load publishes one graph commit. If it fails, none of its
-changes become visible. Separate mutation queries are separate commits.
+A mutation or load publishes its data in one graph commit or none. If you lose
+the response, the commit may already be visible. Check the target branch before
+retrying. [Unknown publications](../operations/storage-failures.md#unknown-publications)
 
 [Branches](../branching/index.md) provide isolated, durable workspaces for
 multi-step changes. Each change on a branch is still its own commit; merging the
@@ -50,11 +51,10 @@ root is a preview, through the embedded Rust API only. That root is the graph's
 consistency and history boundary; cross-graph transactions are not supported.
 See [storage](storage.md) for supported URI forms and backend configuration.
 
-Indexes improve performance but do not define logical correctness. A declared
-index may be missing or cover only part of recent data; queries still return
-matching entities outside its coverage. Run `omnigraph optimize` to compact
-data and refresh BTREE and vector coverage; full-text coverage needs
-`omnigraph index rebuild --kind full-text`.
+Queries can scan rows that an index does not yet cover. An incompatible
+full-text index requires a rebuild before search can use it. Run
+`omnigraph index status` to see coverage and the next action for each index.
+[Index status](../operations/index-status.md)
 
 ## Access paths
 

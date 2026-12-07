@@ -1,148 +1,81 @@
-# OmniGraph RFCs
+# Omnigraph RFCs
 
-RFCs are durable decision records for changes that are costly to reverse or
-wide enough that implementation review alone cannot establish the right shape.
-All formal RFCs live in this directory and use one lifecycle, one metadata
-schema, and one number namespace. `track` records where a proposal came from;
-it does not change the review or acceptance rules.
-
-The architectural invariants remain the hard boundary for every change. An RFC
-explains why a particular design is worth its long-term liability and records
-the evidence behind the decision; it cannot waive
-[the invariants or deny-list](../dev/invariants.md).
+Find a proposal and its implementation status in the [registry](#registry).
+To propose a change, start with the [RFC template](0000-template.md).
+Public and maintainer proposals follow the same review and acceptance rules.
 
 ## When an RFC is required
 
-Write an RFC before implementing:
+Write an RFC before committing the project to any of these choices.
 
-- a new query, schema, CLI, HTTP, or SDK contract;
-- an on-disk format, wire format, recovery protocol, or compatibility change;
-- a new storage substrate or dependency that constrains future architecture;
-- a cross-cutting correctness, authorization, or operational boundary; or
-- an exception to a deny-list item or another hard-to-reverse choice.
+- A new query, schema, CLI, HTTP or SDK contract
+- An on-disk or wire format, recovery protocol or compatibility change
+- A storage substrate or dependency that constrains future architecture
+- A cross-cutting correctness, authorization or operational boundary
+- A proposed change to the deny-list or another hard-to-reverse decision
 
-Routine bug fixes, narrow refactors, dependency maintenance, and documentation
-corrections normally do not need an RFC. If the code can land safely and be
-reverted cheaply without committing the project to a lasting contract, an
-issue and implementation PR are usually enough.
+The [invariants and deny-list](../dev/invariants.md) apply to every RFC.
+An issue and implementation PR usually cover a routine fix, refactor,
+dependency update or documentation correction that can be reverted cheaply.
 
 ## File and heading format
 
-- Filename: `YYYY-MM-DD-kebab-title.md`. The date is the day drafting started
-  and equals the `created` frontmatter field. The author chooses it alone; no
-  registry, issue, or PR has to allocate anything first.
-- Heading: `# RFC: Title`.
-- The RFC id is the filename without `.md`. A reference is a link whose text
-  is the RFC title and whose target is the canonical RFC filename.
-- `0000-template.md` is reserved and is not an RFC.
-- Two RFCs may share a date; their slugs differ. Two RFCs never share a slug
-  on the same day. A retitled RFC keeps its filename; the decision log records
-  the new title.
-- Do not create `pre-merge`, `final`, `v2`, `internal`, or review-ledger copies.
-  Revise the canonical file; preserve meaningful changes in its decision log.
+Name the file `YYYY-MM-DD-kebab-title.md` using the date drafting starts.
+The filename without `.md` is the RFC ID. Authors can start on the same day
+with different slugs. Use `# RFC: Title` as the heading and link to the file
+by title. If the title changes, keep the file and record the change in its
+decision log. Revise the same file throughout review and implementation.
 
 ### Numbered RFCs 0001 to 0068
 
-RFCs 0001 to 0068 use `NNNN-kebab-title.md`, the heading
-`# RFC NNNN: Title`, and the reference label `RFC NNNN`. That namespace is
-closed at 0068: no new number is allocated, and `scripts/check-docs.py`
-rejects any numbered filename outside the allocated and reserved numbers it
-lists. Numbers reserved by PRs that were open
-when the namespace closed (0047 and 0048 by PR #606, carried on by PR #791
-and PR #793; 0050 by the
-`rfc/0050-engine-crate-topology` branch; 0056 by PR #670; 0059 by PR #675;
-0060 by PR #677; 0067 and 0068 by PR #725) may still land under their
-reserved numbers. Every other gap
-is historical and is never reused or backfilled.
-
-The numbered scheme allocated an identifier only at merge, so every draft
-carried a working number that went stale whenever another RFC merged first,
-and the rename touched the filename, frontmatter, heading, registry row, and
-every reference. A date the author owns removes the allocation step.
+Earlier RFCs keep their `NNNN-kebab-title.md` filenames, `# RFC NNNN: Title`
+headings and `RFC NNNN` reference labels. The numbered series closed at
+0068. Only proposals with existing reservations may still use those numbers.
+The [documentation checker](../../scripts/check-docs.py) lists the allocated
+and reserved numbers. All new proposals use dated IDs.
 
 ## Required frontmatter
 
-Every RFC uses exactly this schema:
+Copy the YAML block from the [template](0000-template.md). Use its keys and
+list syntax. The registry mirrors this metadata. In the body, explain a
+disposition or implementation result only when it adds context.
 
-```yaml
----
-rfc: "2026-09-15-short-descriptive-title"
-title: "Short descriptive title"
-track: maintainer
-status: draft
-implementation: not-started
-authors:
-  - Name or handle
-created: 2026-09-15
-updated: 2026-09-15
-discussion: null
-supersedes: []
-superseded_by: []
-blocked_on: []
----
-```
-
-Field rules:
-
-- `rfc` is the RFC id: the filename without `.md`. Numbered RFCs keep their
-  four-digit string.
-- `title` matches the heading text.
-- `track` is `public` or `maintainer`; both follow the same lifecycle.
-- `status` is one of `draft`, `accepted`, `rejected`, or `superseded`.
-- `implementation` is one of `not-started`, `in-progress`, `partial`,
-  `complete`, `removed`, or `n/a`.
-- `authors` is a non-empty list.
-- `created` and `updated` use `YYYY-MM-DD`; `created` equals the filename's
-  date prefix.
-- `discussion` is a durable issue/PR URL or `null`.
-- `supersedes` and `superseded_by` contain RFC ids as quoted strings. Update
-  both sides when the relationship applies to the whole decision.
-- `blocked_on` contains concrete evidence or dependency gates. Research being
-  blocked is not a lifecycle status; it is a draft with a non-empty list.
-
-Frontmatter is the only status and date authority. Do not repeat it in a table
-or a hand-written `Status`, `Date`, `Author track`, or `Implementation` field.
-The body may contain a dated disposition or implementation note when it adds
-context rather than restating metadata.
+| Field | Value |
+|---|---|
+| `rfc`, `title` | Filename without `.md` and the title from the heading. Keep four-digit RFC IDs quoted. |
+| `track` | `public` or `maintainer`, according to where the proposal originated. |
+| `status` | `draft`, `accepted`, `rejected` or `superseded`. See the [lifecycle](#lifecycle). |
+| `implementation` | `not-started`, `in-progress`, `partial`, `complete`, `removed` or `n/a`. |
+| `authors` | A non-empty list of names or handles. |
+| `created`, `updated` | Dates in `YYYY-MM-DD` form. For dated RFCs, `created` matches the filename. |
+| `discussion` | A durable issue or PR URL, or `null`. |
+| `supersedes`, `superseded_by` | Lists of quoted RFC IDs. Record both directions when one decision replaces another in full. |
+| `blocked_on` | The evidence or dependency still needed. A proposal awaiting evidence stays `draft` until the maintainers decide it. |
 
 ## Lifecycle
 
-```text
-draft ──maintainer decision──▶ accepted ──accepted replacement──▶ superseded
-  ├──maintainer decision──▶ rejected
-  └──maintainer-approved draft replacement────────────────────▶ superseded
-```
+| Status | Meaning |
+|---|---|
+| `draft` | Under review. Merging a draft gives it a durable home. Product behavior needs an accepted decision. |
+| `accepted` | Maintainers approved the decision and its boundaries. Track implementation separately as work lands. |
+| `rejected` | Maintainers declined the proposal. Keep the reason. Set implementation to `removed` for a withdrawn experiment, or `n/a` or `not-started` as appropriate. |
+| `superseded` | Another RFC owns the decision or proposal. Link the two records and keep the earlier rationale. |
 
-- **Draft**: under design and review. A draft may live on the main branch so
-  review and evidence have one durable home, but merge alone does not accept
-  it. Product behavior must not claim authority from a draft.
-- **Accepted**: maintainers approved the decision and its stated boundaries.
-  Implementation status moves independently as work lands.
-- **Rejected**: the decision was not adopted. Keep the record and concise
-  rationale; use `removed` if an experiment shipped and was later deleted,
-  otherwise `n/a` or `not-started` as appropriate.
-- **Superseded**: another RFC owns the current decision or proposal. Link both directions
-  and keep the old rationale intact.
+A maintainer can replace one draft with another. The earlier disposition
+must say that the replacement is still a draft. An accepted RFC remains
+authoritative until maintainers accept its replacement. Update both RFCs’
+supersession fields when the replacement takes effect.
 
-A maintainer may consolidate or replace an unaccepted draft with another draft
-and mark the previous draft `superseded`. This transfers the proposal's ownership,
-not acceptance or implementation authority; the disposition must say that the
-replacement is still a draft. Reserve `rejected` for a decision not to adopt the
-proposal, rather than merely moving its continuing design into a replacement.
-An accepted RFC remains authoritative until its replacement is accepted: a draft
-cannot retire an accepted contract. Record reciprocal supersession metadata only
-when that disposition takes effect.
-
-Acceptance requires all invariants, compatibility consequences, operational
-boundaries, and owned evidence gates to be explicit. A blocker owned by another
-RFC does not block an independently reviewable decision, but hidden shared
-dependencies do.
+For acceptance, identify the affected invariants, compatibility consequences,
+operational boundaries and evidence gates. Record shared dependencies and
+which RFC owns them so reviewers can judge each decision independently.
 
 ## Process
 
 1. Copy [the template](0000-template.md) to `YYYY-MM-DD-kebab-title.md`, dated
    the day drafting starts.
-2. Set every frontmatter field and open a PR in `draft` status.
+2. Fill in the frontmatter, add the matching [registry row](#registry) and
+   open a PR with the RFC in `draft` status.
 3. Review the problem, user/operational behavior, invariants, substrate
    alignment, compatibility, evidence, alternatives, and rollout.
 4. Record material review outcomes in the RFC's decision log. Do not maintain a
@@ -163,10 +96,9 @@ extend existing owners according to [the test map](../dev/testing.md).
 
 ## Registry
 
-This table is the human index for the canonical RFC corpus. The first column
-links the canonical file; its text is the number for numbered RFCs and the
-`created` date for dated ones. Rows are in creation order: numbered RFCs first,
-then dated RFCs by date.
+List numbered RFCs first, then dated RFCs in creation order. Link each RFC
+by its number or creation date. Keep its title, track, status and implementation
+in sync with the frontmatter.
 
 | RFC | Decision | Track | Status | Implementation |
 |---|---|---|---|---|

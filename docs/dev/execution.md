@@ -1220,41 +1220,38 @@ touched table and enters the shared write protocol. See
 
 ## Loads and graph batches
 
-All load modes share the mutation publisher and recovery protocol:
+Each mode that publishes uses the mutation publisher and recovery protocol.
 
 | Mode | Current physical intent |
 |---|---|
 | `Overwrite` | One staged replacement per touched table. |
-| `Append` | Strict insert by exact physical `id`; an existing ID is a typed conflict. The public mode name does not mean a bare Lance Append transaction. |
-| `Merge` | Upsert by exact physical `id`; the last input occurrence wins. |
+| `Append` | Strict insert by system ID. An existing ID is a typed conflict. The writer stages a filtered transaction. |
+| `Merge` | Upsert by system ID. The last input occurrence wins. |
 
-A `load csv` overwrite runs as a write plan: the planner routes
-`Operation::Load` to the engine, which lowers `CsvSource → Validate →
-FragmentWrite` to `CsvSourceExec` (up to `max_partitions` readers over the
-captured source, each claiming the next record-aligned 8 MiB slice and tagging
-its batches with the slice index), `ValidateExec` (every input partition
-drained at once; a streaming operator when the planner's `validate_streams`
-says no check reads the whole delta after the rows are in, each batch sent on
-to the sink right after its sweep with its slice tag, the judgment after the
-drain the stream's last word and the refusal the statement reports even when
-the sink's keyed-write check met the same repeated key in a fragment first
-(the sink follows its input to that verdict before deleting what it wrote);
-otherwise a pipeline breaker that holds the batches and
-sorts them back into slice order: one pass over the delta extracts what
-the value, uniqueness and cardinality checks need; the endpoint checks probe
-the batches' endpoint columns against each endpoint table's committed key set,
-on the parse partitions as the batches arrive when the plan marks them
-`swept` (both endpoints `scan` over node types keyed by one `I32`, `I64` or
-`U32` `@key`; the sets
-load on a worker beside the parse, once per table, and the merge keeps the
-earliest miss), in place over the held delta after the drain when it marks
-them `judged`; then the checks are judged in refusal order against the
-committed image under each check's access) and DataFusion's `DataSinkExec`
-over `LanceFragmentSink`, which stages the fragments through the mutation
-staging and never commits. The attempt then commits the staged transaction
-detached and publishes once, the epilogue every write shares. Append, merge
-and JSONL loads keep the keyed path below; the source is the one wide load
-operator, the validation and the sink run one stream each.
+For `load csv` overwrite the planner routes `Operation::Load` to three physical
+operators:
+
+1. `CsvSourceExec` reads the captured source. Up to `max_partitions` readers
+   claim record-aligned 8 MiB slices and tag batches with their slice index.
+2. `ValidateExec` drains every source partition into one validation stream.
+   When `validate_streams` establishes that no check needs the complete delta
+   after the drain, each batch passes to the sink with its slice tag as soon as
+   it is swept. Otherwise validation holds the batches, sorts by slice, and
+   collects value, uniqueness and cardinality facts in one pass. It judges
+   checks in refusal order against the committed image using each check's
+   planned access. The final validation error takes precedence even if the
+   sink encountered a duplicate key earlier.
+3. DataFusion's `DataSinkExec` over `LanceFragmentSink` stages fragments in one
+   sink stream. On a producer refusal, it drains the input to its verdict before
+   discarding failed staging. A successful write commits the staged transaction detached and
+   publishes once.
+
+Endpoint checks compare each endpoint column with its table's committed keys.
+When both endpoints use `scan` on nodes with a single `I32`, `I64` or `U32`
+`@key`, the plan can mark them `swept`. One worker loads each table's set
+alongside parsing, the parse partitions probe arriving batches, and validation
+retains the earliest miss. A `judged` endpoint check probes the held delta
+after the drain.
 
 Integer endpoint sets admit their input capacity, directory, retained keys,
 build offsets and parsed probe buffer to `query_memory_bytes` before allocation.
@@ -1288,33 +1285,12 @@ refusal in a run of several partitions marks the source refused so the loader
 reruns it single-partitioned. Lease metadata and registry growth under a share
 are counted on the pool and never refused.
 
-Mutation insert/update and keyed Load retain the per-table limit of 8,192 rows.
-An immutable `WriteBudget` captures the session's `write_max_bytes` (default
-32 MiB) once, including retries. Retained row data has one allowance per table
-and one across tables; logical Blob payloads have a separate allowance.
-The row account uses Arrow memory size minus typed logical Blob payload buffer
-capacity, retaining descriptor and shared-buffer accounting. Keyed parsing
-checks row estimates and decoded payload bytes independently. Inline and
-copied external payloads are admitted together before payload reads, then
-materialized batches are checked again before staging.
-
-Mutation delete, cascading delete and Overwrite replacement removal scan IDs
-incrementally under their own `write_max_bytes` allowance per operation,
-charging UTF-8 bytes plus one `String` slot before copying. An Overwrite scans
-for removed IDs only when its plan's `removal` is `scan`, a populated node
-target an edge type references; under `none` (an edge target, an unreferenced
-node target, an empty table) nothing is scanned or charged. These checks precede
-the operation's data fragments and publication. They do not bound JSON
-containers, simultaneous conversion copies, predicate/validation state or
-native scan buffers. Overwrite's bulk input retains its separate checks and is
-not subject to keyed aggregate row limits. See [writes.md](writes.md#keyed-writes).
-
-`load_graph_batch_as` is the strict graph-level NDJSON boundary. Each nonblank
-line is one logical node or edge envelope; duplicate members, physical fields,
-unknown properties, invalid values, and noncanonical supplied node IDs are
-rejected before effects. The older loader-compatible `load_as` parser and
-deprecated `ingest*` SDK shims share the transaction machinery but are not a
-second durability path. See [ingestion.md](ingestion.md).
+Keyed append and merge bound retained rows and account for row data and Blob
+payloads separately. Overwrite uses bulk replacement, including on JSONL
+input. Where validation needs removed IDs it charges them separately. See
+[keyed writes](writes.md#keyed-writes) for the accounting and
+[ingestion](ingestion.md) for the NDJSON parsers, check-only outcomes and
+bounded record rejection.
 
 ## Validation
 

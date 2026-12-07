@@ -1,11 +1,10 @@
 # Managed data access
 
-This guide covers data credentials for an existing managed cluster. Complete
-[managed login and cluster selection](reference.md#managed-cluster-commands)
-first; data authority is separate from that control-plane session.
-
-After configuring a complete managed target and supplying its selected profile's
-credential (login for an `omnigraph` profile), run:
+[Register the cluster as a managed target](reference.md#managed-cluster-commands)
+and supply the credential for its profile. For an `omnigraph` profile, run
+`omnigraph login --profile NAME`. For an unattended workload, configure its
+[credential provider](targets.md#authentication-providers). The CLI exchanges
+the profile credential for a data credential specific to that cluster.
 
 ```bash
 omnigraph graphs list --target production --discovery
@@ -36,10 +35,8 @@ or `change`. Ad-hoc query and mutation source uses `read` or `change`
 respectively. Control-plane admin or apply permission does not confer graph
 permission.
 
-Apply graph policy grants, revocations and binding changes through the cluster
-configuration workflow; editing a source file alone has no effect. Changes use the
-[cluster configuration workflow](../clusters/index.md#deploy-without-restarting);
-identity credentials do not bypass its ownership or permission checks.
+To grant or revoke graph permissions, edit the policy in the managed cluster's
+configuration, then [push, preview and apply the change](managed-lifecycle.md#prepare-and-apply-configuration).
 
 Issuance takes no `--graph`; choose a graph on the
 operation that needs it. `--ttl` requests a lifetime: seconds or an `s`, `m`, `h`, or `d`

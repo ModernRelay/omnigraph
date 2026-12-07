@@ -720,50 +720,26 @@ engine boundaries do not enable online server activation; the deployment
 protocol remains in the
 [server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md).
 
-Branch merge follows it too, table by table. A table the target has not
-changed since the merge base is a pointer switch on every target: the
-target's registration takes the source's pin, and the merge stages no fenced
-insert, no keyed update and no payload copy; external blob descriptors stay
-external. Main keeps its own registration after an empty source delta, and
-for a source table on a pre-v11 fork it applies the delta as a detached chain
-on its own lineage. A table both sides changed opens at the target's pin, on
-main as on a named branch, and every chunk of the bounded ordered diff
-commits as a detached version of the previous chunk (one link per chunk,
-within the merge's transaction ceiling); the target publishes once, with each
-chained table's pin naming the target's version plus the chain's link count
-as its `published_dataset_version` and the chain's tip as its
-`staged_version`. The
-pure-insert proof walks the branch's commit chain by `read_version` links
-from the source pin back to the base pin (`try_proven_pure_insert_history`,
-`proven_chain_fragments` in `exec/merge.rs`). The source pin is the
-captured one the merge-input tag retains: a write to the source table after
-capture does not refuse the merge, while a source table whose identity, path
-or native ref changed does (`revalidate_proven_pure_insert_source`).
-Lineage candidate discovery (`plan_lineage_merge`) compares the base and side manifests and walks no
-chain. A failure anywhere before publication leaves the target untouched
-and the chain as unpublished staging; a target that advanced meanwhile
-makes the merge lose its manifest CAS and return the ordinary conflict.
+Merge publishes once on the target branch. An unchanged target table can
+adopt the source pin. When both sides changed, merge stages its chunks as a
+detached chain on the target's pin. A lost manifest CAS leaves that chain
+unpublished and the target intact. See [per-table decisions](merge.md#per-table-decision)
+for the two main-branch exceptions and [publication and recovery](merge.md#publication-and-recovery)
+for pin identity and the retry boundary.
 
-Existing-table constructive transactions stage independently with bounded
-concurrency. The `stage_write_concurrency` session setting (`process` scope,
-range `1..=64`; process default `OMNIGRAPH_LOAD_CONCURRENCY`, an invalid or
-`0` value refusing startup instead of running the default) selects that
-width for both Load and
-ordinary insert/update mutations (default 8), and inside one `load csv`
-overwrite the number of Lance writers (`TableStore::stage_overwrite_batches`
-cuts the batches at Lance's file target into contiguous chunks, runs one
-`execute_uncommitted` per chunk with that many in flight, and joins the
-chunks' fragments in chunk order into the one `Operation::Overwrite`, so the
-files and their order are those of a single call), and the most partitions of
-its `CsvSourceExec` (the planner's `max_partitions`, one per 8 MiB of source
-up to this width; the resolve pass cuts the capture on record ends into
-slices, each partition claims the next slice from a shared counter, tags its
-batches with the slice index, and `ValidateExec` drains every partition and
-sorts the held batches by slice before judging them, so the rows reach the
-sink in source order and a refusal names the lowest failed slice's record).
-Delete transactions remain serial. The setting changes only
-fragment preparation: every participant still commits detached and crosses
-one graph-manifest publication.
+Existing-table insert/update mutations and loads stage independent tables
+concurrently. The process-scoped `stage_write_concurrency` setting ranges
+from 1 to 64 and defaults to 8. An invalid `OMNIGRAPH_LOAD_CONCURRENCY`,
+including zero, refuses startup. Deletes stage serially.
+
+For CSV overwrite, the same setting caps the number of source partitions
+(one per 8 MiB, up to the cap) and the number of Lance writers.
+The fragment sink cuts batches into chunks per source slice at the Lance file
+target. `TableStore::stage_overwrite_stream` runs one `execute_uncommitted`
+per chunk and joins the fragments in source order into one `Operation::Overwrite`. Parallel preparation preserves
+source order and produces one detached transaction per table. The [CSV load
+operators](execution.md#loads-and-graph-batches) own validation order and
+streaming.
 
 The D2 rule keeps one mutation query constructive (insert/update) or
 destructive (delete), never both. Compose mixed work through separate

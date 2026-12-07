@@ -74,11 +74,9 @@ source .venv-docs/bin/activate
 python3 -m pip install -r scripts/requirements-docs.txt
 ```
 
-The requirements pin `markdown-it-py` and its `mdurl` dependency. The checker and
-composer share its CommonMark parser, with table and strikethrough support, so
-links in nested lists and code examples have the same meaning in both tools.
-CI installs these same dependencies in a temporary environment. Reuse the local
-environment on later runs; reinstall when the requirements change.
+Reuse the environment on later runs. Reinstall the pinned packages when
+`scripts/requirements-docs.txt` changes. CI uses the same parser for
+documentation links and release notes.
 
 ## Release notes
 
@@ -158,21 +156,13 @@ down as the vectors grew. It now reads none. Projection pushdown: a `Vector`
 or `Blob` column is read only when the query names it. #760, #795
 ```
 
-A note follows the same order in fewer words: say what the reader notices
-(`a read no longer waits for a write to commit`), not only what the code does
-(`branch state installs by pointer swap`). When the notes of a release are
-still hard to act on after it is tagged, add its
-[overview](#release-overviews) rather than editing the snapshot.
+Keep related changes together during release preparation. If several notes
+describe successive changes to the same upgrade step, replace them with one
+note that gives the final value and instructions. Notes stay editable until
+the tag. Make later editorial corrections in the [overview](#release-overviews).
 
-The release-prep pull request may leave `## Highlights` empty for someone else
-to write: the preview shows them as still to be written and CI passes, but the
-snapshot refuses a minor or major release until three to five are in.
-
-Before the snapshot, the release-prep pull request also reads the cycle's
-notes as one page. Notes stay editable until their release is tagged, so when
-several notes describe one upgrade step (a saved-plan version, a storage
-format), keep one that states the final value and delete the others, and say
-each fact once.
+A preview can show missing highlights. A minor or major release snapshot
+requires the full set of three to five.
 
 Notes print as one list per section, in file-name order. To put the most
 important ones first, add a `## Note order` section listing note file names,
@@ -246,20 +236,20 @@ fragments. Preview accepts `--base REF`, `--version vX.Y.Z` and
 and base in `release.json`, including `base: null` for an initial release.
 `legacy` stays `null`. Configuration itself remains part of the recorded inputs.
 
-The snapshot records the selected target SHA, base SHA and note digests. The
-target SHA documents where generation ran; squash merging may remove that
-commit. Validation compares the complete selected note set and digests,
-configuration, and regenerated document against the audited release tree. It
-requires ancestry only for the durable release base and legacy source. Any later
-note or configuration change requires regeneration. Format-2 snapshots also
-record the release file's digest, the previous release tag and
-the pull request link of each note; a recorded link must still match history
-when the release is verified. Verify a prepared committed
-snapshot with the documentation environment active:
+Verification checks the complete note set, its digests, the configuration and
+the regenerated snapshot against the audited tree. Format 2 also records the
+release-file digest, previous tag and each note’s PR link. The generation
+commit may disappear in a squash merge. The base and any legacy source must
+remain in history. Regenerate if a note or the release configuration changes.
+
+Verify the **committed** snapshot against the release tree. Use the version
+from the release configuration at that commit. For example:
 
 ```bash
-python3 scripts/release_notes.py verify --version v0.12.0 --target HEAD
+python3 scripts/release_notes.py verify --version v0.18.0 --target v0.18.0
 ```
+
+For an untagged release candidate, use `--target HEAD` on its branch.
 
 Snapshot creation validates both outputs before writing and replaces each file
 atomically. An interruption between replacements can leave a current snapshot
@@ -279,18 +269,11 @@ its local links at the release tag. Versions before v0.12.0 retain asset-only
 backfills; v0.12.0 onward require a valid snapshot. Edge releases need no
 snapshot: each shows the unreleased preview at its commit
 ([release workflows](ci.md#release-workflows)).
-After publication, update the configuration for the next release: set its base
-to the release just published, advance the version, set `legacy` to `null` and
-keep `"format": 2`.
-Advance the workspace package version too: edge builds are refused while it is
-not above the latest stable release ([release workflows](ci.md#release-workflows)).
 
-Each snapshot records its format. The snapshots of v0.12.0 through v0.14.0 are
-format 1 and keep that shape; every later cycle is format 2. The initial
-format-2 GitHub release body is the snapshot without its heading, status line and provenance
-comment. The length caps and
-the release file apply only to a format-2 cycle. Generated snapshots require
-exact verification, and existing published documents and URLs stay unchanged.
+The v0.12.0 through v0.14.0 snapshots keep format 1. Later cycles use format 2, which
+requires the release file and its length limits. The initial GitHub release
+body is the format-2 snapshot without its heading, status line and provenance
+comment.
 
 ### Release overviews
 
@@ -333,8 +316,7 @@ Every release runs these steps in order.
    merge notes that repeat one upgrade step.
 4. Add `changelog.d/<version>.md` to that pull request: the intro, the why
    when anything breaks, the highlights, the contributors and, if useful, the
-   note order. An agent can draft the highlights from the cycle's notes; run
-   `preview` again and read the rendered page.
+   note order. Run `preview` again.
 5. Review the pull request against the rendered preview, not only the
    files.
 6. After the review, run
@@ -344,8 +326,10 @@ Every release runs these steps in order.
    `release.yml` publishes the archives and the GitHub release from the
    snapshot. Apply the reviewed [release overview](#release-overviews) to the
    GitHub description. Record later editorial corrections in the overview.
-8. Open the next cycle: update `release.json` and the workspace package
-   version as described above.
+8. Open the next cycle. In `release.json`, set `base` to the published tag,
+   advance `version` and keep `"legacy": null` and `"format": 2`. Advance the
+   workspace package version above the latest stable release so edge builds
+   can resume.
 
 ## Review checklist
 
