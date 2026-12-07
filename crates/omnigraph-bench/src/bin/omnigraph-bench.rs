@@ -12,6 +12,7 @@ use omnigraph_bench::archive::{
     iter_archive, preflight_archive_publication, publish_record, reconcile_archive_publication,
 };
 use omnigraph_bench::fixture_reference::load_fixture_reference;
+use omnigraph_bench::gqt_runner::ServerProduct;
 use omnigraph_bench::projection::{
     DEFAULT_PROJECTION_PAGE_SIZE, ProjectionCursorV1, ProjectionError, ProjectionPageV1,
     list_points_page, list_runs_for_point_page, rebuild_projection,
@@ -169,10 +170,10 @@ struct RunArgs {
     /// `read-through` (the frozen template, nothing restored; no record).
     #[arg(long, default_value = "direct", conflicts_with = "archive")]
     local_route: omnigraph_bench::gqt_evidence::LocalRouteKind,
-    /// Fixture store of a clone-reset run: a directory or an `s3://`
-    /// prefix holding frozen bases; every repetition runs the product's
-    /// `omnigraph` over an empty clone of the scenario's base.
-    #[arg(long, conflicts_with = "server")]
+    /// Fixture store of a clone-reset run, a directory or an `s3://` prefix holding frozen bases:
+    /// every repetition runs the product's `omnigraph` over an empty clone of the scenario's base,
+    /// or, with `--server` naming no URL, the build's `omnigraph-server` over an empty clone of its frozen cluster root.
+    #[arg(long)]
     store: Option<String>,
     /// Where a `--store` run looks its frozen base up, repeatable and in
     /// order: a directory or an `s3://` prefix that holds bases alone. A
@@ -193,17 +194,6 @@ struct RunArgs {
     /// from an archive on a miss and put there); `<ref>=<path>` names it.
     #[arg(long = "at", requires = "store", conflicts_with = "archive")]
     at: Vec<String>,
-    /// Start the build's `omnigraph-server` per repetition (reset level
-    /// `rebuild`) and run server scenarios against it: `=<path>` names the
-    /// binary, the bare flag takes the one beside the product binary.
-    #[arg(
-        long,
-        requires = "store",
-        value_name = "PATH",
-        num_args = 0..=1,
-        require_equals = true
-    )]
-    server_product: Option<Option<PathBuf>>,
     #[arg(long)]
     json: bool,
 }
@@ -467,9 +457,11 @@ enum SuiteCommand {
 
 #[derive(Debug, clap::Args)]
 struct ServerArgs {
-    /// Address of the already provisioned read-only benchmark server.
-    #[arg(long, requires_all = ["graph", "server_receipt"])]
-    server: Option<String>,
+    /// The server a server scenario runs against: `--server=<http(s)://…>` a provisioned one (with
+    /// `--graph` and `--server-receipt`); `--server` alone the build's `omnigraph-server` beside the product
+    /// binary, started per repetition on an empty clone root under `--store`; `--server=<path>` that binary.
+    #[arg(long, value_name = "URL|PATH", num_args = 0..=1, require_equals = true)]
+    server: Option<Option<String>>,
     /// Graph ID on the server; must equal the deployment receipt's graph.
     #[arg(long, requires = "server")]
     graph: Option<String>,
@@ -479,36 +471,79 @@ struct ServerArgs {
     /// Name of the environment variable containing the bearer token.
     #[arg(long, requires = "server")]
     server_token_env: Option<String>,
-    /// Where the client stands to the server; a level of the point.
+    /// Where the client stands to a provisioned server; a level of the point.
+    /// Default `same-host`, the one position of a server the run starts.
     #[arg(
         long,
         requires = "server",
-        default_value = "same-host",
         value_parser = ["same-host", "same-region", "remote"]
     )]
-    network_position: String,
+    network_position: Option<String>,
+}
+
+/// Whether a `--server` value names a provisioned server by its URL; the
+/// scheme reads in any case, as URLs do.
+fn is_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// What `--server` named: nothing, a provisioned server, or the server
+/// binary the run starts per repetition.
+enum ServerChoice {
+    None,
+    Provisioned(
+        Box<omnigraph_bench::gqt_served::ServedInput>,
+        omnigraph_bench::case::NetworkPosition,
+    ),
+    Started(ServerProduct),
 }
 
 impl ServerArgs {
-    /// The served input and the declared network position, or `None` for an
-    /// embedded run.
-    fn resolve(
-        self,
-    ) -> Result<
-        Option<(
-            omnigraph_bench::gqt_served::ServedInput,
-            omnigraph_bench::case::NetworkPosition,
-        )>,
-        Diagnostic,
-    > {
+    /// Whether `--server` names a provisioned server by its URL.
+    fn names_url(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|server| server.as_deref().is_some_and(is_url))
+    }
+
+    /// The provisioned server's input and declared network position, the
+    /// server binary to start, or `None` for an embedded run.
+    fn resolve(self) -> Result<ServerChoice, Diagnostic> {
         use omnigraph_bench::case::NetworkPosition;
+        let names_url = self.names_url();
         let Some(server) = self.server else {
-            return Ok(None);
+            return Ok(ServerChoice::None);
         };
-        let position = match self.network_position.as_str() {
-            "same-host" => NetworkPosition::SameHost,
-            "same-region" => NetworkPosition::SameRegion,
-            _ => NetworkPosition::Remote,
+        if server.as_deref() == Some("") {
+            return Err(Diagnostic::error(
+                "invalid_server_input",
+                "server",
+                "--server= names no server: give a URL or a path after the equals sign, or the bare flag for the omnigraph-server beside the product binary",
+            ));
+        }
+        let provisioned = server.as_deref().filter(|_| names_url);
+        let Some(url) = provisioned else {
+            if self.graph.is_some()
+                || self.server_receipt.is_some()
+                || self.server_token_env.is_some()
+                || self.network_position.is_some()
+            {
+                return Err(Diagnostic::error(
+                    "invalid_server_input",
+                    "server",
+                    "--graph, --server-receipt, --server-token-env and --network-position describe a provisioned server (--server=<http(s)://…>); --server without a URL starts the build's own server",
+                ));
+            }
+            return Ok(ServerChoice::Started(match server {
+                Some(path) => ServerProduct::Path(PathBuf::from(path)),
+                None => ServerProduct::Beside,
+            }));
+        };
+        let position = match self.network_position.as_deref() {
+            Some("same-region") => NetworkPosition::SameRegion,
+            Some("remote") => NetworkPosition::Remote,
+            _ => NetworkPosition::SameHost,
         };
         let graph = self.graph.ok_or_else(|| {
             Diagnostic::error("invalid_server_input", "graph", "--graph is required")
@@ -521,12 +556,12 @@ impl ServerArgs {
             )
         })?;
         omnigraph_bench::gqt_served::ServedInput::from_cli(
-            &server,
+            url,
             &graph,
             &receipt,
             self.server_token_env.as_deref(),
         )
-        .map(|input| Some((input, position)))
+        .map(|input| ServerChoice::Provisioned(Box::new(input), position))
         .map_err(|e| Diagnostic::error("invalid_server_input", e.path, e.message))
     }
 }
@@ -752,21 +787,50 @@ async fn main() -> ExitCode {
                 backend,
                 product,
                 at,
-                server_product,
                 json,
             } = *args;
-            let served = match server_args.resolve() {
-                Ok(input) => input,
+            if store.is_some() && server_args.names_url() {
+                return bench_cli::failure(
+                    vec![Diagnostic::error(
+                        "invalid_run_input",
+                        "store",
+                        "a provisioned server (--server=<http(s)://…>) is measured as deployed; --store runs the product's own binaries",
+                    )],
+                    json,
+                );
+            }
+            if server_args.server.as_ref().is_some_and(Option::is_none)
+                && case.as_deref().and_then(Path::to_str).is_some_and(is_url)
+            {
+                return bench_cli::failure(
+                    vec![Diagnostic::error(
+                        "invalid_server_input",
+                        "server",
+                        "`--server <url>` with a space makes the URL the scenario's name; a provisioned server is --server=<url>",
+                    )],
+                    json,
+                );
+            }
+            let (served, server_product) = match server_args.resolve() {
+                Ok(ServerChoice::None) => (None, None),
+                Ok(ServerChoice::Provisioned(input, position)) => (Some((*input, position)), None),
+                Ok(ServerChoice::Started(server)) => (None, Some(server)),
                 Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
             };
+            if store.is_none() && server_product.is_some() {
+                return bench_cli::failure(
+                    vec![Diagnostic::error(
+                        "invalid_run_input",
+                        "server",
+                        "--server without a URL starts the build's own server over a clone of the scenario's frozen cluster root and requires --store",
+                    )],
+                    json,
+                );
+            }
             let backend = match backend.as_deref().map(declared_backend).transpose() {
                 Ok(backend) => backend,
                 Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
             };
-            let server_product = server_product.map(|path| match path {
-                Some(path) => omnigraph_bench::gqt_runner::ServerProduct::Path(path),
-                None => omnigraph_bench::gqt_runner::ServerProduct::Beside,
-            });
             let store_environment = match (&store, &backend) {
                 (Some(store), Some(backend)) if store.starts_with("s3://") => Some(
                     omnigraph_bench::gqt_case::GqtEnvironment::embedded(backend.clone()),
@@ -793,11 +857,9 @@ async fn main() -> ExitCode {
                 }
                 _ => None,
             };
-            let run_reset = store.is_some().then_some(if server_product.is_some() {
-                omnigraph_bench::case::ResetMode::Rebuild
-            } else {
-                omnigraph_bench::case::ResetMode::Clone
-            });
+            let run_reset = store
+                .is_some()
+                .then_some(omnigraph_bench::case::ResetMode::Clone);
             let legacy = if config.is_none() && catalog.is_empty() {
                 match case.as_deref().map(bench_cli::legacy_input).transpose() {
                     Ok(legacy) => legacy.unwrap_or(false),
@@ -1713,7 +1775,18 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 filesystem,
             } = *args;
             let served = match server_args.resolve() {
-                Ok(input) => input.map(|(input, _)| input),
+                Ok(ServerChoice::None) => None,
+                Ok(ServerChoice::Provisioned(input, _)) => Some(*input),
+                Ok(ServerChoice::Started(_)) => {
+                    return bench_cli::failure(
+                        vec![Diagnostic::error(
+                            "invalid_server_input",
+                            "server",
+                            "a suite run measures a provisioned server (--server=<http(s)://…>); the build's own server is started by `run --store --server`",
+                        )],
+                        json,
+                    );
+                }
                 Err(diagnostic) => return bench_cli::failure(vec![diagnostic], json),
             };
             let options = RunOptions {
@@ -2440,19 +2513,18 @@ async fn run_at(
     store: String,
     bases: Vec<String>,
     backend: Option<omnigraph_bench::case::Backend>,
-    server_product: Option<omnigraph_bench::gqt_runner::ServerProduct>,
+    server_product: Option<ServerProduct>,
     dataset_cache: PathBuf,
     no_build: bool,
     fixtures: Vec<String>,
     json: bool,
 ) -> ExitCode {
-    use omnigraph_bench::gqt_runner::ServerProduct;
     if matches!(server_product, Some(ServerProduct::Path(_))) {
         return print_cli_failure(
             Diagnostic::error(
                 "invalid_run_input",
-                "server-product",
-                "under --at each commit has its own server binary: give --server-product without a value, and the server is `omnigraph-server` beside each --at binary",
+                "server",
+                "under --at each commit has its own server binary: give --server without a value, and the server is `omnigraph-server` beside each --at binary",
             ),
             json,
         );
@@ -2507,7 +2579,7 @@ async fn run_at(
                         "invalid_run_input",
                         "at",
                         format!(
-                            "`--at {reference}` takes the commit's `omnigraph` from the store's builds, which hold no `omnigraph-server`; under --server-product name the binary: --at {reference}=<path to omnigraph>"
+                            "`--at {reference}` takes the commit's `omnigraph` from the store's builds, which hold no `omnigraph-server`; under --server name the binary: --at {reference}=<path to omnigraph>"
                         ),
                     ),
                     json,

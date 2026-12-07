@@ -4384,3 +4384,244 @@ fn apply_schema_is_a_step_with_a_schema_body() {
     )
     .unwrap();
 }
+
+/// `--- expect requests` bounds the step before it: parsed by ordinal, each
+/// line `<=` or `=` on `total`, a class or a prefix as `broken` reads them,
+/// refused wherever it bounds no single step.
+#[test]
+fn expect_requests_bounds_the_step_before_it() {
+    let bounded = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\n");
+    let text = format!("{bounded}total <= 7\nmanifest_meta.put = 1\ntable_* <= 0\n{QUERY}{EXPECT}");
+    let case = parse_case("requests", &text).unwrap();
+    let expect = case.requests.get(&1).expect("the mutate step is bounded");
+    let line = |pattern, bound, number| RequestLine {
+        pattern,
+        bound,
+        number,
+    };
+    assert_eq!(
+        expect.lines,
+        [
+            line(RequestPattern::Total, RequestBound::AtMost, 7),
+            line(
+                RequestPattern::Class("manifest_meta.put".into()),
+                RequestBound::Exactly,
+                1
+            ),
+            line(
+                RequestPattern::Prefix("table_".into()),
+                RequestBound::AtMost,
+                0
+            )
+        ]
+    );
+    assert!(!case.requests.contains_key(&2));
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains("step 1 (expect requests: request ledger)"),
+        "{served}"
+    );
+    let counts = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    };
+    assert_eq!(
+        expect.broken(&counts(&[
+            ("total", 8),
+            ("manifest_meta.put", 1),
+            ("table_meta.put", 2),
+            ("table_data.put", 1)
+        ])),
+        ["total: 8 above 7", "table_*: 3 above 0"]
+    );
+    assert!(
+        expect
+            .broken(&counts(&[("total", 5), ("manifest_meta.put", 1)]))
+            .is_empty()
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 5)])),
+        ["manifest_meta.put: 0, not 1"]
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 7), ("manifest_meta.put", 2)])),
+        ["manifest_meta.put: 2, not 1"]
+    );
+    for (name, line) in [
+        ("bare", "total"),
+        ("colon", "total: 7"),
+        ("doubled", "total == 7"),
+        ("at_least", "total >= 7"),
+        ("below", "total < 7"),
+    ] {
+        assert_eq!(
+            refusal_at(name, &format!("{bounded}{line}\n")),
+            format!(
+                "line 22: `--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{line}`"
+            )
+        );
+    }
+    let in_loop = format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 1\n{QUERY}{EXPECT}");
+    for (name, text, needle) in [
+        (
+            "first",
+            format!("{HDR}{SCHEMA}{SEED}--- expect requests\ntotal <= 1\n"),
+            "bounds the step before it",
+        ),
+        (
+            "twice",
+            format!("{bounded}total <= 1\ntotal = 2\n"),
+            "`total` appears twice",
+        ),
+        ("empty", bounded.clone(), "expects nothing"),
+        (
+            "second",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal <= 2\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "second_malformed",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "in_loop",
+            format!("{in_loop}--- expect requests\ntotal <= 1\n--- endloop\n"),
+            "outside any loop",
+        ),
+        (
+            "after_loop",
+            format!("{in_loop}--- endloop\n--- expect requests\ntotal <= 1\n"),
+            "outside any loop",
+        ),
+        (
+            "block",
+            format!(
+                "{HDR}{DST_RUNNER}{SEED}{BLOCK}{BLOCK_EXPECT}--- expect requests\ntotal <= 1\n"
+            ),
+            "a concurrent block takes no `--- expect requests`",
+        ),
+    ] {
+        let message = refusal(name, &text);
+        assert!(message.contains(needle), "{name}: {message}");
+    }
+}
+
+/// A request ledger of fixed counts, whatever the step did.
+struct FixedLedger(BTreeMap<String, u64>);
+
+impl Observer for FixedLedger {
+    fn step_requests(&self, _ordinal: u64) -> Option<BTreeMap<String, u64>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The executor holds a step to its section: within it the case passes,
+/// outside it the step fails naming each broken line and what it made, and
+/// with no ledger the section is refused.
+#[tokio::test]
+async fn a_step_outside_its_request_expectation_fails() {
+    async fn run(case: &Case, observer: &impl Observer) -> Result<(), String> {
+        let (session, uri, _dir) = open_case_store(case).await?;
+        let path = Path::new("unused.gqt");
+        execute_steps(case, path, false, session, &uri, None, &PlainHost, observer)
+            .await
+            .map(|_| ())
+    }
+    let ledger = |pairs: &[(&str, u64)]| {
+        FixedLedger(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\nmanifest_* <= 1\ntable_data.put = 1\n"
+    );
+    let case = parse_case("request_expectation", &text).unwrap();
+    let within = [
+        ("total", 6),
+        ("manifest_meta.put", 1),
+        ("table_data.put", 1),
+    ];
+    run(&case, &ledger(&within)).await.unwrap();
+    let counts = [
+        ("total", 9),
+        ("manifest_meta.put", 2),
+        ("table_data.put", 1),
+    ];
+    let above = run(&case, &ledger(&counts)).await.unwrap_err();
+    assert!(
+        above.contains(
+            "requests outside the expectation: total: 9 above 7, manifest_*: 2 above 1; \
+             the step made manifest_meta.put 2, table_data.put 1, total 9"
+        ),
+        "{above}"
+    );
+    let fewer = run(&case, &ledger(&[("total", 1), ("manifest_meta.put", 1)]))
+        .await
+        .unwrap_err();
+    assert!(
+        fewer.contains("requests outside the expectation: table_data.put: 0, not 1;"),
+        "{fewer}"
+    );
+    let unmeasured = run(&case, &()).await.unwrap_err();
+    assert!(
+        unmeasured.contains("unsupported_environment"),
+        "{unmeasured}"
+    );
+}
+
+/// A case's needs are read from its pins, fixtures, seams and steps, and a
+/// route admits the case exactly when it offers every one of them; the
+/// refusal names each missing need with its step and what the route offers.
+#[test]
+fn a_route_admits_the_needs_it_offers() {
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\n--- restart\n{QUERY}{EXPECT}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    let needs = case.needs();
+    assert_eq!(
+        needs
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [
+            (Some(1), Capability::RequestLedger),
+            (Some(2), Capability::Reopen)
+        ]
+    );
+    let dst = runner_config::Environment {
+        execution: Execution::Dst {
+            storage: runner_config::Storage::InMemoryObjectStore,
+            seeds: vec![0],
+        },
+    };
+    dst.admit_needs(&needs).unwrap();
+    let engine = runner_config::Environment {
+        execution: Execution::Engine {
+            storage: runner_config::Storage::LocalFilesystem,
+        },
+    };
+    let refused = engine.admit_needs(&needs).unwrap_err();
+    assert!(
+        refused.contains(
+            "has no door for step 1 (expect requests: request ledger); it offers reopen,"
+        ),
+        "{refused}"
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect requests: request ledger), step 2 (restart: reopen); it offers nothing"
+        ),
+        "{served}"
+    );
+    let flags = [Need::flag("--measure", Capability::RequestLedger)];
+    assert!(
+        engine
+            .admit_needs(&flags)
+            .unwrap_err()
+            .contains("--measure (request ledger)")
+    );
+    dst.admit_needs(&flags).unwrap();
+    for capability in Capability::ALL {
+        assert!(!capability.name().is_empty());
+    }
+}

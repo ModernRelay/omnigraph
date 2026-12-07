@@ -6,7 +6,7 @@ use crate::gqt_served::ServedInput;
 use crate::model::digest;
 use crate::reset::{MetadataDigest, PhysicalDigest};
 use crate::store::CloneRoot;
-use omnigraph_gqt_core::{SeededTable, ServerTarget};
+use omnigraph_gqt_core::ServerTarget;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -102,21 +102,18 @@ pub enum RepetitionInputV2 {
 /// The graph id of the one graph a server the bench starts serves.
 pub const OWNED_SERVER_GRAPH: &str = "bench";
 
-/// What a `reset: rebuild` repetition addresses: the server the parent
-/// started for it over an empty cluster, with the token of the actor that
-/// loads the fixture and runs the workload's own steps; one token per session
-/// of the measured block, each another actor's; the digest of the server
-/// binary; and the node tables (`tables`) and edge tables of the fixture's
-/// base with their rows, which the worker counts on the server once the
-/// fixture is loaded.
+/// What a repetition against a server the run starts addresses: the server
+/// the parent started for it on an empty clone root over the frozen cluster
+/// root, with the token of the actor that runs the workload's own steps; one
+/// token per session of the measured block, each another actor's; and the
+/// digest of the server binary. The graph is the frozen cluster root's, so
+/// the worker loads and counts nothing.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedServerInput {
     pub target: ServerTarget,
     pub session_tokens: Vec<String>,
     pub server_sha256: String,
-    pub tables: Vec<SeededTable>,
-    pub edge_tables: Vec<SeededTable>,
 }
 
 /// `Debug` names the server and counts the tokens, never a token.
@@ -126,8 +123,6 @@ impl std::fmt::Debug for OwnedServerInput {
             .field("target", &self.target)
             .field("session_tokens", &self.session_tokens.len())
             .field("server_sha256", &self.server_sha256)
-            .field("tables", &self.tables)
-            .field("edge_tables", &self.edge_tables)
             .finish()
     }
 }
@@ -169,15 +164,6 @@ impl OwnedServerInput {
         }
         if seen.len() != sessions + 1 {
             return Err("the owned server input carries no token for the workload's steps".into());
-        }
-        if self.tables.len() + self.edge_tables.len() > 4096
-            || self
-                .tables
-                .iter()
-                .chain(&self.edge_tables)
-                .any(|seeded| seeded.branch.is_empty() || seeded.table.is_empty())
-        {
-            return Err("the owned server input names an unbounded or unnamed table".into());
         }
         Ok(())
     }
@@ -252,12 +238,15 @@ impl RepetitionInputV2 {
                 Ok(())
             }
             (Self::Served { input }, Target::Server)
-                if case.plan.definition.protocol.reset != ResetMode::Rebuild =>
+                if !crate::gqt_case::started_server(
+                    Target::Server,
+                    case.plan.definition.protocol.reset,
+                ) =>
             {
                 input.validate(case)
             }
             (Self::OwnedServer { input }, Target::Server)
-                if case.plan.definition.protocol.reset == ResetMode::Rebuild =>
+                if case.plan.definition.protocol.reset == ResetMode::Clone =>
             {
                 input.validate(case)
             }

@@ -1,6 +1,7 @@
 //! Graph operations execute through one captured direct or served target.
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
@@ -192,6 +193,73 @@ fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::Requ
     request
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(data)
+}
+
+/// Only a verified native body timeout proves that this attempt could not
+/// have created a branch or committed data. Keep the captured request and
+/// bound all attempts, discovery and receipt reads by the managed load budget.
+async fn send_load(
+    http: &GraphHttpClient,
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    response_limit: Option<usize>,
+) -> Result<LoadReportOutput> {
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    if response_limit.is_none() {
+        return remote_response_json_bounded(http.send(request).await?, token, response_limit)
+            .await;
+    }
+    let deadline = Instant::now() + RequestDeadline::Data.managed();
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| eyre!("load request body could not be retained"))?;
+        let response = timeout_at(deadline, http.send(attempt)).await??;
+        let retry_after: Vec<_> = response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
+        let result = timeout_at(
+            deadline,
+            remote_response_json_bounded(response, token, response_limit),
+        )
+        .await?;
+        let Err(error) = &result else { return result };
+        let Some(refusal) = error.downcast_ref::<crate::helpers::RemoteErrorCli>() else {
+            return result;
+        };
+        if refusal.status != StatusCode::REQUEST_TIMEOUT
+            || refusal.output.code != Some(ErrorCode::RequestTimeout)
+            || refusal.output.disposition
+                != Some(DispositionOutput {
+                    effects: DispositionEffects::None,
+                    action: DispositionAction::Retry,
+                })
+            || refusal.output.error.trim().is_empty()
+            || !crate::command_outcome::is_plain_refusal(&refusal.output)
+        {
+            return result;
+        }
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
+            return result;
+        };
+        let now = Instant::now();
+        if delay >= deadline.saturating_duration_since(now) {
+            return result;
+        }
+        crate::command_outcome::settle_refused_retry();
+        sleep_until(now + delay).await;
+    }
 }
 
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
@@ -1426,10 +1494,7 @@ impl GraphClient {
                     ),
                     data,
                 );
-                // One attempt only. A lost response may follow a committed
-                // load or a created branch; neither can be replayed blindly.
-                let response = http.send(request).await?;
-                remote_response_json_bounded(response, token.as_deref(), *response_limit).await
+                send_load(http, request, token.as_deref(), *response_limit).await
             }
             GraphClient::Embedded {
                 uri: _,

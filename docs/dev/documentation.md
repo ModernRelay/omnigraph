@@ -296,27 +296,34 @@ Advance the workspace package version too: edge builds are refused while it is
 not above the latest stable release ([release workflows](ci.md#release-workflows)).
 
 Each snapshot records its format. The snapshots of v0.12.0 through v0.14.0 are
-format 1 and keep that shape; every later cycle is format 2. A format-2 GitHub
-release body is the snapshot without its heading, status line and provenance
+format 1 and keep that shape; every later cycle is format 2. The initial
+format-2 GitHub release body is the snapshot without its heading, status line and provenance
 comment. The length caps and
 the release file apply only to a format-2 cycle. Generated snapshots require
 exact verification, and existing published documents and URLs stay unchanged.
 
 ### Release overviews
 
-A release may also have a curated `docs/releases/vX.Y.Z-overview.md`, linked
-from the generated release index. Reconcile superseded fragments against the
-code at the release tag and explain the final shipped behavior and upgrade
-actions. Write it for a reader deciding whether and how to upgrade: for each
-upgrade action, who is affected, what changes for them and why, and what to do;
-for each other change, what was slow, refused or wrong before and what works
-now. Keep the release page's sections, order and pull request links, so a
-reader finds each change where earlier releases put it. Link the complete
-immutable `vX.Y.Z.md` snapshot from the overview;
-do not edit the published snapshot or source notes to resolve contradictions.
-The overview is a maintained guide to that release, not a replacement for its
-recorded history. After adding it, regenerate the index with
-`python3 scripts/release_notes.py index --write`.
+The full changelog lives in the tagged `docs/releases/vX.Y.Z.md` snapshot.
+Keep its source notes and snapshot intact. Resolve superseded advice against
+the tagged code when preparing the following copy for readers.
+
+- **GitHub release page.** Maintain the reading copy in
+  `docs/releases/vX.Y.Z-overview.md`. Open with a brief user benefit. Follow
+  with highlights and the breaking changes that need action. Name the affected
+  users, what they should do and any consequence that matters before cutover.
+  Link the readable tagged changelog and the relevant upgrade guides.
+- **Slack.** Give the main benefit, the most important upgrade action and a
+  link to the GitHub release.
+- **Social.** Give the highlights and the release link. Keep both announcement
+  texts in the release's community document. [0.18.0 example](../releases/v0.18.0-community.md)
+
+Regenerate the release index with `python3 scripts/release_notes.py index --write`
+after adding an overview. To apply reviewed copy to GitHub, update the release
+description with the overview body, omitting its H1 because GitHub displays the
+release title. Use absolute links that already resolve for readers. An archive
+backfill renders the tagged snapshot again. Reapply the reviewed overview if
+the backfill restores the original description.
 
 ### Release checklist
 
@@ -345,8 +352,8 @@ Every release runs these steps in order.
    commit the snapshot and the index to the same pull request, and merge it.
 7. Tag the merged commit `<version>` and push the tag. Tag CI audits it and
    `release.yml` publishes the archives and the GitHub release from the
-   snapshot. Do not edit the published page or its notes; correct a mistake
-   with a new note or in the release's overview.
+   snapshot. Apply the reviewed [release overview](#release-overviews) to the
+   GitHub description. Record later editorial corrections in the overview.
 8. Open the next cycle: update `release.json` and the workspace package
    version as described above.
 

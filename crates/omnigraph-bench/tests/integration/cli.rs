@@ -678,17 +678,14 @@ fn suite_run_refuses_debug_wall_clock_measurement_before_fixture_setup() {
     assert!(failure["error"].get("point_id").is_none());
 }
 
-/// `--server-product` reaches the build check in both spellings: the bare
-/// form leaves the scenario its place, and the public block scenario plans
-/// as a server point under `reset: rebuild` at every swept value.
+/// `--server` naming no URL reaches the build check in both spellings, and
+/// the public block scenario plans as a server point under `reset: clone`;
+/// a URL beside `--store`, and the bare flag without one, are refused by name.
 #[test]
 #[cfg(debug_assertions)]
-fn run_accepts_the_server_product_flag_bare_and_with_a_path() {
+fn run_accepts_the_server_flag_bare_and_with_a_path() {
     let directory = tempfile::tempdir().unwrap();
-    for spelling in [
-        "--server-product",
-        "--server-product=/nonexistent/omnigraph-server",
-    ] {
+    for spelling in ["--server", "--server=/nonexistent/omnigraph-server"] {
         let output = Command::cargo_bin("omnigraph-bench")
             .unwrap()
             .current_dir(repository_root())
@@ -714,13 +711,131 @@ fn run_accepts_the_server_product_flag_bare_and_with_a_path() {
     }
     let storeless = Command::cargo_bin("omnigraph-bench")
         .unwrap()
-        .args(["run", "concurrent-writes", "--server-product"])
+        .args(["run", "concurrent-writes", "--server"])
         .output()
         .unwrap();
     assert!(
         !storeless.status.success()
-            && String::from_utf8_lossy(&storeless.stderr).contains("--store"),
+            && String::from_utf8_lossy(&storeless.stderr).contains("requires --store"),
         "{storeless:?}"
+    );
+    let provisioned_with_store = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .arg("run")
+        .arg("--store")
+        .arg(directory.path().join("store"))
+        .args([
+            "concurrent-writes",
+            "--server=http://127.0.0.1:1",
+            "--graph",
+            "bench",
+            "--server-receipt",
+            "/nonexistent/receipt.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !provisioned_with_store.status.success()
+            && String::from_utf8_lossy(&provisioned_with_store.stderr)
+                .contains("a provisioned server"),
+        "{provisioned_with_store:?}"
+    );
+    let described_as_provisioned = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .arg("run")
+        .arg("--store")
+        .arg(directory.path().join("store"))
+        .args(["concurrent-writes", "--server", "--graph", "bench"])
+        .output()
+        .unwrap();
+    assert!(
+        !described_as_provisioned.status.success()
+            && String::from_utf8_lossy(&described_as_provisioned.stderr)
+                .contains("describe a provisioned server"),
+        "{described_as_provisioned:?}"
+    );
+    for extra in [
+        ["--server", "--server-token-env", "BENCH_TOKEN"],
+        ["--server", "--network-position", "same-host"],
+    ] {
+        let refused = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .arg("run")
+            .arg("--store")
+            .arg(directory.path().join("store"))
+            .arg("concurrent-writes")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains(extra[1]),
+            "{extra:?}: {refused:?}"
+        );
+    }
+    for url in [
+        "--server=HTTP://127.0.0.1:1",
+        "--server=Https://127.0.0.1:1",
+    ] {
+        let refused = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .arg("run")
+            .arg("--store")
+            .arg(directory.path().join("store"))
+            .args([
+                "concurrent-writes",
+                url,
+                "--graph",
+                "bench",
+                "--server-receipt",
+                "/nonexistent/receipt.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains("measured as deployed"),
+            "{url}: the scheme reads in any case: {refused:?}"
+        );
+    }
+    let empty = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .arg("run")
+        .arg("--store")
+        .arg(directory.path().join("store"))
+        .args(["concurrent-writes", "--server="])
+        .output()
+        .unwrap();
+    assert!(
+        !empty.status.success()
+            && String::from_utf8_lossy(&empty.stderr).contains("--server= names no server"),
+        "{empty:?}"
+    );
+    let spaced = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .arg("run")
+        .arg("--store")
+        .arg(directory.path().join("store"))
+        .args(["--server", "http://127.0.0.1:1"])
+        .output()
+        .unwrap();
+    assert!(
+        !spaced.status.success()
+            && String::from_utf8_lossy(&spaced.stderr).contains("--server=<url>"),
+        "a space before the URL is named: {spaced:?}"
+    );
+    let removed = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .arg("run")
+        .arg("--store")
+        .arg(directory.path().join("store"))
+        .args(["concurrent-writes", "--server-product"])
+        .output()
+        .unwrap();
+    assert!(
+        !removed.status.success()
+            && String::from_utf8_lossy(&removed.stderr).contains("--server-product"),
+        "the removed flag is an unexpected argument: {removed:?}"
     );
 }
 
@@ -1382,27 +1497,27 @@ fn bases_are_refused_outside_a_store_run_of_one_kind() {
     assert!(!store.exists(), "a refused run opened the store");
 }
 
-/// The rebuild route end to end over a local store: `OMNIGRAPH_BENCH_PRODUCT`
-/// and `OMNIGRAPH_BENCH_SERVER_PRODUCT` name the build's `omnigraph` and
-/// `omnigraph-server`. Compiled in every profile; a debug build cannot measure.
+/// The server route end to end over a local store, `OMNIGRAPH_BENCH_PRODUCT`
+/// and `OMNIGRAPH_BENCH_SERVER_PRODUCT` naming the build's two binaries: the
+/// frozen cluster root built once, each repetition's server on a clone of it.
 #[test]
-fn the_rebuild_route_starts_the_products_server_per_repetition() {
+fn the_server_route_starts_the_products_server_per_repetition_over_the_frozen_cluster_root() {
     let (Some(product), Some(server)) = (
         std::env::var_os("OMNIGRAPH_BENCH_PRODUCT"),
         std::env::var_os("OMNIGRAPH_BENCH_SERVER_PRODUCT"),
     ) else {
         eprintln!(
-            "skipping the rebuild route: OMNIGRAPH_BENCH_PRODUCT and OMNIGRAPH_BENCH_SERVER_PRODUCT name no binaries"
+            "skipping the server route: OMNIGRAPH_BENCH_PRODUCT and OMNIGRAPH_BENCH_SERVER_PRODUCT name no binaries"
         );
         return;
     };
     if cfg!(debug_assertions) {
-        eprintln!("skipping the rebuild route: a debug build does not measure");
+        eprintln!("skipping the server route: a debug build does not measure");
         return;
     }
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().join("store");
-    let mut server_product = std::ffi::OsString::from("--server-product=");
+    let mut server_product = std::ffi::OsString::from("--server=");
     server_product.push(&server);
     let output = Command::cargo_bin("omnigraph-bench")
         .unwrap()
@@ -1419,7 +1534,7 @@ fn the_rebuild_route_starts_the_products_server_per_repetition() {
         .arg(&product)
         .arg(&server_product)
         .args(["--warmup-seconds", "0", "--duration-seconds", "2"])
-        .args(["--repetitions", "1", "--json"])
+        .args(["--repetitions", "2", "--json"])
         .output()
         .unwrap();
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1432,7 +1547,7 @@ fn the_rebuild_route_starts_the_products_server_per_repetition() {
     assert_eq!(runs.len(), 5, "one run per swept worker count: {result}");
     for run in runs {
         assert_eq!(
-            run["bound"]["plan"]["definition"]["protocol"]["reset"], "rebuild",
+            run["bound"]["plan"]["definition"]["protocol"]["reset"], "clone",
             "{run}"
         );
         assert_eq!(
@@ -1441,8 +1556,21 @@ fn the_rebuild_route_starts_the_products_server_per_repetition() {
         );
         let server = &run["product"]["server"]["executable_sha256"];
         assert_eq!(server.as_str().map(str::len), Some(64), "{run}");
+        assert_eq!(
+            &run["cluster"]["builder_server_sha256"], server,
+            "the frozen cluster root names the server that loaded it: {run}"
+        );
+        assert!(
+            run["cluster"]["base_key"].is_string()
+                && run["cluster"]["base_key"] == run["base"]["key"],
+            "the frozen cluster root names the base it was loaded from: {run}"
+        );
+        assert_eq!(
+            run["dataset_cache_hit"], false,
+            "the first run built its roots: {run}"
+        );
         let samples = run["samples"].as_array().unwrap();
-        assert_eq!(samples.len(), 1, "{run}");
+        assert_eq!(samples.len(), 2, "{run}");
         for sample in samples {
             assert_eq!(sample["outcome"], "expectations-passed", "{sample}");
             assert_eq!(&sample["server_executable_sha256"], server, "{sample}");
@@ -1467,7 +1595,152 @@ fn the_rebuild_route_starts_the_products_server_per_repetition() {
         .unwrap_or_default();
     assert!(
         roots.is_empty(),
-        "cluster roots left after the run: {roots:?}"
+        "clone roots left after the run: {roots:?}"
+    );
+    let manifests = std::fs::read_dir(store.join("bases"))
+        .unwrap()
+        .flat_map(|format| std::fs::read_dir(format.unwrap().path()).unwrap())
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .join("cluster-manifest.json")
+                .is_file()
+        })
+        .count();
+    assert!(
+        (1..=5).contains(&manifests),
+        "one frozen cluster root per cluster declaration, none per repetition: {manifests}"
+    );
+    let published = cluster_manifests(&store);
+    let again = Command::cargo_bin("omnigraph-bench")
+        .unwrap()
+        .current_dir(repository_root())
+        .env_remove("OMNIGRAPH_BENCH_PRODUCT")
+        .env_remove("OMNIGRAPH_BENCH_SERVER_PRODUCT")
+        .args(["run", "concurrent-writes", "--config"])
+        .arg(repository_root().join("benchmarks/benchmarks.yaml"))
+        .arg("--dataset-cache")
+        .arg(directory.path().join("cache"))
+        .arg("--store")
+        .arg(&store)
+        .arg("--product")
+        .arg(&product)
+        .arg(&server_product)
+        .args(["--warmup-seconds", "0", "--duration-seconds", "1"])
+        .args(["--repetitions", "1", "--no-build", "--json"])
+        .output()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert!(
+        again.status.success(),
+        "a second run under --no-build finds every root: {result}\n{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    for run in result["runs"].as_array().unwrap() {
+        assert_eq!(
+            run["dataset_cache_hit"], true,
+            "the second run built nothing: {run}"
+        );
+    }
+    assert_eq!(
+        cluster_manifests(&store),
+        published,
+        "the second run rewrote a frozen cluster root"
+    );
+}
+
+/// Every frozen cluster root's manifest under a local store, by path.
+fn cluster_manifests(store: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    std::fs::read_dir(store.join("bases"))
+        .unwrap()
+        .flat_map(|format| std::fs::read_dir(format.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path().join("cluster-manifest.json"))
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// A stand-in `--server` that refuses to start: the build of the frozen
+/// cluster root fails with the server's own words, the entry stays under its
+/// lease, and a second run refuses on that lease without starting it again.
+#[test]
+#[cfg(unix)]
+fn a_server_that_refuses_the_frozen_cluster_root_fails_the_run_and_leaves_the_lease() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(product) = std::env::var_os("OMNIGRAPH_BENCH_PRODUCT") else {
+        eprintln!("skipping the refusing server: OMNIGRAPH_BENCH_PRODUCT names no binary");
+        return;
+    };
+    if cfg!(debug_assertions) {
+        eprintln!("skipping the refusing server: a debug build does not measure");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let invocations = directory.path().join("invocations");
+    let script = directory.path().join("omnigraph-server");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\necho 'the stand-in refuses the frozen cluster root' >&2\nexit 3\n",
+            invocations.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut server_flag = std::ffi::OsString::from("--server=");
+    server_flag.push(&script);
+    let run = || {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(repository_root())
+            .env_remove("OMNIGRAPH_BENCH_PRODUCT")
+            .env_remove("OMNIGRAPH_BENCH_SERVER_PRODUCT")
+            .args(["run", "concurrent-writes", "--config"])
+            .arg(repository_root().join("benchmarks/benchmarks.yaml"))
+            .arg("--dataset-cache")
+            .arg(directory.path().join("cache"))
+            .arg("--store")
+            .arg(&store)
+            .arg("--product")
+            .arg(&product)
+            .arg(&server_flag)
+            .args(["--warmup-seconds", "0", "--duration-seconds", "1"])
+            .args(["--repetitions", "1", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let started = || {
+        std::fs::read_to_string(&invocations)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+    let text = run();
+    assert!(
+        text.contains("the stand-in refuses the frozen cluster root")
+            && text.contains("building.json")
+            && text.contains("stays until the entry is deleted explicitly"),
+        "{text}"
+    );
+    let first = started();
+    assert!(first > 0, "the server was never started at the build");
+    let text = run();
+    assert!(text.contains("another build holds"), "{text}");
+    assert_eq!(
+        started(),
+        first,
+        "a second run started the server over a leased entry: {text}"
     );
 }
 
@@ -1855,17 +2128,17 @@ fn clone_route_at_two_refs_puts_records_the_report_reads_back() {
 }
 
 /// `run concurrent-writes --at HEAD=<product> --at HEAD~1=<product>
-/// --server-product`: each ref's server is the `omnigraph-server` beside its
+/// --server`: each ref's server is the `omnigraph-server` beside its
 /// `omnigraph`, every swept point is put once per ref, and `report` reads them.
 #[test]
 #[cfg(not(debug_assertions))]
-fn the_rebuild_route_starts_the_products_server_per_repetition_at_each_ref() {
+fn the_server_route_starts_the_products_server_per_repetition_at_each_ref() {
     let (Some(product), Some(server)) = (
         std::env::var_os("OMNIGRAPH_BENCH_PRODUCT"),
         std::env::var_os("OMNIGRAPH_BENCH_SERVER_PRODUCT"),
     ) else {
         eprintln!(
-            "skipping the rebuild route at two refs: OMNIGRAPH_BENCH_PRODUCT and OMNIGRAPH_BENCH_SERVER_PRODUCT name no binaries"
+            "skipping the server route at two refs: OMNIGRAPH_BENCH_PRODUCT and OMNIGRAPH_BENCH_SERVER_PRODUCT name no binaries"
         );
         return;
     };
@@ -1895,7 +2168,7 @@ fn the_rebuild_route_starts_the_products_server_per_repetition_at_each_ref() {
         .arg(format!("HEAD={head}"))
         .arg("--at")
         .arg(format!("HEAD~1={previous}"))
-        .arg("--server-product")
+        .arg("--server")
         .args(["--warmup-seconds", "0", "--duration-seconds", "2"])
         .args(["--repetitions", "1", "--json"])
         .output()

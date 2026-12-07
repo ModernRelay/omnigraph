@@ -3,6 +3,7 @@
 //! durable operation authority.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use color_eyre::Report;
 use omnigraph_api_types::{
@@ -196,6 +197,18 @@ pub(crate) fn dispatched(method: &reqwest::Method) {
     });
 }
 
+/// A verified refusal settled the last write attempt without effects. It
+/// cannot make a later request's failure look like a compound write.
+pub(crate) fn settle_refused_retry() {
+    update(|state| {
+        debug_assert!(state.last_request_effectful && state.dispatched > 0);
+        state.dispatched -= 1;
+        state.last_request_effectful = false;
+        state.http_status = None;
+        state.retry_after = None;
+    });
+}
+
 pub(crate) fn response(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -218,6 +231,30 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<String
     let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then(|| value.to_owned())
+}
+
+/// Honor the one Retry-After hint when present, with the local backoff as
+/// the minimum. Duplicate or unreadable headers cannot schedule a retry.
+pub(crate) fn retry_delay(
+    headers: &[reqwest::header::HeaderValue],
+    backoff: Duration,
+) -> Option<Duration> {
+    let value = match headers {
+        [] => return Some(backoff),
+        [value] => value.to_str().ok()?.trim(),
+        _ => return None,
+    };
+    let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse().ok()?)
+    } else {
+        let date =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+                .ok()?;
+        (date - time::OffsetDateTime::now_utc())
+            .max(time::Duration::ZERO)
+            .unsigned_abs()
+    };
+    Some(backoff.max(delay))
 }
 
 /// A remote conditional refusal closes only its request. Earlier dispatched

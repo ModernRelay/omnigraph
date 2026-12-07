@@ -1,6 +1,7 @@
 # CLI reference
 
 Use `omnigraph --help` or `omnigraph <command> --help` for exact installed flags.
+Top-level help opens with how to answer a question: `schema show`, `query`, `skill show`.
 
 ## Addressing a graph
 
@@ -69,7 +70,7 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
 | `changes poll/baseline` | Consume a branch change feed or establish a new baseline | direct or served |
-| `export` | Stream a branch as JSONL | direct or served |
+| `export` | Stream a branch as JSONL, for backup or moving a graph; query to answer a question | direct or served |
 | `schema show` | Read the accepted schema | direct or served |
 | `schema apply` | Apply a schema to a standalone graph; a plan with no step publishes nothing, and `one_way_constructs` names each stored construct an earlier binary cannot read back, with the first release that reads it ([Schemas](../queries/upgrading-to-gq3.md#schemas)) | direct |
 | `schema plan` | Preview a schema migration, with its `one_way_constructs` | direct |

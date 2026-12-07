@@ -930,12 +930,22 @@ fn managed_lifecycle_delete_and_undo_send_exact_authority_targets() {
 }
 
 #[test]
-#[ignore = "nightly: two real 2 s managed poll intervals"]
+#[ignore = "nightly: real 2 s managed poll and retry intervals"]
 fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     let temp = tempdir().unwrap();
     let tombstone = lifecycle_envelope("delete", "running", "tombstoned");
     let api = lifecycle_fixture(vec![
         IntentReply::json(202, lifecycle_envelope("delete", "proposed", "requested")),
+        IntentReply {
+            status: 200,
+            headers: vec![("Content-Length".into(), "100".into())],
+            body: b"{".to_vec(),
+        },
+        IntentReply {
+            status: 502,
+            headers: vec![],
+            body: b"Bad gateway".to_vec(),
+        },
         IntentReply::json(200, tombstone.clone()),
     ]);
     write_managed_target(temp.path(), &api.origin);
@@ -956,11 +966,18 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     );
     assert_eq!(parse_stdout_json(&output), tombstone);
     assert!(String::from_utf8_lossy(&output.stderr).contains("undo deadline:"));
-    assert_eq!(api.workflow_requests()[0].body["retention_seconds"], 86400);
-    assert_eq!(
-        api.workflow_requests()[1].path,
-        "/v1/operations/operation-one"
-    );
+    let requests = api.workflow_requests();
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].body["retention_seconds"], 86400);
+    for read in &requests[1..] {
+        assert_control_request(
+            read,
+            "GET",
+            "/v1/operations/operation-one",
+            Value::Null,
+            None,
+        );
+    }
     api.assert_complete();
 
     let temp = tempdir().unwrap();
@@ -968,6 +985,7 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     mismatched["data"]["incarnation"] = serde_json::json!("other-incarnation");
     mismatched["meta"]["incarnation"] = serde_json::json!("other-incarnation");
     let api = lifecycle_fixture(vec![
+        IntentReply::json(429, serde_json::json!({"type":"rate_limited"})),
         IntentReply::json(
             200,
             lifecycle_envelope("create", "running", "bootstrapping"),
@@ -991,12 +1009,49 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&output)["type"], "target_mismatch");
+    for read in api.workflow_requests() {
+        assert_control_request(
+            &read,
+            "GET",
+            "/v1/operations/operation-one",
+            Value::Null,
+            None,
+        );
+    }
     assert!(!temp.path().join(".omnigraph/context").exists());
     api.assert_complete();
 }
 
 #[test]
-#[ignore = "nightly: a real 1 s --timeout slept to the deadline"]
+fn managed_lifecycle_status_retries_only_transient_wait_reads_issue_1669() {
+    for (wait, status, kind, exit) in [
+        (false, 503, "temporarily_unavailable", 1),
+        (true, 401, "unauthenticated", 2),
+        (true, 403, "scope_missing", 2),
+        (true, 404, "operation_not_found", 2),
+    ] {
+        let temp = tempdir().unwrap();
+        let problem = serde_json::json!({"type":kind});
+        let api = lifecycle_fixture(vec![IntentReply::json(status, problem.clone())]);
+        write_managed_target(temp.path(), &api.origin);
+        let mut command = managed_fixture_command(temp.path(), &api.origin, "managed-test");
+        command
+            .current_dir(temp.path())
+            .env("OMNIGRAPH_CONTROL_TOKEN", "og_fixture_control")
+            .env("OMNIGRAPH_CONTROL_API", &api.origin)
+            .args(["cluster", "operation", "operation-one", "--json"]);
+        if wait {
+            command.args(["--wait", "--timeout", "5"]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(parse_stdout_json(&output), problem);
+        api.assert_complete();
+    }
+}
+
+#[test]
+#[ignore = "nightly: real managed poll and caller wait deadlines"]
 fn managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity() {
     let temp = tempdir().unwrap();
     let mut bad = lifecycle_envelope("create", "proposed", "provisioning");
@@ -1016,20 +1071,84 @@ fn managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity() {
 
     let temp = tempdir().unwrap();
     let accepted = lifecycle_envelope("create", "proposed", "provisioning");
-    let api = lifecycle_fixture(vec![IntentReply::json(202, accepted.clone())]);
+    let mut unavailable = IntentReply::json(503, serde_json::json!({"type":"unavailable"}));
+    unavailable
+        .headers
+        .push(("Retry-After".into(), "60".into()));
+    let api = lifecycle_fixture(vec![
+        IntentReply::json(202, accepted.clone()),
+        unavailable.clone(),
+    ]);
     let output = managed_fixture_command(temp.path(), &api.origin, "managed-account")
         .current_dir(temp.path())
         .env("OMNIGRAPH_CONTROL_TOKEN", "og_fixture_control")
         .env("OMNIGRAPH_CONTROL_API", &api.origin)
-        .args(["cluster", "create", "new", "--timeout", "1", "--json"])
+        .args(["cluster", "create", "new", "--timeout", "3", "--json"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(5));
     assert_eq!(parse_stdout_json(&output), accepted);
     assert!(lifecycle_record(temp.path(), &api.origin, "accepted-lifecycle.json").exists());
-    assert_eq!(api.workflow_requests().len(), 1);
+    assert_control_request(
+        &api.workflow_requests()[1],
+        "GET",
+        "/v1/operations/operation-one",
+        Value::Null,
+        None,
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("last observed state: proposed (provisioning)"));
+    assert!(
+        diagnostic
+            .contains("cluster operation operation-one --wait with the same profile or target")
+    );
     api.assert_complete();
     assert_no_core_effects(temp.path());
+
+    for (api, last_path) in [
+        (
+            lifecycle_fixture(vec![unavailable]),
+            "/v1/operations/operation-one",
+        ),
+        // An auth response that arrives after the wait deadline must not
+        // replace the timeout or send an operation request.
+        (
+            IntentApiFixture::with_response_delay(
+                vec![IntentReply::json(
+                    401,
+                    serde_json::json!({"type":"unauthenticated"}),
+                )],
+                std::time::Duration::from_secs(3),
+            ),
+            "/v1/auth/session",
+        ),
+    ] {
+        let temp = tempdir().unwrap();
+        write_managed_target(temp.path(), &api.origin);
+        let output = managed_account_cli(temp.path(), &api.origin)
+            .args([
+                "operation",
+                "operation-one",
+                "--wait",
+                "--timeout",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let expired = parse_stdout_json(&output);
+        assert_eq!(expired["type"], "wait_timeout");
+        assert_eq!(expired["operation_id"], "operation-one");
+        assert!(
+            expired["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cluster operation operation-one --wait")
+        );
+        assert_eq!(api.requests().last().unwrap().path, last_path);
+        api.assert_complete();
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 ## Contents
 - Command index
 - Version-matched skill (skill export, skill show)
-- Inspect state (snapshot, export)
+- Inspect and copy state (snapshot, export)
 - Branches · commits · changes · graphs
 - Blob values (get, stat, put, clear)
 - Schema · offline storage upgrade · lint · embed · init
@@ -35,7 +35,7 @@ prints the exact flags of the installed binary.
 | `load` | — | Bulk-load JSONL; `--mode` is required. CSV loads are `load csv` statements run through `mutate` |
 | `branch` | `create` `list` `delete` `merge` `diff` `merge-base` | Manage graph branches; `diff` reviews what a branch changed since its merge base, `merge-base` prints that base |
 | `snapshot` | — | Show one branch's types, entity counts and dataset versions |
-| `export` | — | Stream a branch as JSONL |
+| `export` | — | Stream a branch as JSONL, for backup or moving a graph |
 | `diff` | — | Net entity changes between two read targets (branch heads or graph commit ids) |
 | `blob` | `get` `stat` `put` `clear` | Read, inspect, replace or clear one Blob cell |
 | `commit` | `list` `show` `changes` `publish` `drop` | Read history; publish or drop an unpublished commit |
@@ -83,7 +83,7 @@ in the directory is touched. `--json` reports the `files` written,
 `skill_version`, `cli_version` and `http_contract`. The command reads no
 configuration and needs no graph, server or network.
 
-## Inspect State
+## Inspect and Copy State
 
 ### `snapshot` — node/edge types and entity counts
 
@@ -94,13 +94,16 @@ omnigraph snapshot --target $REPO --branch main --json
 Returns every node/edge type with entity counts and published dataset versions.
 Use it to verify a load or inspect the graph shape.
 
-### `export` — full JSONL dump
+### `export` — full JSONL copy
 
 ```bash
 omnigraph export --target $REPO --branch main > graph.jsonl
 ```
 
-Streams all nodes and edges as JSONL. The right tool for large-snapshot inspection. Don't try to page through the whole graph with read queries.
+Streams every node and edge as JSONL: a backup, or the input for loading the
+graph elsewhere. Never export to answer a question or check a result, and never
+read an export from the screen or a pipe: a graph can hold millions of records.
+Query instead, and select, count and order in the query.
 
 Filter by type:
 

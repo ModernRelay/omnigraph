@@ -157,10 +157,11 @@ pub struct GqtRepObservation {
     /// through; absent on the other routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_manifest_sha256: Option<String>,
-    /// The digest of the `omnigraph-server` binary a `reset: rebuild`
-    /// repetition ran against, started for it by the run; absent on the other
-    /// routes. On that route `peak_rss_bytes` is the server's, over its whole
-    /// life in the repetition, the fixture load included.
+    /// The digest of the `omnigraph-server` binary a repetition ran against
+    /// when the run started it; absent on the other routes. On that route
+    /// `peak_rss_bytes` is the server's, over its whole life in the
+    /// repetition (under `rebuild`, the records before the clone level, the
+    /// fixture load included).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_executable_sha256: Option<String>,
     /// The measured block's run, when the measured step is a `--- concurrent
@@ -201,15 +202,17 @@ pub struct RunOptions {
     /// The commit `run --at` resolved the product from, recorded beside what
     /// the binary says of itself.
     pub product_commit: Option<String>,
-    /// The `omnigraph-server` a `reset: rebuild` run starts per repetition,
-    /// over a cluster the product binary applies under the store.
+    /// The `omnigraph-server` a `--server` run without a URL starts per
+    /// repetition on an empty clone root over the frozen cluster root, which
+    /// the product binary applied and the server loaded once.
     pub server_product: Option<ServerProduct>,
     /// The base manifests whose content this run has digested already, shared
     /// by every scenario: the whole-graph export runs once per base, and the
     /// listing against the manifest guards every scenario after it.
     pub content_verified: ContentVerified,
 }
-/// Where a `reset: rebuild` run finds the `omnigraph-server` it starts.
+/// Where a run that starts its server finds the `omnigraph-server`: `--server`
+/// bare, or `--server=<path>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerProduct {
     /// `omnigraph-server` in the product binary's directory: the two binaries
@@ -230,11 +233,11 @@ pub struct ProductBinary {
     pub source_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_commit: Option<String>,
-    /// The server binary of a `reset: rebuild` run, started per repetition.
+    /// The server binary of a run that starts its server per repetition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerBinary>,
 }
-/// The `omnigraph-server` a `reset: rebuild` run started: its resolved path
+/// The `omnigraph-server` a run started per repetition: its resolved path
 /// and the digest of the file. The product binary beside it names the build
 /// in the record, and a started server that names another commit at
 /// `GET /healthz` is refused.
@@ -299,6 +302,10 @@ pub struct RunExecution {
     /// The frozen base of a clone-reset run, as the store published it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<BaseManifestV1>,
+    /// The frozen cluster root a server the run started read as its base, as
+    /// the store published it; a server point under `clone` alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<crate::store::ClusterManifestV1>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product: Option<ProductBinary>,
     /// The declared backend of a clone-reset run over an `s3://` store; a
@@ -973,9 +980,10 @@ pub(crate) async fn execute_served_rep_signaled<S: MeasurementSignals + Send>(
     finish_execution(&host, result, bound, repetition, &proof)
 }
 
-/// One `reset: rebuild` repetition against the server the parent started for
-/// it: the dataset executed and counted through the server's own routes, then
-/// the workload, its measured block one client per session.
+/// One repetition against the server the parent started for it on a clone
+/// root over the frozen cluster root: the workload alone, its measured block
+/// one client per session; the graph is the frozen root's, loaded once at
+/// its build.
 pub(crate) async fn execute_owned_server_rep_signaled<S: MeasurementSignals + Send>(
     repetition: u32,
     bound: &BoundGqt,
@@ -984,31 +992,17 @@ pub(crate) async fn execute_owned_server_rep_signaled<S: MeasurementSignals + Se
 ) -> RunnerResult<GqtRepObservation> {
     bound.revalidate().map_err(failure)?;
     if bound.identity.environment.target != Target::Server
-        || bound.plan.definition.protocol.reset != ResetMode::Rebuild
+        || bound.plan.definition.protocol.reset != ResetMode::Clone
     {
         return Err(failure(
-            "an owned server input requires a server point under reset: rebuild",
+            "an owned server input requires a server point under reset: clone",
         ));
     }
-    let crate::gqt_case::DatasetRecipe::Gqt { source } = &bound.plan.dataset else {
-        return Err(failure(
-            "a server started per repetition is provisioned from an authored dataset",
-        ));
-    };
     let redact = |message: String| {
         input.tokens().fold(message, |message, token| {
             crate::gqt_served::redact_error(message, Some(token))
         })
     };
-    let dataset = source.parse().map_err(failure)?;
-    omnigraph_gqt_core::provision_served(
-        &input.target,
-        &dataset,
-        &input.tables,
-        &input.edge_tables,
-    )
-    .await
-    .map_err(|message| failure(redact(message)))?;
     let case = with_client_timeout(bound.plan.queries.parse().map_err(failure)?, bound);
     let selected = bound.plan.definition.workload.measured_step.ordinal;
     let host = BenchHost {
@@ -1390,8 +1384,12 @@ fn validate_evidence(
     let paired = match (input, bound.identity.environment.target) {
         (PreparationProofV2::Embedded { .. }, Target::Engine) => reset != ResetMode::Clone,
         (PreparationProofV2::Clone { .. }, Target::Engine) => reset == ResetMode::Clone,
-        (PreparationProofV2::Served { .. }, Target::Server) => reset != ResetMode::Rebuild,
-        (PreparationProofV2::OwnedServer { .. }, Target::Server) => reset == ResetMode::Rebuild,
+        (PreparationProofV2::Served { .. }, Target::Server) => {
+            !crate::gqt_case::started_server(Target::Server, reset)
+        }
+        (PreparationProofV2::OwnedServer { .. }, Target::Server) => {
+            crate::gqt_case::started_server(Target::Server, reset)
+        }
         _ => false,
     };
     if !paired {
@@ -1945,6 +1943,7 @@ fn execute_owned(
         dataset_cache_hit: Some(lease.cache_hit),
         server_receipt: None,
         base: None,
+        cluster: None,
         product: None,
         observed_backend: None,
         samples,
@@ -1980,7 +1979,7 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
         (Target::Engine, None) => {
             if options.server_product.is_some() {
                 return Err(failure(
-                    "--server-product starts the server of a server scenario; this point runs embedded",
+                    "--server without a URL starts the server of a server scenario; this point runs embedded",
                 ));
             }
             let clone = plan.definition.protocol.reset == ResetMode::Clone;
@@ -2017,15 +2016,20 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
             }
         }
         (Target::Server, None) => {
-            let rebuild = plan.definition.protocol.reset == ResetMode::Rebuild;
-            let Some(store) = options.store.as_deref().filter(|_| rebuild) else {
+            if plan.definition.protocol.reset == ResetMode::Rebuild {
                 return Err(failure(
-                    "a server scenario runs against a provisioned server (--server with its deployment receipt) or, under reset: rebuild, against a server the run starts (--store with --server-product)",
+                    "reset: rebuild is the level of records written before a started server ran at reset: clone; no run plans it",
+                ));
+            }
+            let clone = plan.definition.protocol.reset == ResetMode::Clone;
+            let Some(store) = options.store.as_deref().filter(|_| clone) else {
+                return Err(failure(
+                    "a server scenario runs against a provisioned server (--server=<url> with its deployment receipt) or, under reset: clone, against a server the run starts (--store with --server)",
                 ));
             };
             if options.server_product.is_none() {
                 return Err(failure(
-                    "reset: rebuild starts a server per repetition and requires --server-product",
+                    "a server started per repetition requires --server without a URL (the build's omnigraph-server beside the product binary) or --server=<path>",
                 ));
             }
             let s3 = matches!(plan.definition.environment.backend, Backend::S3 { .. });
@@ -2190,6 +2194,7 @@ fn execute_served_owned(
         dataset_cache_hit: None,
         server_receipt: Some(input.receipt.clone()),
         base: None,
+        cluster: None,
         product: None,
         observed_backend: None,
         samples,
@@ -2618,6 +2623,7 @@ fn execute_clone_owned(
         dataset_cache_hit: Some(base.cache_hit),
         server_receipt: None,
         base: Some(base.manifest),
+        cluster: None,
         product: Some(product),
         observed_backend,
         samples,

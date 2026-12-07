@@ -32,7 +32,7 @@ pub use check::{check_cases, explain};
 pub use discovery::list_cases;
 pub use dst_runner::{
     MeasureOptions, replay_report, report_cli_refusal, run_corpus_case, run_selected,
-    run_worker_if_requested,
+    run_worker_if_requested, set_worker_slots,
 };
 
 pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
@@ -190,6 +190,9 @@ impl Observer for GqtHost {
     fn record(&self, kind: &str, value: impl FnOnce() -> Value) {
         dst_runner::record(kind, value());
     }
+    fn document(&self, ordinal: usize, value: impl FnOnce() -> Value) {
+        dst_runner::document(ordinal, value);
+    }
     fn begin_operation(&self, value: impl FnOnce() -> Value) {
         dst_runner::begin_operation(value());
     }
@@ -210,6 +213,9 @@ impl Observer for GqtHost {
     }
     fn measure_step_end(&self, ordinal: u64) {
         dst_runner::measure_step_end(ordinal);
+    }
+    fn step_requests(&self, ordinal: u64) -> Option<std::collections::BTreeMap<String, u64>> {
+        measure::step_requests(ordinal)
     }
 }
 

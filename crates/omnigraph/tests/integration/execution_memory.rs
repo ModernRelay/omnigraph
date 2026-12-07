@@ -1016,10 +1016,16 @@ async fn underestimated_hash_build_retries_id_lookup() {
         .downcast_ref::<StringArray>()
         .unwrap();
     assert!(trees.iter().all(|tree| tree == Some("profile")));
+    let made_again = run
+        .explain
+        .decisions
+        .iter()
+        .filter(|decision| decision.rows_of().is_some())
+        .count();
     assert_eq!(
         profile.num_rows(),
-        report["rows"].as_array().unwrap().len(),
-        "one profile row per report row"
+        report["rows"].as_array().unwrap().len() + made_again,
+        "one profile row per report row, then one per cost decision made again from its rows"
     );
 }
 

@@ -1453,7 +1453,7 @@ jobs:
           cargo test --locked "${selection[@]}" --lib -- --nocapture --test-threads=1 --exact \
             settings::tests::s3_bootstrap_handoff_serves_empty_then_deploys_first_graph \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
-            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
+            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_clone_repetition_runs_against_the_builds_own_server_over_a_bucket \
             2>&1 | tee -a "$test_log"
 
           if grep -Eiq \
@@ -1485,7 +1485,7 @@ jobs:
             s3_storage::s3_read_through_adapter_masks_the_base_and_leaves_its_listing_as_it_was \
             s3_storage::s3_open_clone_reads_the_base_and_writes_only_its_own_prefix \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
-            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_rebuild_repetition_runs_against_the_builds_own_server_over_a_bucket \
+            gqt_tests::concurrent::owned_server::process::rustfs_integration_a_clone_repetition_runs_against_the_builds_own_server_over_a_bucket \
             public_physical_ref_token_rejects_s3_same_version_aba \
             s3::server_opens_s3_graph_directly_and_serves_snapshot_and_read \
             s3::server_boots_cluster_from_bare_storage_uri_and_serves_query \

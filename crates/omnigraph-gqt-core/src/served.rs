@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
+use crate::capability::{Capability, Need, SERVER_OFFERS, admit_capabilities};
 use crate::concurrent::MAX_HOST_RETRIES;
 use crate::{
     Bindings, BranchReadStep, Case, ControlStep, ControlWrite, ExecutionHost, Fixture, Item,
@@ -70,91 +71,35 @@ fn no_op_restart(step: &Step, measured: Option<usize>) -> bool {
     matches!(step, Step::Restart { .. }) && measured.is_some_and(|m| step.ordinal() > m)
 }
 
+/// The case's needs against what `omnigraph-server` offers. A measured
+/// workload exempts the two steps the host runs itself: a `--- restart`
+/// after the measured step and the measured block.
 fn served_refusals(case: &Case, measured: Option<usize>) -> Result<(), String> {
-    let mut refused = Vec::new();
-    if !case.csv_sections.is_empty() {
-        refused.push("`--- csv` fixtures (engine execution only)".to_string());
-    }
-    if !case.seams.is_empty() {
-        let ordinals = case
-            .seams
-            .keys()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        refused.push(format!("seam directives at step {ordinals}"));
-    }
-    if case.traversal.is_some() {
-        refused.push("the `# traversal:` pin".to_string());
-    }
-    if case.csv_slice_bytes.is_some() {
-        refused.push("the `# csv_slice_bytes:` pin".to_string());
-    }
-    if case.overwrite_chunk_rows.is_some() {
-        refused.push("the `# overwrite_chunk_rows:` pin".to_string());
-    }
-    if case.writer_held {
-        refused.push("the `# writer:` pin".to_string());
-    }
-    if case.needs_indices {
-        refused.push("queries that need indices (search, fuzzy, nearest, rrf)".to_string());
-    }
-    for step in case.items.iter().flat_map(|item| match item {
-        Item::Step(step) => std::slice::from_ref(step),
-        Item::Loop { steps, .. } => steps.as_slice(),
-    }) {
-        let ordinal = step.ordinal();
-        match step {
-            Step::Restart { .. } if no_op_restart(step, measured) => {}
-            Step::Concurrent(block) if block.measured && measured == Some(ordinal) => {}
-            Step::Restart { .. }
-            | Step::Settings(_)
-            | Step::Concurrent(_)
-            | Step::ApplySchema(_) => {
-                refused.push(format!("step {ordinal} ({})", step_kind(step)));
-            }
-            Step::Query(query) => {
-                if query.plan.is_some() {
-                    refused.push(format!("step {ordinal} (expect plan)"));
-                }
-            }
-            Step::Control(control) => {
-                if !control.prefix.is_empty() {
-                    refused.push(format!(
-                        "step {ordinal} ({} with a settings prefix)",
-                        control.name
-                    ));
-                }
-                if let ControlWrite::Load { stmt, .. } = &control.write
-                    && !stmt.source.contains("://")
-                {
-                    refused.push(format!(
-                        "step {ordinal} (load csv source without an absolute URI)"
-                    ));
-                }
-                if let ControlWrite::Load { plan: Some(_), .. } = &control.write {
-                    refused.push(format!("step {ordinal} (expect plan on a load)"));
-                }
-            }
-            Step::Show(show) if !show.prefix.is_empty() => {
-                refused.push(format!("step {ordinal} (show with a settings prefix)"));
-            }
-            Step::Mutate(_)
-            | Step::Load(_)
-            | Step::List(_)
-            | Step::Show(_)
-            | Step::BranchRead(_)
-            | Step::Optimize { .. } => {}
-        }
-    }
-    if refused.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "unsupported_environment: omnigraph-server has no door for {}",
-            refused.join(", ")
-        ))
-    }
+    let exempt: Vec<usize> = case
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Step(step) => std::slice::from_ref(step),
+            Item::Loop { steps, .. } => steps.as_slice(),
+        })
+        .filter(|step| {
+            no_op_restart(step, measured)
+                || matches!(step, Step::Concurrent(block) if block.measured && measured == Some(step.ordinal()))
+        })
+        .map(Step::ordinal)
+        .collect();
+    let needs: Vec<Need> = case
+        .needs()
+        .into_iter()
+        .filter(|need| {
+            !(need.step.is_some_and(|ordinal| exempt.contains(&ordinal))
+                && matches!(
+                    need.capability,
+                    Capability::Reopen | Capability::Gates | Capability::Blocks
+                ))
+        })
+        .collect();
+    admit_capabilities("omnigraph-server", SERVER_OFFERS, &needs)
 }
 
 /// Executes the case against the server: the schema check and the seed

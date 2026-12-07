@@ -173,7 +173,8 @@ table the plan read. Selector statements also capture
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate`,
+`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate`
+while a check reads the whole delta,
 a costed multi-hop `Expand`) and at each side input a node drains first (a
 hash join's build, the collected left side of a cross join or a contains join,
 an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
@@ -300,6 +301,10 @@ pass that spilled:
 
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
+
+The profile ends with one `node` `decision` row per
+[cost decision](cost-decisions.md#in-the-profile) the run made again from
+the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

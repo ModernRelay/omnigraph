@@ -1,16 +1,20 @@
 # Upgrading Omnigraph
 
-Normal open accepts storage formats v14 to v20 and never migrates a graph: a v14 or v15 branch
-is stamped v16 at its first publish, and only the offline [storage upgrade](#storage-upgrade)
-stamps an existing graph v17, v18 or v19, or converts a standalone graph at v8 or v9 (release
-0.11.x) or at v13 in place. A graph at any other format, and every cluster-managed graph below
-v14, is refused and takes the [export/import rebuild](#rebuild) with the binary that wrote the graph.
+**Clusters with a v1–v4 ledger need a fresh root for 0.18.0.** Stop writers, verify a backup, and export the schema and each branch you need with the old binary.
+Load into a separate 0.18 cluster and verify before switching clients. Each imported branch starts fresh history. [Cluster cutover](#cluster-cutover) · [All 0.18.0 upgrade steps](../../releases/v0.18.0-overview.md#breaking-changes-and-how-to-upgrade)
 
-Lance 15 needs a native ref to open a named tree. Use the originating binary to [export](#rebuild) branches created or adopted without refs by 0.17.x. An older source with a retired tree that has only an archive also refuses offline upgrade before writing. Run cleanup with the source binary and check again, or export if a branch, merge base or tag still needs the tree.
+**Existing graphs.** Normal open accepts formats v14–v20. A v14 or v15 branch moves to v16 on its first publish.
+Only the offline [storage upgrade](#storage-upgrade) stamps an existing standalone graph v17, v18 or v19.
+The offline command also converts standalone v8, v9 (release 0.11.x) and v13 graphs in place. For other unsupported formats and all cluster graphs below v14,
+[export and rebuild](#rebuild) using the binary that wrote the graph.
 
-When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
-Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
+**Named branches.** Lance 15 needs a native branch reference. Use the original binary to [export](#rebuild) any branch 0.17.x created or adopted without one.
+If a retired branch tree survives only in an archive, the offline upgrade refuses before writing. Run cleanup with the original binary and check again,
+or export the data if a branch, merge base or tag still needs the tree.
 
+**English full-text search.** No query reads a full-text index, so an older one changes no rows; rebuild on each branch that needs a new index. [Full-text index upgrade](#full-text-index-upgrade)
+
+- For 0.17.1, upgrade the CLI and server together and check the [S3 root](#s3-roots-that-name-two-keys). Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
 - From 0.16.x, also check your graph format and MCP integrations against the [0.17.0 upgrade actions](../../releases/v0.17.0.md#upgrade-actions).
 - From 0.15.0, also check access policies and maintenance scripts against the [0.16.0 upgrade actions](../../releases/v0.16.0-overview.md#upgrade-actions).
 - From 0.13, start with the [0.13 → 0.14 checklist](upgrade-0.14.md) for fleet, CLI configuration, HTTP/MCP, and client compatibility changes.

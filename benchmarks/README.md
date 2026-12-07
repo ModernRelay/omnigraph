@@ -53,7 +53,7 @@ Raw Lance and Rust collection comparisons are retired from the benchmark suite.
 
 ### The same scenario against a server
 
-A scenario names what is measured; `run … --server <url>` names where. The 13
+A scenario names what is measured; `run … --server=<url>` names where. The 13
 read-only query scenarios of `query-shapes` and the three hop traversals of
 `traversal` run against a provisioned `omnigraph-server`: their workloads hold
 a warm-up read, the measured read, a `--- restart` and a verification read, and
@@ -128,8 +128,9 @@ completed records the store keeps and `report` reads back as a series,
 `--bases` beside it names where its bases are looked up when that is not the
 store, and
 `--at <ref>` beside it measures a commit's `omnigraph` from the store's
-`builds/`, and `--server-product` beside a store of either kind starts the
-build's `omnigraph-server` for every repetition, at the `rebuild` reset level
+`builds/`, and `--server` naming no URL beside a store of either kind starts
+the build's `omnigraph-server` for every repetition over a frozen cluster
+root, at the `clone` reset level too
 ([below](#the-same-block-against-the-builds-server)); and
 without either the host's local default applies (APFS/clonefile on macOS,
 qualified XFS/plain-copy elsewhere), so the one file runs on a macOS
@@ -338,58 +339,77 @@ The workload's `timeout_ms` counts past the block's warmup and duration: it
 bounds the block's drain and the rest of the file, whatever run the command
 line gave it. A measured block runs embedded
 on a restored store, or against a server the run starts (next section). A
-provisioned server (`--server`) and the `clone` reset level of `--store`
-refuse it, and no driver issues statements at a set rate.
+provisioned server (`--server=<url>`) and an embedded `--store` run at the
+`clone` reset level refuse it, and no driver issues statements at a set rate.
 
 ### The same block against the build's server
 
-`run <scenario> --store <directory | s3://bucket/prefix> --server-product[=<path>]`
-plans the scenario as a server point at the reset level `rebuild`: every repetition
-gets an `omnigraph-server` of its own, started by the bench and stopped when
-the repetition ends. The workload lists `omnigraph-server` among its
-environments; `concurrent-writes` does.
+`run <scenario> --store <directory | s3://bucket/prefix> --server[=<path>]`
+plans the scenario as a server point at the reset level `clone`: the fixture
+is loaded once into a frozen cluster root, and every repetition gets an
+`omnigraph-server` of its own on an empty clone root over it, started by the
+bench and stopped when the repetition ends. The workload lists
+`omnigraph-server` among its environments; `concurrent-writes` does.
 
 ```bash
-target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --product /build/omnigraph --server-product=/build/omnigraph-server   --dataset-cache /qualified/cache --json
-target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --at main=/builds/main/omnigraph --at topic=/builds/topic/omnigraph --server-product   --dataset-cache /qualified/cache --json
-target/release/omnigraph-bench run concurrent-writes --store s3://bucket/prefix --backend backend.json   --product /build/omnigraph --server-product   --dataset-cache /qualified/cache --json
+target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --product /build/omnigraph --server=/build/omnigraph-server   --dataset-cache /qualified/cache --json
+target/release/omnigraph-bench run concurrent-writes --store /qualified/store   --at main=/builds/main/omnigraph --at topic=/builds/topic/omnigraph --server   --dataset-cache /qualified/cache --json
+target/release/omnigraph-bench run concurrent-writes --store s3://bucket/prefix --backend backend.json   --product /build/omnigraph --server   --dataset-cache /qualified/cache --json
 ```
 
-`--server-product=<path>` names the server binary. Without a value it is
-`omnigraph-server` in the directory of the product binary. Under `--at` only
-that form is accepted and every `--at` names its `omnigraph` as
-`<ref>=<path>`, so each commit runs beside the server of its own build. The
-store is a local directory or an `s3://` prefix, the latter with `--backend`
-as at the `clone` level; the route runs on Unix, and a block holds at most
-64 sessions.
+`--server=<path>` names the server binary. Without a value it is
+`omnigraph-server` in the directory of the product binary; with an `http://`
+or `https://` URL it is a provisioned server (above), which takes no store.
+The value follows an equals sign in every spelling, since the bare flag is a
+spelling of its own and a space would make the scenario's name its value.
+Under `--at` only the bare form is accepted and every `--at` names its
+`omnigraph` as `<ref>=<path>`, so each commit runs beside the server of its
+own build. The store is a local directory or an `s3://` prefix, the latter
+with `--backend` as at the embedded `clone` level; the route runs on Unix,
+and a block holds at most 64 sessions.
+
+Once per frozen cluster root, where the scenario's frozen base lies (the
+store's `bases/`, or the `--bases` location that holds it):
+
+1. The product's `omnigraph cluster apply` writes a cluster with the
+   fixture's schema into an empty root. Its policy names one actor for the
+   workload's own steps and one per session of the block.
+2. The bench starts `omnigraph-server` over that root, runs the fixture file
+   through it (the schema is held against the graph's, the seed goes through
+   `POST /load`, the file's branches and steps run, and every node and edge
+   table is counted against the fixture's frozen base), and stops it.
+3. The root's listing goes into a manifest beside it with the base it was
+   loaded from, the digest of the cluster's declaration, and the commit and
+   binaries that built it. The root is keyed by the base and the declaration,
+   never by the commit, so every commit that writes the storage format reads
+   the same bytes; a later run finds it by its manifest and checks the
+   listing, before its first repetition and after its last.
 
 One repetition, in order:
 
-1. The product's `omnigraph cluster apply` writes a cluster with the
-   fixture's schema into an empty root under the store's `servers/`, a
-   directory or a prefix of the bucket. Its
-   policy names one actor for the workload's own steps and one per session
-   of the block, each with a token made for the repetition.
-2. The bench starts `omnigraph-server` over that root on a loopback port the
-   system picks and waits until `/readyz` reports no graph loading. A server
-   that names another commit than the `omnigraph` beside it is refused.
-3. The worker runs the fixture file through the server: the schema is held
-   against the graph's, the seed goes through `POST /load`, the file's
-   branches and steps run, and every node and edge table is counted against
-   the fixture's frozen base in the store.
-4. The block runs with one HTTP client per session, each under its own
+1. The bench takes an empty root under the store's `servers/`, a directory or
+   a prefix of the bucket, and starts `omnigraph-server` on it with the
+   frozen cluster root as its `--base`, on a loopback port the system picks,
+   with a token made for the repetition per actor, and waits until `/readyz`
+   reports no graph loading. A server that names another commit than the
+   `omnigraph` beside it is refused. Nothing is applied or loaded: the
+   server reads the cluster and its graph through the base and writes into
+   the empty root alone.
+2. The block runs with one HTTP client per session, each under its own
    actor's token. A statement's service time is from the request sent to the
    answer decoded.
-5. A client no worker held reads the acknowledged dealt rows back through
+3. A client no worker held reads the acknowledged dealt rows back through
    `POST /query`, and the workload's verification steps run.
-6. The bench stops the server with SIGTERM, reads its peak resident set, and
+4. The bench stops the server with SIGTERM, reads its peak resident set, and
    deletes the root.
 
 The embedded point and the server point of one scenario are two points with
-two ids. The record names both binaries; each sample's `peak_rss_bytes` is
-the server's over its whole life in the repetition, the fixture load
-included, and `client_peak_rss_bytes` is the worker's. A server exposes no
-store-call counters, so a sample carries none.
+two ids. The record names both binaries and the frozen cluster root; each
+sample's `peak_rss_bytes` is the server's over its whole life in the
+repetition, with no fixture load in it, and `client_peak_rss_bytes` is the
+worker's. A server exposes no store-call counters, so a sample carries none.
+Records of the `rebuild` level, under which the fixture was loaded through
+the server every repetition, keep their meaning; no run plans that level.
 
 Three numbers read differently from the embedded ones. A 409 that names a
 read-set conflict and applied nothing is run again and counted in
@@ -402,8 +422,10 @@ fixture load left it, a condition the route does not control.
 A server that exits before it is ready, does not leave on SIGTERM inside 40
 seconds, or leaves with a failure fails the repetition. The error of a failed
 repetition carries the last output of the server's stdout and stderr, and
-unless the failure is one the bench knows left nothing behind, its cluster
-root and scratch directory are kept and named.
+unless the failure is one the bench knows left nothing behind, its clone
+root and scratch directory are kept and named. A frozen cluster root whose
+build failed stays under its lease, named in the error, until the entry is
+deleted explicitly.
 
 ## Validate and inspect
 

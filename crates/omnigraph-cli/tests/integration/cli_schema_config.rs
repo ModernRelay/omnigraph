@@ -342,6 +342,35 @@ fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded
     assert_eq!(fs::read_to_string(&skill_md).unwrap(), "edited again\n");
 }
 
+/// Top-level help opens with the commands that answer a question from a graph,
+/// and `export` presents itself as a copy. Agents read top-level help before
+/// their first data command, and without this they printed whole graphs to
+/// read them (ModernRelay/omnigraph-evals, results/cli-opus).
+#[test]
+fn help_opens_with_how_to_answer_a_question() {
+    let stdout = stdout_string(&output_success(cli().arg("--help")));
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines[0], "Answer a question from a graph:", "{stdout}");
+    for (line, command) in [
+        (1, "omnigraph schema show"),
+        (2, "omnigraph query"),
+        (3, "omnigraph skill show"),
+    ] {
+        assert!(lines[line].trim_start().starts_with(command), "{stdout}");
+    }
+
+    let export = "Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it";
+    assert!(
+        lines.iter().any(|line| line
+            .trim_start()
+            .strip_prefix("export")
+            .is_some_and(|rest| rest.trim() == export)),
+        "{stdout}"
+    );
+    let help = stdout_string(&output_success(cli().args(["export", "--help"])));
+    assert_eq!(help.lines().next(), Some(export), "{help}");
+}
+
 #[test]
 fn help_groups_commands_by_capability() {
     // Help keeps the family ordering and explains the one destination selector
