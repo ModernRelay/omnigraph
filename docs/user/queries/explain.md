@@ -172,7 +172,7 @@ full-text index); and
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `RankFuse`, a load's `Validate`, a costed multi-hop `Expand`) and
+`AntiJoin`, `RankFuse`, a load's `Validate` while a check reads the whole delta, a costed multi-hop `Expand`) and
 at a join's build side (a hash join's build, the collected left side of a
 cross join or a contains join): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
