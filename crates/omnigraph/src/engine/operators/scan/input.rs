@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::engine::operators::LookupSpec;
+use crate::engine::operators::expand_stream::{SourceWindows, WindowLabels, WindowSize};
 use crate::engine::operators::memory::{WorkMemory, batch_bytes};
 use crate::engine::operators::shape::{BatchSender, Flow, Streamed};
 use crate::engine::scan::{
@@ -65,6 +66,8 @@ impl ScanExec {
     ) -> DfResult<SendableRecordBatchStream> {
         let memory = work(Arc::clone(&ctx), "ScanExec", &self.metrics)?;
         let lookup = Lookup::new(
+            input.schema(),
+            &memory,
             Arc::new(LookupSpec {
                 type_name: self.type_name.clone(),
                 binding: self.binding.clone(),
@@ -75,7 +78,7 @@ impl ScanExec {
                 catalog: Arc::clone(&self.catalog),
             }),
             self.schema(),
-        );
+        )?;
         let input = Arc::clone(input);
         Ok(shape.produce(memory, &self.metrics, move || input.execute(0, ctx), lookup))
     }
@@ -95,18 +98,16 @@ impl ScanExec {
 /// never fewer than [`SLICE_FLOOR`]. The room is what the pool has free when
 /// the batch arrives, so the operators beside the lookup keep what they hold;
 /// the number of reads may differ between runs whose producers ran ahead by
-/// different amounts, never the rows.
+/// different amounts, never the rows. The slices are the windows of a
+/// [`SourceWindows`] sized again from each input batch: the shape cuts them
+/// and hands each to [`Streamed::batch`], the last short one once the input
+/// has ended, so the lookup sends only from `batch`.
 pub(in crate::engine::operators) struct Lookup {
     spec: Arc<LookupSpec>,
     declared: SchemaRef,
-    /// The input gathered for the next slice, held by `held`.
-    pending: Vec<RecordBatch>,
-    pending_rows: usize,
-    /// The ids of the next read.
-    slice: usize,
-    held: Option<WorkMemory>,
+    windows: SourceWindows,
     /// The bytes of the largest batch a read returned, 0 before the first.
-    read_peak: AtomicUsize,
+    read_peak: Arc<AtomicUsize>,
 }
 
 /// The fewest ids a slice gathers before its read.
@@ -116,90 +117,96 @@ const SLICE_FLOOR: usize = 256;
 /// candidate set, the filter list and the row maps.
 const ID_BYTES: usize = 1024;
 
+/// The memory labels of a lookup's slice and the input it is cut from.
+const LOOKUP_WINDOW_LABELS: WindowLabels = WindowLabels {
+    window: "scan candidate slice",
+    pending: "scan candidate input",
+};
+
 impl Lookup {
-    pub(in crate::engine::operators) fn new(spec: Arc<LookupSpec>, declared: SchemaRef) -> Self {
-        Self {
+    /// A lookup over input of `input` schema, its slices held by `memory`.
+    pub(in crate::engine::operators) fn new(
+        input: SchemaRef,
+        memory: &Arc<WorkMemory>,
+        spec: Arc<LookupSpec>,
+        declared: SchemaRef,
+    ) -> DfResult<Self> {
+        let read_peak = Arc::new(AtomicUsize::new(0));
+        let size = {
+            let memory = Arc::clone(memory);
+            let read_peak = Arc::clone(&read_peak);
+            WindowSize::PerBatch(Box::new(move |batch: &RecordBatch| {
+                let row = memory.slice_bytes(batch, 0, batch.num_rows())? / batch.num_rows();
+                let room = match read_peak.load(Ordering::Relaxed) {
+                    0 => 0,
+                    peak => {
+                        let free = usize::try_from(memory.free_bytes()).unwrap_or(usize::MAX);
+                        free.saturating_sub(peak.saturating_mul(2)) / 8
+                    }
+                };
+                Ok((room / row.saturating_mul(4).saturating_add(ID_BYTES))
+                    .max(SLICE_FLOOR.min(batch.num_rows())))
+            }))
+        };
+        let windows = SourceWindows::new(input, Arc::clone(memory), size, LOOKUP_WINDOW_LABELS)?;
+        Ok(Self {
             spec,
             declared,
-            pending: Vec::new(),
-            pending_rows: 0,
-            slice: SLICE_FLOOR,
-            held: None,
-            read_peak: AtomicUsize::new(0),
-        }
+            windows,
+            read_peak,
+        })
     }
 
-    /// Gather `batch` into the next slice, and read the slice once it is full.
-    pub(in crate::engine::operators) async fn push(
+    /// Cut `batch` into slices and read every full one; what is left waits
+    /// for the next batch, or for the shape's last window. For a body that
+    /// takes the lookup over in the middle of its input, as a hash join's
+    /// fallback does at its first probe batch.
+    pub(in crate::engine::operators) async fn take(
         &mut self,
         batch: RecordBatch,
         memory: &Arc<WorkMemory>,
         sender: &BatchSender,
     ) -> DfResult<()> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-        let row = memory.slice_bytes(&batch, 0, batch.num_rows())? / batch.num_rows();
-        let room = match self.read_peak.load(Ordering::Relaxed) {
-            0 => 0,
-            peak => {
-                let free = usize::try_from(memory.free_bytes()).unwrap_or(usize::MAX);
-                free.saturating_sub(peak.saturating_mul(2)) / 8
-            }
-        };
-        self.slice = (room / row.saturating_mul(4).saturating_add(ID_BYTES))
-            .max(SLICE_FLOOR.min(batch.num_rows()));
-        let held = match &self.held {
-            Some(held) => held,
-            None => self.held.insert(memory.child("scan candidate input")?),
-        };
-        held.hold(&batch)?;
-        self.pending_rows += batch.num_rows();
-        self.pending.push(batch);
-        if self.pending_rows >= self.slice {
-            self.flush(memory, sender).await?;
+        self.windows.feed(batch)?;
+        while let Some(window) = self.windows.next_full()? {
+            self.read(window.batch.clone(), memory, sender).await?;
         }
         Ok(())
     }
 
-    /// Read the gathered slice, if any.
-    pub(in crate::engine::operators) async fn flush(
+    /// Resolve one slice to destination rows with one read, and send them.
+    pub(in crate::engine::operators) async fn read(
         &mut self,
+        slice: RecordBatch,
         memory: &Arc<WorkMemory>,
         sender: &BatchSender,
     ) -> DfResult<()> {
-        let Some(gathered) = self.held.take() else {
+        if slice.num_rows() == 0 {
             return Ok(());
-        };
-        let pending = std::mem::take(&mut self.pending);
-        self.pending_rows = 0;
-        let held = memory.child("scan candidate slice")?;
-        let batch = held.concat(&pending[0].schema(), &pending)?;
-        drop((pending, gathered));
-        let mut offset = 0;
-        while offset < batch.num_rows() {
-            let rows = self.slice.min(batch.num_rows() - offset);
-            let work = Arc::new(memory.child("destination scan batch")?);
-            let output = read_candidates(
-                &batch.slice(offset, rows),
-                &self.spec.type_name,
-                &self.spec.binding,
-                &self.spec.filters,
-                self.spec.projection.as_ref(),
-                &self.spec.params,
-                &self.spec.snapshot,
-                &self.spec.catalog,
-                &work,
-                &self.read_peak,
-            )
-            .await
-            .map_err(external)?;
-            offset += rows;
-            let output = conform(output, &self.declared).map_err(external)?;
-            work.charge_produced(output.num_rows() as u64)?;
-            sender.send_bounded(output, work).await?;
         }
-        Ok(())
+        let work = Arc::new(memory.child("destination scan batch")?);
+        let output = read_candidates(
+            &slice,
+            &self.spec.type_name,
+            &self.spec.binding,
+            &self.spec.filters,
+            self.spec.projection.as_ref(),
+            &self.spec.params,
+            &self.spec.snapshot,
+            &self.spec.catalog,
+            &work,
+            &self.read_peak,
+        )
+        .await
+        .map_err(external)?;
+        let output = conform(output, &self.declared).map_err(external)?;
+        work.charge_produced(output.num_rows() as u64)?;
+        sender.send_bounded(output, work).await
+    }
+
+    /// The windows a body that owns this lookup hands the shape.
+    pub(in crate::engine::operators) fn windows(&mut self) -> &mut SourceWindows {
+        &mut self.windows
     }
 }
 
@@ -211,18 +218,13 @@ impl Streamed for Lookup {
         sender: &'a BatchSender,
     ) -> BoxFuture<'a, DfResult<Flow>> {
         Box::pin(async move {
-            memory.metric("input_rows", batch.num_rows());
-            self.push(batch, memory, sender).await?;
+            self.read(batch, memory, sender).await?;
             Ok(Flow::Continue)
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
-        Box::pin(self.flush(memory, sender))
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        Some(&mut self.windows)
     }
 }
 

@@ -26,6 +26,7 @@ use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{IRExpr, ParamMap};
 use omnigraph_planner::AccessPath;
 
+use super::expand_stream::SourceWindows;
 use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
 use super::scan::Lookup;
@@ -286,9 +287,11 @@ impl Probe {
                 self.fallbacks.add(1);
                 Switch::IdLookup.record(&self.switch);
                 Side::Lookup(Box::new(Lookup::new(
+                    first.schema(),
+                    memory,
                     Arc::clone(&self.lookup),
                     Arc::clone(&self.declared),
-                )))
+                )?))
             }
             Err(error) => return Err(error),
         };
@@ -363,7 +366,12 @@ impl Streamed for Probe {
         sender: &'a BatchSender,
     ) -> BoxFuture<'a, DfResult<Flow>> {
         Box::pin(async move {
-            memory.metric("input_rows", batch.num_rows());
+            // Once the build fell back, the shape hands the lookup's windows
+            // here, their rows counted as they were cut.
+            if let Side::Lookup(lookup) = &mut self.side {
+                lookup.read(batch, memory, sender).await?;
+                return Ok(Flow::Continue);
+            }
             if batch.num_rows() == 0 {
                 return Ok(Flow::Continue);
             }
@@ -371,9 +379,10 @@ impl Streamed for Probe {
                 self.drain_build(&batch, memory).await?;
             }
             if let Side::Lookup(lookup) = &mut self.side {
-                lookup.push(batch, memory, sender).await?;
+                lookup.take(batch, memory, sender).await?;
                 return Ok(Flow::Continue);
             }
+            memory.metric("input_rows", batch.num_rows());
             match &self.side {
                 Side::Hashed(built) => {
                     self.hashed(built, batch, memory, sender).await?;
@@ -388,16 +397,10 @@ impl Streamed for Probe {
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
-        Box::pin(async move {
-            match &mut self.side {
-                Side::Lookup(lookup) => lookup.flush(memory, sender).await,
-                _ => Ok(()),
-            }
-        })
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        match &mut self.side {
+            Side::Lookup(lookup) => Some(lookup.windows()),
+            _ => None,
+        }
     }
 }

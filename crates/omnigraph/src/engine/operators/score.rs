@@ -55,6 +55,7 @@ use omnigraph_planner::Bm25Pass;
 
 use super::Switch;
 use super::external;
+use super::expand_stream::{SourceWindows, WindowLabels, WindowSize};
 use super::memory::WorkMemory;
 use super::shape::{BatchSender, Flow, Mapped, Streamed, Streaming, work};
 use crate::engine::lexical_scan::Bm25Answer;
@@ -417,9 +418,8 @@ impl ExecutionPlan for ScoreExec {
                 column,
                 schema: self.schema(),
                 switch: Switch::gauge(&self.metrics),
-                pending: Vec::new(),
-                pending_rows: 0,
-                held: None,
+                input_schema: self.input.schema(),
+                windows: None,
             };
             let input = Arc::clone(&self.input);
             return Ok(self.shape.produce(
@@ -455,8 +455,10 @@ impl ExecutionPlan for ScoreExec {
 
 /// The per-batch body of an exact `bm25`: `open` runs the corpus pass
 /// before the input executes and records the side it left; each input
-/// batch is then scored by identity (`one_pass`), or gathered into a slice
-/// whose text is read again and analyzed (`two_pass`).
+/// batch is then scored by identity (`one_pass`), or, on the two-pass side,
+/// the shape gathers the input into slices of [`rescan_slice_rows`] rows
+/// (`Streamed::windows`) and each slice's text is read again and analyzed,
+/// the last short slice once the input has ended.
 struct Bm25Rows {
     scores: Arc<LexicalScore>,
     fallback: Option<Bm25Pass>,
@@ -465,10 +467,9 @@ struct Bm25Rows {
     column: usize,
     schema: SchemaRef,
     switch: Gauge,
-    /// The input gathered for the next two-pass slice, held by `held`.
-    pending: Vec<RecordBatch>,
-    pending_rows: usize,
-    held: Option<WorkMemory>,
+    input_schema: SchemaRef,
+    /// The two-pass side's slices, made in `open` once the side is known.
+    windows: Option<SourceWindows>,
 }
 
 impl Bm25Rows {
@@ -483,14 +484,14 @@ impl Bm25Rows {
         sender.send_bounded(out, lease).await
     }
 
-    /// Read the gathered slice's text again, score its rows and send them in
-    /// input order.
-    async fn flush(&mut self, memory: &Arc<WorkMemory>, sender: &BatchSender) -> DfResult<()> {
-        let Some(gathered) = self.held.take() else {
-            return Ok(());
-        };
-        let pending = std::mem::take(&mut self.pending);
-        self.pending_rows = 0;
+    /// Read one slice's text again, score its rows and send them in input
+    /// order.
+    async fn rescore(
+        &mut self,
+        slice: RecordBatch,
+        memory: &Arc<WorkMemory>,
+        sender: &BatchSender,
+    ) -> DfResult<()> {
         let Bm25Answer::Statistics(scorer) = self.scores.answered().map_err(external)? else {
             return Err(external(OmniError::manifest_internal(
                 "an exact `bm25` gathered a slice on its one-pass side",
@@ -499,20 +500,18 @@ impl Bm25Rows {
         let work = memory.child(RESCAN)?;
         let mut ids: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for batch in &pending {
-            let column = batch
-                .column(self.column)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    external(OmniError::manifest_internal(
-                        "the scored identity is not a string",
-                    ))
-                })?;
-            for id in column.iter().flatten() {
-                if seen.insert(id) {
-                    ids.push(id.to_string());
-                }
+        let column = slice
+            .column(self.column)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                external(OmniError::manifest_internal(
+                    "the scored identity is not a string",
+                ))
+            })?;
+        for id in column.iter().flatten() {
+            if seen.insert(id) {
+                ids.push(id.to_string());
             }
         }
         work.entries::<String>(ids.len())?;
@@ -523,23 +522,21 @@ impl Bm25Rows {
             .rescore(scorer, &ids, &work)
             .await
             .map_err(external)?;
-        for batch in pending {
-            let out = lexically_scored(
-                &batch,
-                self.column,
-                |id| {
-                    totals
-                        .get(id)
-                        .copied()
-                        .map(crate::engine::lexical_scan::checked_score)
-                        .transpose()
-                },
-                &self.schema,
-            )
-            .map_err(external)?;
-            Self::send(out, memory, sender).await?;
-        }
-        drop((totals, work, gathered));
+        let out = lexically_scored(
+            &slice,
+            self.column,
+            |id| {
+                totals
+                    .get(id)
+                    .copied()
+                    .map(crate::engine::lexical_scan::checked_score)
+                    .transpose()
+            },
+            &self.schema,
+        )
+        .map_err(external)?;
+        Self::send(out, memory, sender).await?;
+        drop((totals, work));
         Ok(())
     }
 }
@@ -558,7 +555,18 @@ impl Streamed for Bm25Rows {
                 .map_err(external)?;
             match self.scores.answered().map_err(external)? {
                 Bm25Answer::Scores(_) => Switch::OnePass.record(&self.switch),
-                Bm25Answer::Statistics(_) => Switch::TwoPass.record(&self.switch),
+                Bm25Answer::Statistics(_) => {
+                    Switch::TwoPass.record(&self.switch);
+                    self.windows = Some(SourceWindows::new(
+                        Arc::clone(&self.input_schema),
+                        Arc::clone(memory),
+                        WindowSize::Rows(rescan_slice_rows(memory.pool_bytes())),
+                        WindowLabels {
+                            window: RESCAN,
+                            pending: RESCAN,
+                        },
+                    )?);
+                }
             }
             Ok(true)
         })
@@ -581,29 +589,14 @@ impl Streamed for Bm25Rows {
                             .map_err(external)?;
                     Self::send(out, memory, sender).await?;
                 }
-                Bm25Answer::Statistics(_) => {
-                    let held = match &self.held {
-                        Some(held) => held,
-                        None => self.held.insert(memory.child(RESCAN)?),
-                    };
-                    held.hold(&batch)?;
-                    self.pending_rows += batch.num_rows();
-                    self.pending.push(batch);
-                    if self.pending_rows >= rescan_slice_rows(memory.pool_bytes()) {
-                        self.flush(memory, sender).await?;
-                    }
-                }
+                Bm25Answer::Statistics(_) => self.rescore(batch, memory, sender).await?,
             }
             Ok(Flow::Continue)
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
-        Box::pin(self.flush(memory, sender))
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        self.windows.as_mut()
     }
 }
 
