@@ -336,9 +336,9 @@ fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded
 }
 
 /// Top-level help opens with the commands that answer a question from a graph,
-/// and says to query rather than export; `export` presents itself as a copy.
-/// Agents read top-level help before their first data command, and without
-/// this they printed whole graphs to read them (tools/skill-eval/results/cli-opus).
+/// and `export` presents itself as a copy. Agents read top-level help before
+/// their first data command, and without this they printed whole graphs to
+/// read them (ModernRelay/omnigraph-evals, results/cli-opus).
 #[test]
 fn help_opens_with_how_to_answer_a_question() {
     let stdout = stdout_string(&output_success(cli().arg("--help")));
@@ -351,7 +351,6 @@ fn help_opens_with_how_to_answer_a_question() {
     ] {
         assert!(lines[line].trim_start().starts_with(command), "{stdout}");
     }
-    assert!(lines[4].starts_with("Query rather than export"), "{stdout}");
 
     let export = "Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it";
     assert!(

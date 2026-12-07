@@ -28,14 +28,13 @@ use crate::commands::transfer::{ExportArgs, LoadArgs};
 use crate::embed::EmbedArgs;
 
 /// What top-level help opens with: the commands that answer a question from a
-/// graph, and why not `export`. Agents read top-level help before their first
-/// data command; this block is what turns them from printing the whole graph
-/// to querying it (tools/skill-eval/results/cli-opus).
+/// graph. Agents read top-level help before their first data command; this
+/// block is what turns them from printing the whole graph to querying it
+/// (ModernRelay/omnigraph-evals, results/cli-opus).
 pub const START_HERE: &str = "Answer a question from a graph:
   omnigraph schema show --target <graph>     the types, properties and edges
   omnigraph query --target <graph> -e '...'  select, count and order what you need
-  omnigraph skill show                       the guide to the query language and commands
-Query rather than export: export copies the whole graph, which can hold millions of records.";
+  omnigraph skill show                       the guide to the query language and commands";
 
 #[derive(Debug, Parser)]
 #[command(name = "omnigraph")]
