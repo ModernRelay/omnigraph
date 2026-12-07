@@ -2306,7 +2306,7 @@ fn file_deadline_ends_a_second_execution_in_flight() {
 #[test]
 fn artifacts_hold_a_document_per_inspected_query_step() {
     let case = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt");
+        .join("cases/planner/cost_decisions_made_again_from_counted_rows.gqt");
     let artifacts = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
         .arg(&case)
