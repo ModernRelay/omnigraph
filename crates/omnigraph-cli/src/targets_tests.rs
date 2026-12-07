@@ -532,3 +532,48 @@ fn config_edit_lock_excludes_another_handle_and_releases_on_drop() {
     drop(successor);
     assert!(super::ConfigEditLock::acquire(&path).is_ok());
 }
+
+#[test]
+fn config_edit_lock_shared_allows_concurrent_readers_and_timeout_returns_retry_code_issue_1166() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let first_shared = super::ConfigEditLock::acquire_shared(&path).unwrap();
+    let second_shared = super::ConfigEditLock::acquire_shared(&path).unwrap();
+    let exclusive_err = super::ConfigEditLock::acquire_with(
+        &path,
+        super::ConfigLockMode::Exclusive,
+        std::time::Duration::from_millis(50),
+    )
+    .err()
+    .unwrap();
+    let refusal = exclusive_err
+        .downcast_ref::<crate::helpers::CodedRefusal>()
+        .expect("timeout should return CodedRefusal");
+    assert_eq!(
+        refusal.code,
+        omnigraph_api_types::ErrorCode::ConfigurationBusy
+    );
+    assert_eq!(
+        refusal.code.action(),
+        omnigraph_api_types::DispositionAction::Retry
+    );
+    drop(first_shared);
+    drop(second_shared);
+
+    let exclusive = super::ConfigEditLock::acquire_exclusive(&path).unwrap();
+    let shared_err = super::ConfigEditLock::acquire_with(
+        &path,
+        super::ConfigLockMode::Shared,
+        std::time::Duration::from_millis(50),
+    )
+    .err()
+    .unwrap();
+    let refusal = shared_err
+        .downcast_ref::<crate::helpers::CodedRefusal>()
+        .expect("shared timeout should return CodedRefusal");
+    assert_eq!(
+        refusal.code,
+        omnigraph_api_types::ErrorCode::ConfigurationBusy
+    );
+    drop(exclusive);
+}

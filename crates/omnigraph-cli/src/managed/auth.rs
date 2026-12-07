@@ -101,11 +101,15 @@ fn put_data(raw: &dyn Store, account: &str, value: &str) -> Result<()> {
         .ok()
         .flatten()
         .ok_or_else(keychain_failed)?;
-    auth.ensure_current().map_err(|_| {
-        Failure::refused(
-            "credential_generation_changed",
-            "selected credential was replaced or removed; retry with a fresh invocation",
-        )
+    auth.ensure_current().map_err(|error| {
+        if let Some(refusal) = error.downcast_ref::<crate::helpers::CodedRefusal>() {
+            Failure::refused("configuration_busy", &refusal.message)
+        } else {
+            Failure::refused(
+                "credential_generation_changed",
+                "selected credential was replaced or removed; retry with a fresh invocation",
+            )
+        }
     })?;
     DataIndex::selected()?.put(raw, account, value)
 }
@@ -669,11 +673,16 @@ impl Selection {
                     .ok()
                     .flatten();
                 if let Some(auth) = &authentication {
-                    auth.ensure_current().map_err(|_| {
-                        Failure::refused(
-                            "credential_generation_changed",
-                            "the selected credential owner changed; start a fresh invocation",
-                        )
+                    auth.ensure_current().map_err(|error| {
+                        if let Some(refusal) = error.downcast_ref::<crate::helpers::CodedRefusal>()
+                        {
+                            Failure::refused("configuration_busy", &refusal.message)
+                        } else {
+                            Failure::refused(
+                                "credential_generation_changed",
+                                "the selected credential owner changed; start a fresh invocation",
+                            )
+                        }
                     })?;
                 }
                 let mut credential = credential.lock().await;
