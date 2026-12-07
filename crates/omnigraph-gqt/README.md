@@ -124,9 +124,12 @@ in-process verdict and the same served verdict; `gqt_served_count.rs` totals
 the served and skipped cases and refuses an empty served set. A declared
 `omnigraph-server-dst` environment is refused at admission on every run: no
 runner implements it. The declared `storage` is recorded, not checked: no
-route reports the server's backend. Refused before any request, by name: `--- restart`,
+route reports the server's backend. Refused before any request, by the
+capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
+capabilities, each section, pin and flag needs one; the server offers none
+beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect same as v1`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, `--- expect same as v1`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -158,6 +161,32 @@ order, and that shape is derived, so a `show` step writes no `--- expect shape`
 section; a `process` setting in a case body refuses the case at parse time. GQ operations
 and GQT rows, shape, affected counts, errors and loop semantics are shared by
 both paths. Unordered row comparison preserves duplicate counts.
+
+`--- optimize` runs the engine's optimize on `main`, the run `omnigraph
+optimize` makes: compaction, the catch-up of the declared indexes, the
+adjacency artifact under `__graph_index/`. The header is bare and the step
+carries no `--- expect`: a failed run fails the step with the engine's error,
+and what the run changed is pinned by the steps after it (a hop that plans
+`indexed_scan` again once the edge BTREE a write left uncovered is caught up,
+`cases/optimize_catches_up_the_edge_index_and_changes_no_answer.gqt`); an
+optimized store answers every query as before. The run publishes one
+maintenance commit on `main` when it compacts a table or catches an index up,
+so `main`'s head moves: a branch created before the step merges back as
+`merged`, never as `fast_forward`
+(`cases/optimize_advances_main_so_a_branch_merge_is_three_way.gqt`). The
+engine stays open across the step, and its report (the commit published, each
+table's outcome, the artifact's refresh) is the step's `optimize` record. Against a server the
+step submits the recorded operation (`POST /graphs/{id}/operations/optimize`
+under the run's token) and reads its record every 500 ms until it is
+terminal, as the CLI's default wait does; `succeeded` passes the step and any
+other terminal state fails it with the record's reason. That door needs the
+server's operation routes, an applied cluster and an actor with `maintain`,
+which the corpus conformance server has not, so a corpus case with the step
+declares the engine target only and the served step is proven on a
+cluster-backed server by
+`crates/omnigraph-gqt-served/tests/gqt_served_optimize.rs`. A benchmark
+fixture recipe may end in the step: the optimized store is then a fixture of
+its own ([benchmarks](../../benchmarks/README.md)).
 
 A write's commit id can be bound for the rest of the case (RFC "Unpublished
 graph commits"): `--- bind commit $name`, an empty section directly after the
@@ -201,7 +230,9 @@ silently merged with its quoted twin. A YAML section body is the file text up
 to the next header with every line newline-terminated, so a block scalar that
 ends a body keeps the final line break the file shows. Each DST seed runs twice
 in fresh worker processes; completed assertion failures also replay and later
-seeds still run within the file budget. Matching replay of a failing graph
+seeds still run within the file budget. The two executions of a seed start
+together when a worker slot is free (`--jobs`, Run and reproduce), and the
+report keeps the order of one after the other. Matching replay of a failing graph
 assertion remains a failure unless it meets the explicit known-failure contract below.
 
 ## CSV fixtures and the load statement
@@ -691,6 +722,7 @@ expand $d Knows $e: mode indexed_scan
 filter reads [d.rank, e.rank]
 sort tiebreak [$d, $e]
 hydrate $d: columns [body]
+decision access_path $e: hash_join, from 1 rows id_lookup
 pass projection_pushdown
 not pass aggregate_pushdown
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
@@ -716,7 +748,7 @@ exactly those columns of `$d` by row address above the root limit (pass
 `late_materialization`); the `scan` lines keep reading the logical plan, whose
 projection still lists them. `pass <name>` states that a named optimizer pass
 fired, `not pass <name>` that it did not. Projection/read lists are sets; identity keys and selection members
-are ordered lists. A mismatch prints the whole explain document.
+are ordered lists. A mismatch prints the run's profile rows, then the whole explain document.
 `aggregate <column>: <func>(<Type>) <accumulator> <overflow> -> <Type>`
 checks the named output's aggregate function, input type, accumulator,
 overflow rule and result type. Accumulators are `count`, `exact_integer`,
@@ -822,12 +854,25 @@ claims the strategy of every physical `AntiJoin` correlated on `$var` (a `not`,
 `exists`, `count` or aggregate block): `correlated` starts its inner tree from
 the outer rows, `key_set` runs it once from the block's own bounded binding
 (pass `anti_join_strategy`); it fails when no such block is in the physical
-plan or one took the other strategy. The `hash join` and `expand` lines take a
-trailing `ran <side>` (`hash join $e ran id_lookup`, `mode indexed_scan ran
-csr`): the side of the node's declared switch the run took, read from the
-execution report of the same run (the last attempt of the node's row, joined
-to the explain row by the node's `id`); it fails when the run recorded no
-side on that node or another side. A `scan <Type>[ as $var]: ranked
+plan or one took the other strategy. The `hash join`, `expand` and `anti join`
+lines take a trailing `ran <side>` (`hash join $e ran id_lookup`, `mode
+indexed_scan ran csr`, `anti join $p: key_set ran id_lookup`, whose sides are
+`sequential`, the block's outer scan read whole, and `id_lookup`, the rows of
+the block's keys fetched by id): the side of the node's declared switch the
+run took, read from the execution report of the same run (the last attempt of
+the node's row, joined to the explain row by the node's `id`); it fails when
+the run recorded no side on that node or another side. A `scan <Type>[ as $var]: sent <=
+<n>` line claims the work the selected scans did: the rows each sent in the
+run, summed over its attempts, read from the same execution report by the
+node's `id`, at most `n` (an attempt that never polled the scan sent no
+rows, so `sent <= 0` holds for a scan the run skipped); it fails when a
+scan sent more, when the run
+recorded no row count on it, or when the scan was not drained or the run did
+not say (a consumer that stopped early leaves a floor, not a count). A line
+that fails is the step's failure, which no `expect` form pins, so the failing
+directions live in the crate's unit test. It is the one line that
+sees a scan reading a whole type for an answer that needed a few rows, which
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -838,6 +883,38 @@ what acceptance checked of the plan, as the document's `validation` reports
 it; a failed planning step has no document and keeps its `expect error:`.
 Nothing is compared as rendered text, so a planner that reaches the same
 facts by another route keeps the case green.
+
+A `decision <pass> $var[ $var]: <choice>` line selects the records of the
+explain document's `decisions` that `<pass>` made for the named bindings (the
+destination binding of `access_path`, the source and destination of
+`expand_mode`, the binding of `late_materialization`, the correlation binding
+of `anti_join_strategy`) and claims what each chose: `hash_join` or
+`id_lookup`, `csr` or `indexed_scan`, `late` or `early`, `key_set` or
+`correlated`. It fails when the document records no such decision, which is
+how a choice no cost rule made reads: a pinned traversal mode writes no
+record. `early` leaves no node of its own in the plan, so this line is its
+only claim; on a `correlated` block it tells a priced one from a block with
+no `key_set` form, which has no record.
+
+A trailing `, from <n> rows <choice>` on a `decision` line (its words
+separated by any whitespace, as every plan line's are) reads the
+`decision` rows of the same run's profile: the run counted `<n>` rows for the
+node the decision's row estimate stands for, read to its end, and from them
+the pass's rule chooses `<choice>`. It fails when the profile holds no such
+row (an `anti_join_strategy` decision, a node the run did not poll), when the
+node was not read to its end, or when the rows or the choice differ.
+
+Every successful inspected query also holds the document's `decisions` to its
+own physical plan, without a plan section: every `HashJoin`, every `Expand`
+that lists an alternative, every hydrated binding and every `key_set` block
+has a record with its choice (an `Expand`'s also with its
+`frontier_estimate`), and no more records than nodes; every record stands on
+such a node, on an id-lookup scan or on a `correlated` block, with that
+node's input as its `rows_of`, an `early` one on the scan of its binding; and
+every `rows_of` has a row in the execution report. The second arm of an `rrf`
+plan is a copy of the first, so one record stands for both arms' nodes and
+names the first arm's. A record that breaks one is the step's failure, so
+the failing directions live in the crate's unit test.
 
 A nearest ranked-scan line may end in `diagnostics present`, for example
 `scan Doc as $d: ranked nearest fetch 3 diagnostics present`. Every selected
@@ -942,6 +1019,40 @@ load write: overwrite fragments
 load executed: partitions 1 rows 2
 ```
 
+## Request expectations
+
+A step may end with an `--- expect requests` section, after its own expect
+sections: the store requests the step may make, one line per pattern,
+`<pattern> <= <N>` for at most `N` and `<pattern> = <N>` for exactly `N`,
+where the pattern is `total`, a class as the `--measure` ledger spells it
+(`<realm>_<kind>.<verb>`, `manifest_meta.put`), or a class prefix ending in
+`*` (`table_*`). A pattern is checked for its shape alone: a class the ledger
+never spells counts 0, so a misspelt class holds under `<=` and under `= 0`
+and fails under `= N`; `*` is every class, the same number as `total`. A `=`
+line fails on fewer requests as on more, so it is for
+a count that is a fact of the step and equal on every seed; a `<=` line is a
+threshold. The runner measures the case whether or not `--measure`
+was given, counts the step's requests under its own label once it ends, and
+fails the step naming every line it breaks and the classes it made. The
+counts are replay-compared evidence, so a line holds or fails the same on
+both runs of a seed. The section bounds one step: it is refused inside a loop,
+directly after one, and after a concurrent block, whose sessions' requests
+are in the block's detail. It runs under DST environments alone, where the
+ledger is: the section needs the `request ledger` capability, which the
+`capabilities` table of `omnigraph-gqt --grammar` gives to `omnigraph-engine-dst`
+alone, so a run that selects a direct engine or a server environment is
+refused before any worker, naming the step and what the route offers.
+
+```text
+--- mutate
+query add() { insert Person { name: "carol" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total <= 15
+table_data.put = 1
+manifest_* <= 8
+```
+
 ## Reference comparison
 
 A query step may end with `--- expect same as v1`, directly after its
@@ -980,6 +1091,7 @@ cargo test -p omnigraph-gqt --test gq_logic_tests v2/planner/
 cargo test -p omnigraph-gqt --test gq_logic_tests -- --test-threads=2
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --target omnigraph-engine-dst --storage in-memory-object-store --seed 42
+cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --jobs 1
 cargo run --bin omnigraph-gqt -- --replay ../../target/gqt-artifacts/invocation-EXAMPLE.json
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --trace
@@ -1043,6 +1155,20 @@ GQT operations, observations and assertion evidence, every decision seam
 crossing, plus available `omnigraph` tracing spans and events from all
 worker threads. This is a diagnostic stream, not a complete graph history or
 a lineage oracle.
+
+`--artifacts <dir>` also keeps, for every inspected query step of every
+attempt, the step's explain document and the same run's profile rows as one
+JSON file, `<dir>/documents/<stem>/attempt-<n>/<seq>-step-<ordinal>.json`,
+with the keys `step`, `query`, `explain` and `profile`; the sequence counts
+the attempt's documents in run order, so a looped step's generations stay
+apart. The file is written before the step's expectations are read, so a
+failing step leaves one too, and the attempt names its directory in the
+invocation report (`documents`). Without `--artifacts` no document is
+written. A document the worker could not write is a `documents_failed` line,
+`<file>: <reason>`, of that attempt's worker report, outside the replay
+comparison as the measurements are, so a directory the file system refuses
+fails no step and leaves the two runs of a seed agreeing; `--replay` writes no
+documents and carries no such line.
 
 Every line is one flat JSON object: `idx`, `kind`, the columns of that kind,
 and from the first `operation` on the step the runner began last as `step`,
@@ -1246,6 +1372,31 @@ seeded Tokio refuses any selected DST environment. The required GQT CI context
 owns both this unavailable-build check and the entire configured corpus; Test
 Workspace explicitly excludes this separately tested package.
 
+`--jobs <n>` is the number of worker processes the runner keeps in flight, a
+positive integer given once; unless given it is the machine's available
+parallelism, the corpus test's count. At 1 every execution runs on its own,
+in declared order; from 2 a DST seed's two executions start together, and no
+value starts more, since the runner takes its cases one after another. A
+harness that already runs several runner processes at once passes `--jobs 1`,
+or each of them starts two workers on the shared machine. At every value the
+report follows the declared order: attempts are recorded in that order, and
+a second execution in flight when the first ends in a worker error is
+killed, reaped and reported not run. What can differ is how long the
+executions take, and with it an outcome that depends on wall time. Each
+worker starts with the file budget left at its own dispatch, so two
+executions that overlap spend the budget once: a case whose executions fit
+the budget only when they overlap times out at 1 and finishes from 2. Two
+executions at once also share the machine, so a case that depends on wall
+time (a concurrent block that ends as starved, a budget with little room)
+can end differently from 2, and `--jobs 1` is the run to compare against.
+Under `--trace` the
+executions run one after the other at any value, since a trace file is made
+when its worker starts. The corpus test takes no such flag: it has as many
+worker slots as the machine has available parallelism, a case in flight holds
+one, and a second execution starts beside the first only on a spare one, so
+`--test-threads` at the CPU count leaves no spare and at half of it runs
+every seed's two executions together.
+
 The supervisor freezes the case bytes and selection before graph setup. Workers
 consume that input rather than reopening the case. The executable digest and a
 build-time source revision/content digest bind reproduction to the tested build.
@@ -1253,7 +1404,9 @@ Each worker verifies those identities. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace
-`target/gqt-artifacts/` and prints its path and replay command. Reports include
+`target/gqt-artifacts/` and prints its path and replay command; the corpus
+test prints them, and a DST seed's `replay matched` line, for a failing case
+alone, so a green run of the corpus is one line per case. Reports include
 frozen inputs, environment/seed/attempt attribution, assertion evidence,
 executed Arrow column types and rows, mutation counts, fault delivery, lifetime
 events and DST main snapshots. Failed assertions retain actual evidence too.
@@ -1265,7 +1418,8 @@ Case input, worker reports and the terminal summary each have a 16 MiB limit.
 Observation collection also has a 100000-event limit; exceeding a bound fails
 explicitly. Missing or unwritable reports fail the invocation. The file timeout
 covers preflight and all selected worker attempts; overdue workers are killed
-and reaped within a separate 250 ms containment allowance. Failure to confirm
+and reaped within a separate 250 ms containment allowance, one allowance for a
+seed's two executions when both are in flight. Failure to confirm
 containment stops further dispatch and retains the worker context. Remaining
 attempts are accounted for when execution cannot continue. The supervisor uses
 synchronous local-file reads and report writes; these host I/O operations are
@@ -1287,6 +1441,24 @@ worker environment, and replay uses the recorded value. An input without the
 field means `v2`. Engine input is covered by the report's input digest, and
 the executable and source identity checks still apply. Any other value, `v1`
 and non-UTF-8 values included, produces an `invalid_case` report before
+workers start, including on replay.
+
+`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
+worker installs on the engine's publisher seam before it opens a graph: `off`,
+empty or unset for none, so every coordinator holds the `__manifest` publisher
+alone; `forwarder` for a publisher in front of it that hands every call on, so
+the store is written exactly as under `off`. It is an input of the runner and
+not a setting: a case cannot `set` it.
+
+Invocation reports freeze a value other than `off` in the worker input, and
+replay uses the recorded value; an input without the field means `off`, so the
+input digest of an `off` run is unchanged. Under `forwarder` each worker report
+carries one `second_publisher` evidence row with the value and the count of
+graph publications made through the forwarder, and a case whose inline seed
+loaded rows fails with `environment_changed` when that count is zero. A served
+case is refused: its executions reach the engine through a server's routes,
+and no count is defined for them. So is a case run in process. Any other
+value, non-UTF-8 values included, produces an `invalid_case` report before
 workers start, including on replay.
 
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine

@@ -372,10 +372,12 @@ pub(crate) fn command_write_scope(command: &Command) -> Option<WriteScope<'_>> {
         Command::Blob {
             command: BlobCommand::Put { branch, .. } | BlobCommand::Clear { branch, .. },
         } => Some(WriteScope::Branch(branch.as_deref().unwrap_or("main"))),
-        Command::Index { command } => Some(WriteScope::Branch(match command {
-            IndexCommand::Build(args) => &args.branch,
-            IndexCommand::Rebuild(args) => &args.branch,
-        })),
+        Command::Index { command } => match command {
+            IndexCommand::Build(args) => Some(WriteScope::Branch(&args.branch)),
+            IndexCommand::Rebuild(args) => Some(WriteScope::Branch(&args.branch)),
+            // A read of index state names no write scope.
+            IndexCommand::Status(_) => None,
+        },
         Command::RebuildFullTextIndexes(args) => Some(WriteScope::Branch(&args.branch)),
         Command::Init(_)
         | Command::Schema {

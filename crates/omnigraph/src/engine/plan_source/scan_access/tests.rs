@@ -434,7 +434,7 @@ fn expression_guard_rejects_stable_and_volatile_functions() {
 }
 
 #[tokio::test]
-async fn first_scalar_parser_and_direct_exact_prefilter_follow_lance() {
+async fn first_matching_scalar_parser_and_direct_exact_prefilter_follow_lance() {
     for format in [LanceFileVersion::Legacy, LanceFileVersion::V2_2] {
         let (_dir, mut ds) = fixture(format).await;
         ds.drop_index("nullable_probe").await.unwrap();
@@ -465,7 +465,7 @@ async fn first_scalar_parser_and_direct_exact_prefilter_follow_lance() {
             .map(|i| i.name.as_str())
             .collect();
         assert_eq!(tags, ["tag_fts", "tag_btree"]);
-        check(
+        let access = check(
             &ds,
             ident("nullable").eq(lit("a_b0")),
             true,
@@ -474,10 +474,22 @@ async fn first_scalar_parser_and_direct_exact_prefilter_follow_lance() {
                 rows: &[0],
                 residual: false,
                 recheck: false,
-                coverage: &[],
+                coverage: &ds
+                    .fragments()
+                    .iter()
+                    .map(|f| f.id as u32)
+                    .collect::<Vec<_>>(),
             },
         )
         .await;
+        assert!(
+            matches!(
+                access,
+                ScanAccess::IndexProbe { query: IndexQuery::Search { ref index, .. }, .. }
+                    if index == "tag_btree"
+            ),
+            "{access:?}"
+        );
         ds.create_index(
             &["text"],
             IndexType::Inverted,

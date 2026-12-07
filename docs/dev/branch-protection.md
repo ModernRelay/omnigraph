@@ -100,7 +100,7 @@ durations), so
 requiring the suite adds runner minutes and, per entry, only the time by
 which it outruns the other blocking jobs; in return a red suite can no
 longer land. `V5 ↔ V10
-Format Fence`, both `RustFS S3 Integration` shards and `Azurite Azure
+Format Fence`, the `RustFS S3 Integration` shards and `Azurite Azure
 Integration` stay reporting contexts outside the gate: the queue merges on
 the required contexts alone, so the merger clicks **Merge when ready** only
 after they have reported on the pull request and none is red. All of them run

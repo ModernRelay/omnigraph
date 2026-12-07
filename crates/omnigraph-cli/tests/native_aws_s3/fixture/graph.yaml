@@ -1,0 +1,13 @@
+version: 1
+groups:
+  operators: [qualifier]
+rules:
+  - id: data
+    allow:
+      actors: {group: operators}
+      actions: [read, change, schema_apply, maintain, invoke_query]
+  - id: branch
+    allow:
+      actors: {group: operators}
+      actions: [branch_create, branch_claim]
+      target_branch_scope: any

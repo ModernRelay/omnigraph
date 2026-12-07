@@ -572,12 +572,11 @@ declares where it applies it: before scoring (Lance's prefilter) only under
 the recorded full full-text coverage of the property, where Lance scores
 every row from the index's statistics and the filter changes no score;
 after scoring (Lance's postfilter, `prefilter(false)`) otherwise, which is
-eligibility above search. Lance scores fragments no full-text segment covers
-flat from statistics over the rows its prefilter admits, so filtering
-before scoring there changed BM25 scores; the step 2a regression
-`cases/v2/bm25_score_ignores_a_filter_over_an_unindexed_fragment.gqt` and the
-Lance guard `fts_prefilter_changes_unindexed_scores_and_postfilter_keeps_them`
-pin both facts.
+eligibility above search. At adoption, filtering before scoring on uncovered
+rows changed their BM25 scores. With Lance 15, the regression
+`cases/v2/bm25_score_ignores_a_filter_over_an_unindexed_fragment.gqt` keeps
+the graph contract, and `fts_prefilter_and_postfilter_preserve_scores_on_unindexed_rows`
+records the native term-query behavior.
 
 Projection carriers are internal columns, not returned fields. The outer
 visible projection may be implemented by a checked output-schema mapping,

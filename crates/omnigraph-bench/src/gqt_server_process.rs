@@ -1,8 +1,10 @@
-//! The `omnigraph-server` a `reset: rebuild` repetition runs against: an
-//! empty cluster applied by the product's `omnigraph`, the server started
-//! over it on a loopback port of its own, and its stop, which reaps it for
-//! its peak resident set. Nothing here is inside a measured interval.
+//! The `omnigraph-server` the bench starts itself: a cluster applied onto an
+//! empty root by the product's `omnigraph` (the frozen cluster root, built
+//! once), the server started on a root on a loopback port of its own, over a
+//! base when the root is a repetition's clone root, and its stop, which reaps
+//! it for its peak resident set. Nothing here is inside a measured interval.
 
+use crate::executable::Executable;
 use crate::gqt_runner::{block_on_own_thread, output_within};
 use crate::gqt_supervisor::wait4_nonblocking;
 use crate::runner::{RunnerError, RunnerResult};
@@ -83,13 +85,15 @@ impl Default for ServerDeadlines {
 
 /// Writes the source of a cluster serving one graph, `graph`, under
 /// `schema`, with every actor of `actors` allowed to read, write, branch and
-/// handle unpublished commits on any branch.
+/// handle unpublished commits on any branch. Returns the declaration, the
+/// three files by name and text, which the store digests into the frozen
+/// cluster root's key.
 pub(crate) fn write_cluster_config(
     directory: &Path,
     graph: &str,
     schema: &str,
     actors: &[String],
-) -> RunnerResult<()> {
+) -> RunnerResult<Vec<(&'static str, String)>> {
     let policy = format!(
         "version: 1\ngroups:\n  bench: [{}]\nprotected_branches: []\nrules:\n  - id: rows\n    allow:\n      actors: {{ group: bench }}\n      actions: [read, change]\n      branch_scope: any\n  - id: branches\n    allow:\n      actors: {{ group: bench }}\n      actions: [branch_create, branch_delete, branch_merge, commit_publish, commit_drop]\n      target_branch_scope: any\n",
         actors.join(", ")
@@ -97,16 +101,17 @@ pub(crate) fn write_cluster_config(
     let cluster = format!(
         "version: 1\nmetadata:\n  name: omnigraph-bench\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  {graph}:\n    schema: ./schema.pg\npolicies:\n  bench:\n    file: ./bench.policy.yaml\n    applies_to: [{graph}]\n"
     );
-    for (name, text) in [
-        ("schema.pg", schema),
-        ("bench.policy.yaml", policy.as_str()),
-        ("cluster.yaml", cluster.as_str()),
-    ] {
+    let declaration = vec![
+        ("schema.pg", schema.to_owned()),
+        ("bench.policy.yaml", policy),
+        ("cluster.yaml", cluster),
+    ];
+    for (name, text) in &declaration {
         let path = directory.join(name);
         std::fs::write(&path, text)
             .map_err(|e| apply_failed(format!("{}: {e}", path.display())))?;
     }
-    Ok(())
+    Ok(declaration)
 }
 
 fn apply_failed(message: String) -> RunnerError {
@@ -121,8 +126,8 @@ fn stop_failed(message: String) -> RunnerError {
     RunnerError::new("server_stop_failed", message)
 }
 
-fn child_command(program: &Path, environment: &[(String, String)]) -> Command {
-    let mut command = Command::new(program);
+fn child_command(program: &Executable, environment: &[(String, String)]) -> Command {
+    let mut command = program.command();
     command
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)));
@@ -142,7 +147,7 @@ pub(crate) fn cluster_uri(root: &Path) -> RunnerResult<String> {
 /// under `environment` alone. The apply must converge and release its
 /// admission; a lock it leaves is named and never broken here.
 pub(crate) fn apply_cluster(
-    product: &Path,
+    product: &Executable,
     config: &Path,
     root: &ServerRoot,
     actor: &str,
@@ -159,7 +164,7 @@ pub(crate) fn apply_cluster(
     let output = output_within(command, deadline).map_err(|e| {
         apply_failed(format!(
             "could not run `{} cluster apply`: {e}",
-            product.display()
+            product.path().display()
         ))
     })?;
     let receipt: serde_json::Value =
@@ -170,18 +175,32 @@ pub(crate) fn apply_cluster(
     {
         return Err(apply_failed(format!(
             "`{} cluster apply` onto {root} exited {} without a converged receipt; stdout: {}; stderr: {}",
-            product.display(),
+            product.path().display(),
             output.status,
             String::from_utf8_lossy(&output.stdout).trim(),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    require_released(product, root, environment, deadline, "the converged apply")
+}
+
+/// Refuses a `root` whose admission `who` left held: the lock file of a local
+/// root, or the lock the product's `cluster status` reports on a bucket. A
+/// server cannot start over a held lock, and a frozen cluster root is frozen
+/// only once nothing holds it.
+pub(crate) fn require_released(
+    product: &Executable,
+    root: &ServerRoot,
+    environment: &[(String, String)],
+    deadline: Duration,
+    who: &str,
+) -> RunnerResult<()> {
     let held = match root {
         ServerRoot::Local(path) => {
             let lock = path.join(CLUSTER_LOCK);
             let held = lock.try_exists().map_err(|e| {
                 apply_failed(format!(
-                    "could not tell whether the converged apply left its admission at {}: {e}",
+                    "could not tell whether {who} left its admission at {}: {e}",
                     lock.display()
                 ))
             })?;
@@ -192,7 +211,7 @@ pub(crate) fn apply_cluster(
     };
     if let Some(held) = held {
         return Err(apply_failed(format!(
-            "the converged apply left its admission at {held}; a server cannot start over a held lock"
+            "{who} left its admission at {held}; a server cannot start over a held lock"
         )));
     }
     Ok(())
@@ -202,7 +221,7 @@ pub(crate) fn apply_cluster(
 /// admission is released. An object store keeps the lock's key after a
 /// release, so the key being there says nothing.
 fn reported_lock(
-    product: &Path,
+    product: &Executable,
     root: &ServerRoot,
     environment: &[(String, String)],
     deadline: Duration,
@@ -215,7 +234,7 @@ fn reported_lock(
     let output = output_within(command, deadline).map_err(|e| {
         apply_failed(format!(
             "could not run `{} cluster status`: {e}",
-            product.display()
+            product.path().display()
         ))
     })?;
     let status: serde_json::Value =
@@ -225,7 +244,7 @@ fn reported_lock(
         Some(serde_json::Value::String(lock)) if output.status.success() => Ok(Some(lock.clone())),
         _ => Err(apply_failed(format!(
             "`{} cluster status` of {root} exited {} without a lock reading; stdout: {}; stderr: {}",
-            product.display(),
+            product.path().display(),
             output.status,
             String::from_utf8_lossy(&output.stdout).trim(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -254,11 +273,15 @@ pub(crate) struct StoppedServer {
 impl ServerProcess {
     /// Starts `binary` over the cluster at `root` on a loopback port the system
     /// picks, `tokens` its actor-to-token map, and waits until `GET /readyz`
-    /// reports no graph loading. A server of another commit is then refused.
+    /// reports no graph loading. With `base`, `root` is an empty clone root
+    /// and the server reads the cluster and its graph through the frozen
+    /// cluster root at `base` (`--base`). A server of another commit is then
+    /// refused.
     pub(crate) fn start(
-        binary: &Path,
+        binary: &Executable,
         product_commit: Option<&str>,
         root: &ServerRoot,
+        base: Option<&ServerRoot>,
         tokens: &[(String, String)],
         environment: &[(String, String)],
         logs: &Path,
@@ -279,23 +302,25 @@ impl ServerProcess {
         let scratch = logs.join("tmp");
         std::fs::create_dir(&scratch)
             .map_err(|e| start_failed(format!("{}: {e}", scratch.display())))?;
-        let cluster = match root {
-            ServerRoot::Local(path) => cluster_uri(path)?,
-            ServerRoot::S3(uri) => uri.clone(),
+        let uri_of = |root: &ServerRoot| match root {
+            ServerRoot::Local(path) => cluster_uri(path),
+            ServerRoot::S3(uri) => Ok(uri.clone()),
         };
         let mut command = child_command(binary, environment);
+        command.arg("--cluster").arg(uri_of(root)?);
+        if let Some(base) = base {
+            command.arg("--base").arg(uri_of(base)?);
+        }
         command
-            .arg("--cluster")
-            .arg(cluster)
             .args(["--bind", "127.0.0.1:0"])
             .env(BEARER_TOKENS, serde_json::Value::Object(tokens).to_string())
             .env("TMPDIR", &scratch)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr));
-        let mut child = command
-            .spawn()
-            .map_err(|e| start_failed(format!("could not spawn {}: {e}", binary.display())))?;
+        let mut child = command.spawn().map_err(|e| {
+            start_failed(format!("could not spawn {}: {e}", binary.path().display()))
+        })?;
         let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
         let piped = child.stdout.take();
         let (address, listening) = mpsc::channel();
@@ -323,8 +348,8 @@ impl ServerProcess {
             logs: files,
             reaped: false,
         };
-        server.await_ready(&listening, binary, deadline)?;
-        server.check_build(binary, product_commit)?;
+        server.await_ready(&listening, binary.path(), deadline)?;
+        server.check_build(binary.path(), product_commit)?;
         Ok(server)
     }
 

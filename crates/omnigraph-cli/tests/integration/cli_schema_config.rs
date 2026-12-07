@@ -102,6 +102,7 @@ fn clap_exit_status_survives_closed_output() {
 /// A failure the CLI cannot deliver keeps the exit its outcome chose: a write
 /// whose receipt meets a closed stdout may have committed, so it exits 2,
 /// never the 1 that says nothing changed; a read still exits 1.
+#[cfg(unix)]
 #[test]
 fn an_undelivered_failure_keeps_its_exit() {
     use std::os::fd::OwnedFd;

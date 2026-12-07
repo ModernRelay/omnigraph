@@ -177,7 +177,7 @@ impl StateLockGuard {
         self.lock.lock_id()
     }
 
-    /// V2 admission must survive cancellation and process abandonment. Only
+    /// Writer admission must survive cancellation and process abandonment. Only
     /// an explicit, settled release may remove its persisted exclusion.
     pub(crate) fn hold_on_drop(&mut self) {
         self.release_on_drop = false;
@@ -242,7 +242,10 @@ impl Drop for StateLockGuard {
         }
         match self.kind {
             kind if !kind.is_object_store() => {
-                let path = self.uri.trim_start_matches("file://");
+                let Ok(local) = omnigraph_storage::LocalRoot::parse_as_written(&self.uri) else {
+                    return;
+                };
+                let path = local.as_path();
                 let still_owned = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|text| StateLockFile::parse(&text).ok())
@@ -974,7 +977,9 @@ mod tests {
     #[tokio::test]
     async fn a_local_lock_is_never_taken_over_issue_1067() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let lock_path = dir.path().join("__cluster/lock.json");
@@ -1005,7 +1010,9 @@ mod tests {
     #[tokio::test]
     async fn state_lock_is_exclusive_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let root = format!("file://{}", dir.path().display());
+        let root = omnigraph_storage::LocalRoot::from_path(dir.path())
+            .unwrap()
+            .to_file_uri();
         let storage = storage_handle_for_uri(&root).unwrap();
         let lock_uri = format!("{root}/__cluster/lock.json");
         let guard = match acquire_state_lock(

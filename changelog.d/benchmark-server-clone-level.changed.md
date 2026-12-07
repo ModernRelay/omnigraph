@@ -1,0 +1,1 @@
+- With `--store` and a spawned server, `omnigraph-bench run` loads the fixture once. Each repetition starts its server on a fresh shallow clone of that cluster root.

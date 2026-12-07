@@ -1378,7 +1378,7 @@ fn keep_orphans(orphans: &mut Vec<(Position, Violation)>, report: Report) {
 /// The evaluator's row-local value judgment of one batch: every violated
 /// constraint with its declaration index and first violating row, `@range`
 /// and `@check` then enum membership on a node, enum membership on an edge.
-fn value_check(
+pub(crate) fn value_check(
     table: &str,
     type_name: &str,
     catalog: &Catalog,

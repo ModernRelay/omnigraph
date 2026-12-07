@@ -2,6 +2,8 @@
 //! adapter records the actual requests and injects lost acknowledgements only
 //! after the backend committed them; no production failpoint substitutes for
 //! an uncertain storage response.
+#[path = "bootstrap_fault_tests/admission_stamps.rs"]
+mod admission_stamps;
 use super::*;
 use omnigraph_storage::{
     ListDirBounds, ObjectStorageAdapter, Result as StorageResult, StorageAdapter,
@@ -29,6 +31,8 @@ enum Point {
     StateCreate,
     StateAccepted,
     StateTerminal,
+    LedgerStamp,
+    OperationsStamp,
     Claim,
     Release,
 }
@@ -46,6 +50,7 @@ struct Controlled {
     writes: Mutex<Vec<Write>>,
     forbidden_calls: AtomicUsize,
     fault: Mutex<Option<(Point, Fault)>>,
+    stamps: Mutex<admission_stamps::StampRequests>,
     committed: Notify,
     claim_barrier: Mutex<Option<Arc<Barrier>>>,
     claim_attempts: AtomicUsize,
@@ -59,6 +64,7 @@ impl Controlled {
             writes: Mutex::default(),
             forbidden_calls: AtomicUsize::new(0),
             fault: Mutex::default(),
+            stamps: Mutex::default(),
             committed: Notify::new(),
             claim_barrier: Mutex::default(),
             claim_attempts: AtomicUsize::new(0),
@@ -110,6 +116,11 @@ impl Controlled {
             }
         };
         match fault {
+            Some(Fault::LostResponse)
+                if matches!(point, Some(Point::LedgerStamp | Point::OperationsStamp)) =>
+            {
+                Err(admission_stamps::unresolved())
+            }
             Some(Fault::LostResponse) => Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "injected response lost after backend commit",
@@ -258,6 +269,12 @@ impl StorageAdapter for Controlled {
     }
 
     async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
+        if self.holds_heartbeat(uri) {
+            std::future::pending::<()>().await;
+        }
+        if uri.ends_with(crate::CLUSTER_OPERATIONS_FILE) {
+            self.race_first_create(uri).await?;
+        }
         let created = self
             .inner
             .write_text_if_absent(self.key(uri), contents)
@@ -281,6 +298,21 @@ impl StorageAdapter for Controlled {
         expected: &str,
     ) -> StorageResult<Option<String>> {
         let predecessor = self.inner.read_text_versioned(self.key(uri)).await?;
+        let point = if uri.ends_with(CLUSTER_STATE_FILE)
+            && serde_json::from_str::<serde_json::Value>(&predecessor.0).unwrap()["admission_stamp"]
+                != serde_json::from_str::<serde_json::Value>(contents).unwrap()["admission_stamp"]
+        {
+            Some(Point::LedgerStamp)
+        } else if uri.ends_with(crate::CLUSTER_OPERATIONS_FILE) {
+            Some(Point::OperationsStamp)
+        } else {
+            Self::point(uri, contents, true)
+        };
+        if uri.ends_with(CLUSTER_STATE_FILE) {
+            self.hold_acceptance(contents, expected).await;
+        }
+        self.intercept_stamp(point, uri, &predecessor.0, expected)
+            .await?;
         if uri.ends_with("/__cluster/lock.json") {
             self.claim_attempts.fetch_add(1, Ordering::SeqCst);
             let barrier = self.claim_barrier.lock().unwrap().clone();
@@ -303,7 +335,7 @@ impl StorageAdapter for Controlled {
                 expected_version: Some(expected.into()),
                 predecessor: Some(predecessor),
             });
-            self.after_commit(Self::point(uri, contents, true)).await?;
+            self.after_commit(point).await?;
         }
         Ok(version)
     }
@@ -501,7 +533,7 @@ async fn clean_release_and_concurrent_reacquisition_keep_delayed_writes_harmless
     let (_, _, owner) = claim_in_store(&store, &receipt).await.unwrap().into_parts();
     let owner = owner.unwrap();
     let old_id = owner.lock_id().to_owned();
-    let state = adapter.read(CLUSTER_STATE_FILE).await;
+    let previous_state = adapter.read(CLUSTER_STATE_FILE).await;
     assert!(store.release_settled("not-the-owner").await.is_err());
     owner.release_after_settlement().await.unwrap();
     let released = adapter.read(CLUSTER_LOCK_FILE).await;
@@ -546,6 +578,14 @@ async fn clean_release_and_concurrent_reacquisition_keep_delayed_writes_harmless
     };
     assert_ne!(next.lock_id(), old_id);
     next.validate_serving().unwrap();
+    let state = adapter.read(CLUSTER_STATE_FILE).await;
+    let mut expected: serde_json::Value = serde_json::from_str(&previous_state).unwrap();
+    assert_eq!(expected["admission_stamp"]["generation"], 2);
+    expected["admission_stamp"] = serde_json::json!({"lock_id": next.lock_id(), "generation": 3});
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&state).unwrap(),
+        expected
+    );
     let current = adapter.read(CLUSTER_LOCK_FILE).await;
     for write in old_writes {
         if let Some(expected) = write.expected_version {

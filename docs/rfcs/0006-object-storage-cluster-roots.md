@@ -7,7 +7,7 @@ implementation: complete
 authors:
   - OmniGraph maintainers
 created: 2026-06-10
-updated: 2026-08-23
+updated: 2026-11-29
 discussion: null
 supersedes: []
 superseded_by: []
@@ -16,10 +16,17 @@ blocked_on: []
 
 # RFC 0006: Object-storage cluster roots
 
+> **RFC 2026-11-29 disposition:**
+> [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-2-a-name-is-never-used-twice)
+> makes the ledger record the root of each graph incarnation. Historical:
+> deriving every graph root from its public ID in Layout, Serving and
+> operations, invariant 3 and Alternatives. Current: one cluster storage root
+> and backend for the ledger and managed graphs.
+
 ## Summary
 
 A cluster has one storage root for its applied state, catalog objects, recovery
-and approval records, and derived graph roots. The root may be a local path,
+and approval records, and managed graph roots. The root may be a local path,
 `file://` URI, `s3://bucket/prefix`, or `az://container/prefix`. Cluster control
 objects and Lance graph datasets use the same normalized backend configuration,
 so an object-storage cluster does not split authority between a local control
@@ -69,12 +76,13 @@ The applied root owns these logical areas:
 <root>/
 ├── __cluster/                 applied state, lock, approvals, recovery,
 │   └── resources/             content-addressed catalog payloads
-└── graphs/<graph-id>.omni/    one derived graph root per declaration
+└── graphs/                    managed graph roots
 ```
 
-The exact internal filenames and schemas may evolve behind their versioned
-readers. The stable contract is that graph roots derive from the cluster root
-and graph ID; callers do not maintain a second graph-location registry.
+The earlier layout derives `graphs/<id>.omni` from the graph ID. When
+the ledger gains recorded roots, conversion records each existing path in
+place. A newly declared graph gets `graphs/<id>.<incarnation>.omni`, even
+when it reuses a deleted graph's ID. The ledger records that path at creation.
 
 ### Storage semantics
 
@@ -97,7 +105,7 @@ re-observation at every multi-object boundary.
 root and serves only that revision. It never treats the operator's desired
 files as served authority. Cluster commands may use a configuration directory
 or the configured storage root; direct maintenance resolves
-`--cluster <root> --graph <id>` to the derived graph root.
+`--cluster <root> --graph <id>` according to the ledger version and layout above.
 
 The root is a rendezvous point, not distributed writer fencing. Deployments
 must still obey the documented single-writer-process boundary or provide the
@@ -109,7 +117,9 @@ Azure process must run through `omnigraph-azure-admission`.
 1. Applied state, not desired configuration, is the server's authority.
 2. Cluster control objects and graph datasets resolve through one backend
    configuration for a given root.
-3. A graph root is derived from the cluster root and stable graph ID.
+3. A managed graph lives under its cluster's `graphs/` prefix. At the
+   ledger version that records roots, its declaration identifies the exact
+   root for that incarnation.
 4. Control-object writes are never acknowledged before their complete object is
    durable and visible.
 5. Multi-object actions remain explicit recovery protocols; no backend is
@@ -138,6 +148,14 @@ root shape.
 - **Give cluster state a backend unrelated to graph storage.** Deferred. It
   adds bootstrap, credential, failure, and recovery surfaces without a current
   requirement.
-- **Infer a cluster root from any graph URI.** Rejected. Only the canonical
-  `graphs/<id>.omni` layout proves that relationship; arbitrary standalone
+- **Infer a cluster root from any graph URI.** Rejected. The earlier layout
+  recognizes `graphs/<id>.omni`. Under the recorded-root layout, the ledger
+  establishes which incarnation a declaration names. Arbitrary standalone
   graphs must not trigger storage probes or silent retargeting.
+
+## Decision log
+
+2026-11-29: The accepted recovery RFC replaces the ID-derived root in
+Layout, direct maintenance, invariant 3 and the graph URI alternative.
+Conversion preserves the existing paths. Recording a fresh root at each
+later creation keeps a late delete for an old graph away from its successor.

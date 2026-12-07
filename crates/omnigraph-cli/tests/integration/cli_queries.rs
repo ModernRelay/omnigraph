@@ -87,6 +87,68 @@ fn listed_names(output: &std::process::Output) -> Vec<String> {
 
 const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
 
+const AGE_OF: &str =
+    "query age_of($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+
+/// The age the served graph holds for `name`.
+fn served_age(server: &TestServer, name: &str) -> Value {
+    let result = parse_stdout_json(&output_success(
+        served("query", server)
+            .arg("-e")
+            .arg(AGE_OF)
+            .arg("--params")
+            .arg(serde_json::json!({ "name": name }).to_string())
+            .arg("--json"),
+    ));
+    assert_eq!(result["row_count"], 1, "{result}");
+    result["rows"][0]["p.age"].clone()
+}
+
+/// A server started on an empty root with `--base` serves the base's graph,
+/// keeps a head-moving write under its own root, and leaves every file of the
+/// base as it was; a second root over the same base starts from the base again.
+#[test]
+fn a_server_over_a_clone_root_writes_nothing_into_its_base() {
+    let base = converged_loaded_cluster(STATEMENT_GRAPH_ID, None);
+    let before = tree_bytes(base.path());
+
+    let first = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(first.path(), base.path());
+    let seeded = served_age(&server, "Alice");
+    assert_ne!(
+        seeded, 77,
+        "the fixture's own age is not the one written below"
+    );
+    output_success(
+        served("mutate", &server)
+            .arg("-e")
+            .arg(SET_AGE)
+            .arg("--params")
+            .arg(r#"{"name":"Alice","age":77}"#),
+    );
+    assert_eq!(served_age(&server, "Alice"), 77);
+    server.stop();
+
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    for written in ["__clone/created", "__cluster/state.json"] {
+        assert!(
+            first.path().join(written).exists(),
+            "the clone root holds `{written}`"
+        );
+    }
+
+    let second = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(second.path(), base.path());
+    assert_eq!(
+        served_age(&server, "Alice"),
+        seeded,
+        "a second clone root starts from the base"
+    );
+}
+
 #[test]
 fn branch_statements_embedded_print_the_verb_lines() {
     let (_temp, graph) = loaded_graph();

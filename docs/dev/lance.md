@@ -1,6 +1,6 @@
 # Lance alignment
 
-**Pinned dependency:** unmodified crates.io Lance 13.0.0, complete package
+**Pinned dependency:** unmodified crates.io Lance 15.0.0, complete package
 family. Omnigraph does not vendor or patch Lance.
 **Purpose:** required upstream reading and the route to Omnigraph's
 compatibility fences
@@ -134,7 +134,7 @@ credentials, or storage fault tests.
 
 ## Current compatibility fences
 
-Omnigraph's deltas over stock Lance 13 are in
+Omnigraph's deltas over stock Lance 15 are in
 [Lance compatibility fences](lance-fences.md), one section per surface with
 its test owners. The rules an unrelated change breaks most easily:
 
@@ -144,8 +144,8 @@ its test owners. The rules an unrelated change breaks most easily:
 - Every graph-table write is a detached commit and stays the table's version
   for life; nothing replays it linearly
   ([detached commits](lance-fences.md#detached-commits)).
-- Stock `cleanup_old_versions` is never called: it does not trace detached
-  manifests, so it can delete files a retained snapshot needs
+- Stock `cleanup_old_versions` retains every detached version. Omnigraph
+  traces the graph snapshots that own those table versions and reclaims the rest
   ([cleanup](lance-fences.md#cleanup)).
 - Every `__manifest` publish is a strict overwrite with zero retries, the
   version CAS ([catalog publication](lance-fences.md#catalog-publication)).

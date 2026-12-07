@@ -1,5 +1,6 @@
 //! Direct, served, and explicitly selected managed cluster command workflows.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use serde_json::Value;
 use std::fs;
 
@@ -929,12 +930,22 @@ fn managed_lifecycle_delete_and_undo_send_exact_authority_targets() {
 }
 
 #[test]
-#[ignore = "nightly: two real 2 s managed poll intervals"]
+#[ignore = "nightly: real 2 s managed poll and retry intervals"]
 fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     let temp = tempdir().unwrap();
     let tombstone = lifecycle_envelope("delete", "running", "tombstoned");
     let api = lifecycle_fixture(vec![
         IntentReply::json(202, lifecycle_envelope("delete", "proposed", "requested")),
+        IntentReply {
+            status: 200,
+            headers: vec![("Content-Length".into(), "100".into())],
+            body: b"{".to_vec(),
+        },
+        IntentReply {
+            status: 502,
+            headers: vec![],
+            body: b"Bad gateway".to_vec(),
+        },
         IntentReply::json(200, tombstone.clone()),
     ]);
     write_managed_target(temp.path(), &api.origin);
@@ -955,11 +966,18 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     );
     assert_eq!(parse_stdout_json(&output), tombstone);
     assert!(String::from_utf8_lossy(&output.stderr).contains("undo deadline:"));
-    assert_eq!(api.workflow_requests()[0].body["retention_seconds"], 86400);
-    assert_eq!(
-        api.workflow_requests()[1].path,
-        "/v1/operations/operation-one"
-    );
+    let requests = api.workflow_requests();
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].body["retention_seconds"], 86400);
+    for read in &requests[1..] {
+        assert_control_request(
+            read,
+            "GET",
+            "/v1/operations/operation-one",
+            Value::Null,
+            None,
+        );
+    }
     api.assert_complete();
 
     let temp = tempdir().unwrap();
@@ -967,6 +985,7 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
     mismatched["data"]["incarnation"] = serde_json::json!("other-incarnation");
     mismatched["meta"]["incarnation"] = serde_json::json!("other-incarnation");
     let api = lifecycle_fixture(vec![
+        IntentReply::json(429, serde_json::json!({"type":"rate_limited"})),
         IntentReply::json(
             200,
             lifecycle_envelope("create", "running", "bootstrapping"),
@@ -990,12 +1009,49 @@ fn managed_lifecycle_wait_reports_tombstone_and_checks_every_poll_identity() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(parse_stdout_json(&output)["type"], "target_mismatch");
+    for read in api.workflow_requests() {
+        assert_control_request(
+            &read,
+            "GET",
+            "/v1/operations/operation-one",
+            Value::Null,
+            None,
+        );
+    }
     assert!(!temp.path().join(".omnigraph/context").exists());
     api.assert_complete();
 }
 
 #[test]
-#[ignore = "nightly: a real 1 s --timeout slept to the deadline"]
+fn managed_lifecycle_status_retries_only_transient_wait_reads_issue_1669() {
+    for (wait, status, kind, exit) in [
+        (false, 503, "temporarily_unavailable", 1),
+        (true, 401, "unauthenticated", 2),
+        (true, 403, "scope_missing", 2),
+        (true, 404, "operation_not_found", 2),
+    ] {
+        let temp = tempdir().unwrap();
+        let problem = serde_json::json!({"type":kind});
+        let api = lifecycle_fixture(vec![IntentReply::json(status, problem.clone())]);
+        write_managed_target(temp.path(), &api.origin);
+        let mut command = managed_fixture_command(temp.path(), &api.origin, "managed-test");
+        command
+            .current_dir(temp.path())
+            .env("OMNIGRAPH_CONTROL_TOKEN", "og_fixture_control")
+            .env("OMNIGRAPH_CONTROL_API", &api.origin)
+            .args(["cluster", "operation", "operation-one", "--json"]);
+        if wait {
+            command.args(["--wait", "--timeout", "5"]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(parse_stdout_json(&output), problem);
+        api.assert_complete();
+    }
+}
+
+#[test]
+#[ignore = "nightly: real managed poll and caller wait deadlines"]
 fn managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity() {
     let temp = tempdir().unwrap();
     let mut bad = lifecycle_envelope("create", "proposed", "provisioning");
@@ -1015,20 +1071,84 @@ fn managed_lifecycle_bad_acceptance_and_deadline_keep_recovery_identity() {
 
     let temp = tempdir().unwrap();
     let accepted = lifecycle_envelope("create", "proposed", "provisioning");
-    let api = lifecycle_fixture(vec![IntentReply::json(202, accepted.clone())]);
+    let mut unavailable = IntentReply::json(503, serde_json::json!({"type":"unavailable"}));
+    unavailable
+        .headers
+        .push(("Retry-After".into(), "60".into()));
+    let api = lifecycle_fixture(vec![
+        IntentReply::json(202, accepted.clone()),
+        unavailable.clone(),
+    ]);
     let output = managed_fixture_command(temp.path(), &api.origin, "managed-account")
         .current_dir(temp.path())
         .env("OMNIGRAPH_CONTROL_TOKEN", "og_fixture_control")
         .env("OMNIGRAPH_CONTROL_API", &api.origin)
-        .args(["cluster", "create", "new", "--timeout", "1", "--json"])
+        .args(["cluster", "create", "new", "--timeout", "3", "--json"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(5));
     assert_eq!(parse_stdout_json(&output), accepted);
     assert!(lifecycle_record(temp.path(), &api.origin, "accepted-lifecycle.json").exists());
-    assert_eq!(api.workflow_requests().len(), 1);
+    assert_control_request(
+        &api.workflow_requests()[1],
+        "GET",
+        "/v1/operations/operation-one",
+        Value::Null,
+        None,
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("last observed state: proposed (provisioning)"));
+    assert!(
+        diagnostic
+            .contains("cluster operation operation-one --wait with the same profile or target")
+    );
     api.assert_complete();
     assert_no_core_effects(temp.path());
+
+    for (api, last_path) in [
+        (
+            lifecycle_fixture(vec![unavailable]),
+            "/v1/operations/operation-one",
+        ),
+        // An auth response that arrives after the wait deadline must not
+        // replace the timeout or send an operation request.
+        (
+            IntentApiFixture::with_response_delay(
+                vec![IntentReply::json(
+                    401,
+                    serde_json::json!({"type":"unauthenticated"}),
+                )],
+                std::time::Duration::from_secs(3),
+            ),
+            "/v1/auth/session",
+        ),
+    ] {
+        let temp = tempdir().unwrap();
+        write_managed_target(temp.path(), &api.origin);
+        let output = managed_account_cli(temp.path(), &api.origin)
+            .args([
+                "operation",
+                "operation-one",
+                "--wait",
+                "--timeout",
+                "1",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        let expired = parse_stdout_json(&output);
+        assert_eq!(expired["type"], "wait_timeout");
+        assert_eq!(expired["operation_id"], "operation-one");
+        assert!(
+            expired["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cluster operation operation-one --wait")
+        );
+        assert_eq!(api.requests().last().unwrap().path, last_path);
+        api.assert_complete();
+    }
 }
 
 #[test]
@@ -1795,7 +1915,7 @@ fn managed_data_issue_633_explicit_targets_ignore_folder_context() {
                         "branch":"main", "base_branch":null, "branch_created":false,
                         "mode":"append", "nodes":[{"name":"Person", "entities_loaded":1}],
                         "edges":[], "total_entities":1, "actor_id":"legacy-actor", "commit":null,
-                        "embedding_generation":null
+                        "status":"published", "embedding_generation":null
                     })
                 };
                 let data = IntentApiFixture::graph(vec![IntentReply::json(200, reply)]);
@@ -3059,7 +3179,8 @@ fn cluster_apply_json_applies_query_and_policy() {
     let state: Value =
         serde_json::from_slice(&fs::read(temp.path().join("__cluster/state.json")).unwrap())
             .unwrap();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], 5);
+    assert!(state["admission_stamp"]["generation"].as_u64().unwrap() > 0);
     for resource in ["query.knowledge.find_person", "policy.base"] {
         assert_eq!(
             state["applied_revision"]["resources"][resource]["digest"],
@@ -3078,7 +3199,7 @@ fn cluster_apply_json_applies_query_and_policy() {
 }
 
 #[test]
-fn cluster_apply_bootstraps_v2_and_releases_its_lock_issue_1359() {
+fn cluster_apply_bootstraps_stamped_ledger_and_releases_its_lock_issue_1359() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     let output = output_success(
@@ -3096,8 +3217,8 @@ fn cluster_apply_bootstraps_v2_and_releases_its_lock_issue_1359() {
         String::from_utf8_lossy(&output.stderr).contains(receipt["result"]["id"].as_str().unwrap())
     );
     assert!(
-        temp.path()
-            .join("graphs/knowledge.omni/__manifest")
+        applied_graph_path(temp.path(), "knowledge")
+            .join("__manifest")
             .exists()
     );
     // The stderr custody line named the lock; the converged apply released it,
@@ -3258,12 +3379,265 @@ graphs:
 // ── RFC-010 Slice 3: cluster-managed maintenance addressing + init signpost ──
 
 /// Stand up an applied, served cluster with the `knowledge` graph and return
-/// its directory guard. Uses the production v2 bootstrap and releases its completed fixture owner.
+/// its directory guard. Uses the production ledger bootstrap and releases its completed fixture owner.
 fn applied_knowledge_cluster() -> tempfile::TempDir {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     apply_cluster_fixture(temp.path());
     temp
+}
+
+#[test]
+fn direct_maintenance_requires_branch_claim_permission_issue_1528() {
+    let temp = converged_policy_cluster(
+        "knowledge",
+        Some(
+            r#"version: 1
+groups:
+  operators: [act-operator, act-cluster-test]
+  claimers: [act-claim-only, act-cluster-test]
+rules:
+  - id: operators-maintain
+    allow:
+      actors: { group: operators }
+      actions: [schema_apply, maintain, reclaim]
+  - id: claimers-claim
+    allow:
+      actors: { group: claimers }
+      actions: [branch_claim]
+      target_branch_scope: any
+"#,
+        ),
+        None,
+    );
+    let graph = applied_graph_path(temp.path(), "knowledge");
+    let initial = main_snapshot(&graph);
+    let before = initial.graph_manifest_version();
+    // Maintenance permission alone grants neither operation a claim.
+    let denied = output_failure(
+        cli()
+            .args(["index", "build", "--claim", "--target"])
+            .arg(temp.path())
+            .args(["--graph", "knowledge", "--as", "act-operator"]),
+    );
+    let message = String::from_utf8_lossy(&denied.stderr);
+    assert!(message.contains("branch_claim"), "{denied:?}");
+    assert_eq!(manifest_dataset_version(&graph), before);
+    unlock_cluster_fixture(temp.path());
+
+    let cleanup = |actor: &str| {
+        let mut cmd = cli();
+        cmd.args(["cleanup", "--confirm", "--keep", "1", "--target"])
+            .arg(temp.path())
+            .args(["--graph", "knowledge", "--as", actor]);
+        cmd
+    };
+    let denied = output_failure(cleanup("act-operator").arg("--claim"));
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("branch_claim"),
+        "{denied:?}"
+    );
+    assert_eq!(manifest_dataset_version(&graph), before);
+    unlock_cluster_fixture(temp.path());
+
+    // The takeover has already published when the engine checks reclaim.
+    let denied = output_failure(cleanup("act-claim-only").args(["--claim", "--json"]));
+    assert_eq!(denied.status.code(), Some(2), "{denied:?}");
+    let refusal = parse_stdout_json(&denied);
+    assert_eq!(refusal["code"], "forbidden", "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("reclaim"),
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["disposition"],
+        serde_json::json!({"effects": "partial", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), before + 1);
+    unlock_cluster_fixture(temp.path());
+
+    // The first authorized cleanup publishes the second claim, then prepares
+    // and completes the release. Repeating the same policy adds only a claim.
+    let first_release = before + 4;
+    for (epoch, version) in [(2, first_release), (3, first_release + 1)] {
+        let success = output_success(cleanup("act-cluster-test").args(["--claim", "--json"]));
+        let result = parse_stdout_json(&success);
+        let datasets = result["datasets"].as_array().unwrap();
+        assert!(
+            !datasets.is_empty() && datasets.iter().all(|row| row["error"].is_null()),
+            "{result}"
+        );
+        if epoch == 3 {
+            assert!(
+                datasets
+                    .iter()
+                    .all(|row| row["old_versions_removed"] == 0 && row["bytes_removed"] == 0),
+                "{result}"
+            );
+        }
+        assert_eq!(manifest_dataset_version(&graph), version);
+        unlock_cluster_fixture(temp.path());
+
+        let stale = output_failure(cleanup("act-cluster-test").arg("--json"));
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        let refusal = parse_stdout_json(&stale);
+        assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+        assert_eq!(
+            refusal["writer_fenced"],
+            serde_json::json!({"current": epoch})
+        );
+        assert_eq!(
+            refusal["disposition"],
+            serde_json::json!({"effects": "none", "action": "refresh"})
+        );
+        assert_eq!(manifest_dataset_version(&graph), version);
+        unlock_cluster_fixture(temp.path());
+    }
+
+    let final_snapshot = main_snapshot(&graph);
+    assert_eq!(final_snapshot.graph_head(None), initial.graph_head(None));
+    assert_eq!(
+        final_snapshot.datasets().count(),
+        initial.datasets().count()
+    );
+    for entry in initial.datasets() {
+        assert!(
+            entry.same_registration(final_snapshot.dataset(&entry.type_key).unwrap()),
+            "{}",
+            entry.type_key
+        );
+    }
+}
+
+/// On a cluster graph `--claim` is a claim of `main`. A direct load that
+/// forks its destination takes it for the fork, whose branch row is a
+/// publication on `main`, and the branch it creates starts at epoch 0. A
+/// load onto a named branch that exists publishes nothing on `main`, so it
+/// has nothing to claim and is refused before it claims.
+#[test]
+fn direct_load_that_forks_its_branch_claims_main_on_a_cluster_graph() {
+    let temp = tempdir().unwrap();
+    write_cluster_config_fixture(temp.path());
+    fs::write(
+        temp.path().join("base.policy.yaml"),
+        r#"version: 1
+groups:
+  operators: [act-cluster-test, act-operator]
+  claimers: [act-operator, act-claim-only, act-loader]
+  loaders: [act-operator, act-loader]
+rules:
+  - id: operators
+    allow:
+      actors: { group: operators }
+      actions: [schema_apply, maintain, branch_create, branch_merge, branch_delete]
+  - id: claimers
+    allow:
+      actors: { group: claimers }
+      actions: [branch_claim]
+  - id: loaders
+    allow:
+      actors: { group: loaders }
+      actions: [change]
+"#,
+    )
+    .unwrap();
+    apply_cluster_fixture(temp.path());
+    let rows = tempdir().unwrap();
+    let data = rows.path().join("row.jsonl");
+    fs::write(
+        &data,
+        "{\"type\": \"Person\", \"data\": {\"name\": \"Eve\"}}\n",
+    )
+    .unwrap();
+    let on_graph = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(args)
+            .arg("--target")
+            .arg(temp.path())
+            .args(["--graph", "knowledge"]);
+        command
+    };
+    let direct = |args: &[&str]| {
+        let mut command = on_graph(args);
+        command.args(["--as", "act-operator"]);
+        command
+    };
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(&mut on_graph(&[
+            "branch",
+            "list",
+            "--detailed",
+            "--json",
+        ])));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    let data = data.to_str().unwrap();
+    let load = ["load", "--mode", "append", "--branch", "scratch", "--json"];
+    let fork = [load.as_slice(), &["--from", "main", "--data", data]].concat();
+
+    // An earlier direct owner leaves `main` claimed, as a server does.
+    output_success(&mut direct(&["index", "build", "--claim"]));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!(epoch_of("main"), Some(1));
+
+    for (actor, action) in [
+        ("act-claim-only", "change"),
+        ("act-loader", "branch_create"),
+    ] {
+        let denied = output_failure(on_graph(&fork).args(["--claim", "--as", actor]));
+        unlock_cluster_fixture(temp.path());
+        let refusal = parse_stdout_json(&denied);
+        assert_eq!(refusal["code"], "forbidden", "{refusal}");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("'{action}'")),
+            "{refusal}"
+        );
+        assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+        assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(1), None));
+    }
+
+    let fenced = output_failure(&mut direct(&fork));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("scratch"), None);
+
+    output_success(direct(&fork).arg("--claim"));
+    unlock_cluster_fixture(temp.path());
+    assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+
+    // Neither loading an existing named branch nor merging main into it
+    // can publish a row on main, even with best-effort source deletion.
+    for args in [
+        [load.as_slice(), &["--data", data]].concat(),
+        vec![
+            "branch",
+            "merge",
+            "main",
+            "--into",
+            "scratch",
+            "--delete-branch",
+            "--json",
+        ],
+    ] {
+        let refused = output_failure(direct(&args).arg("--claim"));
+        unlock_cluster_fixture(temp.path());
+        let refusal = parse_stdout_json(&refused);
+        assert!(
+            refusal["error"].as_str().is_some_and(|error| error
+                .contains("explicit takeover of managed branch 'scratch' is unavailable")),
+            "{refusal}"
+        );
+        assert_eq!((epoch_of("main"), epoch_of("scratch")), (Some(2), Some(0)));
+    }
 }
 
 #[test]
@@ -3297,7 +3671,7 @@ fn optimize_resolves_a_cluster_graph_by_id() {
 #[test]
 fn load_statement_over_the_cluster_root_is_refused_before_admission() {
     let temp = applied_knowledge_cluster();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let other_graph = temp.path().join("graphs/other.omni");
     fs::create_dir_all(&other_graph).unwrap();
     let version_before = manifest_dataset_version(&graph);
@@ -3373,7 +3747,7 @@ fn load_statement_over_the_cluster_root_is_refused_before_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
+async fn root_admission_blocks_cli_write_and_native_control_doors() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
     let owner = omnigraph_cluster::acquire_cluster_admission(
@@ -3383,7 +3757,7 @@ async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
     .await
     .unwrap()
     .unwrap();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     // A write under `--base` builds a read-through adapter, which writes the
     // clone marker, so it must be refused before that adapter is built.
@@ -3406,10 +3780,22 @@ async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
         ],
     ] {
         let output = output_failure(cli().args(&args).arg("--target").arg(&graph).arg("--yes"));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
-            "{args:?}: {output:?}"
-        );
+        if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            assert!(
+                refusal["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("state_lock_held"),
+                "{refusal}"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
+                "{args:?}: {output:?}"
+            );
+        }
     }
     assert!(!graph.join("__clone").exists());
     assert_eq!(
@@ -3444,13 +3830,12 @@ async fn v2_root_admission_blocks_cli_write_and_native_control_doors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
+async fn direct_cli_reads_preserve_admission_and_applied_state() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let state_path = temp.path().join("__cluster/state.json");
     let lock_path = temp.path().join("__cluster/lock.json");
-    let before = fs::read(&state_path).unwrap();
     let schema = temp.path().join("people.pg");
     let query = temp.path().join("people.gq");
     for held in [false, true] {
@@ -3464,6 +3849,7 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
         } else {
             None
         };
+        let before = fs::read(&state_path).unwrap();
         let before_lock = fs::read(&lock_path).ok();
         let mut reads = vec![
             vec!["schema", "show"],
@@ -3505,6 +3891,7 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
     }
     // Stored-query validation must not combine an older registry with a newer
     // ledger, and an observation cannot validate another graph's handle.
+    let before = fs::read(&state_path).unwrap();
     let snapshot = omnigraph_cluster::read_serving_snapshot_from_storage(&root)
         .await
         .unwrap();
@@ -3563,12 +3950,28 @@ async fn successful_v2_cli_reads_preserve_admission_and_applied_state() {
             ])
             .arg(&graph),
     );
-    assert!(lock_path.exists());
+    let previous: Value = serde_json::from_slice(&before).unwrap();
+    let mut written: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    assert_eq!(written["admission_stamp"]["lock_id"], lock["lock_id"]);
+    assert_ne!(
+        written["admission_stamp"]["lock_id"],
+        previous["admission_stamp"]["lock_id"]
+    );
+    assert_eq!(
+        written["admission_stamp"]["generation"].as_u64(),
+        Some(previous["admission_stamp"]["generation"].as_u64().unwrap() + 1)
+    );
+    written["admission_stamp"] = previous["admission_stamp"].clone();
+    assert_eq!(
+        written, previous,
+        "a graph command changes only the ledger's admission stamp"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_graph_alias_cannot_bypass_server_admission() {
+async fn graph_alias_cannot_bypass_server_admission() {
     let temp = applied_knowledge_cluster();
     let root = format!("file://{}", temp.path().display());
     let owner = omnigraph_cluster::acquire_cluster_admission(
@@ -3580,7 +3983,7 @@ async fn v2_graph_alias_cannot_bypass_server_admission() {
     .unwrap();
     let alias_dir = tempdir().unwrap();
     let alias = alias_dir.path().join("arbitrary-name");
-    std::os::unix::fs::symlink(temp.path().join("graphs/knowledge.omni"), &alias).unwrap();
+    std::os::unix::fs::symlink(applied_graph_path(temp.path(), "knowledge"), &alias).unwrap();
     let before_state = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     let before_lock = fs::read(temp.path().join("__cluster/lock.json")).unwrap();
     output_success(cli().args(["schema", "show", "--target"]).arg(&alias));
@@ -3593,9 +3996,13 @@ async fn v2_graph_alias_cannot_bypass_server_admission() {
         String::from_utf8_lossy(&output.stderr).contains("state_lock_held"),
         "{output:?}"
     );
-    let unknown = temp.path().join("graphs/unknown.omni");
+    let unknown = temp
+        .path()
+        .join("graphs/unknown.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     fs::create_dir(&unknown).unwrap();
-    let escaped = temp.path().join("graphs/escaped.omni");
+    let escaped = temp
+        .path()
+        .join("graphs/escaped.01ARZ3NDEKTSV4RRFFQ69G5FAV.omni");
     let outside = alias_dir.path().join("outside.omni");
     init_graph(&outside);
     std::os::unix::fs::symlink(&outside, &escaped).unwrap();
@@ -3760,7 +4167,7 @@ fn schema_apply_refuses_a_cluster_managed_graph_and_signposts_cluster_apply() {
         "node Person {\n  name: String @key\n  age: I32?\n  bio: String?\n}\n",
     )
     .unwrap();
-    let graph = temp.path().join("graphs").join("knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = parse_stdout_json(&output_success(
         cli()
             .arg("snapshot")

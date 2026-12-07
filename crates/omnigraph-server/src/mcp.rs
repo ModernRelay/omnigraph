@@ -834,6 +834,7 @@ impl ServerHost {
                         "from": args.from,
                         "mode": args.mode,
                         "data": args.data,
+                        "check": args.check,
                     }))?;
                     let output = handlers::server_load(
                         state(),

@@ -29,6 +29,20 @@ edits.
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
 
+> **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
+> validation and resolution (not staging or publication) and writes nothing, reporting what would
+> load with `status: checked` and `commit: null`. `load --on-error skip [--max-rejected N]`
+> (`POST /load/ndjson?on_error=skip`) rejects each fault one record carries by line (a bad line, an
+> unknown type or property, a missing required property or key, a value its type or `@range`,
+> `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
+> and loads the rest as one commit, refusing entirely past `N`. A load that rejects every record
+> makes no commit (`status: nothing_published`): read `status`, not the exit code, to know data
+> loaded. A fault of the set (duplicate key, an edge whose endpoint exists nowhere) is never
+> skipped, and `skip` is refused with `--mode overwrite`. Every JSONL door answers one report:
+> `status`, counts per type, `commit`, `rejected_count`/`rejected`, `indexes_not_current`,
+> `timings`. A limit refusal names the setting, its environment variable, its `--set` spelling and a
+> value that would pass. Out-of-the-box limits change with the planned resource-control redesign.
+
 > **Per-load bounds.** One keyed load (`append`/`merge`)
 > stages at most **8,192 entities and 32 MiB of Arrow memory per touched type**; a larger
 > batch is refused up front (HTTP 413, typed `resource_limit`) with no durable
@@ -43,6 +57,11 @@ edits.
 > input path also limits its request body and decoded Arrow memory to 32 MiB,
 > including `overwrite`; ordinary streamed overwrite can exceed the keyed
 > envelope. Check the selected transport's limits before splitting an import.
+> A JSONL source over `load_source_max_bytes` (default 32 MiB) is refused from
+> its length before it is read or parsed, at every door (CLI file, `POST /load`,
+> `POST /load/ndjson`, MCP `load`), as `resource_limit` `load_source_bytes`;
+> the message names the setting and the CSV path. For more than that, load CSV:
+> `mutate -e 'load csv "<uri>" into node:<Type> mode overwrite header'`.
 > Each 32 MiB allowance above, except the HTTP request body, is the
 > `write_max_bytes` setting (default 32 MiB). Raise it for a direct load with
 > `--set write_max_bytes=<bytes>` or `OMNIGRAPH_WRITE_MAX_BYTES`; a served JSONL

@@ -7,7 +7,7 @@ implementation: partial
 authors:
   - OmniGraph maintainers
 created: 2026-06-10
-updated: 2026-10-04
+updated: 2026-11-29
 discussion: null
 supersedes: []
 superseded_by: []
@@ -16,14 +16,17 @@ blocked_on: []
 
 # RFC 0005: Server boot from cluster state
 
-> **Later-RFC disposition:** three accepted RFCs changed this one.
+> **Later-RFC disposition:** four accepted RFCs changed this one.
 > [RFC 0006](0006-object-storage-cluster-roots.md): `--cluster` accepts
 > object-storage roots, not only a local directory (Non-Goals).
 > [RFC 0008](0008-retire-omnigraph-yaml.md): `omnigraph.yaml` server boot is
 > removed (Non-Goals, the `--config` exclusivity in D1, D6).
 > [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md):
 > activation is online, boot takes cluster admission, and `cluster import` /
-> `cluster refresh` are removed (Non-Goals, D2, D4, D7). Current: `--cluster`
+> `cluster refresh` are removed (Non-Goals, D2, D4, D7).
+> [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-2-a-name-is-never-used-twice)
+> records each graph's root in the cluster ledger. Historical: D2 derives
+> the root from the graph ID on the earlier ledger. Current: `--cluster`
 > boot, serving the applied revision, and the serving metadata of D3.
 
 **Implementation deviations:** (1) cluster mode reuses `ServerConfigMode::Multi` (a new settings *source*, not a new enum variant; `config_path` carries the cluster dir). (2) Stored queries load via `QueryRegistry::from_specs` from verified blob *content*, not blob paths. (3) More than one policy bundle binding a single scope is a boot error (the serving pipeline holds one bundle per graph + one server-level; stacking is a later slice). (4) `GET /graphs` keeps its closed-by-default contract — without a cluster-bound bundle there is no server-level Cedar engine, so enumeration refuses. (5) Graph-attributed startup failures quarantine that graph by default; operators can restore all-or-nothing boot with `--require-all-graphs` / `OMNIGRAPH_REQUIRE_ALL_GRAPHS=1`.
@@ -71,7 +74,7 @@ Mode inference gains rule 0: `--cluster <dir>` → **Cluster mode**, which is al
 `load_server_settings` grows a cluster branch that reads, in order:
 
 1. `__cluster/state.json` — **missing state is a boot error** ("run `cluster import` + `cluster apply` first"). Invalid or unattributable recovery sidecars under `__cluster/recoveries/` are also a boot error: a server must not start if it cannot prove the blast radius. Valid graph-attributed sidecars quarantine that graph by default and are logged as `cluster_recovery_pending`; `--require-all-graphs` promotes them back to a boot error.
-2. **Graph set** = state's `graph.<id>` resources (tombstoned graphs are absent by construction). Each graph's URI is the derived root `<dir>/graphs/<id>.omni`. A recorded graph whose root does not open quarantines that graph by default; `--require-all-graphs` restores the original fail-fast posture.
+2. **Graph set** = state's `graph.<id>` resources (tombstoned graphs are absent by construction). The earlier ledger derives each graph's URI as `<dir>/graphs/<id>.omni`. At the ledger version that records graph roots, boot opens each graph at its recorded root. A recorded graph whose root does not open quarantines that graph by default; `--require-all-graphs` restores the original fail-fast posture.
 3. **Stored queries** = state's `query.<graph>.<name>` entries, content loaded from the catalog blob at the recorded digest. Blob-missing or digest-mismatched is a boot error (the catalog verification semantics from Stage 3B, applied at boot). Queries type-check at engine open exactly as today (`validate_and_attach` — unchanged).
 4. **Policies** = state's `policy.<name>` entries, content from catalog blobs, bindings from the applied metadata of D3: bundles bound to `cluster` load as the server-level Cedar engine (`PolicyEngine::load_server`); bundles bound to graphs load per-graph (`PolicyEngine::load_graph`) and install via `with_policy` — the existing two-gate structure, unchanged.
 5. `cluster.yaml` is parsed **only** to validate that the directory is a cluster root (and for nothing else — explicitly not for resource content; a divergence between desired config and applied state is *served as applied*, visible via `cluster plan`).
@@ -183,3 +186,8 @@ applied set whose graphs all fail startup still cannot serve. There is no
 reload, writer takeover, fencing or failover change. Tests must cover actual
 apply, config-directory and storage-root reads, process HTTP readiness,
 inventory/absent-graph behavior and the preserved startup refusals.
+
+2026-11-29: The accepted recovery RFC scopes D2's derived graph URI to the
+earlier ledger. Conversion records each existing root in place. A graph
+created under the new layout gets a fresh incarnation, including when it
+reuses a deleted graph's ID.

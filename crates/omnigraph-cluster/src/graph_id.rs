@@ -64,3 +64,11 @@ pub(crate) fn declared_graph_id_violation(value: &str) -> Option<String> {
             .then(|| format!("graph_id '{value}' must start with an ASCII letter"))
     })
 }
+
+/// Logical graph ID in a managed root's leaf. The ledger identifies which
+/// incarnation is current; parsing a well-formed name grants no authority.
+pub(crate) fn managed_graph_id(leaf: &str) -> Option<&str> {
+    let (graph, incarnation) = leaf.strip_suffix(".omni")?.rsplit_once('.')?;
+    let id = incarnation.parse::<ulid::Ulid>().ok()?;
+    (id.to_string() == incarnation && declared_graph_id_violation(graph).is_none()).then_some(graph)
+}

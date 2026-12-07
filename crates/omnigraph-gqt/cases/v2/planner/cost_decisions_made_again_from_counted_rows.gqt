@@ -1,0 +1,143 @@
+# issue: none
+# traversal: auto
+# red_on: 688b1b80: refused as an invalid case, a `decision` line takes no `from`; the profile made no decision again.
+# notes: Twenty docs ranked 1 to 20; d20 cites d01, d01 cites d02, d02 cites d03.
+# notes: A range filter is not in the row estimate, so each plan estimates twenty
+# notes: rows where few flow, and the run's profile makes each cost decision again
+# notes: from the rows it counted. Step 1: twenty estimated traversal rows admit
+# notes: a hash join of twenty docs (within sixteen per row), the one counted row
+# notes: does not; one hop is cheaper than a CSR build from twenty rows and from
+# notes: one. Step 2: two hops from twenty estimated rows cost more than the CSR
+# notes: build, from the one counted row less, and the run itself ends on the
+# notes: indexed scan. Step 3: twenty estimated rows are over four per kept row,
+# notes: the two counted rows are not. Step 4: a block's strategy is recorded and
+# notes: not made again, since a run executes one of its two inner trees.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    rank: I64
+    title: String
+}
+
+edge Cites: Doc -> Doc
+
+--- seed
+{"type":"Doc","data":{"slug":"d01","rank":1,"title":"t-01"}}
+{"type":"Doc","data":{"slug":"d02","rank":2,"title":"t-02"}}
+{"type":"Doc","data":{"slug":"d03","rank":3,"title":"t-03"}}
+{"type":"Doc","data":{"slug":"d04","rank":4,"title":"t-04"}}
+{"type":"Doc","data":{"slug":"d05","rank":5,"title":"t-05"}}
+{"type":"Doc","data":{"slug":"d06","rank":6,"title":"t-06"}}
+{"type":"Doc","data":{"slug":"d07","rank":7,"title":"t-07"}}
+{"type":"Doc","data":{"slug":"d08","rank":8,"title":"t-08"}}
+{"type":"Doc","data":{"slug":"d09","rank":9,"title":"t-09"}}
+{"type":"Doc","data":{"slug":"d10","rank":10,"title":"t-10"}}
+{"type":"Doc","data":{"slug":"d11","rank":11,"title":"t-11"}}
+{"type":"Doc","data":{"slug":"d12","rank":12,"title":"t-12"}}
+{"type":"Doc","data":{"slug":"d13","rank":13,"title":"t-13"}}
+{"type":"Doc","data":{"slug":"d14","rank":14,"title":"t-14"}}
+{"type":"Doc","data":{"slug":"d15","rank":15,"title":"t-15"}}
+{"type":"Doc","data":{"slug":"d16","rank":16,"title":"t-16"}}
+{"type":"Doc","data":{"slug":"d17","rank":17,"title":"t-17"}}
+{"type":"Doc","data":{"slug":"d18","rank":18,"title":"t-18"}}
+{"type":"Doc","data":{"slug":"d19","rank":19,"title":"t-19"}}
+{"type":"Doc","data":{"slug":"d20","rank":20,"title":"t-20"}}
+{"edge":"Cites","from":"d20","to":"d01"}
+{"edge":"Cites","from":"d01","to":"d02"}
+{"edge":"Cites","from":"d02","to":"d03"}
+
+--- query
+query cited_by_the_top_doc() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+hash join $b ran hash_join
+decision access_path $b: hash_join, from 1 rows id_lookup
+decision expand_mode $a $b: indexed_scan, from 1 rows indexed_scan
+
+--- query
+query within_two_citations() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites{1,2} $b
+    }
+    return { $b.slug }
+}
+
+--- expect unordered
+{"b.slug":"d01"}
+{"b.slug":"d02"}
+
+--- expect shape
+b.slug: String
+
+--- expect plan
+expand $a Cites $b: mode csr ran indexed_scan
+decision expand_mode $a $b: csr, from 1 rows indexed_scan
+
+--- query
+query top_two_titles() {
+    match {
+        $d: Doc
+        $d.rank > 18
+    }
+    return { $d.slug, $d.title }
+    order { $d.rank desc }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"d20","d.title":"t-20"}
+{"d.slug":"d19","d.title":"t-19"}
+
+--- expect shape
+d.slug: String
+d.title: String
+
+--- expect plan
+hydrate $d: columns [title]
+decision late_materialization $d: late, from 2 rows early
+
+--- query
+query low_docs_the_top_doc_does_not_cite() {
+    match {
+        $d: Doc
+        $d.rank < 3
+        not {
+            $c: Doc { slug: "d20" }
+            $c cites $d
+        }
+    }
+    return { $d.slug }
+}
+
+--- expect unordered
+{"d.slug":"d02"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+anti join $d: key_set
+decision anti_join_strategy $d: key_set

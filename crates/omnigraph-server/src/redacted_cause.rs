@@ -28,6 +28,7 @@ impl RedactedCause {
             OmniError::Compiler(_) => "Compiler",
             OmniError::Storage(_) => "Storage",
             OmniError::HistoricalVersionReclaimed { .. } => "HistoricalVersionReclaimed",
+            OmniError::SnapshotReleased { .. } => "SnapshotReleased",
             OmniError::FullTextIndexRebuildRequired { .. } => "FullTextIndexRebuildRequired",
             OmniError::FullTextIndexRequired { .. } => "FullTextIndexRequired",
             OmniError::RetryableCommitConflict(_) => "RetryableCommitConflict",

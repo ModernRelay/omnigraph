@@ -277,9 +277,10 @@ that a hook exists in the pinned release.
 - Lance's [local path selection](https://github.com/lance-format/lance/blob/ab6b5bbe46009ed78746b444df8db59a8bc5d842/rust/lance-io/src/object_store.rs)
   bypasses an inner object-store wrapper for native file I/O. A Unix guard shows
   that a public `file-object-store` adapter can preserve canonical URI, path and
-  store identity while exchanging datasets with the stock provider. It still
-  starts unwrapped empty-directory cleanup; local copy semantics, local/cloud
-  classification, caches and Windows UNC paths need separate qualification.
+  store identity while exchanging datasets with the stock provider. On Lance 15,
+  empty-directory cleanup runs on a native worker for direct local mappings and
+  skips that adapter. Local copy semantics, local/cloud classification, caches
+  and Windows UNC paths need separate qualification.
   No production provider changes. Shared control-object storage must participate
   in any complete integration.
 - [ObjectWriter and LocalWriter](https://github.com/lance-format/lance/blob/ab6b5bbe46009ed78746b444df8db59a8bc5d842/rust/lance-io/src/object_writer.rs)

@@ -1196,7 +1196,7 @@ pub async fn http_merge_decision(
     }
 }
 
-/// Bootstrap through the production v2 protocol and hand off a fully settled
+/// Bootstrap through the production deployment protocol and hand off a fully settled
 /// fixture to the server. These tests own every writer of the temporary root.
 pub async fn apply_cluster_fixture(config_dir: &Path) {
     let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);

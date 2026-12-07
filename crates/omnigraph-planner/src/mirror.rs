@@ -318,6 +318,8 @@ pub enum NodeMirror {
         predicate: SubqueryPredicateMirror,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
+        #[serde(default)]
+        fallback: Option<AccessPath>,
     },
     OuterReference {
         outer_var: String,
@@ -524,6 +526,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input: *input,
                 inner: *inner,
@@ -531,6 +534,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate: SubqueryPredicateMirror::from(predicate),
                 aggregate: *aggregate,
                 strategy: *strategy,
+                fallback: *fallback,
             },
             PhysicalNode::OuterReference { outer_var } => Self::OuterReference {
                 outer_var: outer_var.clone(),
@@ -760,6 +764,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input,
                 inner,
@@ -767,6 +772,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate: SubqueryPredicate::from(predicate),
                 aggregate,
                 strategy,
+                fallback,
             },
             NodeMirror::OuterReference { outer_var } => Self::OuterReference { outer_var },
             NodeMirror::RankFuse {
@@ -939,6 +945,8 @@ impl From<RankedMirror> for RankedAccess {
 pub struct HopMirror {
     pub edge_type: String,
     pub direction: DirectionMirror,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -960,6 +968,7 @@ impl From<&Prefilter> for PrefilterMirror {
                 .map(|hop| HopMirror {
                     edge_type: hop.edge_type.clone(),
                     direction: DirectionMirror::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: prefilter.feeds.clone(),
@@ -979,6 +988,7 @@ impl From<PrefilterMirror> for Prefilter {
                 .map(|hop| Hop {
                     edge_type: hop.edge_type,
                     direction: Direction::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: mirror.feeds,

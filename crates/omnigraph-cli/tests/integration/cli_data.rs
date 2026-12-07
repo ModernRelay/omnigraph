@@ -1,6 +1,7 @@
 //! Data commands: load/query/mutate/branch/commit/export/snapshot/policy/embed/maintenance.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use assert_cmd::Command;
@@ -328,6 +329,359 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
         assert_eq!(requests[1].method, "GET");
         server.assert_complete();
     }
+}
+
+/// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
+/// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
+/// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+// contract: E7, maintain:4
+#[test]
+fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let data = fixture("test.jsonl");
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--json", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    let listed = loaded["indexes_not_current"].as_array().unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the load receipt lists the missing indexes: {loaded}"
+    );
+    assert!(
+        listed.iter().all(|index| index["state"] == "missing"),
+        "{loaded}"
+    );
+
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(report["graph_branch"], "main");
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a status read publishes nothing"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("missing"), "{human}");
+    assert!(
+        human.contains("node Person"),
+        "the logical type name: {human}"
+    );
+    assert!(!human.contains("node:Person"), "{human}");
+
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("0 of"), "{human}");
+}
+
+/// `upgrade --check --json` also reads the graph's indexes through this binary and reports their
+/// states, and names any index this binary will refuse to serve; the human report stays as it was
+/// unless an index is incompatible (what an engine upgrade breaks). Neither writes anything. The
+/// graph here has a full-text index whose analyzer certificate is removed, the same stand-in a
+/// changed analyzer generation produces.
+// contract: E7
+#[test]
+fn upgrade_check_reports_index_states_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let head = resolved_snapshot_id(&graph, "main");
+    let check = |json: bool| {
+        let mut command = cli();
+        command.args(["upgrade", "--check", "--target"]).arg(&graph);
+        if json {
+            command.arg("--json");
+        }
+        command
+    };
+
+    // Missing indexes are not an upgrade concern: the JSON names them, the human report is silent.
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    assert_eq!(report["indexes"]["checked"], true, "{report}");
+    let main = &report["indexes"]["branches"][0];
+    assert_eq!(main["branch"], "main", "{report}");
+    assert!(main["states"]["missing"].as_u64().unwrap() > 0, "{report}");
+    // The same zero-filled shape `/readyz` carries.
+    assert_eq!(main["states"]["incompatible"], 0, "{report}");
+    assert_eq!(main["states"]["unsupported"], 0, "{report}");
+    assert_eq!(main["incompatible"], serde_json::json!([]), "{report}");
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(!human.contains("indexes"), "{human}");
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // Build, then remove the full-text certificates: the check names the live indexes. Both
+    // string properties (`@key` and `@index`) carry a full-text index, and staging leaves
+    // unreferenced certificate files beside the live ones, so every certificate is removed.
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    // Another branch: the check reads every branch, not only `main`.
+    output_success(
+        cli()
+            .args(["branch", "create", "side", "--target"])
+            .arg(&graph),
+    );
+    let built = resolved_snapshot_id(&graph, "main");
+    let certificates: Vec<_> = walk_files(&graph)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+        })
+        .collect();
+    assert!(certificates.len() >= 2, "{certificates:?}");
+    for certificate in &certificates {
+        fs::remove_file(certificate).unwrap();
+    }
+    let report = parse_stdout_json(&output_success(&mut check(true)));
+    let branches = report["indexes"]["branches"].as_array().unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch["branch"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["main", "side"],
+        "{report}"
+    );
+    for branch in branches {
+        let mut properties: Vec<_> = branch["incompatible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|index| index["property"].as_str().unwrap())
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(properties, ["body", "slug"], "{report}");
+        assert_eq!(branch["states"]["incompatible"], 2, "{report}");
+    }
+    let human = stdout_string(&output_success(&mut check(false)));
+    assert!(
+        human.contains("2 index(es) this binary will refuse to serve on main")
+            && human.contains("2 index(es) this binary will refuse to serve on side"),
+        "{human}"
+    );
+    assert!(
+        human.contains("property body") && human.contains("property slug"),
+        "{human}"
+    );
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        built,
+        "a check writes nothing"
+    );
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
+/// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
+/// an I/O error instead. The refusal names the setting and nothing is published.
+#[test]
+fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("big.jsonl");
+    fs::write(&data, vec![0xff_u8; 128]).unwrap();
+
+    let output = output_failure(
+        cli()
+            .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
+            .arg("load")
+            .args(["--mode", "merge", "--json"])
+            .arg("--data")
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for named in [
+        "load_source_bytes",
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "nothing published"
+    );
+}
+
+/// `load --check` validates and writes nothing (the head does not move, the report says `check`),
+/// and refuses what the load would; `--on-error skip` loads the valid records as one commit and
+/// lists the rejected ones by line; it is refused with `--mode overwrite`. `--json` carries the one
+/// report: counts, commit (null for a check), rejected records and timings.
+// contract: write:5, E2
+#[test]
+fn load_check_and_on_error_skip_report_what_they_did() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("batch.jsonl");
+    write_jsonl(
+        &data,
+        &[
+            r#"{"type":"Person","data":{"name":"Zed","age":30}}"#,
+            "not json",
+            r#"{"type":"Nope","data":{"name":"x"}}"#,
+            r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+        ]
+        .join("\n"),
+    );
+    let load = |extra: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["load", "--mode", "merge", "--json", "--data"])
+            .arg(&data)
+            .args(extra)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+
+    // Without skip the first fault refuses the whole load; with --check nothing moves either way.
+    output_failure(&mut load(&[]));
+    output_failure(&mut load(&["--check"]));
+    assert_eq!(resolved_snapshot_id(&graph, "main"), head);
+
+    // A check under skip reports the rejected records and writes nothing.
+    let report = parse_stdout_json(&output_success(&mut load(&[
+        "--check",
+        "--on-error",
+        "skip",
+    ])));
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(report["rejected"][0]["line"], 2);
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // The load itself: one commit of the accepted records.
+    let report = parse_stdout_json(&output_success(&mut load(&["--on-error", "skip"])));
+    assert_eq!(report["status"], "published", "{report}");
+    assert!(report["commit"].is_object(), "{report}");
+    assert_eq!(report["rejected_count"], 2);
+    assert!(report["timings"]["total_ms"].is_u64());
+    assert_ne!(resolved_snapshot_id(&graph, "main"), head);
+
+    // Human output: the checked line, the rejected records, the timings.
+    let human = stdout_string(&output_success(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "merge",
+                "--check",
+                "--on-error",
+                "skip",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    assert!(human.contains("would load; nothing was written"), "{human}");
+    assert!(human.contains("2 records rejected:"), "{human}");
+    assert!(
+        human.contains("line 2:") && human.contains("timings:"),
+        "{human}"
+    );
+
+    // skip with overwrite is refused (by the engine's own rule, the one text) and changes nothing.
+    let refused = output_failure(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "overwrite",
+                "--on-error",
+                "skip",
+                "--yes",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("refused with mode overwrite"), "{text}");
 }
 
 #[test]
@@ -1184,6 +1538,156 @@ fn scan_access(graph: &std::path::Path, query: &std::path::Path, branch: &str) -
     )
 }
 
+/// The claim and the maintenance publication must run in the same CLI
+/// process. A fresh reader can inspect the epoch without adopting it.
+#[test]
+fn direct_writer_claim_ends_with_its_command_issue_1528() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let index = parse_stdout_json(&output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(index["branch"], "main");
+
+    let observe = || {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == "main")
+            .unwrap()
+            .clone()
+    };
+    let first = observe();
+    assert_eq!(first["writer_epoch"], 1);
+    assert_eq!(first["held"], false);
+
+    let stale = output_failure(
+        cli()
+            .args(["branch", "create", "peer", "--json", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(parse_stdout_json(&stale)["code"], "writer_fenced");
+    output_success(
+        cli()
+            .args(["branch", "create", "peer", "--claim", "--target"])
+            .arg(&graph),
+    );
+    let claimed = observe();
+    assert_eq!(claimed["writer_epoch"], 2);
+    for proposal in [
+        ["branch", "merge", "peer", "--as-commit"].as_slice(),
+        ["mutate", "-e", "branch merge peer as commit"].as_slice(),
+    ] {
+        let rejected = output_failure(
+            cli()
+                .args(proposal)
+                .args(["--claim", "--target"])
+                .arg(&graph),
+        );
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("--claim requires a command that publishes"),
+            "{message}"
+        );
+        assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
+    }
+
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    // A load that forks its destination publishes the branch row on `main`,
+    // so its claim is of `main`. The branch it creates starts at epoch 0.
+    let load_fork = |claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args([
+                "load", "--mode", "merge", "--branch", "forked", "--from", "main",
+            ])
+            .args(claim)
+            .arg("--json")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let fenced = output_failure(&mut load_fork(&[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+    output_success(&mut load_fork(&["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(3), Some(0)));
+
+    // A merge that deletes its source publishes the retired row on `main`
+    // after its commit on the target, so its claim is of both.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "forked", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], true, "{merged}");
+    assert_eq!(
+        (epoch_of("main"), epoch_of("peer"), epoch_of("forked")),
+        (Some(4), Some(1), None)
+    );
+
+    // Merging main into a named target still reports the source deletion
+    // failure separately. Only the target has a publication to claim.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "main", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], false, "{merged}");
+    assert_eq!(
+        merged["branch_delete_error_details"]["error"],
+        "cannot delete branch 'main'"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
+
+    // The system-column upgrade publishes on `main`: it takes the claim, and
+    // its check, which publishes nothing, refuses the flag.
+    let checked = output_failure(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--check"])
+            .args(["--claim", "--target"])
+            .arg(&graph),
+    );
+    assert!(
+        String::from_utf8_lossy(&checked.stderr)
+            .contains("--claim requires a direct graph command that publishes"),
+        "{checked:?}"
+    );
+    assert_eq!(epoch_of("main"), Some(4));
+    output_success(
+        cli()
+            .args(["schema", "upgrade-system-columns", "--claim", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(epoch_of("main"), Some(5));
+}
+
 /// `index build` builds the declared indexes a branch lacks (a type whose
 /// first rows land on the branch) and refreshes a BTREE whose coverage lags
 /// the branch's new rows, in one publication on that branch only. Full-text
@@ -1264,8 +1768,8 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     assert_eq!(
         built["indexes"],
         serde_json::json!([
-            {"type_key": "node:Person", "property": "__id", "kind": "btree", "action": "refreshed"},
-            {"type_key": "node:Tag", "property": "__id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "rank", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "slug", "kind": "full_text", "action": "built"},
         ])
@@ -2054,7 +2558,7 @@ fn load_json_outputs_summary_for_main_branch() {
     assert_eq!(payload.get("base_branch"), Some(&Value::Null));
     assert_eq!(payload.get("actor_id"), Some(&Value::Null));
     assert_eq!(payload["actor_id"], payload["commit"]["actor_id"]);
-    let body: omnigraph_api_types::GraphBatchLoadOutput =
+    let body: omnigraph_api_types::LoadReportOutput =
         serde_json::from_value(payload.clone()).unwrap();
     assert_eq!(serde_json::to_value(&body).unwrap(), payload);
 
@@ -5584,6 +6088,7 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             "invalid duration 'invalid'",
         ),
     ] {
+        let confirmed = flags.contains(&"--confirm");
         let output = cli()
             .arg("cleanup")
             .arg("--target")
@@ -5593,11 +6098,15 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{output:?}"
-        );
+        let diagnostic = if confirmed {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            assert!(output.stdout.is_empty());
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(diagnostic.contains(message), "{diagnostic}");
         assert_eq!(manifest_dataset_version(&graph), version_before);
         let after = parse_stdout_json(&output_success(
             cli()
@@ -5646,6 +6155,33 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .arg(&graph),
     ));
     assert!(human.contains("across 4 datasets"), "{human}");
+
+    // Each direct invocation has a fresh writer identity. An explicit claim
+    // belongs to the confirmed cleanup that takes it.
+    let cleanup = |flags: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["cleanup", "--keep", "1", "--target"])
+            .arg(&graph)
+            .args(flags);
+        command
+    };
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    let version = manifest_dataset_version(&graph);
+    output_success(&mut cleanup(&[]));
+    output_failure(&mut cleanup(&["--claim"]));
+    let stale = output_failure(&mut cleanup(&["--confirm", "--json"]));
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let refusal = parse_stdout_json(&stale);
+    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+    assert_eq!(refusal["writer_fenced"], json!({"current": 1}));
+    assert_eq!(
+        refusal["disposition"],
+        json!({"effects": "none", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), version);
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    assert_eq!(manifest_dataset_version(&graph), version + 1);
 }
 
 #[test]
@@ -6958,7 +7494,7 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     // The same graph addressed by its store answers from the cluster's
     // applied ledger, exactly as the root target does, and an unapplied
     // `storage:` in the cluster's configuration moves neither answer.
-    let store = cluster.path().join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(cluster.path(), "knowledge");
     let by_store = || {
         parse_stdout_json(&output_success(
             cli().arg("access").arg("--target").arg(&store).args([
@@ -6973,6 +7509,30 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let mut expected = main.clone();
     expected["target"] = json!(store.to_string_lossy());
     assert_eq!(by_store(), expected);
+    let by_uri = |uri: &str| {
+        let mut command = cli();
+        command.args([
+            "access",
+            "--target",
+            uri,
+            "--as",
+            "act-bruno",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        command
+    };
+    let file_uri = format!("file://{}", store.display());
+    let report = parse_stdout_json(&output_success(&mut by_uri(&file_uri)));
+    assert_eq!(report["graph_id"], main["graph_id"]);
+    assert_eq!(report["actions"], main["actions"]);
+    assert_eq!(report["graph_wide"], main["graph_wide"]);
+    let retired = store.with_file_name("knowledge.01K00000000000000000000024.omni");
+    fs::create_dir(&retired).unwrap();
+    let refusal = parse_stdout_json(&output_failure(&mut by_uri(retired.to_str().unwrap())));
+    assert_eq!(refusal["code"], "not_found", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     let config = cluster.path().join("cluster.yaml");
     let applied = fs::read_to_string(&config).unwrap();
     let elsewhere = tempdir().unwrap();
@@ -7224,7 +7784,7 @@ rules:
 fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
     let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
     let root = cluster.path().to_path_buf();
-    let store = root.join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(&root, "knowledge");
     let temp = tempdir().unwrap();
     let mutation = temp.path().join("insert.gq");
     write_query_file(
@@ -7393,8 +7953,20 @@ query insert_person($name: String, $age: I32) {
         let before = manifest_dataset_version(&store);
         let refused = maintain(args, "act-writer");
         assert!(!refused.status.success(), "{args:?}: {refused:?}");
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(action), "{args:?}: {stderr}");
+        let message = if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                json!({"effects": "none", "action": "refresh"}),
+                "{refusal}"
+            );
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(refused.stderr).unwrap()
+        };
+        assert!(message.contains(action), "{args:?}: {message}");
         assert_eq!(manifest_dataset_version(&store), before, "{args:?}");
         let admitted = maintain(args, "act-maintainer");
         assert!(admitted.status.success(), "{args:?}: {admitted:?}");
@@ -7874,4 +8446,142 @@ fn remote_catalogue_reads_preserve_optional_targets() {
             }
         }
     }
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this binary: `index status` and `upgrade --check` report the indexes `incompatible` (reason and
+/// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
+/// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
+/// certificate's recorded size still matches).
+// contract: E7, maintain:4
+#[test]
+fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let query = temp.path().join("search.gq");
+    fs::write(
+        &query,
+        "query q() { match { $d: Doc search($d.body, \"hello\") } return { $d.slug } }\n",
+    )
+    .unwrap();
+    let search = || {
+        let mut command = cli();
+        command
+            .args(["query", "--query"])
+            .arg(&query)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    output_success(&mut search());
+
+    let current = fs::read_to_string(
+        walk_files(&graph)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|n| n == "omnigraph_fts_compat.json")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        current.contains(omnigraph::FTS_ANALYZER_GENERATION),
+        "{current}"
+    );
+    let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+    assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+    let mut stamped = 0;
+    for path in walk_files(&graph) {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "omnigraph_fts_compat.json")
+        {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+            )
+            .unwrap();
+            stamped += 1;
+        }
+    }
+    assert!(stamped >= 2);
+
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let mut incompatible: Vec<_> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    incompatible.sort_by_key(|index| index["property"].as_str().unwrap().to_string());
+    assert_eq!(incompatible.len(), 2, "{report}");
+    for index in &incompatible {
+        assert_eq!(
+            index["reason"], "full_text_index_rebuild_required",
+            "{report}"
+        );
+        assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
+    }
+    let check = parse_stdout_json(&output_success(
+        cli()
+            .args(["upgrade", "--check", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let main = &check["indexes"]["branches"][0];
+    assert_eq!(main["states"]["incompatible"], 2, "{check}");
+    assert_eq!(main["incompatible"].as_array().unwrap().len(), 2, "{check}");
+    let refused = output_failure(&mut search());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("full-text"), "{text}");
+
+    output_success(
+        cli()
+            .args(["index", "rebuild", "--kind", "full-text", "--target"])
+            .arg(&graph),
+    );
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    output_success(&mut search());
 }

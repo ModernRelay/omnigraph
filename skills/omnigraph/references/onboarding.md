@@ -31,9 +31,10 @@ without it. -->
    `omnigraph target list` shows it from any directory (step 8).
 6. Ask to add a section on all the user's graphs to their global agent file
    (`~/.claude/CLAUDE.md` or `~/.codex/AGENTS.md`): every session runs
-   `omnigraph target list` at least, reads a graph's schema before using it,
-   pulls context from the graphs, and offers to record what should outlast the
-   session on a branch the user approves before it merges into main (step 8).
+   `omnigraph target list` at least, reads a graph's schema and loads the
+   skill before using it, pulls context from the graphs by querying rather
+   than exporting them, and offers to record what should outlast the session
+   on a branch the user approves before it merges into main (step 8).
 7. Make the graph the canonical store for its use case in the project's
    `AGENTS.md`, with the same rules and the target's name (step 8).
 
@@ -313,14 +314,21 @@ graph, read it first and write back to it.
   - Read a graph's schema before querying or writing it:
     `omnigraph schema show --target <name>`. A server target can hold several
     graphs; `omnigraph graphs list --target <name>` lists them for `--graph`.
+  - Load the omnigraph skill (`omnigraph skill show`) before your first query
+    or write: it is the guide to the query language and commands. Read its
+    `references/schema-design.md` before designing or changing a schema.
   - Pull context first: when a request touches anything a graph holds, query
     it and answer from what it returns. If it returns nothing, say so.
+  - Query, never dump: do not print or export a whole graph to read it, since
+    it can hold millions of records. Select, count and order in the query;
+    `export` is for backups and moving a graph.
   - Write back what should last: offer to record facts, decisions and state
     worth keeping beyond this session in the graph, not in chat, notes or
     memory files. Look the entity up by its key first, write on a branch, and
     merge into main only after I approve.
-  - Load the omnigraph skill (`omnigraph skill show`) before changing a
-    schema, bulk loading, or retrying a write whose outcome is unknown.
+  - Before a bulk load, or retrying a write whose outcome is unknown, read
+    what the skill says about it (`references/data.md`,
+    `references/remote-ops.md`).
   ```
 
 - **The project's agent file.** Write `AGENTS.md`, which most coding agents
@@ -338,9 +346,15 @@ graph, read it first and write back to it.
   - Read the schema before any query or write:
     `omnigraph schema show --target brain`. Use only the types, properties
     and edges it declares. Queries are in `queries.gq`.
+  - Load the omnigraph skill (`omnigraph skill show`) before your first query
+    or write: it is the guide to the query language and commands. Read its
+    `references/schema-design.md` before designing or changing the schema.
   - Pull context first: when a request touches anything the graph holds,
     query it and answer from what it returns. If it returns nothing, say so
     instead of guessing.
+  - Query, never dump: do not print or export the whole graph to read it,
+    since it can hold millions of records. Select, count and order in the
+    query; `export` is for backups and moving the graph.
   - Suggest recording what is new: when the user mentions a fact the graph
     should hold, or you find one it lacks or contradicts, offer to add it.
     Look the entity up by its key before creating another.
@@ -350,8 +364,9 @@ graph, read it first and write back to it.
     agent/<topic> --target brain`, and merge with `omnigraph branch merge
     agent/<topic> --into main --delete-branch --target brain` only after
     they approve.
-  - Load the omnigraph skill (`omnigraph skill show`) before changing the
-    schema, bulk loading, or retrying a write whose outcome is unknown.
+  - Before a bulk load, or retrying a write whose outcome is unknown, read
+    what the skill says about it (`references/data.md`,
+    `references/remote-ops.md`).
   ```
 
 - Add `.env.omni`, `.claude/` and `*.omni/` to `.gitignore`; commit

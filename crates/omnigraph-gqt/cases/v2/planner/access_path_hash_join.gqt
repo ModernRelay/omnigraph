@@ -5,6 +5,8 @@
 # notes: inside that one read, two searches conjoined. Rows and multiplicity are the
 # notes: per-batch id lookup's. The last step is the same two searches on a
 # notes: root scan: the build side is a root scan, so it conjoins them too.
+# notes: The final root scan intersects an indexed ID filter, a scalar predicate and two
+# notes: text searches after an append. Both indexed hits and the uncovered hit must survive.
 
 --- runner
 timeout_ms: 10000
@@ -168,3 +170,27 @@ query root_scan_two_searches() {
 d.slug: String
 --- expect plan
 scan Doc as $d: filter reads [d.state, d.body, d.summary]
+
+--- mutate
+query append_match() {
+    insert Doc { slug: "tail", body: "needle", summary: "beacon", state: "open" }
+}
+--- expect ok
+
+--- query
+set engine = v2;
+query restrict_two_searches() {
+    match {
+        $d: Doc { state: "open" }
+        $d.@id in ["a", "b", "c", "d", "f", "tail"]
+        search($d.body, "needle")
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+--- expect unordered
+{"d.slug":"a"}
+{"d.slug":"f"}
+{"d.slug":"tail"}
+--- expect shape
+d.slug: String

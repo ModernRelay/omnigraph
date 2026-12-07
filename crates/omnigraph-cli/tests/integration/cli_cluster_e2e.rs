@@ -1,6 +1,7 @@
 //! Cluster lifecycle compositions over the spawned binary (recovery, drift, convergence).
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use omnigraph::db::Omnigraph;
@@ -435,6 +436,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
 
     // Reboot from the durable projection: no source apply is allowed to hide
     // an activation-only change that was never actually persisted.
+    let retained_history = live_get(&server, "/graphs/tools/commits");
     let boot_receipt = live_policy_handoff_before_restart(temp.path(), &server);
     let boot_deployment = boot_receipt["result"]["id"].as_str().unwrap();
     server.stop();
@@ -461,7 +463,8 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
     assert!(boot_status.get("status").is_none());
     live_policy_state_survives_restart(temp.path(), &server);
     assert_live_graph_absent(&server, "retired");
-    assert_eq!(live_snapshot(&server, "tools"), retained);
+    assert_reclaimed_snapshot(live_snapshot(&server, "tools"), &retained);
+    assert_eq!(live_get(&server, "/graphs/tools/commits"), retained_history);
     assert_live_tool_data(&server);
     assert_live_person_query(&server);
     if let Some(bindings) = &bindings {
@@ -472,20 +475,12 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         // unrelated deployment can complete without hiding unavailable graphs.
         server.stop();
         unlock();
-        fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
-        // Deliberately bypass the ledger while every serving writer is stopped.
-        // Text equality must not hide the changed accepted schema contract.
-        let _drifted = tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let db = Omnigraph::open(temp.path().join("graphs/knowledge.omni").to_str().unwrap())
-                .await
-                .unwrap();
-            db.apply_schema(
-                "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
-            )
-            .await
-            .unwrap();
-            serde_json::to_value(db.schema_contract_digest()).unwrap()
-        });
+        fs::remove_dir_all(applied_graph_path(temp.path(), "peer")).unwrap();
+        apply_schema_outside_deployment(
+            temp.path(),
+            "knowledge",
+            "node Person { name: String @key age: I32? bio: String? bypassed: Bool? }\n",
+        );
         let recovering = spawn_server_with_cluster_env(temp.path(), &server_env);
         let recovery_pid = recovering.id();
         let read_peer = || {
@@ -549,7 +544,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         }
         assert_eq!(read_peer().status(), 503);
         assert_eq!(recovering.id(), recovery_pid);
-        assert!(!temp.path().join("graphs/peer.omni").exists());
+        assert!(!applied_graph_path(temp.path(), "peer").exists());
         assert_live_tool_data(&recovering);
     }
 }
@@ -766,7 +761,7 @@ fn cluster_e2e_apply_schema_query_and_noop_each_have_exact_receipts() {
     let schema = output_success(
         cli()
             .args(["schema", "show", "--target"])
-            .arg(temp.path().join("graphs/knowledge.omni")),
+            .arg(applied_graph_path(temp.path(), "knowledge")),
     );
     assert!(stdout_string(&schema).contains("bio"));
     let plan = cluster_json(temp.path(), "plan");
@@ -803,12 +798,57 @@ fn cluster_e2e_force_unlock_unblocks_apply() {
     apply_cluster_fixture(temp.path());
 }
 
+/// A local root whose path holds a space, as a Windows profile directory
+/// does (`C:\Users\Jane Doe`), applies, reports a root that a URL parser
+/// reads back as its directory, plans no change and branches its graph. On
+/// Windows that root was reported as `file://\\?\C:\…`, which no URL parser
+/// maps back to the directory, and a branch create was refused as an invalid
+/// table location.
+#[test]
+fn cluster_e2e_local_root_with_a_space_applies_plans_and_branches_issue_1538() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("company data");
+    fs::create_dir(&root).unwrap();
+    write_cluster_config_fixture(&root);
+    apply_cluster_fixture(&root);
+    let status = cluster_json(&root, "status");
+    let reported = url::Url::parse(status["canonical_root"].as_str().unwrap())
+        .unwrap()
+        .to_file_path()
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(reported).unwrap(),
+        fs::canonicalize(&root).unwrap(),
+        "{status}"
+    );
+    let plan = cluster_json(&root, "plan");
+    assert!(plan["changes"].as_array().unwrap().is_empty(), "{plan}");
+
+    let graph = applied_graph_path(&root, "knowledge");
+    output_success(
+        cli()
+            .args(["--as", "act-cluster-test", "branch", "create", "feature"])
+            .arg("--target")
+            .arg(&graph),
+    );
+    unlock_cluster_fixture(&root);
+    let branches = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        Omnigraph::open_read_only(graph.to_str().unwrap())
+            .await
+            .unwrap()
+            .branch_list()
+            .await
+            .unwrap()
+    });
+    assert!(branches.contains(&"feature".to_owned()), "{branches:?}");
+}
+
 #[test]
 fn cluster_e2e_lost_ledger_does_not_adopt_existing_graphs() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     apply_cluster_fixture(temp.path());
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = manifest_dataset_version(&graph);
     fs::remove_file(temp.path().join("__cluster/state.json")).unwrap();
     let refused = output_failure(
@@ -832,7 +872,7 @@ fn cluster_e2e_destroyed_graph_is_not_silently_recreated() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     apply_cluster_fixture(temp.path());
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let before = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     fs::remove_dir_all(&graph).unwrap();
     // A query change makes this graph affected. An unrelated/no-op deployment
@@ -889,11 +929,11 @@ fn cluster_e2e_declared_graph_removal_deletes_owned_storage() {
         "created"
     );
     assert!(
-        temp.path()
-            .join("graphs/engineering.omni/__manifest")
+        applied_graph_path(temp.path(), "engineering")
+            .join("__manifest")
             .exists()
     );
-    let graph = temp.path().join("graphs/engineering.omni");
+    let graph = applied_graph_path(temp.path(), "engineering");
     output_success(
         cli()
             .args([
@@ -913,10 +953,13 @@ fn cluster_e2e_declared_graph_removal_deletes_owned_storage() {
     );
     unlock_cluster_fixture(temp.path());
     let peer_before = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let db =
-            Omnigraph::open_read_only(temp.path().join("graphs/knowledge.omni").to_str().unwrap())
-                .await
-                .unwrap();
+        let db = Omnigraph::open_read_only(
+            applied_graph_path(temp.path(), "knowledge")
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         db.schema_contract_digest()
     });
     let external = temp.path().join("external-blob");
@@ -947,15 +990,18 @@ fn cluster_e2e_declared_graph_removal_deletes_owned_storage() {
     );
     assert!(!graph.exists());
     assert!(
-        temp.path()
-            .join("graphs/knowledge.omni/__manifest")
+        applied_graph_path(temp.path(), "knowledge")
+            .join("__manifest")
             .exists()
     );
     let peer_after = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let db =
-            Omnigraph::open_read_only(temp.path().join("graphs/knowledge.omni").to_str().unwrap())
-                .await
-                .unwrap();
+        let db = Omnigraph::open_read_only(
+            applied_graph_path(temp.path(), "knowledge")
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         db.schema_contract_digest()
     });
     assert_eq!(peer_after, peer_before);
@@ -1043,6 +1089,188 @@ fn cluster_e2e_payload_drift_requires_authoritative_restore() {
     );
 }
 
+/// A server on a clone root (`--base`) serves its base's cluster under the
+/// base's policies and stored queries, keeps its writes across a clean restart,
+/// takes no deployment and never writes the base; a bad start takes no lock.
+#[cfg(unix)]
+#[test]
+fn cluster_e2e_server_on_a_clone_root_serves_its_base_and_takes_no_deployment() {
+    let base = tempdir().unwrap();
+    write_cluster_config_fixture(base.path());
+    fs::write(
+        base.path().join("live.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [config_manage]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("graph.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [read, change, invoke_query]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("cluster.yaml"),
+        "version: 1\nmetadata:\n  name: clone-base\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\npolicies:\n  operators:\n    file: ./live.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n",
+    )
+    .unwrap();
+    bootstrap_cluster_fixture(base.path(), &format!("file://{}", base.path().display()));
+    seed_as_storage_owner(
+        &applied_graph_path(base.path(), "knowledge"),
+        "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":31}}\n",
+    );
+    let before = tree_bytes(base.path());
+
+    let clone = tempdir().unwrap();
+    let tokens = [(
+        "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
+        r#"{"act-live":"live-token","act-reader":"reader-token"}"#,
+    )];
+    let find = |server: &TestServer, token: &str, name: &str| {
+        let mut command = live_policy_cli(server, token);
+        command.args([
+            "query",
+            "find_person",
+            "--target",
+            KEYED_SERVER_NAME,
+            "--graph",
+            "knowledge",
+            "--params",
+            &serde_json::json!({ "name": name }).to_string(),
+            "--json",
+        ]);
+        command
+    };
+    let found = |server: &TestServer, name: &str| {
+        parse_stdout_json(&output_success(&mut find(server, "live-token", name)))["row_count"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Alice"),
+        1,
+        "the base's stored query answers from the base's rows"
+    );
+    live_policy_expect_forbidden(&mut live_policy_mutation(&server, "Mallory"));
+    output_success(live_policy_cli(&server, "live-token").args([
+        "mutate",
+        "add_person",
+        "--target",
+        KEYED_SERVER_NAME,
+        "--graph",
+        "knowledge",
+        "-e",
+        "query add_person($name: String) { insert Person { name: $name } }",
+        "--params",
+        r#"{"name":"Bob"}"#,
+        "--json",
+    ]));
+    assert_eq!(found(&server, "Bob"), 1);
+
+    let status = live_policy_status(&server, "live-token");
+    assert!(
+        status.is_object(),
+        "the cluster's status reads its policies through the base: {status}"
+    );
+    for verb in ["plan", "apply"] {
+        let mut command = live_policy_cli(&server, "live-token");
+        command
+            .args(["cluster", verb, "--target", KEYED_SERVER_NAME, "--config"])
+            .arg(base.path())
+            .arg("--json");
+        let refused = output_failure(&mut command);
+        let text = format!(
+            "{}{}",
+            stdout_string(&refused),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            text.contains("takes no deployment"),
+            "cluster {verb} through a server on a clone root: {text}"
+        );
+    }
+
+    server.stop_cleanly();
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    assert!(clone.path().join("__clone/created").exists());
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a clean stop releases the clone root's lock"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "a second start finds the clone's own write"
+    );
+    assert_eq!(found(&server, "Alice"), 1);
+    server.stop_cleanly();
+
+    let uri =
+        |path: &std::path::Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let (clone_uri, base_uri) = (uri(clone.path()), uri(base.path()));
+    let other = tempdir().unwrap();
+    let other_uri = uri(other.path());
+    let clone_dir = clone.path().to_str().unwrap();
+    let refusals: [(&[&str], &str); 5] = [
+        (
+            &["--cluster", &clone_uri, "--unauthenticated"],
+            "start the server with --base",
+        ),
+        (
+            &[
+                "--cluster",
+                clone_dir,
+                "--base",
+                &base_uri,
+                "--unauthenticated",
+            ],
+            "not by a config directory",
+        ),
+        (
+            &[
+                "--cluster",
+                &other_uri,
+                "--base",
+                &clone_uri,
+                "--unauthenticated",
+            ],
+            "it is a clone root",
+        ),
+        (&["--base", &base_uri, "--unauthenticated"], "--cluster"),
+        (
+            &[
+                "--cluster",
+                &clone_uri,
+                "--base",
+                &base_uri,
+                "--bootstrap-handoff",
+                "handoff.json",
+            ],
+            "--bootstrap-handoff",
+        ),
+    ];
+    for (args, needle) in refusals {
+        let refusal = server_start_refusal(args);
+        assert!(refusal.contains(needle), "{args:?}: {refusal}");
+    }
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a refused start takes no lock on the clone root"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "the refused starts left the clone root startable with its base"
+    );
+}
+
 fn live_apply(config_dir: &std::path::Path, server: &TestServer, token: &str) -> serde_json::Value {
     let mut command = cli();
     command
@@ -1077,6 +1305,15 @@ fn live_get(server: &TestServer, path: &str) -> serde_json::Value {
     let body = response.text().unwrap();
     assert!(status.is_success(), "{path}: {status}: {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+/// Restart takes exactly one manifest version for the successor's claim.
+/// Compare every other field, including table pins and entity counts.
+fn assert_reclaimed_snapshot(actual: serde_json::Value, previous: &serde_json::Value) {
+    let mut expected = previous.clone();
+    let version = expected["graph_manifest_version"].as_u64().unwrap();
+    expected["graph_manifest_version"] = (version + 1).into();
+    assert_eq!(actual, expected);
 }
 
 fn live_snapshot(server: &TestServer, graph: &str) -> serde_json::Value {
@@ -1208,17 +1445,13 @@ fn live_graph_removal_deletes_owned_storage(
         .find(|change| change["resource"] == "graph.retired")
         .unwrap();
     assert_eq!(removal["operation"], "delete");
-    assert_eq!(
-        removal["delete_root"],
-        format!(
-            "{}/graphs/retired.omni",
-            status_before["status"]["canonical_root"]
-                .as_str()
-                .unwrap()
-                .trim_start_matches("file://")
-                .trim_end_matches('/')
-        )
-    );
+    let retired_root = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(omnigraph_cluster::resolve_graph_storage_uri(
+            root, "retired",
+        ))
+        .unwrap();
+    assert_eq!(removal["delete_root"], retired_root);
     assert_eq!(
         live_policy_status(server, "live-deployment-token"),
         status_before
@@ -1263,12 +1496,7 @@ fn live_graph_removal_deletes_owned_storage(
     assert_live_graph_absent(server, "retired");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let storage = omnigraph::storage::storage_for_uri(root).unwrap();
-        assert!(
-            !storage
-                .exists(&format!("{root}/graphs/retired.omni"))
-                .await
-                .unwrap()
-        );
+        assert!(!storage.exists(&retired_root).await.unwrap());
     });
     assert_eq!(live_snapshot(server, "tools"), snapshot);
     assert_eq!(live_get(server, "/graphs/tools/commits"), history);
@@ -1314,6 +1542,22 @@ fn live_graph_removal_deletes_owned_storage(
         ]),
     ));
     assert_eq!(empty["row_count"], 0, "{empty}");
+    // The server that removed the graph writes to its replacement: the claim
+    // it held on the removed root does not stand in for one on the new root.
+    output_success(live_policy_cli(server, "live-deployment-token").args([
+        "mutate",
+        "seed",
+        "--target",
+        KEYED_SERVER_NAME,
+        "--graph",
+        "retired",
+        "-e",
+        "query seed() { insert Tool { name: \"Replacement\" } }",
+        "--json",
+    ]));
+    let written = live_snapshot(server, "retired");
+    assert_ne!(written, replacement);
+    let replacement = written;
     fs::write(&config_path, &source).unwrap();
     let observed = parse_stdout_json(&output_failure(
         live_policy_cli(server, "live-deployment-token")
@@ -1873,9 +2117,9 @@ impl LiveBindingsFixture {
         bindings_external_load(server, "s3://lifecycle-assets/second/asset.bin", false);
         bindings_external_redirect(server, "s3://lifecycle-assets/second/asset.bin");
         self.blobs.assert_complete();
-        assert_eq!(
+        assert_reclaimed_snapshot(
             live_snapshot(server, "bindings"),
-            *self.final_snapshot.borrow().as_ref().unwrap()
+            self.final_snapshot.borrow().as_ref().unwrap(),
         );
     }
 
@@ -1981,4 +2225,78 @@ fn bindings_external_redirect(server: &TestServer, uri: &str) {
         .unwrap();
     assert_eq!(response.status(), 302);
     assert_eq!(response.headers()[reqwest::header::LOCATION], uri);
+}
+
+/// Manual release evidence for takeover on AWS, including requests that outlive
+/// the real server that signed them. Each delivery order uses a fresh cluster.
+#[cfg(unix)]
+#[test]
+#[ignore = "AWS: native regional S3 bucket, disposable prefix, AWS CLI v2 and qualification roles"]
+fn native_aws_s3_takeover() {
+    use omnigraph_api_types::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, build};
+    use std::{collections::BTreeMap, path::Path, process::Command};
+
+    let bucket = std::env::var("OMNIGRAPH_S3_TEST_BUCKET").expect("native AWS test bucket");
+    let prefix = std::env::var("OMNIGRAPH_S3_TEST_PREFIX").expect("disposable AWS test prefix");
+    let server = std::env::var_os("CARGO_BIN_EXE_omnigraph-server").expect("AWS server binary");
+    let commit = build::SOURCE_COMMIT.expect("build the candidate with OMNIGRAPH_SOURCE_VERSION");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/native_aws_s3");
+    let revision = Command::new("git")
+        .current_dir(&dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(revision.status.success());
+    assert_eq!(String::from_utf8(revision.stdout).unwrap().trim(), commit);
+
+    // Capture the changed schema with the same code as a remote CLI apply;
+    // the original immutable input must still be recoverable after SIGKILL.
+    let temp = tempdir().unwrap();
+    for name in ["cluster.yaml", "management.yaml", "graph.yaml"] {
+        fs::copy(dir.join("fixture").join(name), temp.path().join(name)).unwrap();
+    }
+    fs::write(
+        temp.path().join("people.pg"),
+        "node Person { name: String @key\n note: String? }\n",
+    )
+    .unwrap();
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let mut deployments = BTreeMap::new();
+    for order in ["before", "after"] {
+        let root = format!(
+            "s3://{bucket}/{}/native-takeover-{run_id}/deployment-acceptance-{order}",
+            prefix.trim_matches('/')
+        );
+        let bundle = omnigraph_cluster::capture_deployment_for_server(temp.path(), &root).unwrap();
+        deployments.insert(root, bundle);
+    }
+    let inputs = temp.path().join("deployments.json");
+    fs::write(&inputs, serde_json::to_vec(&deployments).unwrap()).unwrap();
+    let status = Command::new("python3")
+        .args(["-E", "-B", "-u"])
+        .arg(dir.join("run.py"))
+        .args(["--cli", env!("CARGO_BIN_EXE_omnigraph"), "--server"])
+        .arg(server)
+        .args([
+            "--commit",
+            commit,
+            "--version",
+            &build::reported_version(env!("CARGO_PKG_VERSION")),
+            "--run-id",
+            &run_id,
+            "--deployments",
+        ])
+        .arg(inputs)
+        .args([
+            "--contract-header",
+            HTTP_API_CONTRACT_HEADER,
+            "--contract",
+            HTTP_API_CONTRACT,
+        ])
+        .status()
+        .expect("run native AWS qualification with Python 3");
+    assert!(
+        status.success(),
+        "native AWS qualification failed: {status}"
+    );
 }

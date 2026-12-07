@@ -44,18 +44,103 @@ pub(crate) async fn run(
         omnigraph::storage::storage_for_binding(&binding)?,
     )
     .await?;
-    finish_report(&report, json, stdout)
+    // A check also reads the graph's indexes through this binary: an index it
+    // will refuse to serve (a full-text index built under another analyzer
+    // generation) is found before the upgrade, not at the first search.
+    let indexes = if check {
+        Some(index_check(&uri, &binding).await)
+    } else {
+        None
+    };
+    finish_report(&report, indexes.as_ref(), json, stdout)
+}
+
+/// The state of every declared index of every branch as this binary reads it,
+/// for `upgrade --check`: an index this binary refuses to serve is refused on
+/// whichever branch a search runs, so the check reads them all. A graph this
+/// binary cannot open (it needs the upgrade first) reports `checked: false`
+/// with the reason, never an error: the check's own verdict is the
+/// conversion's. A branch whose read fails is `checked: false` on its own
+/// entry and does not hide the others. The states are the `/readyz` tally
+/// ([`omnigraph::db::IndexStatusReport::counts`]), zero-filled.
+async fn index_check(
+    uri: &str,
+    binding: &omnigraph::storage::CapturedStorageBinding,
+) -> serde_json::Value {
+    let branches = async {
+        let session = crate::client::GraphClient::open_read_session(uri, binding, None, &[]).await?;
+        let mut names = session.branch_list().await?;
+        names.sort();
+        // `main` first, then the others in name order.
+        names.retain(|name| name != "main");
+        names.insert(0, "main".to_owned());
+        let mut branches = Vec::new();
+        for name in names {
+            branches.push(match session.index_status_unprobed(&name, None).await {
+                Err(error) => serde_json::json!({
+                    "branch": name,
+                    "checked": false,
+                    "reason": error.to_string(),
+                }),
+                Ok(report) => {
+                    let output = omnigraph_api_types::index_status_report_output(&report);
+                    let incompatible: Vec<_> = output
+                        .indexes
+                        .iter()
+                        .filter(|index| index.state == omnigraph_api_types::IndexState::Incompatible)
+                        .collect();
+                    serde_json::json!({
+                        "branch": name,
+                        "checked": true,
+                        "states": omnigraph_api_types::IndexStateCountsOutput::from(report.counts()),
+                        "incompatible": incompatible,
+                    })
+                }
+            });
+        }
+        Ok::<_, color_eyre::eyre::Report>(branches)
+    }
+    .await;
+    match branches {
+        Err(error) => serde_json::json!({
+            "checked": false,
+            "reason": error.to_string(),
+        }),
+        Ok(branches) => serde_json::json!({
+            "checked": true,
+            "branches": branches,
+        }),
+    }
 }
 
 fn finish_report(
     report: &omnigraph::db::UpgradeReport,
+    indexes: Option<&serde_json::Value>,
     json: bool,
     stdout: &mut dyn Write,
 ) -> Result<Completion> {
     if json {
-        write_json(report, stdout)?;
+        let mut value = serde_json::to_value(report)?;
+        if let (Some(indexes), Some(object)) = (indexes, value.as_object_mut()) {
+            object.insert("indexes".to_owned(), indexes.clone());
+        }
+        write_json(&value, stdout)?;
     } else {
         write_human(report, stdout)?;
+        // The upgrade's own report stays as it was unless an index needs
+        // attention: an incompatible index is what an engine upgrade breaks.
+        // (`--json` always carries the section.)
+        if let Some(indexes) = indexes.filter(|indexes| {
+            indexes["branches"].as_array().is_some_and(|branches| {
+                branches.iter().any(|branch| {
+                    branch["incompatible"]
+                        .as_array()
+                        .is_some_and(|incompatible| !incompatible.is_empty())
+                })
+            })
+        }) {
+            write_index_check_human(indexes, stdout)?;
+        }
     }
     if !report.success() {
         stdout.flush()?;
@@ -133,11 +218,7 @@ fn write_human(report: &omnigraph::db::UpgradeReport, writer: &mut dyn Write) ->
         "census: {} reads, {} cells",
         work.census_reads, work.census_cells
     )?;
-    writeln!(
-        writer,
-        "rows: {} written, refs: {} unlinked",
-        work.rows_written, work.refs_unlinked
-    )?;
+    writeln!(writer, "rows: {} written", work.rows_written)?;
     for finding in &report.findings {
         writeln!(writer, "{}: {}", finding.code, finding.message)?;
     }
@@ -157,6 +238,61 @@ fn write_human(report: &omnigraph::db::UpgradeReport, writer: &mut dyn Write) ->
              maintenance, retain a verified backup of the whole root, then run `omnigraph \
              upgrade --target <graph>` without `--check`."
         )?;
+    }
+    Ok(())
+}
+
+fn write_index_check_human(indexes: &serde_json::Value, writer: &mut dyn Write) -> Result<()> {
+    if indexes["checked"] != true {
+        writeln!(
+            writer,
+            "indexes: not checked ({})",
+            indexes["reason"].as_str().unwrap_or("unknown")
+        )?;
+        return Ok(());
+    }
+    for branch in indexes["branches"].as_array().into_iter().flatten() {
+        let name = branch["branch"].as_str().unwrap_or("?");
+        if branch["checked"] != true {
+            writeln!(
+                writer,
+                "indexes on {name}: not checked ({})",
+                branch["reason"].as_str().unwrap_or("unknown")
+            )?;
+            continue;
+        }
+        let states = &branch["states"];
+        let count = |state: &str| states[state].as_u64().unwrap_or(0);
+        writeln!(
+            writer,
+            "indexes on {name}: {} current, {} missing, {} lagging, {} incompatible, {} unbuildable, {} unsupported",
+            count("current"),
+            count("missing"),
+            count("lagging"),
+            count("incompatible"),
+            count("unbuildable"),
+            count("unsupported"),
+        )?;
+        let incompatible = branch["incompatible"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !incompatible.is_empty() {
+            writeln!(
+                writer,
+                "{} index(es) this binary will refuse to serve on {name}; run `omnigraph index rebuild --kind full-text --branch {name}` after the upgrade:",
+                incompatible.len()
+            )?;
+            for index in incompatible {
+                writeln!(
+                    writer,
+                    "  {}: property {} ({})",
+                    index["type_key"].as_str().unwrap_or("?"),
+                    index["property"].as_str().unwrap_or("?"),
+                    index["reason"].as_str().unwrap_or("incompatible")
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -234,7 +370,7 @@ mod tests {
                 "route: none\ncompleted handlers: none\nlast durable completed boundary: none\n",
                 "source: 0 live refs, 0 retired refs, 0 orphan writers, 0 legacy commits, 0 bookkeeping versions, 0 absent parents\n",
                 "legacy objects: 0 data files, 0 id shards, 0 writer shards, 0 schema contents, 0 bytes\n",
-                "census: 0 reads, 0 cells\nrows: 0 written, refs: 0 unlinked\n",
+                "census: 0 reads, 0 cells\nrows: 0 written\n",
                 "unsupported_source: inspect the source\n",
                 "Check is advisory. Keep the graph offline: stop all readers, writers and maintenance, retain a verified backup of the whole root, then run `omnigraph upgrade --target <graph>` without `--check`.\n",
             )
@@ -264,7 +400,7 @@ mod tests {
                 "route: convert -> activate\ncompleted handlers: convert\nlast durable completed boundary: converted\n",
                 "source: 0 live refs, 0 retired refs, 0 orphan writers, 0 legacy commits, 0 bookkeeping versions, 0 absent parents\n",
                 "legacy objects: 0 data files, 0 id shards, 0 writer shards, 0 schema contents, 0 bytes\n",
-                "census: 0 reads, 0 cells\nrows: 0 written, refs: 0 unlinked\nfailed handler: activate\n",
+                "census: 0 reads, 0 cells\nrows: 0 written\nfailed handler: activate\n",
                 "recovery executable: the original executable\nrecovery action: keep offline and inspect\n",
             )
         );
@@ -294,7 +430,7 @@ mod tests {
                         fail_flush,
                         ..ReportWriter::default()
                     };
-                    let result = finish_report(&report, json, &mut writer);
+                    let result = finish_report(&report, None, json, &mut writer);
                     if fail_flush && !report.success() {
                         assert_eq!(
                             result
@@ -312,7 +448,8 @@ mod tests {
                 }
 
                 let mut prefix = [0_u8; 7];
-                let error = finish_report(&report, json, &mut prefix.as_mut_slice()).unwrap_err();
+                let error =
+                    finish_report(&report, None, json, &mut prefix.as_mut_slice()).unwrap_err();
                 assert_eq!(
                     error.downcast_ref::<io::Error>().unwrap().kind(),
                     io::ErrorKind::WriteZero

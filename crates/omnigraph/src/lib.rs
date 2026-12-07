@@ -44,6 +44,8 @@ pub(crate) use omnigraph_core::lance_commit;
 pub(crate) use omnigraph_core::{dataset_index, staging};
 pub mod loader;
 pub(crate) mod ordered_cursor;
+#[cfg(feature = "dst")]
+pub mod publisher_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;
@@ -61,7 +63,7 @@ pub use blob::{
 pub use changes::EntityKind;
 pub use omnigraph_compiler::settings;
 pub use session::Session;
-pub use table_store::IndexCoverage;
+pub use table_store::{ExternalSourceProbe, IndexCoverage};
 
 /// Result of one mutation together with the exact commit published by it.
 /// `commit` is absent when the mutation changed no entities and published nothing.

@@ -110,7 +110,7 @@ impl EffectiveSettings {
         let settings_variables = omnigraph_compiler::settings::DEFINITIONS
             .iter()
             .map(|spec| spec.env);
-        for key in ["FAILPOINTS", crate::ENGINE_ENV]
+        for key in ["FAILPOINTS", crate::ENGINE_ENV, crate::SECOND_PUBLISHER_ENV]
             .into_iter()
             .chain(settings_variables)
             .chain(crate::RETIRED_SETTING_ENVIRONMENT)
@@ -152,6 +152,7 @@ mod tests {
                 "LANCE_MEM_POOL_SIZE",
                 "FAILPOINTS",
                 crate::ENGINE_ENV,
+                crate::SECOND_PUBLISHER_ENV,
                 "OMNIGRAPH_TRAVERSAL_MODE",
                 "OMNIGRAPH_ENGINE",
                 "OMNIGRAPH_RRF_PLAN",

@@ -12,10 +12,12 @@ use lance::io::exec::filtered_read::FilteredReadExec;
 use lance::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use lance_core::datatypes::Projection;
 use lance_datafusion::planner::Planner;
-use lance_index::scalar::expression::{PlannerIndexExt, ScalarIndexExpr};
+use lance_index::scalar::expression::{ScalarIndexExpr, create_filter_plan};
 use omnigraph_planner::{IndexQuery, Predicate, RuntimeInput, ScanAccess, ScanSpec};
 
 use super::QuerySource;
+use crate::engine::operators::lance_batch;
+use crate::engine::operators::memory::batch_bytes_for_limit;
 use crate::engine::scan::NodeRead;
 use crate::engine::search::NeededColumns;
 use crate::error::{OmniError, Result};
@@ -45,7 +47,8 @@ pub(super) async fn index_split(source: &QuerySource<'_>, spec: &ScanSpec) -> Re
         source.catalog,
         columns.as_ref(),
     )?;
-    let (plan, filter) = read.plan_with_filter().await?;
+    let batch = lance_batch(batch_bytes_for_limit(source.memory_limit));
+    let (plan, filter) = read.plan_inspected(batch, &source.planned).await?;
     inspect(&plan, &dataset, filter).await
 }
 
@@ -103,8 +106,10 @@ async fn legacy_query(dataset: &Dataset, filter: Expr) -> Result<ScalarIndexExpr
         .scalar_index_info()
         .await
         .map_err(OmniError::storage)?;
-    Planner::new(Arc::new((&schema).into()))
-        .create_filter_plan(filter, &info, true)
+    let filter = Planner::new(Arc::new((&schema).into()))
+        .optimize_expr(filter)
+        .map_err(OmniError::storage)?;
+    create_filter_plan(filter, &info, true)
         .map_err(OmniError::storage)?
         .index_query
         .ok_or_else(|| OmniError::manifest_internal("legacy index node has no scalar index query"))

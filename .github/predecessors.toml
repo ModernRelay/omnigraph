@@ -80,14 +80,6 @@ binaries = ["omnigraph"]
 reports = "omnigraph 0.11.0"
 retire_when = "`omnigraph upgrade` no longer converts a stamp-13 graph"
 
-[predecessors."release-0.12.0"]
-about = "Release 0.12.0, which serves storage format 14 under the cluster ledger the current server upgrades"
-release = "v0.12.0"
-sha256 = { linux-x86_64 = "ef0e0772c9a74ea8979bb459d2f5b8ed00dbd1f2e06cc70eed91069ba87c9189", linux-arm64 = "2f54cd9d7520f10a9b4b0c7e8974fa2d5175c87170f149749d471e96250e1a67", macos-arm64 = "72b9ac379139c4dfe32fb75af5d976187a5e108c2c15169cf34231ab8cc34f5f" }
-binaries = ["omnigraph", "omnigraph-server"]
-reports = "omnigraph 0.12.0"
-retire_when = "A 0.12.0 cluster ledger is no longer upgraded in place by a live server"
-
 [predecessors."lance-11"]
 about = "A main commit on Lance 11, which writes graph format 16 with a Lance 11.0.0 manifest writer"
 commit = "0a62bb7b2aa5b99b012f413807c216277f7f9596"

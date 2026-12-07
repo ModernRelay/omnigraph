@@ -582,6 +582,17 @@ pub const HTTP_OPERATIONS: &[HttpOperation] = &[
         Surface::bound(&["snapshot"]),
     ),
     operation(
+        "index status",
+        HttpMethod::Get,
+        "/graphs/{graph_id}/index-status",
+        Capability::Read,
+        None,
+        Surface::absent(
+            "Physical index state is operator inspection; an agent reads its effect through queries.",
+        ),
+        Surface::bound(&["index status"]),
+    ),
+    operation(
         "health",
         HttpMethod::Get,
         "/healthz",

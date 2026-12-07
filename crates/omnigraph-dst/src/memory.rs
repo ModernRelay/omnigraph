@@ -53,9 +53,12 @@ pub struct MemoryStorage {
 /// The directory a `file://` prepared-store URI names, when it exists.
 pub fn prepared_root(uri: &str) -> Result<std::path::PathBuf, String> {
     let root = uri
-        .strip_prefix("file://")
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| format!("a prepared store is a file:// root, got {uri}"))?;
+        .starts_with("file://")
+        .then(|| omnigraph_storage::LocalRoot::parse_as_written(uri))
+        .ok_or_else(|| format!("a prepared store is a file:// root, got {uri}"))?
+        .map_err(|error| error.to_string())?
+        .as_path()
+        .to_path_buf();
     if !root.is_dir() {
         return Err(format!(
             "prepared store root is not a directory: {}",

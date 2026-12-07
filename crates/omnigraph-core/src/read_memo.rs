@@ -828,29 +828,31 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().join("data/graph/table.lance");
-        let mut main = crate::lance_clone::fresh_dataset(uri.to_str().unwrap()).await;
-        let main_data = main.data_dir();
-        let main_version = main.version().version;
-        let mut parent =
-            crate::lance_clone::create_branch(&mut main, "parent/data/topic", main_version, None)
+        // The range memo must classify real inherited file paths even when a
+        // branch name itself contains a dataset layout component. Stock Lance
+        // creation rejects those new names; the catalog projection supports them.
+        async fn fork(source: &lance::Dataset, native: &str) -> lance::Dataset {
+            let version = source.version().version;
+            let parent = source.branch_identifier().await.unwrap();
+            let id = lance::dataset::refs::BranchIdentifier::new(&parent, version);
+            crate::branch_control::install_branch_ref(source, native, version, &id, 1)
                 .await
                 .unwrap();
+            crate::lance_clone::create_branch_tree(source, native, version, None)
+                .await
+                .unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("data/graph/table.lance");
+        let main = crate::lance_clone::fresh_dataset(uri.to_str().unwrap()).await;
+        let main_data = main.data_dir();
+        let mut parent = fork(&main, "parent/data/topic").await;
         parent
             .append(row(2), Some(params(WriteMode::Append)))
             .await
             .unwrap();
         let parent_data = parent.data_dir();
-        let parent_version = parent.version().version;
-        let mut child = crate::lance_clone::create_branch(
-            &mut parent,
-            "child/_indices/topic",
-            parent_version,
-            None,
-        )
-        .await
-        .unwrap();
+        let mut child = fork(&parent, "child/_indices/topic").await;
         child
             .append(row(3), Some(params(WriteMode::Append)))
             .await
@@ -1041,8 +1043,18 @@ mod tests {
         assert_eq!(bytes.len(), 256);
         drop(bytes);
         assert!(weak_lease.upgrade().is_none());
-        assert!(weak_wrapper.upgrade().is_none());
         assert_eq!(registry.stats().active_stores, 0);
+        // Lance 15 also keys its in-flight build locks by ObjectStoreParams.
+        // The next store build sweeps completed locks. They can hold the
+        // wrapper, whose weak memo releases both the reader and its budget.
+        let (_next_store, _) = LanceObjectStore::from_uri_and_params(
+            registry.clone(),
+            "memory://next-store",
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        assert!(weak_wrapper.upgrade().is_none());
         assert!(Arc::ptr_eq(
             &original_provider,
             &registry.get_provider("memory").unwrap()

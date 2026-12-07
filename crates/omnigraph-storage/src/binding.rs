@@ -583,14 +583,20 @@ mod tests {
         let module = module_path!().split_once("::").expect("crate path").1;
         let name = format!("{module}::a_scoped_captured_s3_adapter_retries_a_timed_out_head");
         let output = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(env::current_exe().expect("test binary"))
+            let mut child = std::process::Command::new(env::current_exe().expect("test binary"));
+            child
                 .args([name.as_str(), "--exact", "--nocapture"])
                 .env_clear()
                 .env("AWS_ACCESS_KEY_ID", "test-access-key")
                 .env("AWS_SECRET_ACCESS_KEY", "test-secret-key")
-                .env(CAPTURED_S3_ENDPOINT, endpoint)
-                .output()
-                .expect("run the child test")
+                .env(CAPTURED_S3_ENDPOINT, endpoint);
+            // Winsock cannot load its providers without `SystemRoot`: a child
+            // with a cleared environment fails every connection on Windows.
+            #[cfg(windows)]
+            if let Some(system_root) = env::var_os("SystemRoot") {
+                child.env("SystemRoot", system_root);
+            }
+            child.output().expect("run the child test")
         })
         .await
         .expect("child test task");

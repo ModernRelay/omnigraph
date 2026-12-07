@@ -129,6 +129,8 @@ impl DisplayAs for ContainsJoinExec {
 }
 
 impl ExecutionPlan for ContainsJoinExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ContainsJoinExec"
     }
@@ -292,17 +294,8 @@ impl Streamed for Matches {
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        _memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
-        Box::pin(async move {
-            match self.opened.as_mut() {
-                Some(opened) => opened.buffer.finish(sender).await,
-                None => Ok(()),
-            }
-        })
+    fn pairs(&mut self) -> Option<&mut PairBuffer> {
+        self.opened.as_mut().map(|opened| &mut opened.buffer)
     }
 }
 
