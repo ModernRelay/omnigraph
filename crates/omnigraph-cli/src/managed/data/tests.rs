@@ -2103,7 +2103,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
     let success = IntentReply::json(
         200,
         json!({
-            "branch":"review","base_branch":"main","branch_created":false,"mode":"merge",
+            "branch":"review","base_branch":"main","branch_created":false,"mode":"replace",
             "nodes":[],"edges":[],"total_entities":0,"embedding_generation":null,
             "status":"nothing_published","commit":null
         }),
@@ -2174,7 +2174,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Merge,
+                    crate::cli::CliLoadMode::Replace,
                     &[],
                     &mut Vec::new(),
                 ),
@@ -2194,7 +2194,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                 assert_eq!(request.method, "POST");
                 assert_eq!(
                     request.path,
-                    "/graphs/knowledge/load/ndjson?branch=review&mode=merge&from=main"
+                    "/graphs/knowledge/load/ndjson?branch=review&mode=replace&from=main"
                 );
                 assert_eq!(
                     request.headers["authorization"],
