@@ -320,7 +320,7 @@ modes: restore missing or damaged data from a verified backup first.
 
 Every present affected root is checked against its achieved schema identity,
 even when source text changes. A text-only edit (a comment, layout, an explicit
-`distance = "l2"`) keeps it: `cluster plan` marks it `text_only`, apply makes no
+`distance: l2`) keeps it: `cluster plan` marks it `text_only`, apply makes no
 graph commit, and `omnigraph schema show` still shows the accepted source.
 Removing an absent graph records a completed deletion and never recreates the
 root. An out-of-band replacement or schema change refuses with

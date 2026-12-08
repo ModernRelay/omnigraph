@@ -42,7 +42,7 @@ Lint returns:
 - `"status": "ok"` — all queries passed
 - `"errors": N` — count of type errors (exit 1 when nonzero)
 - `"warnings": N` — count of `L201` warnings (a nullable property that no update query sets)
-- `"infos": N` — the canonical forms, each finding with its `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L213` (`a || b` → `concat(a, b)`), `L214` (`<>` → `!=`), `L215` (`'x'` → `"x"`), `L216` (`WHERE`, `LOWER(…)` → lower case); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
+- `"infos": N` — the canonical forms, each finding with its `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L217` (`$x is null desc, $x` → `$x nulls first`), `L218` (`knows{1,1}` → `knows`); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
 
 Every refusal and canonical form in `--json` carries its `fix` and, when it
 is machine-applicable, `suggestion.edits`: the byte-range edits `--fix`
@@ -135,7 +135,7 @@ own (per outer row); an `rrf` whose arms read an outer name fuses per outer
 row.
 `from union({ … }, { … })`
 joins the bag of its arms' rows, columns matched by name in the first arm's
-order (`return { $q as p }` in a later one; a missing or extra name is
+order (`return { $q as $p }` in a later one; a missing or extra name is
 `T73`); an arm may return values and
 group, order or cut its own rows, return edges, and read an outer name (the
 union then runs per outer row). `from name(args)` runs a read
@@ -180,7 +180,9 @@ is `T82` only when no member points along the written order.
 A reserved word (`and or not is null in`) never names an edge, so `$d in $c`
 is membership and `$a and $b` a conjunction; an edge an accepted schema
 declares as `In` is reached through `$k: In` until the schema renames it, and
-a triple over it is `T7`. A quoted name is accepted too. A keyword or reserved
+a triple over it is `T7`. An edge is written exactly as its triple spelling:
+a quoted name (`$a "knows" $b`) is `Q012` and another letter case
+(`$a Knows $b`) `T4`, each with the bare name as the fix. A keyword or reserved
 word is never a call name: `where(…)` and `and(a, b)` are `Q019`, with the
 form printed as the fix.
 
@@ -274,7 +276,7 @@ A block is an operand of a test: it matches its pattern once per outer row
 and keeps the row by a comparison on the aggregate of its matches:
 `not exists { ... }` (no match), `exists { ... }` (at least one),
 `count { ... } > 2`, and `sum($d.size) { ... } > 100` (also `min`, `max`,
-`avg`). As a value, `collect($d.title) { ... } as titles` is each row's list
+`avg`). As a value, `collect($d.title) { ... } as $titles` is each row's list
 of the block's values, `[]` when it has none. A block holds the same element list, tests included,
 `count { $p: Pattern, $s formsPattern $p, $p.kind = "x" }`, and
 correlates on the elements written before it; it must read at least one
@@ -288,7 +290,7 @@ an outer name (`T68`): `not exists { $p: Person, $p.name = "bob" }` is
 The right side is any scalar of the outer row (`count { … } >= $p.quota`)
 or another block's value, and under `or` or `not` a block is a Boolean
 operand like any other. A block is also a value, one per outer row:
-`let $n = count { … }`, or `count { … } as n` in `return`; with no match a
+`let $n = count { … }`, or `count { … } as $n` in `return`; with no match a
 `count` is 0, a `collect` `[]` and the other aggregates null. `not { ... }` is refused
 with `not exists { ... }` as the fix (`Q012`).
 
@@ -347,9 +349,12 @@ the properties every selected type declares, Blob and Vector left out. A node
 or edge an `optional` introduces is left out of a row it did not match.
 
 Each projection needs a distinct result column name (`T25`): use aliases when
-expressions would collide. Aliases can be used in `order`, including after a
-leading score key (`order { $distance, title }`), but cannot be projected again
-in `return`: a bare name there is not a value (`Q018`). On ungrouped rows any expression may be an order key, returned
+expressions would collide. An alias is written `$n` where it is declared and
+read as `$n` in `order`, including after a leading score key
+(`return { $d.title as $title } order { $distance, $title }`); the result
+column is `title`. A bare alias (`as n`) is `Q026` and a bare `order` key
+`Q024`; an alias naming another binding or parameter in scope is `T68`. An
+alias cannot be projected again in `return`. On ungrouped rows any expression may be an order key, returned
 or not; a node or edge reference sorts by its identity (`order { $p }` by
 `$p.@id`, an edge over several types by its type, then `@id`; the type by its
 stable type id, which a rename keeps, not by its name, which
@@ -446,9 +451,9 @@ query friend_counts() {
     match { $p: Person, $p knows $f }
     return {
         $p.name,
-        count($f) as friends
+        count($f) as $friends
     }
-    order { friends desc }
+    order { $friends desc }
     limit 20
 }
 ```
@@ -461,18 +466,18 @@ over none), both a nullable `F64` over numeric values held in
 numeric parameter (`E5` when bound outside or to null), also through a
 `from` call (a caller's column bound to `p` is `T8`), and neither takes
 `distinct` (`T57`). Both work as block values too:
-`percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as median`.
+`percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as $median`.
 `count(distinct $f)` counts distinct nodes (distinct edges over an edge
 binding `$k`) and `count(distinct $f.city)`
 distinct non-null values; `distinct` under another aggregate but `collect` is refused
-(`T57`). `collect($r.key) as keys` gathers each group's non-null values into a
+(`T57`). `collect($r.key) as $keys` gathers each group's non-null values into a
 `[T]` list in the value order (`collect(distinct …)` drops repeats), `[]` over no
 rows; a node or edge argument is `T86` (collect a property), and a large list
 counts against `query_memory_bytes`. `return distinct { … }` keeps one row per distinct projected tuple
 before `order`/`limit` (with aggregates: `T56`). A comparison in `return`
-needs an alias (`T43`): `$p.age > 30 as adult`, or over aggregates
-`count($f) > 0 as any`. Beside aggregates, an item that reads no aggregate
-(`$p.age > 30 as adult` included) is a group key.
+needs an alias (`T43`): `$p.age > 30 as $adult`, or over aggregates
+`count($f) > 0 as $any`. Beside aggregates, an item that reads no aggregate
+(`$p.age > 30 as $adult` included) is a group key.
 Return-clause integer `sum` accumulates exactly in 128 bits and rounds the total
 once to `F64`; integer `avg` divides that exact total once. A float `sum` is the
 exact sum rounded once to `F64`, and float `avg` that sum divided once by the
@@ -505,7 +510,7 @@ membership (`"rust" in $p.tags`). Beside an integer property a float
 literal is `F64` even when whole (beside an `F32` property it takes `F32` when
 exactly representable): `$p.n = 9007199254740992.0` compares an `I64` as `F64`,
 where integers above 2^53 round together; write the integer literal to compare
-exactly. A bare name is not a value (`Q018`): write
+exactly. A bare name is not a value (`Q024`): write
 `$p.name`, `$name` or `"name"`.
 
 Both String predicates are functions, exact and case-sensitive:
@@ -795,14 +800,14 @@ Rewrite what it leaves from the fix and this map:
 | `order { bm25($d.t, $q) }` | `from bm25($pop, $d.t, $q) as $score` … `order { $score desc }` | `T65` |
 | `order { rrf(nearest(…), bm25(…), 60) }` | `let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, …, k: n), bm25($all, …)) as $score`; the ranked binding's type comes from its triple's edge when no binding names it | `T65` |
 | `query count()`, a read named after a function or keyword | renamed for review, `count_2` (callers invoke it by that name) | `T74`, `T69` |
-| unaliased ranking in `return` (column `d._distance`, `d._score`) | `$distance as _distance`, `$score as _score` (`bm25` scores are now `F64`) | `T65` |
+| unaliased ranking in `return` (column `d._distance`, `d._score`) | `$distance as $_distance`, `$score as $_score` (`bm25` scores are now `F64`) | `T65` |
 
 Moved codes: `T2` (unknown property in a read) and `T11` in a write's filter
 are `T6`; list equality in braces `T3` is `T7`; an aggregate call in a filter
 (`T7`, `T44`) is `T8`; a block compared with a value of another type (`T40`)
 is `T7`; a bare edge binding returned (`T23`) runs as its edge object, and a full-text call
 in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9`;
-`T59` is `T75`; a bare name (`T45`, `T36`) is `Q018`; `lint` parse refusals
+`T59` is `T75`; a bare name (`T45`, `T36`) is `Q024`; `lint` parse refusals
 carry their own `Q…` code instead of `Q000`. A read named after a function
 (`lower`, `length`, `round`, …) or an element keyword is `T74`; the list is
 GQ 3's functions and never grows, so a function added later never refuses an
@@ -835,8 +840,8 @@ The non-obvious facts that bite, then the full grammar:
 
 - **Scalar param types**: `String Bool I32 I64 U32 U64 F32 F64 DateTime Date Blob`. Modifiers: `T?` (optional), `[T]` (list), `Vector(N)`; `$min: I32 = 18` declares a default (a literal of the type, else `T3`) that an omitted parameter takes, while a supplied value or explicit `null` replaces it; a defaulted parameter is followed only by defaulted ones (`T88`), since a call's arguments bind by position. There is **no `Int`** — use `I64`. An integer parameter takes its type's whole range (`U64` up to `18446744073709551615`); send a 64-bit value above 2^53 in `--params` as a decimal string so no client rounds it through a double.
 - **A read is `match { … }`, then `return`** (`order`/`limit` optional); a write ends in `insert`/`upsert`/`replace`/`update`/`delete` statements instead of `return`.
-- **`match` holds every element, tests included.** Elements are bindings `$x: Type` (no property braces), triples, `optional { … }` (every row of the elements before it, once per match or once with the names it introduces null; those names are nullable after it; each adds compile work in proportion to its pattern and the names around it; a read's compile work is bounded by its plan budget, 32768 units unless it declares `@budget(plan = n)`, and a read past it is `T70`; a declared budget above the `plan_budget_limit` setting, 65536 by default and the operator's on a server, is `T89`, never clamped), `let`, `from` and tests (any Boolean expression; `$p.active` alone is one), separated by commas and joined by `and` (trailing comma allowed; a newline is not a separator). They run in written order: a test, a `let`, a `from` or an `optional` runs only on the rows the tests written before it keep, so `$n != 0, $t / $n > 1` is safe and the reverse order fails where `$n` is 0 (`E2`; `E1` for overflow): write the guarding test first, guard the value with `if(cond, value, 0)` or compute it in `return`; inside a test, `and`/`or` guard left to right too: `match { $p: Person, $p worksAt $c, $p.handle = $h, $c.name != "x" }`. A `where` in any scope (`Q025`, fixed by moving its expression into the list as the last element), a property map `$p: Person { handle: $h }` (`Q010`) and a missing comma (`Q016`) are parse errors that print the fix. Every list takes commas: return items, order keys, arguments, assignments.
-- **A bare name is not a value** (`Q018`): a property is `$x.name`, a parameter `$name`, a string `"name"`. A read may not be named after a function or an element keyword (`nearest`, `contains`, `lower`, `round`, `count`, `exists`, …: `T74`), and a keyword or reserved word is never a call (`where(…)`, `and(a, b)`: `Q019`). An annotation without arguments takes no parentheses (`@name`, not `@name()`: `Q012`).
+- **`match` holds every element, tests included.** Elements are bindings `$x: Type` (no property braces), triples, `optional { … }` (every row of the elements before it, once per match or once with the names it introduces null; those names are nullable after it; each adds compile work in proportion to its pattern and the names around it; a read's compile work is bounded by its plan budget, 32768 units unless it declares `@budget(plan: n)`, and a read past it is `T70`; a declared budget above the `plan_budget_limit` setting, 65536 by default and the operator's on a server, is `T89`, never clamped), `let`, `from` and tests (any Boolean expression; `$p.active` alone is one), separated by commas and joined by `and` (trailing comma allowed; a newline is not a separator). They run in written order: a test, a `let`, a `from` or an `optional` runs only on the rows the tests written before it keep, so `$n != 0, $t / $n > 1` is safe and the reverse order fails where `$n` is 0 (`E2`; `E1` for overflow): write the guarding test first, guard the value with `if(cond, value, 0)` or compute it in `return`; inside a test, `and`/`or` guard left to right too: `match { $p: Person, $p worksAt $c, $p.handle = $h, $c.name != "x" }`. A `where` in any scope (`Q025`, fixed by moving its expression into the list as the last element), a property map `$p: Person { handle: $h }` (`Q010`) and a missing comma (`Q016`) are parse errors that print the fix. Every list takes commas: return items, order keys, arguments, assignments.
+- **A bare name is not a value** (`Q024`): a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`. Every name the query binds is written `$n`, an alias included (`as $n`, `from … as $dist`; a bare one is `Q026`). A read may not be named after a function or an element keyword (`nearest`, `contains`, `lower`, `round`, `count`, `exists`, …: `T74`), and a keyword or reserved word is never a call (`where(…)`, `and(a, b)`: `Q019`). An annotation without arguments takes no parentheses (`@name`, not `@name()`: `Q012`).
 - **A block, an `optional` or an inline read binds every name new to it** (`T84`): `not exists { $q: Person, $p knows $q }`, `optional { $c: Company, $p worksAt $c }`, `from { match { $p: Person, $c: Company, $p worksAt $c } return { … } }`; a name read from the enclosing scope correlates. A triple naming a name neither in scope nor bound there is `T84`, and the diagnostic inserts the binding with the edge's end type. Binding an outer name inside a block or an `optional` is `T68`: read it unbound to correlate; `not exists { $p: Person, $p.name = "bob" }` is written `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` when the test can be null (a bare `not` drops the rows whose test is null, which the block kept), and a negated text search `not match_terms($d.title, terms($q, mode: any))`. `$_`, an edge binding `$k:e` and the read's own `match` need no binding; the names an `optional` binds enter the enclosing scope, nullable, and a triple outside it reading one is `T90` (it would drop the rows where the name is null), whose fix moves the triple inside.
 - **`limit` takes an integer literal or parameter** — `limit 50` or `limit $n`, the parameter bound to a non-negative count (a negative or null one is refused).
 - **Elements that share no variable are a product, refused (`T81`)** unless every component but one is a single node binding pinned by its `@key` or `@id` in a test: `match { $p: Person, $c: Company, $c.slug = $s }` runs, without the test it is refused. Join the components with a triple (`$p worksAt $c`; the fix names it when one edge type fits) or write the intended product as a named relation, `let $cs = { match { $c: Company } return { $c } }, from $cs` (the diagnostic's suggestion, which needs review). A test such as `$p.name = $c.name` does not join them.
@@ -846,11 +851,11 @@ The non-obvious facts that bite, then the full grammar:
 - **Edge bindings**: an optional `$var:` prefix on the edge word — `$src $w:knows $dst`, undirected `$a $w:<related> $b` — binds the matched edge row, so edge properties work in filters (`$w.confidence = "asserted"`), projections (`return { $w.role }`), aggregates, and ordering. A bound traversal returns one row per edge (parallel edges stay distinct); binding a `{min,max}` multi-hop or rebinding a taken name is `T23` (`T68` inside a block, an `optional` or an inline read), and returning bare `$w` gives its edge object (`@id`, `@src`, `@dst`, `@type` over several types, its properties).
 - **Literals & calls**: numbers (`-1` and `-0.5` are unary minus over a literal; an integer from `-9223372036854775808` to `18446744073709551615`, `T3` beyond), `now()`, `date("2026-04-29")`, `datetime("…T00:00:00Z")`, list `[…]` of literals (`[-1, 2]`) and non-null scalar parameters of one declared type (`[$a, $b, 3]`, also a `nearest` vector); no element is cast (`T53`), and a list or nullable parameter, a binding or a `let` name as an element is `T7`. Scalar functions: `if`, `coalesce`, `concat`, `lower`, `upper`, `trim`/`ltrim`/`rtrim`, `length`, `left`, `right`, `substring(s, start, len)` (1-based), `abs`, `floor`, `ceil`, `round(x, digits: n)`, `sqrt`, `power`, `exp`, `ln`, `log10`, `size(list)`, `cast(x, T)`; each is null on a null argument (`if`, `coalesce` aside), and one outside its domain or a failed `cast` refuses the read (`E5`, `E6`). A predicate over a function of a column (`lower($p.email) = $q`) uses no index: compare the bare column where an index should answer. See [functions](queries.md#filter-operators).
 - **Filter operators**, the complete set: `starts_with($x.f, "A")`, `contains($x.f, "g")`, `in`, `>=`, `<=`, `!=`, `>`, `<`, `=`, `is null`, `is not null` (`$m.number in $numbers` tests membership in a list parameter or literal, `"rust" in $m.tags` in a list property; infix `contains`/`starts_with` is `T7`); conditions compose with `and`, `or`, `not`, parentheses and `is null` / `is not null`, and a filter keeps only rows whose expression is true (a comparison with a null operand is null). A literal compared with a property (or listed in an `in` against one), in any test or `let`, must fit the property's type: an enum value outside the set, a number against a non-numeric property, an integer out of an integer property's range or a malformed date is `T3`, whose fix names the nearest allowed value (a float against an integer property is fine: it compares through a cast). String predicates are exact and case-sensitive.
-- **Aggregates** are `count/sum/avg/min/max/collect/stddev/percentile` (`count($f) as n`, `count(distinct $f.city) as cities`, `collect($r.key) as keys`, a `[T]` list in value order; `stddev($d.amount)` the sample deviation, `percentile($d.amount, 0.5)` exact with linear interpolation, `p` a literal from 0 to 1 or a parameter); `min`/`max` also accept String, Bool, Date, and DateTime. Alias aggregates and order by the alias; `nulls first` or `nulls last` after an order key places its nulls (`order { $d.closed desc nulls last }`). `return distinct { … }` keeps one row per distinct projected tuple.
+- **Aggregates** are `count/sum/avg/min/max/collect/stddev/percentile` (`count($f) as $n`, `count(distinct $f.city) as $cities`, `collect($r.key) as $keys`, a `[T]` list in value order; `stddev($d.amount)` the sample deviation, `percentile($d.amount, 0.5)` exact with linear interpolation, `p` a literal from 0 to 1 or a parameter); `min`/`max` also accept String, Bool, Date, and DateTime. Alias aggregates and order by the alias; `nulls first` or `nulls last` after an order key places its nulls (`order { $d.closed desc nulls last }`). `return distinct { … }` keeps one row per distinct projected tuple.
 - **Result column names must be distinct** (`T25`): alias projections that would collide.
 - **Stored-query metadata**: `@description("…")` / `@instruction("…")` may follow the param list.
 - **Casing**: type names uppercase-initial (`Signal`); idents/edges lowercase-initial (`formsPattern`); variables `$`-prefixed. `//` and `/* */` comments only.
-- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`. `WHERE`, `'x'`, `<>`, `a || b` and `case when … end` also parse, as the same query; `lint` names each (`L212`–`L216`), and `omnigraph lint --fix` rewrites them, and GQ 2 text, from the printed fixes. `==`, `&&` and `!` are refused with the fix.
+- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`, named arguments `name: value` (`@budget(plan: 100)`; `=` is `Q023`). `WHERE`, `'x'`, `<>`, `a || b`, `==`, `&&` and `!` are refused (`Q014`) with the GQ form as the fix; `case when … end` is the one other spelling that parses, as nested `if` (`L212`). `omnigraph lint --fix` applies the printed fixes, to GQ 2 text too.
 
 The compiler grammar in `crates/omnigraph-compiler/src/query/syntax/grammar.pest` is the
 single source of truth.

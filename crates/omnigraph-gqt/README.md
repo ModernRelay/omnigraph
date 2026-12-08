@@ -178,7 +178,7 @@ and GQT rows, shape, affected counts, errors and loop semantics are shared by
 both paths. Unordered row comparison preserves duplicate counts.
 
 An `expect error: <needle>` holds when the step fails and its error contains
-the needle; a compiler diagnostic renders with its code, `parse error: Q018: …`
+the needle; a compiler diagnostic renders with its code, `parse error: Q024: …`
 as `type error: T7: …` and `plan error: P002: …` do, so a case can name the
 code it expects. A compile that refuses a source for several independent
 reasons renders its first refusal; the needle matches that one, and the

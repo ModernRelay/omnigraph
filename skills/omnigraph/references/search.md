@@ -15,16 +15,16 @@ Vector embeddings and text search in Omnigraph.
 node Chunk {
     text: String
     chunk_index: I32
-    embedding: Vector(1536) @embed("text", model="openai/text-embedding-3-large") @index
+    embedding: Vector(1536) @embed(text, model:"openai/text-embedding-3-large") @index
     createdAt: DateTime
 }
 ```
 
-- `Vector(N)` — fixed-size float vector; `Vector(N, distance = "cosine")`
+- `Vector(N)` — fixed-size float vector; `Vector(N, distance: cosine)`
   declares its distance (`l2`, the default, `cosine` or `dot`), which
   `distance` and `nearest` read. A `cosine` field refuses a zero vector:
   writing one fails validation and a zero query vector is refused
-- `@embed("source_prop", model="model-id")` — associates the vector with its
+- `@embed(source_prop, model: "model-id")` — associates the vector with its
   String source and, optionally, the exact model space
 - `@index` — declares derived index intent and can accelerate vector search
   (on a String it builds an NGRAM for `contains` and a BTREE, and
@@ -81,7 +81,7 @@ with `as`: `from nearest(rel, $c.embedding, $q, k: n) as $distance` (add
 `from bm25(rel, $d.title, $q) as $score` (any term of the String `$q`;
 `terms($q, mode: all)` asks for every term, `terms($q, mode: any, max_edits: n)`
 an edit budget; `terms` always names its `mode`, which has no default),
-`from rrf(arm, arm, …, k: 60, weights: [1.0, 1.0, …]) as $score`. `rel` is the population, a relation
+`from rrf(arm, arm, …, rank_constant: 60, weights: [1.0, 1.0, …]) as $score` (`rank_constant` is the fusion constant, 60 by default; `k:` is a `nearest` arm's window and `T71` on `rrf`). `rel` is the population, a relation
 named with `let` before the ranking, `let $pop = { match { …, φ } return { $c } }`,
 whose `return` lists every binding the rest of the query reads (an inline read
 in its place also works). `from` adds the population's columns and the score
@@ -114,7 +114,7 @@ query nearest_chunks($q: Vector(1536)) {
 ```
 
 The query value may also be a `String` (`$q: String`): the configured embedding
-provider embeds it at query time. When `@embed(..., model=...)` records a
+provider embeds it at query time. When `@embed(..., model: ...)` records a
 model, the resolved provider model must match it exactly.
 
 ### Exact distance
@@ -199,7 +199,7 @@ returns the column `relevance`), and an alias in `return` renames it like any
 column. A `let` name bound to a ranking carries an unnamed score too, so its
 `from` takes `as`; an inline read that returns a named score takes none
 (`T85`). A full-text predicate read as a return item is the row's
-Boolean (`match_terms(...) as hit`).
+Boolean (`match_terms(...) as $hit`).
 
 A ranking may feed aggregates, but it only selects the rows that are
 aggregated: the `k` window under `nearest`, every text match under
@@ -252,7 +252,7 @@ whether or not the index covers them yet. Read as a value in `return`,
 ### Analyzers
 
 The schema, never the query, chooses a field's analysis:
-`body: String @index(fulltext, analyzer = "english_v1")`. The profiles:
+`body: String @index(fulltext, analyzer: english_v1)`. The profiles:
 
 | Profile | Lowercase | Stemming and stop words | ASCII folding |
 |---|---|---|---|
@@ -268,7 +268,7 @@ under `standard_folded_v1` and `english_v1`. `english_v1`'s stop list holds
 NLTK's 198 English stop words and each one's stem, so `only` and `very` match
 nothing and `"human beings"` analyzes to `human`; a query of only stop words
 matches nothing (`match_terms` false, `bm25` no row), never an error. Only an
-empty or punctuation-only literal is `T20`. `scorer = "none"` keeps the field matchable and
+empty or punctuation-only literal is `T20`. `scorer: none` keeps the field matchable and
 makes `bm25` over it `T87`, also as an `rrf` arm;
 use a `match_terms` test there. No call takes an analyzer (`terms(…)` with one is
 `T71`).
@@ -363,7 +363,7 @@ the declaration, `--set ann_nprobes=40`, or the `settings` field of
 
 The offline command and a served graph have separate configuration surfaces,
 but must resolve to the same provider/model space. Stored and query vectors
-must match the schema's `Vector(N)` dimension; recording `model=` on `@embed`
+must match the schema's `Vector(N)` dimension; recording `model:` on `@embed`
 makes that contract explicit.
 
 | Provider | Default model | Credential |

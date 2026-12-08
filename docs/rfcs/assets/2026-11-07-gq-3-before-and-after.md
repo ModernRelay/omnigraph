@@ -169,7 +169,7 @@ operators.
 // edition 3
 query doubled($min: I32) {
   match { $p: Person, $p.age * 2 >= $min }
-  return { $p.name, $p.age * 2 as twice, (2026 - $p.age) as born_about }
+  return { $p.name, $p.age * 2 as $twice, (2026 - $p.age) as $born_about }
 }
 ```
 
@@ -179,7 +179,7 @@ query doubled($min: I32) {
 // edition 3
 query with_city() {
   match { $p: Person }
-  return { $p.name, coalesce($p.city, "unknown") as city, if($p.age >= 65, "senior", "active") as band }
+  return { $p.name, coalesce($p.city, "unknown") as $city, if($p.age >= 65, "senior", "active") as $band }
 }
 ```
 
@@ -234,7 +234,7 @@ query around($h: String) {
     $p *{1,3} $near,
     $p.handle = $h,
   }
-  return { $friend.name, count($second) as seconds, count($near) as near }
+  return { $friend.name, count($second) as $seconds, count($near) as $nearby }
 }
 ```
 
@@ -247,7 +247,7 @@ query reachable($from: String) {
   match {
     from union(
       { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q } },
-      { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
+      { match { from reachable($from), $r: Person, $q knows $r } return { $r as $q } }),
   }
   return distinct { $q }
 }
@@ -312,8 +312,8 @@ query headcount() {
 // edition 3
 query headcount() {
   match { $p worksAt $c }
-  return { $c.name, count($p) as n }
-  order { n desc }
+  return { $c.name, count($p) as $n }
+  order { $n desc }
 }
 ```
 
@@ -343,7 +343,7 @@ query reach($h: String) {
 
 query distinct_cities() {
   match { $p: Person }
-  return { count(distinct $p.city) as cities }
+  return { count(distinct $p.city) as $cities }
 }
 ```
 
@@ -357,7 +357,7 @@ filter cannot see a `return` column.
 ```gq
 // edition 3
 query big_employers() {
-  match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } }, $n >= 100 }
+  match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } }, $n >= 100 }
   return { $c.name, $n }
   order { $n desc }
 }
@@ -373,7 +373,7 @@ different terms, not two spellings of one.
 // edition 3
 query average_headcount() {
   match { $c: Company, let $n = count { $p: Person, $p worksAt $c } }
-  return { avg($n) as mean, max($n) as largest }
+  return { avg($n) as $mean, max($n) as $largest }
 }
 ```
 
@@ -465,8 +465,8 @@ query people_and_employers() {
 query people_and_companies() {
   match {
     from union(
-      { match { $p: Person } return { $p.name as name, "person" as kind } },
-      { match { $c: Company } return { $c.name as name, "company" as kind } }),
+      { match { $p: Person } return { $p.name as $name, "person" as $kind } },
+      { match { $c: Company } return { $c.name as $name, "company" as $kind } }),
   }
   return { $name, $kind }
 }
@@ -484,7 +484,7 @@ query colleagues($of: String) {
 
 query colleagues_of_colleagues($of: String) {
   match {
-    from { match { from colleagues($of) } return { $q.handle as h1 } },   // the call's $q enters scope; a second call needs it renamed (T68)
+    from { match { from colleagues($of) } return { $q.handle as $h1 } },   // the call's $q enters scope; a second call needs it renamed (T68)
     from colleagues($h1),
   }
   return distinct { $q.name }
@@ -564,7 +564,7 @@ query similar_scored($q: Vector(3)) {
     let $docs = { match { $d: Doc } return { $d } },
     from nearest($docs, $d.embedding, $q, k: 20) as $distance,
   }
-  return { $d.title, $distance as s }
+  return { $d.title, $distance as $s }
   order { $distance }
 }
 ```
@@ -582,7 +582,7 @@ query cited_near($coll: String, $q: Vector(3)) {
     from nearest($pop, $d.embedding, $q, k: 20) as $distance,
     $d cites $other,
   }
-  return { $d.title, $distance, count($other) as cites }
+  return { $d.title, $distance, count($other) as $cites }
   order { $distance }
 }
 ```
@@ -624,7 +624,7 @@ query about($q: String) {
     let $docs = { match { $d: Doc } return { $d } },
     from bm25($docs, $d.body, $q) as $score,
   }
-  return { $d.title, $score as s }
+  return { $d.title, $score as $s }
   order { $score desc }
   limit 10
 }
@@ -667,7 +667,7 @@ query hybrid($q: String, $v: Vector(3)) {
 query hybrid($q: String, $v: Vector(3)) {
   match {
     let $docs = { match { $d: Doc } return { $d } },
-    from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $q), k: 60) as $score,
+    from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $q), rank_constant: 60) as $score,
   }
   return { $d.title, $score }
   order { $score desc }
@@ -683,13 +683,13 @@ and there is no arithmetic.
 query weighted($q: String, $v: Vector(3)) {
   match {
     let $docs = { match { $d: Doc } return { $d } },
-    let $docs2 = { match { from $docs } return { $d as d2 } },              // the second arm's column renamed before it is ranked (T68)
+    let $docs2 = { match { from $docs } return { $d as $d2 } },              // the second arm's column renamed before it is ranked (T68)
     from distance($docs, $d.embedding, $v) as $vec,
     from bm25($docs2, $d2.body, $q) as $lex,
     $d = $d2,
   }
-  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as s }
-  order { s desc }
+  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as $s }
+  order { $s desc }
   limit 10
 }
 ```
@@ -867,7 +867,7 @@ query retract($h: String, $c: Commit) @if_commit($c) {      // the writes RFC
   returning { @id }
 }
 
-query bounded() @budget(rows = 1000, on_exceed = refuse) {     // the agent-interaction stage
+query bounded() @budget(rows: 1000, on_exceed: refuse) {     // the agent-interaction stage
   match { $p: Person }
   return { $p.handle }
 }

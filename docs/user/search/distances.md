@@ -7,8 +7,8 @@ the property's type with `Vector(N, distance = ...)`:
 node Doc {
   slug: String @key
   body: String
-  embedding: Vector(1536, distance = "cosine")? @embed("body") @index
-  signal: Vector(8, distance = "dot")
+  embedding: Vector(1536, distance: cosine)? @embed(body) @index
+  signal: Vector(8, distance: dot)
   raw: Vector(3)
 }
 ```
@@ -23,7 +23,7 @@ distance is nearer.
 | `dot` | `1 - dot(x, q)`; can be negative |
 
 An omitted distance is `l2`, which is what `Vector(N)` has always meant, so
-`Vector(3)` and `Vector(3, distance = "l2")` are the same type and no existing
+`Vector(3)` and `Vector(3, distance: l2)` are the same type and no existing
 schema changes meaning. An unknown distance or option is a schema error that
 lists the admitted names. A node that implements an interface declares the
 interface property's distance too.

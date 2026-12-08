@@ -209,8 +209,8 @@ edge Supports: Source -> Claim
 ```gq
 query sources_for_claim($claim: String) {
   match { $source: Source, $c: Claim, $source supports $c, $c.slug = $claim }
-  return { $source.title as source }
-  order { source }
+  return { $source.title as $source }
+  order { $source }
 }
 ```
 

@@ -12,7 +12,7 @@ with `as`.
 | `nearest(rel, $d.embedding, $q, k: n)` | The `n` targets of `rel` nearest `$q` by the field's declared [distance](distances.md) (`l2` unless declared), with the exact distance as the score. `$q` may be a vector (a `Vector(n)` parameter, or a list literal of `n` numbers or numeric parameters, `[$x, $y, 0.0]`) or text that the configured embedding provider converts to a vector. |
 | `distance(rel, $d.embedding, $q)` | Every row of `rel` with the exact distance of its vector to `$q`, under the field's declared [distance](distances.md), as the score; a row whose vector is null is dropped. `$q` may be a vector or text, as for `nearest`. |
 | `bm25(rel, $d.body, $q)` | The targets of `rel` that match `$q`, with their [`bm25_v1`](analyzers.md#exact-matching-and-scoring) relevance, an `F64` over the whole field, as the score. `$q` is a String, which matches any of its terms, or a `terms(…)` value, which may ask for every term and an edit budget. |
-| `rrf(arm, arm, …, k: 60, weights: [w, …])` | 2 to 16 rankings of one node column fused with Reciprocal Rank Fusion: each arm is a ranking (`nearest`, `distance`, `bm25`, another `rrf`) or an inline read with an `order`, over a population of its own. The result has the ranked node column and the fused score, named by the `as` of the `from` that draws it, and nothing else. The default `k` is 60 and every weight defaults to 1.0. See [Fusion](fusion.md). |
+| `rrf(arm, arm, …, rank_constant: 60, weights: [w, …])` | 2 to 16 rankings of one node column fused with Reciprocal Rank Fusion: each arm is a ranking (`nearest`, `distance`, `bm25`, another `rrf`) or an inline read with an `order`, over a population of its own. The result has the ranked node column and the fused score, named by the `as` of the `from` that draws it, and nothing else. The default `rank_constant` is 60 and every weight defaults to 1.0. See [Fusion](fusion.md). |
 | `match_terms($d.body, terms($q, mode: all, max_edits: n))` | True where the property holds every analyzed term of `$q` (`mode: all`) or one of them (`mode: any`), each within `n` edits (0 to 2, default 0). `mode` has no default: a String in `bm25` means `mode: any`, and no default could agree with both readings. |
 
 The first argument of a ranking is the population it ranks: a relation a `let`
@@ -21,7 +21,7 @@ names before the ranking, `let $pop = { match { ... } return { $d } }`, whose
 read in its place. The second is the ranked property of a node binding of that
 population. `from` adds the population's columns and the score column to the
 query, under the name its `as` writes: `from nearest($pop, $d.embedding, $q,
-k: 10) as $distance` names it `$distance`, and `as $near` would name it
+k: 10) as distance` names it `$distance`, and `as $near` would name it
 `$near`; no score column has a fixed name. The rule reads the relation's type:
 a ranking function's result carries an unnamed score, and so does a `let` name
 bound to one, so `let $r = nearest(...)` then `from $r` needs `as`, while an
@@ -158,7 +158,7 @@ built index: only `@index(fulltext, ...)` builds a full-text index.
 
 The index's analysis comes from the schema: `@index(fulltext, analyzer =
 "english_v1")` declares one of three profiles, an index without `analyzer`
-takes `english_v1`, and `scorer = "none"` keeps a field matchable but refuses
+takes `english_v1`, and `scorer: none` keeps a field matchable but refuses
 `bm25` over it (`T87`). `english_v1` folds case, stems and folds accents, so
 `"deep"` matches `"Deep Learning"`. See [Full-text analyzers](analyzers.md).
 
@@ -196,7 +196,7 @@ takes the name `as` gave the score (`as $relevance`, returned as
 `$relevance`, is the column `relevance`); an alias in `return` renames it like
 any column. A lexical predicate, `match_terms(...)`, returned as an item is the row's
 Boolean. An aggregate reads the score as a
-column of every row the ranking keeps: `return { max($score) as best }` is
+column of every row the ranking keeps: `return { max($score) as $best }` is
 the best score among them, and over a `nearest` window, among its targets.
 
 Exact String predicates remain correct without an index. A free-text index does
@@ -297,7 +297,7 @@ are.
 
 `score_columns` lists the returned columns that hold the ranking's own
 score, in return order. Two columns that return one score both appear; a
-column computed from the score, such as `$score > 0.0 as hit`, does not.
+column computed from the score, such as `$score > 0.0 as $hit`, does not.
 It is empty when the read returns no score. The object never carries a query
 text, vector or other parameter value, and a read that draws from no ranking
 has no `ranking`.

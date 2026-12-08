@@ -38,11 +38,13 @@ If the same enum appears on multiple nodes, duplicate it inline — there's no s
 ### `@embed` takes a source and optional model
 
 ```pg fragment
-embedding: Vector(1536) @embed("text", model="openai/text-embedding-3-large") @index
+embedding: Vector(1536) @embed(text, model: "openai/text-embedding-3-large") @index
 ```
 
-The identifier form `@embed(text)` is also valid. The quoted form is canonical;
-omit `model=...` when the embedding provider supplies the model.
+The source property is a bare name, `@embed(text)`; the quoted form
+`@embed("text")` is refused when a schema is applied (a schema already
+accepted with it still opens). Omit `model: …` when the embedding provider
+supplies the model.
 
 The annotation does not generate vectors on mutation or load. Supply a required
 target explicitly; nullable targets may remain null. See [`search.md`](search.md).
@@ -116,7 +118,7 @@ If `supported: false`, fix the source before applying. Plan is free; run it as o
 
 A plan with no step is a no-op: its apply publishes nothing and the stored
 schema text stays as it was, even when the new text differs (a comment, an
-explicit `distance = "l2"`). A cluster applies such a text-only change of a
+explicit `distance: l2`). A cluster applies such a text-only change of a
 graph's schema file with no graph commit: `cluster plan` marks it
 `text_only`, and `omnigraph schema show` still shows the stored source.
 
@@ -166,8 +168,8 @@ route; evolve a served graph through `cluster plan` and `cluster apply`.
 Use `@rename_from(...)` on renames so the planner emits a rename step (preserves data), not a drop+add pair (loses data):
 
 ```pg
-node Account @rename_from("User") {
-    full_name: String @rename_from("name")
+node Account @rename_from(User) {
+    full_name: String @rename_from(name)
 }
 ```
 
@@ -204,7 +206,7 @@ analysis`): the apply replaces the property's index with an untrained one
 for the new analysis and `omnigraph index build` then builds its postings.
 Every query reads the field with its profile through the exact lexical scan,
 never the index, so its rows follow the new analysis at once. Writing out
-`analyzer = "english_v1"`, or removing it, changes no index. A rename keeps
+`analyzer: english_v1`, or removing it, changes no index. A rename keeps
 the analysis and the index. Changing a vector's `distance` is in place too (`schema plan`
 shows `change vector distance`) and writes no table: `distance` and `nearest`
 answer from the exact scan with the new distance until `omnigraph index build`
@@ -240,7 +242,7 @@ No concurrent mutations during an apply. Plan for a short read-only window.
 ## Supported Types
 
 - **Scalars:** `String`, `Bool`, `I32`, `I64`, `U32`, `U64`, `F32`, `F64`, `Date`, `DateTime`, `Blob`
-- **Collections:** `Vector(N)` (fixed-size float vector; `Vector(N, distance = "l2" | "cosine" | "dot")` declares the distance `distance` and `nearest` read, `l2` when omitted; a `cosine` field refuses a zero vector), `[ScalarType]` (list of a non-Blob scalar; `[Blob]` is refused)
+- **Collections:** `Vector(N)` (fixed-size float vector; `Vector(N, distance: l2 | "cosine" | "dot")` declares the distance `distance` and `nearest` read, `l2` when omitted; a `cosine` field refuses a zero vector), `[ScalarType]` (list of a non-Blob scalar; `[Blob]` is refused)
 - **Enums:** `enum(value1, value2, ...)` — inline only, values can contain alphanumerics, underscores, hyphens
 - **Optional:** any type + `?` suffix (`String?`, `[I32]?`, `Vector(4)?`)
 
@@ -250,8 +252,8 @@ No concurrent mutations during an apply. Plan for a short read-only window.
 - `@key` — single-property node key
 - `@unique` — single-property uniqueness constraint
 - `@index` — single-property index intent, materialized for node properties by `omnigraph index build` or `optimize` (never by a write), by type: an enum or `Bool` gets a BITMAP (`=`, `!=`, `in [...]`, ranges, `is null`), a list a LABEL_LIST (`value in $x.list`), a free-text String an NGRAM (`contains`) and a BTREE (`=`, `in [...]`, ranges, `starts_with`), a number, `Date` or `DateTime` a BTREE, a vector its vector index. A String `@key` alone builds a BTREE only (`contains` on it reads the rows); `@key` with `@index` follows `@index`. Only `@index(fulltext, ...)` builds a full-text index. An index changes cost, never rows. A String property used in `match_terms` or `bm25` must carry a one-column `@index`, `@key` or `@index(fulltext)`, or the call is refused at type check (`T27`); the exact scan answers it whatever is built. An enum takes no full-text index (compare it with `=`)
-- `@index(fulltext, analyzer = "english_v1", scorer = "none")` — a node String property's full-text index with its analysis. `analyzer` is one of `standard_v1` (lowercase only), `standard_folded_v1` (lowercase, ASCII folding) or `english_v1` (lowercase, English stemmer, English stop words, ASCII folding); none has a token-length filter. `scorer` is `bm25_v1` (default) or `none`, which keeps matching and makes `bm25` over the field `T87`. Without `analyzer` the field is `english_v1`, as is a plain `@index` or `@key` String read by `match_terms` or `bm25`, which builds no full-text index. A full-text index an earlier release built for a plain `@index` or `@key` stays in place, unread; declare `@index(fulltext)` to keep one built. An unknown profile, scorer or option is a schema error listing the admitted names; analysis is refused on interface and edge properties. See [`search.md`](search.md#analyzers)
-- `@embed("source_prop")` — associates a node Vector property with a String source; does not populate it during writes
+- `@index(fulltext, analyzer: english_v1, scorer: none)` — a node String property's full-text index with its analysis. `analyzer` is one of `standard_v1` (lowercase only), `standard_folded_v1` (lowercase, ASCII folding) or `english_v1` (lowercase, English stemmer, English stop words, ASCII folding); none has a token-length filter. `scorer` is `bm25_v1` (default) or `none`, which keeps matching and makes `bm25` over the field `T87`. Without `analyzer` the field is `english_v1`, as is a plain `@index` or `@key` String read by `match_terms` or `bm25`, which builds no full-text index. A full-text index an earlier release built for a plain `@index` or `@key` stays in place, unread; declare `@index(fulltext)` to keep one built. An unknown profile, scorer or option is a schema error listing the admitted names; analysis is refused on interface and edge properties. See [`search.md`](search.md#analyzers)
+- `@embed(source_prop)` — associates a node Vector property with a String source; does not populate it during writes
 - `@description("...")` — metadata (no migration impact)
 
 **Edge-level:**
@@ -261,7 +263,7 @@ No concurrent mutations during an apply. Plan for a short read-only window.
 - `@instruction("...")` — semantic hint for LLMs/operators
 
 **Rename (nodes/edges/properties):**
-- `@rename_from("OldName")` — migration-aware rename
+- `@rename_from(OldName)` — migration-aware rename
 
 **Group-level (inside body block):**
 - `@key(prop1, prop2)` — ordered node identity tuple
@@ -283,7 +285,7 @@ Supported but rarely used. Declare shared property contracts and node types impl
 ```pg
 interface Searchable {
     title: String @index
-    embedding: Vector(3072) @embed("title")
+    embedding: Vector(3072) @embed(title)
 }
 
 node Doc implements Searchable {

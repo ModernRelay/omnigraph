@@ -96,7 +96,10 @@ fix.
 | an `order` key with no `nulls` over a value that can be null, where the read depends on the older placement | the key with that placement written: `nulls first` ascending, `nulls last` descending | none: it compiles, and returns its null rows at the other end |
 | `omnigraph load --mode append`, `load csv … mode append` | `insert` | the CLI's and HTTP's mode refusal, `Q004` |
 | `--mode merge`, `mode merge` | `replace` | the same |
-| a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` (the quoted name is still accepted) | none |
+| a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` | `Q012` |
+| an edge written in another letter case, `$d Knows $x` | its triple spelling exactly, the declared name with the first letter lower-cased, `$d knows $x` | `T4` |
+| a bare return alias, `return { $p.name as n } order { n }` | the alias written as the name it binds, `as $n`, and read as `$n` in `order`; the result column is still `n` | `Q026`; `Q024` for the `order` key |
+| a return alias that names a binding or parameter in scope, `return { $q.name as $p }` | another alias | `T68` |
 | an edge declared `In`, `And`, `Or`, `Not`, `Is` or `Null`, read as `$d in $x` | the edge renamed in the schema under `@rename_from`, its identity and data kept; until then, an edge binding `$k: In` reaches it, and `$d in $x` is membership | refused when the schema is admitted; `T7` for the triple |
 | a read named after a registry function or an element keyword, `query count()`; a read named `search`, `match_text` or `fuzzy` whose body makes that call | the read renamed to the first `<name>_<n>` from 2 no declaration uses, `count_2`, printed for review since a caller invokes a read by its name; renamed, the call is the older function again and prints its own fix | `T74`; `T69` for the call |
 
@@ -127,7 +130,7 @@ query near($v: Vector(3)) {
     let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } },
     from nearest($pop, $d.embedding, $v, k: 3) as $distance,
   }
-  return { $d.title, $distance as _distance }
+  return { $d.title, $distance as $_distance }
   order { $distance }
   limit 3
 }
@@ -138,7 +141,7 @@ query near($v: Vector(3)) {
 | `order { nearest($d.e, $q) }  limit n` | `from nearest($pop, $d.e, $q, k: n) as $distance` and `order { $distance }`; the window `k` and the `limit` are separate values |
 | `order { bm25($d.t, $q) }`, a bare rank key sorting descending | `from bm25($pop, $d.t, $q) as $score` and `order { $score desc }` |
 | `order { rrf(nearest($d.e, $q), bm25($d.t, $s), 60) }  limit n` | `let $all = { match { $d: T } return { $d } }, from rrf(nearest($all, $d.e, $q, k: n), bm25($all, $d.t, $s)) as $score`, the rest of the pattern after it, and `order { $score desc }`; `k: 100` in each arm when the read has no `limit` |
-| an unaliased ranking in `return` | `$distance as _distance` or `$score as _score` |
+| an unaliased ranking in `return` | `$distance as $_distance` or `$score as $_score` |
 | `asc` on a rank key | refused, as before |
 | a ranking under an aggregate or `return distinct` | the ranking drawn with `from`, its `k` the old `limit`, and `limit` the cut of the groups; the refusal prints the form without an edit |
 
@@ -166,7 +169,7 @@ code. Scripts and agents that match codes need these changes.
 | `T40` | a block compared with a property of the outer row | accepted |
 | `T44` | an aggregate in a write's filter or an assignment | `T8` |
 | `T44` | a full-text predicate (`match_terms`) in a write's filter | accepted |
-| `T45`, `T36` | a bare property name in an assignment or a filter; an alias projected again in `return` | `Q018` |
+| `T45`, `T36` | a bare property name in an assignment or a filter; an alias projected again in `return` | `Q024` |
 | `T23` | an edge binding returned whole, `return { $k }` | runs: its edge object (`@id`, `@src`, `@dst`, `@type` over several types, its properties) |
 | `T23` | an edge binding inside a block, `optional` or inline read reusing an outer name | `T68` |
 | `T32`, `T33`, `T54` | a ranking under an aggregate, a projected rank, `asc` on a rank key | `T65` |
@@ -195,11 +198,19 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   function a later release adds never refuses a read named after it. In that
   read's file the name stays the read's, and lint warns that it hides the
   function.
-- Keywords and function names are read in any letter case, and `case … end`,
-  `||`, `<>` and single-quoted strings are accepted as other spellings of
-  `if`, `concat`, `!=` and double-quoted strings
-  ([Functions and operators](functions.md#other-accepted-spellings)). Lint
+- `case … end` is accepted as nested `if`, and an `is null` order key followed
+  by the same key as that key with `nulls first` or `nulls last`
+  ([Functions and operators](functions.md#other-accepted-spellings)); lint
   names each with its canonical form, and `lint --fix` writes that form.
+  `||`, `<>`, single-quoted strings and keywords or function names in another
+  letter case are refused (`Q014`), the GQ form printed as the fix.
+- A named argument is `name: value` everywhere: `@budget(plan: 100)` in a
+  query (`=` is `Q023`), and in a schema `@index(fulltext, analyzer:
+  english_v1)`, `Vector(3, distance: cosine)`, `@embed(text)` and
+  `@rename_from(Old)`, an enumerated value or a name written bare. A schema
+  written the old way is refused when it is applied; one already accepted
+  still opens. `rrf`'s constant is `rank_constant:` (`k:` on `rrf` is `T71`),
+  and `terms` always names its `mode:`.
 - Over grouped rows (an aggregate or `return distinct`), every order key must
   be a `return` item or its alias (`T42`); before, a key such as `$p.@id` or
   `$e.@type` was accepted there.
@@ -313,7 +324,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   build` replaces its index), or the property dropped. Removing an `analyzer` or a `scorer` alone
   leaves `@index(fulltext)`, which is one-way too. Removing an `@index` is
   refused, so `@index` on a List is taken back only by dropping the property,
-  and an explicit `distance = "l2"` is never taken back by omitting it, since
+  and an explicit `distance: l2` is never taken back by omitting it, since
   that apply has no step. An earlier binary's full-text reads over an index
   this release built stay refused until its own
   `index rebuild --kind full-text`.
@@ -322,7 +333,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   list, a plain `@index` on a String and an added property or type are not
   one-way.
 - A schema apply whose plan has no step publishes nothing: the stored text
-  and the graph head stay as they were, so an explicit `distance = "l2"` over
+  and the graph head stay as they were, so an explicit `distance: l2` over
   an omitted one, or an edited comment, is never stored. A cluster applies
   such a text-only change of a graph's schema file with no graph commit:
   `cluster plan` reports it as `text_only`, and the graph keeps the source

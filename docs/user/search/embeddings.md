@@ -78,7 +78,7 @@ Associate a vector with its source text:
 node Document {
   slug: String @key
   body: String
-  embedding: Vector(1536) @embed("body", model="openai/text-embedding-3-large") @index
+  embedding: Vector(1536) @embed(body, model:"openai/text-embedding-3-large") @index
 }
 ```
 

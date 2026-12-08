@@ -206,7 +206,7 @@ keeps identity and history.
 node Customer {
     slug: String @key            // derived from the legal entity: "acme-gmbh", never a writer's UUID
     name: String
-    name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
+    name_embedding: Vector(3072)? @embed(name)   // writers run nearest() on it before inserting
 }
 edge Attended: Person -> Meeting { @key(@src, @dst) }   // a `replace` of the same attendance twice writes one edge
 ```
@@ -382,7 +382,7 @@ node Assertion {                            // extracted
     slug: String @key                       // span + extractor + statement digest: one key per fact
     statement: String
     extracted_by: String                    // model and prompt version
-    embedding: Vector(3072)? @embed("statement")
+    embedding: Vector(3072)? @embed(statement)
 }
 edge ExtractedFrom: Assertion -> TranscriptSegment @card(1..)   // plus the orphan check below
 node Conclusion {                           // synthesized
@@ -424,7 +424,7 @@ well supported an assertion is instead of storing a `support_count`.
 ```gq
 query support_count($slug: String) {
     match { $a: Assertion, $s supports $a, $a.slug = $slug }
-    return { count($s) as supporting }
+    return { count($s) as $supporting }
 }
 ```
 
@@ -457,7 +457,7 @@ node Deal {
 ```gq
 query stage_mix() {
     match { $d: Deal }
-    return { $d.stage, count($d) as deals }   // a growing `other` means a stage is missing
+    return { $d.stage, count($d) as $deals }   // a growing `other` means a stage is missing
 }
 ```
 
@@ -685,7 +685,7 @@ the meaning instead of repurposing the field.
 ```pg
 node Deal {
     slug: String @key
-    forecast_value: F64? @rename_from("value")
+    forecast_value: F64? @rename_from(value)
     booked_value: F64?
 }
 ```

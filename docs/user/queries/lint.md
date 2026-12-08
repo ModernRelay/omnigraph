@@ -35,14 +35,16 @@ them.
 | `L206` | `union(union(a, b), c)` | `union(a, b, c)` |
 | `L207` | `$q <knows> $p`, `$p (likes \| knows) $q` | the ends of `<e>` smaller name first, `$p <knows> $q`; the members of an alternation in name order, `$p (knows \| likes) $q` |
 | `L208` | `order { $p.age asc }` | `order { $p.age }` |
-| `L209` | `return { $p as p }` | `return { $p }`: no alias equal to its column's name |
-| `L210` | `rrf(…, k: 60)`, `terms($q, max_edits: 0, mode: any)` | a call's options in the registry's order, those equal to their default dropped: `rrf(…)`, `terms($q, mode: any)` |
+| `L209` | `return { $p as $p }` | `return { $p }`: no alias equal to its column's name |
+| `L210` | `rrf(…, rank_constant: 60)`, `terms($q, max_edits: 0, mode: any)` | a call's options in the registry's order, those equal to their default dropped: `rrf(…)`, `terms($q, mode: any)` |
 | `L211` | `bm25($pop, $d.body, terms($q, mode: any))` | `bm25($pop, $d.body, $q)` |
 | `L212` | `case when c then a else b end`, `case x when v then a end` | `if(c, a, b)`, `if(x = v, a, null)`: nested `if`, a missing `else` meaning `null` |
-| `L213` | `a \|\| b \|\| c` | `concat(a, b, c)` |
-| `L214` | `$p.age <> 3` | `$p.age != 3` |
-| `L215` | `'Ada'` | `"Ada"` |
-| `L216` | `MATCH`, `IS NULL`, `LOWER($p.name)` | `match`, `is null`, `lower($p.name)`: keywords and function names in lower case |
+| `L217` | `order { $p.age is null desc, $p.age }`, `order { $p.age is null, $p.age desc }` | `order { $p.age nulls first }`, `order { $p.age desc nulls last }`: an `is null` key followed by the same key, folded into its placement |
+| `L218` | `$a knows{1,1} $b` | `$a knows $b`: a one-hop range is the edge |
+
+`||`, `<>`, single quotes and keywords or function names in another letter
+case are not admitted: each is refused (`Q014`) with the GQ form as its
+fix, which `lint --fix` applies ([Diagnostics](diagnostics.md)).
 
 Two findings have the rows of a canonical form but not its meaning, since a
 count compared with a number is not a test of existence; replacing them is

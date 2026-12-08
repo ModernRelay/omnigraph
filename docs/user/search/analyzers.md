@@ -6,9 +6,9 @@ Declare it on a node's String property with `@index(fulltext, ...)`:
 ```pg
 node Doc {
   slug: String @key
-  title: String @index(fulltext, analyzer = "english_v1")
-  body: String @index(fulltext, analyzer = "standard_v1", scorer = "bm25_v1")
-  note: String @index(fulltext, analyzer = "standard_folded_v1", scorer = "none")
+  title: String @index(fulltext, analyzer: english_v1)
+  body: String @index(fulltext, analyzer: standard_v1, scorer: bm25_v1)
+  note: String @index(fulltext, analyzer: standard_folded_v1, scorer: none)
   summary: String @index(fulltext)
 }
 ```
@@ -53,7 +53,7 @@ Changing a field's profile or scorer is a schema change applied in place
 (`schema plan` shows `change full-text analysis`). The apply replaces the
 column's index with an untrained one whose compatibility certificate records
 the field's analyzer fingerprint, and the next `omnigraph index build` builds
-its postings with the profile. Writing out `analyzer = "english_v1"`, or
+its postings with the profile. Writing out `analyzer: english_v1`, or
 removing it, changes no index. Renaming the property keeps the analysis and
 its index; dropping and re-adding it declares a new one. The fingerprint
 covers the profile, its stop list and stemmer, and the scorer; it names no
@@ -185,6 +185,6 @@ itself. The closest Lance and LanceDB settings, for readers who know them:
 | `terms(q, mode: all)`, `mode: any` | `MatchQuery` with `Operator::And`, `Operator::Or` | none |
 | `max_edits: n` | `fuzziness: n` | a transposition costs two edits in GQ; LanceDB's `fuzziness` defaults to 0, as `max_edits` does |
 | an expansion of a query term within its budget | Lance's fuzzy expansion | Lance keeps at most 50 expansions for the whole query, shared across its terms; GQ compares every stored term |
-| `analyzer = "english_v1"` | `InvertedIndexParams` with stemming, stop words and folding | a stored profile with a checked-in stop list, not Lance's `analyzer("text")` or `analyzer("code")` preset |
+| `analyzer: english_v1` | `InvertedIndexParams` with stemming, stop words and folding | a stored profile with a checked-in stop list, not Lance's `analyzer("text")` or `analyzer("code")` preset |
 | no token-length filter | `max_token_length` | Lance's default drops tokens of 40 bytes or more |
 | `bm25_v1` | Lance's BM25 | `F64`, over the field corpus, with GQ's edit weights |

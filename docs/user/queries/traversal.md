@@ -231,7 +231,7 @@ null object where it matched nothing, left out of that JSON row like any null.
 A read's plan budget bounds the work of compiling and planning it: every
 node of its plan built, every expression typed, each scope's copy of the
 names around it, and each step of lowering and planning, in one count. It is
-32768 unless the declaration writes `@budget(plan = n)`. A read whose work
+32768 unless the declaration writes `@budget(plan: n)`. A read whose work
 passes it is refused with `T70` as soon as it does, naming the construct
 whose work grew and how much it charged. Each optional adds work in
 proportion to its pattern and to the names around it, so nesting or a long
@@ -281,7 +281,7 @@ never becomes it. A read grouped by no key is one row per outer row, its
 query friends_and_oldest() {
   match {
     $p: Person,
-    from { match { $q: Person, $p knows $q } return { count($q) as friends } },
+    from { match { $q: Person, $p knows $q } return { count($q) as $friends } },
     from { match { $o: Person, $p knows $o } return { $o } order { $o.age desc } limit 1 },
   }
   return { $p.handle, $friends, $o.handle }
@@ -306,7 +306,7 @@ query older_or_known() {
   match {
     from union(
       { match { $p: Person, $p.age > 30 } return { $p } },
-      { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }),
+      { match { $a: Person, $q: Person, $a knows $q } return { $q as $p } }),
   }
   return { $p.handle }
 }

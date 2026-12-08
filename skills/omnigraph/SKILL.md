@@ -152,7 +152,7 @@ query team_contributors($team: String) {
   `count { $t: Team, $p memberOf $t } >= $least`. A block binds every name
   new to it (`T84`); a name from the enclosing read correlates.
 - Aggregates: `count`, `sum`, `avg`, `min`, `max`, grouped by the other
-  returned fields: `return { $t.name, count($p) as members } order { members desc }`.
+  returned fields: `return { $t.name, count($p) as $members } order { $members desc }`.
   Use `count(distinct $x)` or `return distinct { … }` for distinct rows.
 - Output columns are named `p.name` unless aliased with `as`; names must be
   distinct.
@@ -245,7 +245,7 @@ omnigraph schema apply --schema next.pg --target ./graph.omni
 
 - Always plan before apply. Apply runs only when `main` is the only branch:
   delete merged branches first.
-- Rename with `@rename_from("title")` on the new name; that keeps the data.
+- Rename with `@rename_from(title)` on the new name; that keeps the data.
 - Applied in place: new nullable properties and types, `@index`, a node
   `@unique`, new enum values, wider `@card`, renames, drops, and `T?` → `T`
   once every row has a value.

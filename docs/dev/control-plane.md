@@ -182,7 +182,7 @@ adopts foreign schema identity as an implicit correction.
 
 Desired and achieved schemas compare by accepted identity, not text. A
 configured schema whose accepted identity equals the achieved one (a comment,
-layout, an explicit default such as `distance = "l2"`) plans no step: `cluster
+layout, an explicit default such as `distance: l2`) plans no step: `cluster
 plan` marks the update `text_only`, its engine intent is a no-op that settles
 as `NoOp`, and the graph keeps its accepted source and head, which a binary
 before GQ 3 re-parses on open. The ledger records the configured text's digest

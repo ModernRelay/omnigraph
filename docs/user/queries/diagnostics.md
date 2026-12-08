@@ -188,17 +188,18 @@ expected format instead, without an edit.
 | `Q009` | `mutation` is not a declaration keyword; the fix is `query`. |
 | `Q010` | A binding carries a property map or braces; the fix is the binding and the test after it, `$p: Person, $p.handle = $h`. |
 | `Q011` | A read body carries `as commit` or `as unattached branch`. |
-| `Q012` | A respelling the language refuses (`not { … }`, fixed to `not exists { … }` where it stands, a chained comparison, a one-name edge group `(knows)`, an annotation's empty parentheses `@name()`); the fix prints the legal form. |
+| `Q012` | A respelling the language refuses (`not { … }`, fixed to `not exists { … }` where it stands, a chained comparison, a one-name edge group `(knows)`, a quoted edge name `$p "knows" $f`, an annotation's empty parentheses `@name()`); the fix prints the legal form. An edge whose triple spelling is a reserved word is renamed in the schema; until then a binding `$k: In` reaches it. |
 | `Q013` | A write's elements are written without `match { }`, or after a statement; the fix is the group's `match`. |
-| `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, …); the fix prints the GQ form. `case`, `\|\|`, `<>`, single quotes and another letter case are accepted ([other spellings](functions.md#other-accepted-spellings)). |
+| `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, `\|\|`, `<>`, a single-quoted string, a keyword or function name in another letter case, …); the fix prints the GQ form. `case` is the one other spelling accepted ([other spellings](functions.md#other-accepted-spellings)). |
 | `Q015` | A form the language does not have yet; the message names it: a type test `$x is T` or `$x is not T`, a union binding `$x: A \| B`, a type-variable binding `$x: $t`, `offset`, `returning`, … |
 | `Q016` | Two elements, return items, order keys, call arguments or assignments are separated by whitespace alone; the fix is the comma. |
-| `Q017` | Retired: it moved a filter out of the `match` list into a `where`, which GQ 3 no longer has (`Q025` moves it the other way). Its number is never reused. |
-| `Q018` | A bare name where a value is read; a bare name is a return alias in `order` only. |
+| `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q017` moved a test into a `where`, which GQ 3 does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
 | `Q019` | A call named by a keyword or a reserved word (`exists(x)`, `where(…)`, `and(a, b)`), or `from` over a parenthesized relation. |
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
-| `Q021` | An annotation's named argument is written `name: value`; the fix is `name = value`. |
+| `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |
+| `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a return alias, a parameter or a binding bears the name. |
 | `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term, and `lint --fix` applies it. |
+| `Q026` | An alias written bare after `as`, `return { $p.name as n }` or `from … as dist`; the fix is `as $n`. The result column keeps the name without `$`. |
 
 Type codes are listed where the construct they guard is described, in
 [Query language](index.md).
@@ -219,8 +220,7 @@ error[T81]: type error: T81: `$p: Person` shares no variable with `$c: Company`,
   fix: join them through the edge, `$p worksAt $c`, or write the intended product as a named relation, `let $ps = { match { $p: Person } return { $p } }, from $ps`
 ```
 
-The suggestion writes the named relation, which keeps the product's rows, and
-needs review: joining through the edge the `fix` names changes the rows.
+The suggestion writes the named relation, which keeps the product's rows, and needs review: joining through the edge the `fix` names changes the rows.
 
 ## Triples against their edge's direction
 
@@ -347,4 +347,4 @@ An execution code refuses a row while the query or write runs (`execution error:
 | `E4` | The rows of one write statement give one entity's property two values, which row order would otherwise decide; make the selection reach each entity once, or agree on the value. |
 | `E5` | A [function](functions.md)'s argument is outside its domain (the root of a negative number, a negative count), or `percentile`'s bound fraction is null or outside 0 to 1. |
 | `E6` | A value does not convert to `cast`'s type: text that is not a literal of the type, or a number out of its range. |
-| `E7` | A recursion's last round under its `@budget(rounds = n)` still added a row, so the read stops short of its fixpoint and fails. Recursion is refused at type check in this release (`T86`); the code is reserved for the stage that runs it. |
+| `E7` | A recursion's last round under its `@budget(rounds: n)` still added a row, so the read stops short of its fixpoint and fails. Recursion is refused at type check in this release (`T86`); the code is reserved for the stage that runs it. |

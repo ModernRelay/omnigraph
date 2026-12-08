@@ -433,7 +433,7 @@ quadratic number of columns in their depth, counted apart.
 
 ### The plan budget
 
-A declaration's plan budget, `@budget(plan = n)` or `DEFAULT_PLAN_BUDGET`
+A declaration's plan budget, `@budget(plan: n)` or `DEFAULT_PLAN_BUDGET`
 (32,768), bounds the work of turning it into a plan. One meter
 (`omnigraph_compiler::budget::PlanWork`) counts that work in one unit, charged
 as it happens, and the work stops at the first charge past the budget with

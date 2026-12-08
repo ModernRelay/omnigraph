@@ -666,7 +666,7 @@ target/release/omnigraph-bench projection export \
   | omnigraph load --target s3://bucket/bench/main/graph --mode replace --data /dev/stdin
 omnigraph query --target s3://bucket/bench/main/graph \
   --query projection/queries/series_for_scenario.gq series_for_scenario \
-  --params '{"scenario": "branch-merge-d50-process-cold"}'
+  --params '{"name": "branch-merge-d50-process-cold"}'
 ```
 
 `--out <file>` takes the rows in place of stdout and is written whole, once,

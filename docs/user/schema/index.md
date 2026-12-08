@@ -50,7 +50,7 @@ letter (`worksAt` for `WorksAt`); lookup is otherwise case-insensitive.
 | `F32`, `F64` | Floating-point numbers |
 | `Date` | Calendar date |
 | `DateTime` | Timestamp with millisecond precision |
-| `Vector(N)` | `N` 32-bit floating-point values; `Vector(N, distance = "cosine")` declares the [distance](../search/distances.md) (`l2`, the default, `cosine` or `dot`) that `distance` and `nearest` read |
+| `Vector(N)` | `N` 32-bit floating-point values; `Vector(N, distance: cosine)` declares the [distance](../search/distances.md) (`l2`, the default, `cosine` or `dot`) that `distance` and `nearest` read |
 | `Blob` | Managed bytes or an external reference; see [Blobs](../blobs.md) |
 | `enum(a, b, ...)` | One of the declared strings |
 | `[T]` | A list of scalar `T` values |
@@ -88,7 +88,7 @@ also have a single-property shorthand.
 | `@key(p, ...)` | node or edge | The property tuple identifies the entity; its id is derived from it. Key properties must be non-null scalar values. An edge key must include both `@src` and `@dst`, and a key may be declared only when the type is created. |
 | `@unique(p, ...)` | node or edge | No two entities may share the property tuple. Edge constraints may include `@src` and `@dst`. |
 | `@index(p, ...)` | node or edge | Declares index intent. Indexes affect performance, not correctness; see [What `@index` builds](#what-index-builds). |
-| `@index(fulltext, analyzer = "…", scorer = "…")` | a node's String property | Declares the property's full-text index with its analyzer profile (`standard_v1`, `standard_folded_v1` or `english_v1`) and scorer (`bm25_v1`, the default, or `none`). Without `analyzer` it takes `english_v1`. See [Full-text analyzers](../search/analyzers.md). |
+| `@index(fulltext, analyzer: …, scorer: …)` | a node's String property | Declares the property's full-text index with its analyzer profile (`standard_v1`, `standard_folded_v1` or `english_v1`) and scorer (`bm25_v1`, the default, or `none`). Without `analyzer` it takes `english_v1`. See [Full-text analyzers](../search/analyzers.md). |
 | `@range(p, min..max)` | node | Restricts a numeric property, or each element of a numeric list, to an inclusive range; either bound may be omitted. Values compare with the bounds exactly at any magnitude, and a decimal bound on an integer property admits the integers on its side: `@range(n, -2.5..2.5)` admits -2 through 2. |
 | `@check(p, "regex")` | node | Requires a String property to match the expression. |
 | `@card(min..max)` | edge | Bounds how many edges of the type start at each source node; omit `max` for an unbounded range, as in `@card(1..)`. The default is unbounded from zero. See [Edge cardinality](#edge-cardinality). |
@@ -232,13 +232,15 @@ references.
 
 ## Annotations
 
-- `@rename_from("OldName")` on a node, edge, or property declares a rename
+- `@rename_from(OldName)` on a node, edge, or property declares a rename
   during schema migration. Use the current name everywhere after applying it.
 - `@description("...")` adds human-readable metadata to types and properties.
 - `@instruction("...")` adds usage guidance to node and edge types.
-- `@embed("source_property", model="model-id")` associates a vector with its
+- `@embed(source_property, model: "model-id")` associates a vector with its
   source String property. The model is optional; see
   [Embeddings](../search/embeddings.md).
+
+A named argument is `name: value` and an enumerated value or a name is bare (`analyzer: english_v1`, `@embed(text)`, `@rename_from(Old)`); a String such as a model id stays quoted. Applying a schema with `name = value` or a quoted name or enumerated value is refused, naming the spelling to write; a schema already accepted with one still opens.
 
 Property-level `@key`, `@unique`, and `@index` are shorthands for their
 single-property constraints; `@index(fulltext, ...)` is the property-level

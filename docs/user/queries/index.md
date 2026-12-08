@@ -14,8 +14,8 @@ compiles: see [Upgrading queries to GQ 3](upgrading-to-gq3.md).
 ```gq
 query engineers($title: String) @description("People with a title") {
   match { $p: Person, $p worksAt $c, $p.title = $title }
-  return { $p.name, $c.name as company }
-  order { company, $p.name }
+  return { $p.name, $c.name as $company }
+  order { $company, $p.name }
   limit 50
 }
 ```
@@ -88,14 +88,13 @@ property's type cannot hold is `T3` ([checked literals](diagnostics.md#checked-l
 
 `x is null` and `x is not null` are always `Bool` and are the only null tests:
 A `null` literal takes the type its context fixes: the other branch of `if`, the other arguments of `coalesce`, the property it is assigned to, as in `let $r = if($n > 0, $t / $n, null)`.
-Where nothing fixes its type (`return { null as x }`, `$p.age + null`) it is `T7`, and `$p.x = null` and `$p.x != null` are `T7` whose fix writes `$p.x is null` and `$p.x is not null`. A parameter bound
+Where nothing fixes its type (`return { null as $x }`, `$p.age + null`) it is `T7`, and `$p.x = null` and `$p.x != null` are `T7` whose fix writes `$p.x is null` and `$p.x is not null`. A parameter bound
 to `null` makes every comparison on it null, and `is null` refuses a `Blob`.
 `not ($p.age > 30) or $p.age is null` selects every row the comparison did not.
 
 `and`, `or`, `not`, `is`, `null` and `in` are reserved words: none is a bare operand, a return alias or a call name. A keyword is never a call name either: `where(…)`, `match(…)` and `and(a, b)` are `Q019`, whose fix prints the form the word is used in (`a and b`).
-Keywords and function names are read in any letter case, and `case`, `||`, `<>` and single-quoted strings are accepted as [other spellings](functions.md#other-accepted-spellings) of `if`, `concat`, `!=` and double-quoted strings; lint names each. `$p.and` after a dot and `and: 1` in an assignment stay legal; `nothing` and `android` are ordinary identifiers. Whitespace may follow a minus sign: `- $p.age`, `[- 1, 2]` and a default `= - 3` read as `-$p.age`, `[-1, 2]` and `= -3`.
-A bare name is never a value in a read (`Q018`): a property is `$x.name`, a
-parameter `$name` and a string `"name"`; the one bare name is an `order` alias.
+Keywords and function names are lower case, strings double-quoted, inequality `!=` and a joined string `concat(a, b)`: `MATCH`, `'x'`, `<>` and `a || b` are refused (`Q014`) with that fix. `case` is the one [other spelling](functions.md#other-accepted-spellings) accepted, for `if`; lint names it. `$p.and` after a dot and `and: 1` in an assignment stay legal; `nothing` and `android` are ordinary identifiers. Whitespace may follow a minus sign: `- $p.age`, `[- 1, 2]` and a default `= - 3` read as `-$p.age`, `[-1, 2]` and `= -3`.
+A bare name is never a value in a read (`Q024`): a property is `$x.name`, a parameter `$name` and a string `"name"`. Every name the query binds is written `$n` where it is declared and where it is used, a return alias included: `return { $p.name as $n } order { $n }` returns the column `n`. A bare alias, `as n`, is `Q026`, and a return alias that names another variable in scope is `T68`, so `$n` in `order` names one thing; a column drawn by `from` may be emitted again under its own name, as a `union` arm does.
 A reserved word never names an edge, so `$i in $b` is always membership. A schema declaring `edge In` (or `And`, `Or`, `Not`, `Is`, `Null`) is refused when it is admitted, with the fix that renames the edge under `@rename_from`; an accepted one still opens, its edge reached through an edge binding `$k: In`, and a triple over it is `T7` with that fix. A [write](../mutations/index.md) selects the same way.
 
 ### Correlated blocks
@@ -110,7 +109,7 @@ comparison is true (`not exists` is `count = 0`, `exists` `count > 0`) against
 any scalar of the outer row or another block's value (`count { … } >=
 $p.quota`), by the [comparison rules](#boolean-expressions-and-nulls), and
 under `or` or `not` a block is a Boolean operand like any other. A block is
-also a value, `let $n = count { … }` or `count { … } as n` in `return`, one
+also a value, `let $n = count { … }` or `count { … } as $n` in `return`, one
 per outer row; `collect($q.name) { … }` is the list of its values, `[]` with none. Its argument is a scalar expression in the block's scope: numeric for
 `sum`, `avg`, `stddev` and `percentile`; numeric, `String`, `Bool`, `Date` or `DateTime` for `min` and
 `max`, as in `return`. With no matches `count` is `0`, `collect` `[]` and the others null.
@@ -187,16 +186,16 @@ type: `$o: @Operator` binds the rows of the [engine catalogue](catalogue.md).
 ## Return, order, and limit
 
 ```gq fragment
-return { $person.name, count($company) as companies }
-order { companies desc, $person.name }
+return { $person.name, count($company) as $companies }
+order { $companies desc, $person.name }
 limit 20
 ```
 
 Return expressions include variables, properties, literals, [arithmetic](traversal.md#values-and-inline-reads), [functions](functions.md) (`if`, `coalesce`, `concat`, `lower`, `round`, `cast`, …), `now()`, `count`,
 `sum`, `avg`, `min`, `max`, `collect`, [`stddev` and `percentile`](functions.md#aggregates), and a [ranking](../search/index.md)'s score, named
 by its `from`'s `as` (`T85`). Each gives one column named by its alias or
-expression (`$p.name` gives `p.name`; a score drawn `as $s` gives `s`); duplicates are
-refused (`T25`).
+expression (`$p.name` gives `p.name`; `as $n` gives `n`; a score drawn `as $s` gives `s`); duplicates are
+refused (`T25`). An alias is written `$n` and read as `$n`, in `order` too.
 
 Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`, and integer `avg` divides that total once. A float `sum` is the exact sum of its values rounded once to `F64`, and a float `avg` that
 exact sum divided once by the count, so row order never changes either: `1e16`, `1.0` and `-1e16` sum to `1.0` in any order; a total beyond `F64` is `E3`. `min` and `max` accept numeric, `String`, `Bool`,
@@ -212,12 +211,12 @@ counts rows, `count(distinct $p)` distinct nodes (or edges) and `count(distinct 
 distinct non-null values, so a node reached by several paths counts once.
 `sum`, `avg`, `min` and `max` require a property (`T8`) and refuse `distinct` (`T57`).
 
-A comparison or Boolean expression requires an alias (`T43`), such as `$p.age > 30 as adult`;
+A comparison or Boolean expression requires an alias (`T43`), such as `$p.age > 30 as $adult`;
 its result is `Bool`, or `Bool?` with a nullable operand, and `is null` is always `Bool`. In an aggregated return an item over
 aggregates, literals, `now()` and parameters is evaluated per group after
-aggregation: `count($p) > 0 as any` is `Bool?` because `count` is `I64?`. An
+aggregation: `count($p) > 0 as $any` is `Bool?` because `count` is `I64?`. An
 item that reads no aggregate, a property or a Boolean such as
-`$p.age > 30 as adult`, is a group key; one that combines an aggregate with a
+`$p.age > 30 as $adult`, is a group key; one that combines an aggregate with a
 column no return item groups by is refused (`T9`).
 
 `return distinct { $p.name }` keeps one row per complete projected tuple.
@@ -228,7 +227,7 @@ limiting, so the limit counts distinct rows. Aggregates with `distinct` are refu
 DISTINCT order keys must be projected values or aliases, including property keys (`T42`).
 
 Order is total under the tie rule: after the written keys (null follows every
-value, so ascending puts nulls last and descending first, as in Cypher and PostgreSQL; `nulls first` or `nulls last` after a key, as in `order { $p.age nulls first }`, places that key's nulls, and rows whose key is null fall to the later keys), each entity identity in the order the pattern writes it (a
+value, so ascending puts nulls last and descending first, as in Cypher and PostgreSQL; `nulls first` or `nulls last` after a key, as in `order { $p.age nulls first }`, places that key's nulls, and is the canonical form of the `is null` key it stands for, `$p.age is null desc, $p.age`; rows whose key is null fall to the later keys), each entity identity in the order the pattern writes it (a
 traversal's destination before its edge; an edge over several types by its type, then its id), then a `from`'s value columns, all
 ascending with nulls last; group rows use their keys, bare nodes (by id) first. Ids are read
 only when they can change the order. A `limit` with no `order` cuts this order
@@ -237,7 +236,7 @@ reads every match, at the cost of a sorted `limit`. On ungrouped,
 non-DISTINCT rows an order key need not be projected, as in `order { $p.age > 30 }`. A reference key sorts by identity:
 `$p` by `$p.@id`, a multi-type edge by its type, then `@id`, returned whole or not; an identity's type compares by its stable type id, which a rename keeps, so a rename never reorders rows (`order { $e.@type }` orders the name, a `String`). Tie order is the same on the same data and release, but a graph rebuilt by export and load, which numbers its types afresh, or a later change of identity scheme can reorder ties, within one type or across types, and so change which rows a `limit` without `order` keeps. Over grouped rows,
 an aggregated or DISTINCT return, an order key must be a return item or its
-alias (`T42`): `count($d)` after `return { count($d) as deals }`.
+alias (`T42`): `count($d)` or `$deals` after `return { count($d) as $deals }`.
 
 A read that draws from a [ranking](../search/index.md) orders by its score
 column like any other: `order { $distance }` for `nearest`, by ascending

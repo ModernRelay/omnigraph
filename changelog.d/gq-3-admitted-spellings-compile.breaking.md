@@ -1,3 +1,3 @@
-- `case`, `||`, `<>`, single quotes and uppercase keywords now compile, so they no longer return `Q012` or `Q014`; `lint` reports them as `L212` to `L216` infos. Scripts and agents that match those refusals should read the lint findings instead. See [lint][gq-3-admitted-spellings-lint].
+- `case … end` now compiles, so it no longer returns `Q012`; `lint` reports it as `L212`. `||`, `<>`, single quotes and keywords or function names in another letter case stay refused (`Q014`), each with the GQ form as its fix, which `omnigraph lint --fix` applies. See [lint][gq-3-admitted-spellings-lint].
 
 [gq-3-admitted-spellings-lint]: ../docs/user/queries/lint.md#canonical-forms

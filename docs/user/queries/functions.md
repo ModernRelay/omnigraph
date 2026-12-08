@@ -9,9 +9,9 @@ is written: a test, `let`, `return`, `order` and a write's assignments.
 ```gq
 query deal_spread($region: String) {
   match { $d: Deal, lower($d.region) = lower($region) }
-  return { $d.stage, count($d) as deals, stddev($d.amount) as spread,
-           percentile($d.amount, 0.5) as median }
-  order { spread nulls last }
+  return { $d.stage, count($d) as $deals, stddev($d.amount) as $spread,
+           percentile($d.amount, 0.5) as $median }
+  order { $spread nulls last }
 }
 ```
 
@@ -122,19 +122,21 @@ that property ([what `@index` builds](../schema/index.md#what-index-builds)).
 
 ## Other accepted spellings
 
-GQ has one canonical spelling for each meaning. The parser also accepts the
-spellings below, which SQL, GQL and Cypher share. Each one means exactly its
-canonical form, and [`lint`](lint.md#canonical-forms) names it with that form
-as its fix. `omnigraph lint --fix` rewrites them ([fix](lint.md#fix)).
+GQ has one canonical spelling for each meaning. The parser also accepts a
+few forms as sugar, each meaning exactly its canonical form, and
+[`lint`](lint.md#canonical-forms) names it with that form as its fix.
+`omnigraph lint --fix` rewrites them ([fix](lint.md#fix)).
 
 | Accepted | Canonical form |
 |---|---|
 | `case when c then a when d then b else e end` | `if(c, a, if(d, b, e))`; a missing `else` is `null` |
 | `case x when v then a … end` | `if(x = v, a, …)`, so a null `x` takes the `else` |
-| `a \|\| b \|\| c` | `concat(a, b, c)`; `\|\|` binds like `+` |
-| `<>` | `!=` |
-| `'text'`, with a double-quoted string's escapes (`\'`, `\"`, `\\`, `\n`, `\r`, `\t`) | `"text"` |
-| `WHERE`, `Count`, `LOWER(…)`: a keyword or function name in another letter case | the lower-case word |
+| `order { $x is null desc, $x }`, `order { $x is null, $x desc }` | `order { $x nulls first }`, `order { $x desc nulls last }` |
+
+The spellings other languages use for these GQ forms are refused (`Q014`),
+each with the GQ form as its fix: `a || b` for `concat(a, b)`, `<>` for
+`!=`, `'text'` for `"text"`, and a keyword or function name in another
+letter case (`WHERE`, `Count`, `LOWER(…)`) for the lower-case word.
 
 `case`, `when`, `then`, `else` and `end` are keywords only where a value
 starts. Elsewhere they are names, so a property called `case` still works.

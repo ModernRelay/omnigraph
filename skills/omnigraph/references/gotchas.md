@@ -9,7 +9,7 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 | `#` comments in `.pg` | `parse error: expected schema_file` | Use `//` |
 | Standalone `enum Foo { ... }` block | `parse error: expected EOI or schema_decl` | Inline: `kind: enum(a, b)` |
 | `[Category]` (list of enum) | compile error | Use `[String]`; lists must contain scalars |
-| Assuming `@embed` must quote its source | unnecessary schema churn | `@embed(text)` and `@embed("text")` are both valid; quoted form is canonical |
+| Quoting a name or an enumerated value in a schema, `@embed("text")`, `@rename_from("Old")`, `analyzer = "english_v1"` | schema error naming the canonical spelling | Write them bare with `name: value`: `@embed(text)`, `@rename_from(Old)`, `analyzer: english_v1`; an accepted schema with the old spelling still opens |
 | Bare `src`/`dst` in an edge constraint on a new graph | offline `lint` passes; `init`/`schema plan` fail `unknown property reference 'Knows.src'; the system field is '@src'` | Put `@unique(@src)` inside the edge body; `src` means a declared user property |
 | `_`-prefixed property on a new graph | `property name '_x' is reserved for system columns (names starting with '_')` | Rename it; `from`/`to` are also reserved on edges (`is reserved on edge types`) |
 | Expecting `@embed` to populate vectors during load | missing/stale vectors | `@embed` is metadata; run the offline `omnigraph embed ... --reembed-all` file pipeline, then load its output |
@@ -19,8 +19,8 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 | `$c: Company, $c worksAt $p` over `WorksAt: Person -> Company` | `T82` at the triple | Write the source first, `$p worksAt $c` (the diagnostic swaps the ends) |
 | `match { $p: Person, $c: Company }` with no triple between them | `T81` at the second component | Join them through a triple (`$p worksAt $c`), pin all but one by its `@key` or `@id` in a test, or write the product as `let $cs = { match { $c: Company } return { $c } }, from $cs` |
 | `order { nearest(...) }`, `bm25(...)`/`rrf(...)` in `order` or `return` | `T65` | Name the population and draw the ranking, `let $pop = { match { … } return { $d } }, from nearest($pop, $d.embedding, $q, k: N) as $distance`, and order by `$distance` (or `$score desc`); the diagnostic prints the fix |
-| `bm25` over a field whose index declares `scorer = "none"`, alone or as an `rrf` arm | `T87` | Match it with a test (`match_terms`), or declare `scorer = "bm25_v1"` |
-| `@index(fulltext, analyzer = "english")`, `scorer = "bm25"`, an unknown option | schema error listing the admitted names | Profiles are `standard_v1`, `standard_folded_v1`, `english_v1`; scorers `bm25_v1`, `none`; options `analyzer`, `scorer` |
+| `bm25` over a field whose index declares `scorer: none`, alone or as an `rrf` arm | `T87` | Match it with a test (`match_terms`), or declare `scorer: bm25_v1` |
+| `@index(fulltext, analyzer: english)`, `scorer: bm25`, an unknown option | schema error listing the admitted names | Profiles are `standard_v1`, `standard_folded_v1`, `english_v1`; scorers `bm25_v1`, `none`; options `analyzer`, `scorer` |
 | `from nearest($pop, …)` with no `as`; `from $docs as $s` | `T85` | Name a ranking's score, `from nearest(…) as $distance` (`as $score` for `bm25`, `rrf`); drop `as` on a `from` whose relation carries no unnamed score (the diagnostic writes either) |
 | `nearest(…)` without `k:` | `T17` | Add the window, `nearest($pop, $d.embedding, $q, k: N)`; `limit` is a separate cut of the rows and may differ from `k` (a `bm25` or `rrf` read needs neither) |
 | Adding non-nullable property without backfill | unsupported migration | Add it optional → backfill → promote `T?` → `T`; the promotion is refused, changing nothing, while a stored row holds a null (OG-MF-104) |
