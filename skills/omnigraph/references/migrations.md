@@ -18,6 +18,24 @@ version, `gq-language 3.0`
 none is a GQ language 2 build, which speaks the older query syntax under the
 same version and contract numbers.
 
+## Storage formats this binary serves
+
+Check `omnigraph version` and the command's `--help` before using these
+instructions. This skill tracks the current CLI/server contract, including
+`Omnigraph-Http-Api: 0.14`; older HTTP contracts are unsupported, and a
+request across contracts is refused with `api_contract_mismatch` before any
+effect. The engine
+reports `internal-schema 20 (serves v14 to v20)`: the storage format of a
+graph it creates, then the range it serves. A v14 or v15 branch is served as
+it is and stamped v16 by its first publication; no publication stamps a
+branch v17, v18 or v19. Offline storage upgrade targets v19. A fresh graph starts at v20, with durable cleanup releases. New graphs use `__id`/`__src`/`__dst` system columns; a graph
+that already spells them `id`/`src`/`dst` keeps its physical columns. A
+standalone v8, v9 or v13 graph is converted in place by the offline
+`omnigraph upgrade`; any other format is rebuilt by export and load. See
+[converting a graph](migrations.md#convert-a-v8-v9-or-v13-graph).
+Read [migration guidance](migrations.md) before replacing a
+deployed binary.
+
 ## Upgrade to the 0.14 HTTP API
 
 Regenerate SDKs from the current OpenAPI document: graph operation IDs lose

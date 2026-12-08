@@ -300,6 +300,11 @@ with `resource` `lexical_query_bytes`, `lexical_query_terms` or
 its index with an untrained one; `index build` builds the postings, which no
 query reads.
 
+`fuzzy` matches nothing under the default tokenizer today: a misspelled term
+such as `"pubic"` for `"public"` returns no rows, and only the exact token
+matches (the GQT case `text_search_fuzzy_and_match_text_filters` pins this).
+Use `search` or `match_text` until that changes.
+
 ## The Key Pattern: Scope First, Rank Second
 
 Filter with graph traversal inside the ranking's population. Constrain the ranked binding with a traversal or filter there so the ranking answers within that scope: `limit 10` then means the top ten that satisfy the pattern.
