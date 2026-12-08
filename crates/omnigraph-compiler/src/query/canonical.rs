@@ -203,9 +203,6 @@ fn pattern(p: &Pattern, out: &mut Vec<CanonicalForm>) {
         let span = p.spans.elements.get(i);
         element(e, span.map(|s| s.position), span.and_then(range), out);
     }
-    if let Some(w) = &p.predicate {
-        expr(w, p.spans.predicate.as_ref().map(|s| s.position), out);
-    }
 }
 
 fn element(
@@ -225,6 +222,7 @@ fn element(
             RelExpr::Variable(_) => {}
         },
         Element::Optional(p) => pattern(p, out),
+        Element::Test(e) => expr(e, at, out),
         Element::Binding { .. } => {}
         Element::Traversal(t) => {
             let mut canonical = t.clone();

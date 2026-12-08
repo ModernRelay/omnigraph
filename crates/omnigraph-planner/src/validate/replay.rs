@@ -32,7 +32,7 @@ pub const REPLAY_VERSION: u32 = 1;
 pub const RULES_VERSION: u32 = 3;
 
 /// The compiler and operator semantics a plan was built under. Version 3:
-/// GQ 3, the language of `match` and `where`, its core operators and A3's
+/// GQ 3, the language of `match` and its element list, its core operators and A3's
 /// evaluation order.
 pub const SEMANTICS_VERSION: u32 = 3;
 

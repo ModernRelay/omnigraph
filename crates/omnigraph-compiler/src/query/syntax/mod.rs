@@ -174,7 +174,7 @@ pub enum DeclBody {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadBody {
-    /// `match { … } where φ`.
+    /// `match { … }`.
     pub pattern: Box<Pattern>,
     pub distinct: bool,
     pub projections: Vec<Projection>,
@@ -184,16 +184,35 @@ pub struct ReadBody {
     pub spans: Box<ReadSpans>,
 }
 
-/// The elements of a `match { … }` and the `where` after its braces, or of
-/// a block's or an `optional`'s braces with the `where` inside them
-/// (section 3): the elements produce rows, the predicate removes them.
+/// The elements of a `match { … }`, of a block's braces or of an
+/// `optional`'s (section 3): one list joined by AND and evaluated in written
+/// order, whose tests remove the rows on which they are not true.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pattern {
     pub elements: Vec<Element>,
-    /// The one Boolean expression of `where`, evaluated after every element.
-    pub predicate: Option<Expr>,
     /// Where each part was written.
     pub spans: PatternSpans,
+}
+
+impl Pattern {
+    /// The tests of the list, in written order.
+    pub fn tests(&self) -> impl Iterator<Item = &Expr> {
+        self.elements.iter().filter_map(|e| match e {
+            Element::Test(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The tests of the list with where each was written, in written order.
+    pub fn tests_spanned(&self) -> impl Iterator<Item = (&Expr, Option<&SourceSpan>)> {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                Element::Test(t) => Some((t, self.spans.elements.get(i))),
+                _ => None,
+            })
+    }
 }
 
 /// Where a pattern's parts were written, for a type-check refusal's position
@@ -203,10 +222,8 @@ pub struct Pattern {
 pub struct PatternSpans {
     /// One per element, in order.
     pub elements: Vec<SourceSpan>,
-    /// The `where` expression.
-    pub predicate: Option<SourceSpan>,
-    /// The byte just after the closing brace of `match { … }`, where a
-    /// `where` would open.
+    /// The byte of the closing brace of `match { … }`, the end of its last
+    /// element's text: where an element appended to the list is written.
     pub close: Option<usize>,
 }
 
@@ -265,7 +282,7 @@ pub enum Limit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBody {
-    /// One or more groups: each a selection, `match { … } where φ` or none,
+    /// One or more groups: each a selection, `match { … }` or none,
     /// then the statements that write over its rows (RFC section 2, the
     /// write groups).
     pub groups: Vec<WriteGroup>,
@@ -291,7 +308,7 @@ impl WriteBody {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteGroup {
-    /// The group's `match { … } where φ`; empty for a group with no `match`.
+    /// The group's `match { … }`; empty for a group with no `match`.
     pub pattern: Pattern,
     pub statements: Vec<Stmt>,
     /// Where each statement was written; empty for a group built rather than
@@ -361,7 +378,8 @@ pub struct Assignment {
     pub at: SourceSpan,
 }
 
-/// An element of `match { … }`: a form that produces rows.
+/// An element of `match { … }`: a form that produces rows, or a test that
+/// removes them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Element {
     /// `let $name = value`: a named value or a named relation.
@@ -382,6 +400,9 @@ pub enum Element {
         type_name: String,
     },
     Traversal(Traversal),
+    /// A test, any Boolean expression: it keeps the rows on which it is
+    /// true, and a term that can fail after it sees only those rows.
+    Test(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -428,7 +449,7 @@ pub struct Block {
     /// A second argument, `percentile($x.p, 0.5) { … }`'s fraction; the
     /// type checker refuses one for any other function.
     pub fraction: Option<Box<Expr>>,
-    /// The block's elements and its own `where`, inside its braces.
+    /// The block's elements, inside its braces.
     pub pattern: Pattern,
     /// Where the block was written, from its function word to its closing
     /// brace: where a fix that replaces the whole block writes.
@@ -515,7 +536,8 @@ pub enum Expr {
     In {
         needle: Box<Expr>,
         list: Box<Expr>,
-        /// Where it was written: `$d in $x` over a node in `where` is a
+        /// Where it was written: `$d in $x` over a node, where an accepted
+        /// schema names an edge `In`, is a
         /// triple, refused with the `match` element as the fix.
         at: SourceSpan,
     },

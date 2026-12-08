@@ -136,12 +136,12 @@ name: String?
         ),
         r#"
 query list_people($slug: String) {
-match { $p: Person } where $p.slug = $slug
+match { $p: Person, $p.slug = $slug }
 return { $p.name }
 }
 
 query bad_update($slug: String) {
-match { $x: Person } where $x.slug = $slug
+match { $x: Person, $x.slug = $slug }
 update $x set { missing: "nope" }
 update $x set { nmae: "x" }
 }
@@ -289,7 +289,7 @@ effectiveTo: DateTime?
         ),
         r#"
 query update_policy($slug: String, $name: String) {
-match { $x: Policy } where $x.slug = $slug
+match { $x: Policy, $x.slug = $slug }
 update $x set { name: $name }
 }
 "#,
@@ -344,7 +344,7 @@ embedding: Vector(3)? @embed(body)
         ),
         r#"
 query update_doc($slug: String, $body: String) {
-match { $x: Doc } where $x.slug = $slug
+match { $x: Doc, $x.slug = $slug }
 update $x set { body: $body }
 }
 "#,
@@ -379,7 +379,7 @@ name: String?
         &catalog,
         r#"
 query update_policy($slug: String, $name: String) {
-match { $x: Policy } where $x.slug = $slug
+match { $x: Policy, $x.slug = $slug }
 update $x set { name: $name }
 }
 "#,
@@ -410,12 +410,12 @@ a_field: String?
         ),
         r#"
 query update_b($slug: String) {
-match { $x: Policy } where $x.slug = $slug
+match { $x: Policy, $x.slug = $slug }
 update $x set { a_field: "x" }
 }
 
 query update_a($slug: String) {
-match { $x: Policy } where $x.slug = $slug
+match { $x: Policy, $x.slug = $slug }
 update $x set { a_field: "x" }
 }
 "#,
@@ -442,8 +442,7 @@ edge WorksAt: Person -> Company
         ),
         r#"
 query unemployed() {
-match { $p: Person }
-where not exists { $p worksAt $_ }
+match { $p: Person, not exists { $p worksAt $_ } }
 return { $p.name }
 }
 
@@ -489,7 +488,7 @@ edge Partners: Company -> Company
         ),
         r#"
 query delete_person($slug: String) {
-match { $x: Person } where $x.slug = $slug
+match { $x: Person, $x.slug = $slug }
 delete $x
 }
 "#,
@@ -664,7 +663,7 @@ fn selected_scopes_contribute_every_read_fact_issue_659() {
         let output = lint_query_file(
             &schema,
             &format!(
-                "query q() {{ match {{ $p: Person }} where not exists {{ $p {selector} $c, $c: Company }} return {{ $p.name }} }}"
+                "query q() {{ match {{ $p: Person, not exists {{ $p {selector} $c, $c: Company }} }} return {{ $p.name }} }}"
             ),
             "/tmp/queries.gq",
             QueryLintSchemaSource::file("/tmp/schema.pg"),
@@ -709,18 +708,15 @@ edge Knows: Person -> Person
 "#,
         ),
         r#"query some() {
-  match { $p: Person }
-  where count { $q: Person, $p knows $q } > 0
+  match { $p: Person, count { $q: Person, $p knows $q } > 0 }
   return { $p.name }
 }
 query at_least_one() {
-  match { $p: Person }
-  where count { $q: Person, $p knows $q } >= 1
+  match { $p: Person, count { $q: Person, $p knows $q } >= 1 }
   return { $p.name }
 }
 query none() {
-  match { $p: Person }
-  where count { $q: Person, $p knows $q } = 0 and count { $q: Person, $q knows $p } > 1
+  match { $p: Person, count { $q: Person, $p knows $q } = 0 and count { $q: Person, $q knows $p } > 1 }
   return { $p.name }
 }
 "#,
@@ -745,19 +741,19 @@ query none() {
             (
                 "L203",
                 "some".to_string(),
-                "line 3, column 9: `count { $q: Person, $p knows $q } > 0` is `exists { $q: Person, $p knows $q }`, the same typed IR",
+                "line 2, column 23: `count { $q: Person, $p knows $q } > 0` is `exists { $q: Person, $p knows $q }`, the same typed IR",
                 Some("exists { $q: Person, $p knows $q }"),
             ),
             (
                 "L204",
                 "at_least_one".to_string(),
-                "line 8, column 9: `count { $q: Person, $p knows $q } >= 1` has the rows of `exists { $q: Person, $p knows $q }`, which says it directly",
+                "line 6, column 23: `count { $q: Person, $p knows $q } >= 1` has the rows of `exists { $q: Person, $p knows $q }`, which says it directly",
                 Some("exists { $q: Person, $p knows $q }"),
             ),
             (
                 "L205",
                 "none".to_string(),
-                "line 13, column 9: `count { $q: Person, $p knows $q } = 0` has the rows of `not exists { $q: Person, $p knows $q }`, which says it directly",
+                "line 10, column 23: `count { $q: Person, $p knows $q } = 0` has the rows of `not exists { $q: Person, $p knows $q }`, which says it directly",
                 Some("not exists { $q: Person, $p knows $q }"),
             ),
         ]
@@ -785,11 +781,16 @@ fn every_reported_fix_carries_the_edits_lint_fix_applies() {
         (
             "a GQ 2 filter in match",
             "query q() { match { $p: Person  $p.age > 30 } return { $p.name } }",
-            "Q017",
+            "Q016",
+        ),
+        (
+            "a where clause",
+            "query q() { match { $p: Person } where $p.age > 30 return { $p.name } }",
+            "Q025",
         ),
         (
             "fuzzy with a positional budget",
-            "query q($s: String) { match { $p: Person } where fuzzy($p.name, $s, 1) return { $p.name } }",
+            "query q($s: String) { match { $p: Person, fuzzy($p.name, $s, 1) } return { $p.name } }",
             "T6",
         ),
         (

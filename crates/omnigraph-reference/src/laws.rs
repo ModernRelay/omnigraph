@@ -962,12 +962,12 @@ fn rec_graph(c: &mut Choices) -> String {
 fn rec_reads(c: &mut Choices) -> (String, String) {
     let filter = |c: &mut Choices, var: &str| match c.below(4) {
         0 => String::new(),
-        1 => format!(" where {var}.p0 > {}", c.below(3) as i64 - 1),
-        2 => format!(" where {var}.p0 is null"),
-        _ => format!(" where {var}.k = \"{}\"", REC_KEYS[c.below(4)]),
+        1 => format!(", {var}.p0 > {}", c.below(3) as i64 - 1),
+        2 => format!(", {var}.p0 is null"),
+        _ => format!(", {var}.k = \"{}\"", REC_KEYS[c.below(4)]),
     };
     let base = format!(
-        "query base() {{ match {{ $q: A }}{} return {{ $q }} }}\n",
+        "query base() {{ match {{ $q: A{} }} return {{ $q }} }}\n",
         filter(c, "$q")
     );
     let traversal = *c.pick(&[
@@ -979,7 +979,7 @@ fn rec_reads(c: &mut Choices) -> (String, String) {
         "$q e1{2,3} $r",
     ]);
     let step = format!(
-        "query step() {{ match {{ $q: A, $r: A, {traversal} }}{} return {{ $r as q }} }}\n",
+        "query step() {{ match {{ $q: A, $r: A, {traversal}{} }} return {{ $r as q }} }}\n",
         filter(c, "$r")
     );
     (base, step)

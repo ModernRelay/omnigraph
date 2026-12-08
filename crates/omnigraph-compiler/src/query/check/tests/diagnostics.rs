@@ -40,7 +40,7 @@ fn codes_at(src: &str) -> Vec<(String, String)> {
 /// which reads the return items.
 #[test]
 fn every_independent_refusal_is_returned_in_one_pass_with_its_span() {
-    let src = r#"query q() { match { $p: Persn, $c: Company } where $c.nmae = "x" and $c.slug = 3 return { $p, $c.nme } order { $c.name } }"#;
+    let src = r#"query q() { match { $p: Persn, $c: Company, $c.nmae = "x" and $c.slug = 3 } return { $p, $c.nme } order { $c.name } }"#;
     let got = codes_at(src);
     assert_eq!(
         got,
@@ -69,7 +69,7 @@ fn every_independent_refusal_is_returned_in_one_pass_with_its_span() {
 /// while a conjunct over another binding is still checked.
 #[test]
 fn a_construct_naming_what_a_refused_one_binds_is_not_checked() {
-    let src = r#"query q() { match { $p: Persn, $p knows $f, $c: Company } where $f.name = "x" and $c.nme = "y" return { $f.name } }"#;
+    let src = r#"query q() { match { $p: Persn, $p knows $f, $c: Company, $f.name = "x" and $c.nme = "y" } return { $f.name } }"#;
     assert_eq!(
         codes_at(src),
         [("T1", "$p: Persn"), ("T6", r#"$c.nme = "y""#)]
@@ -77,7 +77,7 @@ fn a_construct_naming_what_a_refused_one_binds_is_not_checked() {
     );
     // A refused `from` drew columns no one knows: what names one of them is
     // skipped, and what names a known binding is checked.
-    let src = r#"query q() { match { $c: Company, from nearest_x($c) } where $c.nme = "y" and $zz.a = 1 return { $c } }"#;
+    let src = r#"query q() { match { $c: Company, from nearest_x($c), $c.nme = "y" and $zz.a = 1 } return { $c } }"#;
     let got = codes_at(src);
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[1], ("T6".to_string(), r#"$c.nme = "y""#.to_string()));
@@ -88,7 +88,7 @@ fn a_construct_naming_what_a_refused_one_binds_is_not_checked() {
 /// errors, whose calls resolve to the first.
 #[test]
 fn declarations_and_repeated_names_are_refused_in_one_pass() {
-    let src = "query a() { match { $p: Persn } return { $p } }\nquery b() { match { $d: Doc } where $d.yr > 3 return { $d } }";
+    let src = "query a() { match { $p: Persn } return { $p } }\nquery b() { match { $d: Doc, $d.yr > 3 } return { $d } }";
     assert_eq!(
         codes_at(src),
         [("T1", "$p: Persn"), ("T6", "$d.yr > 3")].map(|(c, t)| (c.to_string(), t.to_string())),
@@ -103,7 +103,7 @@ fn declarations_and_repeated_names_are_refused_in_one_pass() {
 /// The statements of a write are independent of each other.
 #[test]
 fn each_write_statement_is_checked() {
-    let src = r#"query w($h: String) { match { $p: Person } where $p.handle = $h  update $p set { nmae: "x" }  update $p set { cty: "y" } }"#;
+    let src = r#"query w($h: String) { match { $p: Person, $p.handle = $h }  update $p set { nmae: "x" }  update $p set { cty: "y" } }"#;
     let got = codes_at(src);
     assert_eq!(
         got.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
@@ -120,10 +120,10 @@ fn each_write_statement_is_checked() {
 /// parsing accepted.
 #[test]
 fn a_parse_refusal_stops_the_pass_at_parsing() {
-    let src = "query q() { match { $p: Persn } where $p.name == \"x\" return { $p.nme } }";
+    let src = "query q() { match { $p: Persn, $p.name == \"x\" } return { $p.nme } }";
     let got = pass(src);
     assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(spanned(src, &got[0]), "where $p.name == \"x\"");
+    assert_eq!(spanned(src, &got[0]), "$p.name == \"x\"");
 }
 
 /// The parser resumes at the next element, item, statement or declaration
@@ -131,7 +131,7 @@ fn a_parse_refusal_stops_the_pass_at_parsing() {
 /// among them, are all reported in source order, each with its own edits.
 #[test]
 fn independent_parse_refusals_are_all_reported_in_source_order() {
-    let src = "query q() { match { $p -knows-> $f, $c: Company } where $c.name == 'x' return { $p.name, distinct $c } }";
+    let src = "query q() { match { $p -knows-> $f, $c: Company, $c.name == 'x' } return { $p.name, distinct $c } }";
     let got = pass(src);
     assert_eq!(
         got.iter()
@@ -139,7 +139,7 @@ fn independent_parse_refusals_are_all_reported_in_source_order() {
             .collect::<Vec<_>>(),
         [
             ("Q007", "$p -knows-> $f"),
-            ("Q014", "where $c.name == 'x'"),
+            ("Q014", "$c.name == 'x'"),
             ("Q014", "return { $p.name, distinct $c }"),
         ],
         "{got:?}"
@@ -157,7 +157,7 @@ fn independent_parse_refusals_are_all_reported_in_source_order() {
         "{fixed}"
     );
     // A grammar refusal in one declaration leaves the next one parsed.
-    let src = "query a() { match { $p: Person } return $p.name }\nquery b() { match { $x: Person, $x -knows-> $y } return { $x } }\nquery c() { match { $p: Person, } where $p.age = = 3 return { $p } }";
+    let src = "query a() { match { $p: Person } return $p.name }\nquery b() { match { $x: Person, $x -knows-> $y } return { $x } }\nquery c() { match { $p: Person, $p.age = = 3, } return { $p } }";
     let got = pass(src);
     assert_eq!(
         got.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
@@ -174,7 +174,7 @@ fn independent_parse_refusals_are_all_reported_in_source_order() {
 /// `or` is reported.
 #[test]
 fn a_refused_bindings_dependents_are_not_reported() {
-    let src = r#"query q() { match { $p: Persn, $p knows $f, $c: Company } where $p.name = "x" or $c.nmae = 1 return { $p.name, $f, $c.slug } order { $p.age } }"#;
+    let src = r#"query q() { match { $p: Persn, $p knows $f, $c: Company, $p.name = "x" or $c.nmae = 1 } return { $p.name, $f, $c.slug } order { $p.age } }"#;
     assert_eq!(
         codes_at(src),
         [("T1", "$p: Persn"), ("T6", "$c.nmae = 1")].map(|(c, t)| (c.to_string(), t.to_string())),
@@ -186,7 +186,7 @@ fn a_refused_bindings_dependents_are_not_reported() {
 /// to the conjunct holding it.
 #[test]
 fn independent_type_refusals_in_a_block_are_all_reported() {
-    let src = r#"query q() { match { $p: Person } where not exists { $f: Person, $p knws $f, $f worksAt $c where $f.nmae = "a" and $f.agee > 3 } and $p.cty = "x" return { $p.name } }"#;
+    let src = r#"query q() { match { $p: Person, not exists { $f: Person, $p knws $f, $f worksAt $c, $f.nmae = "a" and $f.agee > 3 } and $p.cty = "x" } return { $p.name } }"#;
     assert_eq!(
         codes_at(src),
         [
@@ -199,7 +199,7 @@ fn independent_type_refusals_in_a_block_are_all_reported() {
         .map(|(c, t)| (c.to_string(), t.to_string())),
     );
     // So in an inline read and an `optional`.
-    let src = r#"query q() { match { $p: Person, optional { $q: Person, $p knows $q where $q.nmae = "a" }, from { match { $c: Company } where $c.nmae = 1 return { $c } } } where $c.slug = "x" return { $p } }"#;
+    let src = r#"query q() { match { $p: Person, optional { $q: Person, $p knows $q, $q.nmae = "a" }, from { match { $c: Company, $c.nmae = 1 } return { $c } }, $c.slug = "x" } return { $p } }"#;
     assert_eq!(
         codes_at(src),
         [("T6", r#"$q.nmae = "a""#), ("T6", "$c.nmae = 1")]
@@ -211,7 +211,7 @@ fn independent_type_refusals_in_a_block_are_all_reported() {
 /// type refusals of its declaration that it does not depend on.
 #[test]
 fn the_lowering_refusal_and_the_product_rule_stand_beside_other_type_refusals() {
-    let src = r#"query q($h: String) { match { $p: Person, $p knows $q } where $p.hndle = $h return { $p.name, collect($q) as qs } }"#;
+    let src = r#"query q($h: String) { match { $p: Person, $p knows $q, $p.hndle = $h } return { $p.name, collect($q) as qs } }"#;
     assert_eq!(
         codes_at(src),
         [("T6", "$p.hndle = $h"), ("T86", "collect($q)")]
@@ -333,12 +333,12 @@ fn a_non_ascii_character_is_refused_at_its_position() {
     // A broken quote: the string never closes, and the character after it
     // is inside the refused text.
     q(
-        r#"query q() { match { $p: Person } where $p.name = "ab é return { $p.handle } }"#,
-        (1, 50, "\""),
+        r#"query q() { match { $p: Person, $p.name = "ab é } return { $p.handle } }"#,
+        (1, 43, "\""),
     );
     // Inside a string or a comment, a character is text.
     for src in [
-        r#"query q() { match { $p: Person } where $p.name = "Zoë 日本 😀" return { $p.handle } }"#,
+        r#"query q() { match { $p: Person, $p.name = "Zoë 日本 😀" } return { $p.handle } }"#,
         "query q() { match { $p: Person } // café\n return { $p.handle } }",
         "query q() { match { $p: Person } /* naïve 日本 */ return { $p.handle } }",
         r#"query q() @description("naïve") { match { $p: Person } return { $p.handle } }"#,
@@ -361,10 +361,10 @@ fn non_ascii_mutations_never_panic_and_position_at_characters() {
     use proptest::test_runner::{Config, TestRunner};
 
     const SOURCES: &[&str] = &[
-        r#"query q($h: String) { match { $p: Person, $p knows $f, optional { $f worksAt $c } } where $p.handle = $h and $f.age > 3 return { $p.name, $f.name as friend, count($c) as n } order { n desc } limit 5 }"#,
-        r#"query q() { match { $d: Doc, let $t = $d.title, not exists { $d cites $e } } where $d.title = "Zoë" // café
+        r#"query q($h: String) { match { $p: Person, $p knows $f, optional { $f worksAt $c }, $p.handle = $h and $f.age > 3 } return { $p.name, $f.name as friend, count($c) as n } order { n desc } limit 5 }"#,
+        r#"query q() { match { $d: Doc, let $t = $d.title, not exists { $d cites $e }, $d.title = "Zoë" } // café
  return { $t } }"#,
-        r#"query w($h: String) { insert Person { handle: $h, name: "Ünïcode" } match { $p: Person } where $p.handle = "x" update $p set { city: "Köln" } }"#,
+        r#"query w($h: String) { insert Person { handle: $h, name: "Ünïcode" } match { $p: Person, $p.handle = "x" } update $p set { city: "Köln" } }"#,
         r#"query q() { match { $p: Person, $p knows{1,3} $q } /* naïve */ return { $q.handle } }"#,
     ];
     const PIECES: &[&str] = &[
@@ -430,7 +430,7 @@ fn non_ascii_mutations_never_panic_and_position_at_characters() {
 #[test]
 fn every_recursive_production_is_bounded_before_it_recurses() {
     fn filter(expr: &str) -> String {
-        format!("query q() {{ match {{ $p: Person }} where {expr} return {{ $p.name }} }}")
+        format!("query q() {{ match {{ $p: Person, {expr} }} return {{ $p.name }} }}")
     }
     type Shape = (&'static str, fn(usize) -> String);
     let shapes: [Shape; 13] = [

@@ -612,7 +612,7 @@ impl Tracked {
     }
 }
 
-/// The innermost element, `where`, item, key, statement or assignment of `text` that
+/// The innermost element, refused `where`, item, key, statement or assignment of `text` that
 /// holds byte `pos`.
 fn construct_at(text: &str, pos: usize) -> Option<(usize, usize)> {
     let room = crate::query::depth::nesting(text)
@@ -624,7 +624,7 @@ fn construct_at(text: &str, pos: usize) -> Option<(usize, usize)> {
         if !matches!(
             p.as_rule(),
             Rule::element
-                | Rule::where_clause
+                | Rule::where_rec
                 | Rule::projection
                 | Rule::ordering
                 | Rule::mutation_stmt

@@ -74,7 +74,7 @@ pub enum Construct {
     /// The first element of one of these kinds, in written order, and the
     /// name it binds when the term names one.
     Element(&'static [ElementKind], Option<String>),
-    /// A block in a `where`.
+    /// A block in a test.
     Block,
     /// A write group's `match`, by its position.
     Group(usize),

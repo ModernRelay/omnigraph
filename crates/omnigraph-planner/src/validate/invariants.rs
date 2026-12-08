@@ -1200,7 +1200,7 @@ impl Requirements {
 
     /// The plan runs one `Let` per `let`, computing the same value: a plan
     /// without one would read a column nothing computes, or skip a value's
-    /// failure on a row `where` removes.
+    /// failure on a row a test removes.
     fn check_lets(&self, plan: &PhysicalPlan, top: &[NodeId]) -> Result<(), ValidationError> {
         let mut planned: Vec<&IRExpr> = top
             .iter()
@@ -1350,7 +1350,7 @@ impl Requirements {
 
     /// Whether `conjunct` is required outside every `optional`: the scope's
     /// eligibility holds each optional's conjuncts too, so one written in
-    /// `where` as well counts once more than the optionals write it.
+    /// test as well counts once more than the optionals write it.
     fn top_level_conjunct(&self, conjunct: &IRExpr, eligibility: &HashSet<&IRExpr>) -> bool {
         let in_optionals = self
             .optionals

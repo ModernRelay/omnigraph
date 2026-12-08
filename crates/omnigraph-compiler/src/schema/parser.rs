@@ -126,10 +126,50 @@ fn parse_schema_diagnostic_with_modes(
     }
 
     let schema = SchemaFile { declarations };
+    if constraint_mode == ConstraintValidationMode::Admission {
+        validate_edge_names(&schema).map_err(compiler_error_to_diagnostic)?;
+    }
     validate_property_names(&schema, name_rules).map_err(compiler_error_to_diagnostic)?;
     validate_schema_annotations(&schema).map_err(compiler_error_to_diagnostic)?;
     validate_constraints(&schema, constraint_mode).map_err(compiler_error_to_diagnostic)?;
     Ok(schema)
+}
+
+/// The words the query grammar owns between and after operands (the GQ 3
+/// RFC, section 3): no edge's triple spelling, its name with the first
+/// letter lower-cased, is one, so a query's tokens tell a triple from a
+/// test. The set is closed.
+pub const RESERVED_WORDS: [&str; 6] = ["and", "or", "not", "is", "null", "in"];
+
+/// An edge's triple spelling: its declared name with the first letter
+/// lower-cased, `knows` for `edge Knows`.
+pub fn triple_spelling(edge: &str) -> String {
+    let mut chars = edge.chars();
+    match chars.next() {
+        Some(c) => c.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A schema being admitted declares no edge whose triple spelling is a
+/// reserved word; an accepted schema that declares one still opens (it is
+/// read as [`parse_persisted_schema_contract`] reads it), and its edge is
+/// reached through an edge binding until a rename.
+fn validate_edge_names(schema: &SchemaFile) -> Result<()> {
+    for decl in &schema.declarations {
+        if let SchemaDecl::Edge(edge) = decl
+            && RESERVED_WORDS.contains(&triple_spelling(&edge.name).as_str())
+        {
+            return Err(CompilerError::Parse(format!(
+                "edge `{name}` is named with a reserved word: a triple writes it `{word}`, which a query reads as the operator `{word}`; rename it, keeping its identity and data, as `edge <NewName>: {from} -> {to} @rename_from(\"{name}\")`, for example `edge {name}{to}: …`",
+                name = edge.name,
+                word = triple_spelling(&edge.name),
+                from = edge.from_type,
+                to = edge.to_type,
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Source is graph-agnostic, so both spelling generations pass here; IR

@@ -26,8 +26,8 @@ pub enum Misprint {
     Arrow,
     /// Two elements of a `match` separated by whitespace alone.
     MissingComma,
-    /// A `where` predicate written as the last element of its `match`.
-    FilterInMatch,
+    /// The last test of a `match` written as a `where` after its braces.
+    WhereClause,
     /// `mutation` for the declaration keyword `query`.
     MutationKeyword,
 }
@@ -39,7 +39,7 @@ impl Misprint {
         Misprint::NotIn,
         Misprint::Arrow,
         Misprint::MissingComma,
-        Misprint::FilterInMatch,
+        Misprint::WhereClause,
         Misprint::MutationKeyword,
     ];
 
@@ -49,7 +49,7 @@ impl Misprint {
             Misprint::DoubleEquals | Misprint::DoubleAmpersand | Misprint::NotIn => "Q014",
             Misprint::Arrow => "Q007",
             Misprint::MissingComma => "Q016",
-            Misprint::FilterInMatch => "Q017",
+            Misprint::WhereClause => "Q025",
             Misprint::MutationKeyword => "Q009",
         }
     }
@@ -127,40 +127,35 @@ pub fn sites(text: &str, form: Misprint) -> Vec<(usize, usize, String)> {
                     }
                 }
             }
-            (Misprint::FilterInMatch, Rule::read_body) => {
-                let parts: Vec<_> = p.clone().into_inner().collect();
-                let (Some(matched), Some(filter)) = (
-                    parts.iter().find(|c| c.as_rule() == Rule::match_clause),
-                    parts.iter().find(|c| c.as_rule() == Rule::where_clause),
-                ) else {
-                    continue;
-                };
-                let Some(elements) = matched
+            (Misprint::WhereClause, Rule::match_clause) => {
+                let Some(elements) = p
                     .clone()
                     .into_inner()
                     .find(|c| c.as_rule() == Rule::elements)
                 else {
                     continue;
                 };
-                let Some(predicate) = filter
+                let list: Vec<_> = elements
                     .clone()
                     .into_inner()
-                    .find(|c| c.as_rule() == Rule::expr)
-                else {
+                    .filter(|c| c.as_rule() == Rule::element)
+                    .collect();
+                // The last element, a test, with an element before it.
+                let [.., before, last] = list.as_slice() else {
                     continue;
                 };
-                // The predicate moves to the end of the elements, and the
-                // `where` and the text between it and its match go. A span
-                // may hold the whitespace after its last token, so each is
-                // trimmed.
-                let s = elements.as_span().start();
-                let e = filter.as_span().start() + filter.as_str().trim_end().len();
-                let elements_text = elements.as_str().trim_end().trim_end_matches(',');
-                out.push((
-                    s,
-                    e,
-                    format!("{elements_text}, {} }}", predicate.as_str().trim()),
-                ));
+                let Some(test) = last.clone().into_inner().next() else {
+                    continue;
+                };
+                if test.as_rule() != Rule::test {
+                    continue;
+                }
+                // The test and the comma before it go, and the `where` opens
+                // after the braces. A span may hold the whitespace after its
+                // last token, so each is trimmed.
+                let s = before.as_span().start() + before.as_str().trim_end().len();
+                let e = p.as_span().start() + p.as_str().trim_end().len();
+                out.push((s, e, format!(" }} where {}", test.as_str().trim())));
             }
             (Misprint::MutationKeyword, Rule::query_decl) => {
                 if let Some(kw) = p.into_inner().find(|c| c.as_rule() == Rule::kw_query) {

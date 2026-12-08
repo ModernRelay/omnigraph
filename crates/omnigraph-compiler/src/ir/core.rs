@@ -251,7 +251,7 @@ pub enum Term {
         max_hops: Option<u32>,
         edge_var: Option<String>,
     },
-    /// A `where` conjunct in its written position, over every element of
+    /// A test's conjunct in its written position, over every element of
     /// its scope, or a closing triple's identity test.
     Filter {
         input: Arc<Term>,

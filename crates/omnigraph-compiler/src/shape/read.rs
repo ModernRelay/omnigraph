@@ -168,7 +168,7 @@ pub enum PatternStep {
         /// properties carried under this prefix.
         edge_binding: Option<String>,
     },
-    /// A `where` conjunct over the rows of the steps before it, in written
+    /// A test's conjunct over the rows of the steps before it, in written
     /// order, or a closing triple's identity test. `fails`: the conjunct can
     /// fail where it is evaluated, the type checker's flag (A3); the
     /// planner's placement law moves only a conjunct that cannot, and
@@ -360,7 +360,7 @@ impl ArmRank {
 
 /// What a `from` over an inline read with its own aggregate, `distinct`,
 /// `order` or `limit` returns (the GQ 3 RFC, section 3: an
-/// inner `order` and `limit` belong to the inner read, so an outer `where`
+/// inner `order` and `limit` belong to the inner read, so an outer test
 /// never widens the inner cut and an outer `limit` never becomes it).
 ///
 /// The read's rows are its pattern's rows, or with `group` one row per
@@ -593,7 +593,7 @@ struct Split<'t> {
     /// The ranking's own node (`ApproxTopK`, a `bm25` `Score`); `None` for a
     /// fusion, whose population is the type.
     node: Option<&'t Term>,
-    /// The elements and `where` after the ranking, over an empty leaf.
+    /// The elements and tests after the ranking, over an empty leaf.
     after: Option<Term>,
 }
 
@@ -734,9 +734,9 @@ struct Shaper<'a> {
 struct Facts {
     bindings: Vec<BindingFact>,
     traversals: Vec<TraversalFact>,
-    /// The scope's `where` conjuncts in written order, after every element:
-    /// the steps keep that order, and the planner's placement law moves the
-    /// ones that may move.
+    /// The scope's tests' conjuncts in written order: the steps place each
+    /// after the elements written before it ([`Facts::barriers`]), and the
+    /// planner's placement law moves the ones that may move.
     conjuncts: Vec<ConjunctFact>,
     /// The `optional { }` elements, in written order.
     optionals: Vec<OptionalFact>,
@@ -769,9 +769,15 @@ struct Facts {
     /// stated: the steps place those first, then the value's column, then
     /// the rest.
     checks: Vec<LetCheck>,
+    /// After each test, how many facts of each kind the elements up to it,
+    /// the test included, stated: the elements of a scope run in written
+    /// order, so the steps place those before the elements written after
+    /// the test, and a term that can fail sees only the rows the tests
+    /// written before it keep (section 3, order of evaluation).
+    barriers: Vec<Marks>,
 }
 
-/// One `where` conjunct, as the type checker wrote it.
+/// One conjunct of a test, as the type checker wrote it.
 #[derive(Debug, Clone)]
 enum ConjunctFact {
     /// A predicate, with the blocks it reads as values, each a correlated
@@ -806,6 +812,18 @@ struct LetCheck {
     name: String,
     value: IRExpr,
     marks: Marks,
+}
+
+impl Marks {
+    /// How many facts the scope stated in all.
+    fn total(&self) -> usize {
+        self.bindings
+            + self.traversals
+            + self.conjuncts
+            + self.optionals
+            + self.unions
+            + self.correlates
+    }
 }
 
 impl Facts {
@@ -854,7 +872,13 @@ impl Facts {
             lets: HashMap::new(),
             inlined: self.inlined,
             checks: Vec::new(),
+            barriers: Vec::new(),
         }
+    }
+
+    /// A test was stated: the elements after it are placed after it.
+    fn barrier(&mut self) {
+        self.barriers.push(self.marks());
     }
 
     /// `other`'s facts after this scope's, its `let` checks at their place
@@ -875,6 +899,7 @@ impl Facts {
             lets: _,
             inlined: _,
             checks,
+            barriers,
         } = other;
         self.nullable_outer.extend(nullable_outer);
         if !optionals.is_empty() || !unions.is_empty() || !optional_names.is_empty() {
@@ -884,19 +909,21 @@ impl Facts {
             ));
         }
         let at = self.marks();
+        // An inline read's facts join the scope's bindings, traversals and
+        // conjuncts.
+        let shift = |marks: Marks| Marks {
+            bindings: at.bindings + marks.bindings,
+            traversals: at.traversals + marks.traversals,
+            conjuncts: at.conjuncts + marks.conjuncts,
+            optionals: at.optionals,
+            unions: at.unions,
+            correlates: at.correlates + marks.correlates,
+        };
         self.checks.extend(checks.into_iter().map(|mut check| {
-            check.marks = Marks {
-                bindings: at.bindings + check.marks.bindings,
-                traversals: at.traversals + check.marks.traversals,
-                conjuncts: at.conjuncts + check.marks.conjuncts,
-                // An inline read's facts join the scope's bindings,
-                // traversals and conjuncts.
-                optionals: at.optionals,
-                unions: at.unions,
-                correlates: at.correlates + check.marks.correlates,
-            };
+            check.marks = shift(check.marks);
             check
         }));
+        self.barriers.extend(barriers.into_iter().map(shift));
         self.correlates
             .extend(correlates.into_iter().map(|mut correlate| {
                 correlate.optionals_before = at.optionals;
@@ -1581,7 +1608,7 @@ impl<'a> Shaper<'a> {
         let mut lets = std::mem::take(&mut facts.lets);
         lets.extend(std::mem::take(&mut after_facts.lets));
         facts.resolve(&lets);
-        // The elements and `where` after a ranking read its `let`s, and its
+        // The elements and tests after a ranking read its `let`s, and its
         // blocks' values, in place too.
         after_facts.resolve(&lets);
         for e in items.values_mut() {
@@ -1813,7 +1840,7 @@ impl<'a> Shaper<'a> {
                     &mut fresh,
                 )?,
             }
-            // The later elements and `where` read the score by its name.
+            // The later elements and tests read the score by its name.
             let mut score = HashMap::new();
             score.insert(
                 ranking.out.clone(),
@@ -2026,7 +2053,7 @@ impl<'a> Shaper<'a> {
     }
 
     /// The ranking a body draws and where: at its root (the pattern under
-    /// it), or under later elements and a `where`, which `after` holds with
+    /// it), or under later elements and tests, which `after` holds with
     /// the ranking replaced by an empty leaf.
     fn split_ranking<'t>(&self, body: &'t Term) -> Result<Split<'t>, ShapeError> {
         let (population, ranking) = self.ranking(body)?;
@@ -2597,7 +2624,7 @@ impl<'a> Shaper<'a> {
                 // `let $v = e`: a value column, computed once where it was
                 // written, on every row the elements before it produce (A3),
                 // and read wherever its name is. A value that can fail keeps its
-                // place: the type checker placed no `where` conjunct below it.
+                // place: the type checker placed no test's conjunct below it.
                 Term::Project {
                     input,
                     items,
@@ -2696,7 +2723,7 @@ impl<'a> Shaper<'a> {
         };
         self.facts(pattern, &mut inner)?;
         facts.inlined = inner.inlined;
-        // The optional's own elements and `where` read its `let`s in place.
+        // The optional's own elements and tests read its `let`s in place.
         let inner_lets = std::mem::take(&mut inner.lets);
         inner.resolve(&inner_lets);
         let introduced: Vec<String> = inner
@@ -2707,7 +2734,7 @@ impl<'a> Shaper<'a> {
         // A `let` inside an `optional` is a column of its matches, null on an
         // outer row with none: its column is computed in the optional's own
         // steps, and the optional pads it null where nothing matches. A
-        // block's value read in the optional's own `where` is a column of its
+        // block's value read in the optional's own test is a column of its
         // matches nothing outside it reads.
         let mut exported: Vec<(String, IRExpr)> = inner_lets
             .iter()
@@ -3238,7 +3265,7 @@ impl<'a> Shaper<'a> {
             }
         };
         // The inner `return` computes its values on every inner row, before
-        // any outer `where`: a value that can fail is evaluated there, by
+        // any outer test: a value that can fail is evaluated there, by
         // the check its `Project` states among the inner facts.
         facts.append(inner)?;
         facts.lets.extend(aliases);
@@ -4003,13 +4030,14 @@ impl<'a> Shaper<'a> {
             return self.blocks(input, pred, fails, facts);
         }
         self.facts(input, facts)?;
-        // `where`'s conjuncts in written order, each with the type
-        // checker's flag: the planner's placement law decides which move.
+        // A test's conjuncts in written order, each with the type checker's
+        // flag: the planner's placement law decides which move.
         facts.conjuncts.push(ConjunctFact::Filter {
             pred: pred.clone(),
             fails,
             values: Vec::new(),
         });
+        facts.barrier();
         Ok(())
     }
 
@@ -4079,6 +4107,7 @@ impl<'a> Shaper<'a> {
                 fails,
                 values,
             });
+            facts.barrier();
             return Ok(());
         };
         for ((inner, _, agg, env, _), (op, right)) in groups.into_iter().zip(comparisons) {
@@ -4111,6 +4140,7 @@ impl<'a> Shaper<'a> {
                 fails,
             });
         }
+        facts.barrier();
         Ok(())
     }
 
@@ -4427,10 +4457,11 @@ impl<'a> Shaper<'a> {
     }
 
     /// The pattern's steps: the facts placed as the module documentation
-    /// describes. A `let` splits them: the facts the elements before it
-    /// stated are placed first, then its column, then the rest, so it is
-    /// computed once on exactly the rows those elements produce and the
-    /// elements after it read it.
+    /// describes. A `let` and a test split them: the facts the elements
+    /// before it stated are placed first, then the `let`'s column, then the
+    /// rest, so a `let` is computed once on exactly the rows those elements
+    /// produce, the elements after it read it, and an element written after
+    /// a test runs on the rows the test keeps.
     fn place(
         &self,
         facts: &Facts,
@@ -4440,7 +4471,17 @@ impl<'a> Shaper<'a> {
         outer_physical_names: &HashSet<String>,
         fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
-        if facts.checks.is_empty() {
+        let end = facts.marks();
+        // The `let`s and the tests at their written places; a test that
+        // ends the scope splits nothing.
+        let mut splits: Vec<(Marks, Option<&LetCheck>)> = facts
+            .barriers
+            .iter()
+            .filter(|marks| **marks != end)
+            .map(|marks| (*marks, None))
+            .chain(facts.checks.iter().map(|check| (check.marks, Some(check))))
+            .collect();
+        if splits.is_empty() {
             return self.place_scope(
                 facts,
                 ranked,
@@ -4450,9 +4491,12 @@ impl<'a> Shaper<'a> {
                 fresh,
             );
         }
+        // Marks are snapshots of counts that only grow, so their sums order
+        // them; at one point a test's split comes before a `let`'s.
+        splits.sort_by_key(|(marks, check)| (marks.total(), check.is_some()));
         let mut from = Marks::default();
-        for check in &facts.checks {
-            let before = facts.segment(from, check.marks);
+        for (marks, check) in splits {
+            let before = facts.segment(from, marks);
             self.place_scope(
                 &before,
                 ranked,
@@ -4461,11 +4505,13 @@ impl<'a> Shaper<'a> {
                 outer_physical_names,
                 fresh,
             )?;
-            pipeline.push(PatternStep::Let {
-                name: check.name.clone(),
-                value: check.value.clone(),
-            });
-            from = check.marks;
+            if let Some(check) = check {
+                pipeline.push(PatternStep::Let {
+                    name: check.name.clone(),
+                    value: check.value.clone(),
+                });
+            }
+            from = marks;
         }
         let rest = facts.segment(from, facts.marks());
         self.place_scope(

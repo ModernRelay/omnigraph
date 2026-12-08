@@ -1,13 +1,14 @@
-//! The placement law: where a `where` conjunct runs (the GQ 3 RFC, section
-//! 2, after `where`'s written-order passage).
+//! The placement law: where a test's conjunct runs (the GQ 3 RFC, section
+//! 3, order of evaluation).
 //!
-//! A scope's conjuncts filter in written order, each on the rows the ones
-//! before it keep. The type checker writes each conjunct after every element
-//! of its scope, in written order, with one typed fact computed once: whether
-//! it can fail where it is evaluated ([`omnigraph_compiler::ir::core::Term`]'s
-//! `fails`). It writes the same fact on every element that can fail: a `let`,
-//! a `from`, an `optional` and a block read as a value. The shaper keeps that
-//! order, and this module is the one place a conjunct moves:
+//! A scope's elements run in written order, and a test's conjuncts filter
+//! each on the rows the elements and tests before it keep. The type checker
+//! writes each conjunct where its test is written, in written order, with
+//! one typed fact computed once: whether it can fail where it is evaluated
+//! ([`omnigraph_compiler::ir::core::Term`]'s `fails`). It writes the same
+//! fact on every element that can fail: a `let`, a `from`, an `optional` and
+//! a block read as a value. The shaper keeps that order, and this module is
+//! the one place a conjunct moves:
 //!
 //! - A conjunct that cannot fail moves down from where it is written, into
 //!   the scan of the one binding it reads or to just above the lowest node
@@ -15,9 +16,8 @@
 //! - It never moves below a node that can fail. A conjunct that can fail is
 //!   such a node, so the conjuncts written before the first one that can
 //!   fail are the ones that move, and that one and every one after it keep
-//!   their written order above every element. A `let`, a `from`, an
-//!   `optional` or a block that can fail runs on every row the elements
-//!   before it produce.
+//!   their written order. A `let`, a `from`, an `optional` or a block that
+//!   can fail runs on every row the elements and tests before it keep.
 //! - A node that selects rows within a group (a `limit`, a ranking's cut, a
 //!   window, a score, and later `shortest` per endpoint pair) declares its
 //!   group key, and a conjunct crosses it only when every binding it reads

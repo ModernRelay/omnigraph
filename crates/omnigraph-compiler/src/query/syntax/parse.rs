@@ -30,8 +30,8 @@ use super::statement::{
 use super::*;
 use super::{QueryParser, Rule};
 use crate::query::codes::{
-    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q010, Q011, Q012, Q013, Q014, Q015, Q016, Q017, Q018,
-    Q019, Q020, Q021, T83,
+    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q010, Q011, Q012, Q013, Q014, Q015, Q016, Q018, Q019,
+    Q020, Q021, Q025, T83,
 };
 use crate::query::diagnostic::{
     Applicability, LineIndex, Position, QueryCode, QueryDiagnostic, Suggestion, TextEdit,
@@ -333,7 +333,16 @@ thread_local! {
 
 fn respelled(code: &'static str, input: &str, span: (usize, usize), fix: String) {
     RESPELLINGS.with(|r| {
-        r.borrow_mut().push(Respelling {
+        let mut all = r.borrow_mut();
+        // A construct built twice (a test checked before its list is built)
+        // records its spelling once.
+        if all
+            .iter()
+            .any(|x| x.code == code && (x.start, x.end) == span)
+        {
+            return;
+        }
+        all.push(Respelling {
             code,
             start: span.0,
             end: span.1,
@@ -415,7 +424,7 @@ fn lexical_respellings(input: &str, file: &Pair<Rule>) -> String {
 }
 
 /// A boundary of the builder (a declaration, an element, a return item, an
-/// order key, a `where` predicate, a statement, a parameter, an
+/// order key, a test, a statement, a parameter, an
 /// annotation): a refusal is recorded and the builder goes on with the next
 /// one, so every independent refusal of a source the grammar accepts is
 /// reported. The tree of a source with a recorded refusal is never used.
@@ -469,92 +478,6 @@ fn fresh_name(type_name: &str) -> String {
             .find(|n| !c.vars.contains(n))
             .unwrap()
     })
-}
-
-/// `base`, or its first numbered variant, that no variable of the
-/// declaration uses; the name is taken, so the next call picks another.
-fn fresh_var(base: &str) -> String {
-    with_ctx(|c| {
-        let name = std::iter::once(base.to_string())
-            .chain((2..).map(|n| format!("{base}{n}")))
-            .find(|n| !c.vars.contains(n))
-            .unwrap();
-        c.vars.insert(name.clone());
-        name
-    })
-}
-
-/// The names an element of a `match` binds: a binding's variable, a
-/// triple's ends and edge binding, a `let`'s name, and those of an
-/// `optional`'s elements. A predicate binds none.
-fn element_binds(k: &Pair<Rule>, out: &mut BTreeSet<String>) {
-    crate::stack::deep(|| element_binds_at(k, out))
-}
-
-fn element_binds_at(k: &Pair<Rule>, out: &mut BTreeSet<String>) {
-    match k.as_rule() {
-        Rule::filter_rec
-        | Rule::negation_rec
-        | Rule::blockless_rec
-        | Rule::prefix_rec
-        | Rule::stray_braces_rec => {}
-        Rule::let_clause => {
-            if let Some(v) = child(k, Rule::variable) {
-                out.insert(v.as_str()[1..].to_string());
-            }
-        }
-        // The `optional`'s own elements, each once; a nested `optional` is
-        // one of them, and binds its own.
-        Rule::optional_block | Rule::optional_rec => {
-            let list = child(k, Rule::block_body)
-                .and_then(|body| child(&body, Rule::elements))
-                .or_else(|| child(k, Rule::elements));
-            let elements: Vec<Pair<Rule>> = match list {
-                Some(list) => list
-                    .into_inner()
-                    .filter(|e| e.as_rule() == Rule::element)
-                    .collect(),
-                None => k
-                    .clone()
-                    .into_inner()
-                    .filter(|e| e.as_rule() == Rule::element)
-                    .collect(),
-            };
-            for e in elements {
-                element_binds(&kind(&e), out);
-            }
-        }
-        _ => {
-            for v in k.clone().into_inner().flatten() {
-                if v.as_rule() == Rule::variable {
-                    out.insert(v.as_str()[1..].to_string());
-                }
-            }
-        }
-    }
-}
-
-/// The names written inside a block of `p` (`exists { … }`, an aggregate's
-/// block, `not { … }`), `p` itself counted when `inside`.
-fn block_names(p: &Pair<Rule>, inside: bool, out: &mut BTreeSet<String>) {
-    crate::stack::deep(|| block_names_at(p, inside, out))
-}
-
-fn block_names_at(p: &Pair<Rule>, inside: bool, out: &mut BTreeSet<String>) {
-    if p.as_rule() == Rule::variable {
-        if inside {
-            out.insert(p.as_str()[1..].to_string());
-        }
-        return;
-    }
-    let inside = inside
-        || matches!(
-            p.as_rule(),
-            Rule::block_value | Rule::not_block_rec | Rule::negation_rec | Rule::call_block_rec
-        );
-    for c in p.clone().into_inner() {
-        block_names(&c, inside, out);
-    }
 }
 
 /// The file as the front door hands it on: the settings, a statement body,
@@ -1010,7 +933,7 @@ fn construct_name(rule: Rule) -> Option<&'static str> {
         X::type_ref | X::base_type | X::list_type | X::vector_type => PARAM_TYPE,
         X::annotation | X::annotation_name => "an annotation `@name(…)`",
         X::read_body | X::match_clause | X::kw_match => "`match { … }`",
-        X::where_clause | X::kw_where => "`where <expression>`",
+        X::where_rec | X::kw_where => "`where <expression>`",
         X::return_clause | X::kw_return => "`return { … }`",
         X::projection => "a return item",
         X::kw_as | X::alias => "`as <alias>`",
@@ -1469,15 +1392,16 @@ fn read_body_built(pair: Pair<Rule>) -> R<ReadBody> {
     let mut match_end = 0;
     let mut tail: Vec<Pair<Rule>> = Vec::new();
     let sections: Vec<Pair<Rule>> = pair.clone().into_inner().collect();
-    let where_pair = sections
+    let where_recs: Vec<Pair<Rule>> = sections
         .iter()
-        .find(|p| p.as_rule() == Rule::where_clause)
-        .cloned();
+        .filter(|p| p.as_rule() == Rule::where_rec)
+        .cloned()
+        .collect();
     for section in sections {
         match section.as_rule() {
             Rule::match_clause => {
-                let end = where_pair
-                    .as_ref()
+                let end = where_recs
+                    .last()
                     .map_or(section.as_span().end(), |w| w.as_span().end());
                 match_end = input[..end].trim_end().len();
                 let (s, e) = span_of(&section);
@@ -1486,51 +1410,18 @@ fn read_body_built(pair: Pair<Rule>) -> R<ReadBody> {
                 body.spans.match_inner = Some(SourceSpan::of(input, open, close));
                 // A refusal of the `match` as a whole (its elements' shape)
                 // leaves the clauses after it to be checked.
-                body.pattern = Box::new(
-                    recovered(match_pattern(&section, where_pair.as_ref())).unwrap_or_default(),
-                );
+                body.pattern =
+                    Box::new(recovered(match_pattern(&section, &where_recs)).unwrap_or_default());
             }
-            Rule::where_clause => {}
-            Rule::second_where_rec => {
-                // `where A where B` is `where (A) and (B)`.
-                let first = where_pair
-                    .as_ref()
-                    .and_then(|w| w.clone().into_inner().find(|p| p.as_rule() == Rule::expr));
-                let second = section
-                    .clone()
-                    .into_inner()
-                    .find(|p| p.as_rule() == Rule::expr)
-                    .expect("grammar: a second where holds an expression");
-                let edits = match first {
-                    Some(first) => {
-                        let (a, a_end) = span_of(&first);
-                        let a_end = input[..a_end].trim_end().len();
-                        let (b, b_end) = span_of(&second);
-                        let b_end = input[..b_end].trim_end().len();
-                        vec![
-                            edit(a, a, "("),
-                            edit(a_end, b, ") and ("),
-                            edit(b_end, b_end, ")"),
-                        ]
-                    }
-                    None => Vec::new(),
-                };
-                return Err(refusal(
-                    input,
-                    Q012,
-                    "a read has one `where`: join a second condition to the first with `and`",
-                    span_of(&section),
-                    edits,
-                    MACHINE,
-                ));
-            }
+            // Refused with the `match` it follows.
+            Rule::where_rec => {}
             Rule::with_after_rec => {
                 return Err(refusal_note(
                     input,
                     Q014,
-                    "`with` is Cypher's; `where` reads every element of `match`, and an intermediate result is drawn with `from { match { … } return { … } }`",
+                    "`with` is Cypher's; an intermediate result is drawn with `from { match { … } return { … } }`, and a test after it filters its rows",
                     span_of(&section),
-                    "match { …, from { match { … } return { … } } } where … return { … }",
+                    "match { …, from { match { … } return { … } }, <test> } return { … }",
                 ));
             }
             Rule::match_nobrace_rec => return Err(match_nobrace(&section)),
@@ -1787,7 +1678,7 @@ fn read_tail(input: &str, body: &mut ReadBody, tail: Vec<Pair<Rule>>) -> R<()> {
                     Q014,
                     "`having` is SQL's; a grouped result is filtered by drawing it with `from` and filtering its rows",
                     span,
-                    "match { from { match { … } return { $c, count($p) as n } } } where $n > 3 return { … }",
+                    "match { from { match { … } return { $c, count($p) as n } }, $n > 3 } return { … }",
                 ));
             }
             other => unreachable!("grammar: read_tail holds no {other:?}"),
@@ -1973,10 +1864,11 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     .iter()
                     .find(|p| matches!(p.as_rule(), Rule::match_clause | Rule::match_nobrace_rec))
                     .cloned();
-                let where_pair = parts
+                let where_recs: Vec<Pair<Rule>> = parts
                     .iter()
-                    .find(|p| p.as_rule() == Rule::where_clause)
-                    .cloned();
+                    .filter(|p| p.as_rule() == Rule::where_rec)
+                    .cloned()
+                    .collect();
                 if let Some(m) = selection
                     .as_ref()
                     .filter(|m| m.as_rule() == Rule::match_nobrace_rec)
@@ -1987,17 +1879,17 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     .iter()
                     .find(|p| p.as_rule() == Rule::bare_elements_rec)
                 {
-                    // The `where` written after the bare elements, if any.
-                    let bare_where = parts
+                    // The `where`s written after the bare elements, if any.
+                    let bare_where_recs: Vec<Pair<Rule>> = where_recs
                         .iter()
-                        .find(|p| {
-                            p.as_rule() == Rule::where_clause
-                                && p.as_span().start() >= bare.as_span().end()
-                        })
-                        .cloned();
-                    let where_pair = where_pair
-                        .as_ref()
-                        .filter(|w| w.as_span().start() < bare.as_span().start());
+                        .filter(|w| w.as_span().start() >= bare.as_span().end())
+                        .cloned()
+                        .collect();
+                    let match_where_recs: Vec<Pair<Rule>> = where_recs
+                        .iter()
+                        .filter(|w| w.as_span().start() < bare.as_span().start())
+                        .cloned()
+                        .collect();
                     // Cypher's `detach` before a statement is its own refusal.
                     let kids: Vec<Pair<Rule>> = bare.clone().into_inner().collect();
                     if let Some(detach) = kids.iter().find(|k| k.as_rule() == Rule::detach_rec)
@@ -2008,14 +1900,14 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     return Err(bare_elements(
                         input,
                         selection.as_ref(),
-                        where_pair,
+                        &match_where_recs,
                         bare,
-                        bare_where.as_ref(),
+                        &bare_where_recs,
                         None,
                     ));
                 }
                 let pattern = match &selection {
-                    Some(m) => recovered(match_pattern(m, where_pair.as_ref())).unwrap_or_default(),
+                    Some(m) => recovered(match_pattern(m, &where_recs)).unwrap_or_default(),
                     None => Pattern::default(),
                 };
                 let mut statements = Vec::new();
@@ -2046,12 +1938,7 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                                 .skip_while(|q| q.as_span() != p.as_span())
                                 .cloned()
                                 .collect();
-                            return Err(where_statement(
-                                s,
-                                selection.as_ref(),
-                                where_pair.as_ref(),
-                                &tail,
-                            ));
+                            return Err(where_statement(s, selection.as_ref(), &tail));
                         }
                         _ => {
                             spans.statements.push(source_span(p));
@@ -2083,7 +1970,7 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                         Q013,
                         message,
                         (ts, te),
-                        "match { … } where …  <statements>",
+                        "match { … }  <statements>",
                     ));
                 }
                 let before = input[..ts].trim_end().len();
@@ -2109,10 +1996,11 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                     .iter()
                     .find(|p| p.as_rule() == Rule::match_clause)
                     .cloned();
-                let where_pair = gparts
+                let where_recs: Vec<Pair<Rule>> = gparts
                     .iter()
-                    .find(|p| p.as_rule() == Rule::where_clause)
-                    .cloned();
+                    .filter(|p| p.as_rule() == Rule::where_rec)
+                    .cloned()
+                    .collect();
                 let first_stmt = gparts
                     .iter()
                     .find(|p| p.as_rule() == Rule::mutation_stmt)
@@ -2120,9 +2008,9 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                 return Err(bare_elements(
                     input,
                     selection.as_ref(),
-                    where_pair.as_ref(),
+                    &where_recs,
                     &part,
-                    None,
+                    &[],
                     Some(first_stmt.as_span().start()),
                 ));
             }
@@ -2151,16 +2039,16 @@ fn match_nobrace(section: &Pair<Rule>) -> Refusal {
 
 /// A write group's elements written without `match { }` (before its
 /// statements), or after its last statement (`statements_at` is where the
-/// group's statements start): the fix writes the group's `match { … }` and
-/// `where` before its statements, the misplaced elements joined to it and
-/// their predicates moved to the `where`, a `where` written after them
-/// (`bare_where`) included.
+/// group's statements start): the fix writes the group's `match { … }`
+/// before its statements, the misplaced elements joined to its list in
+/// written order, the expression of a `where` written among them
+/// (`match_where_recs`, `bare_where_recs`) a test where it stands.
 fn bare_elements(
     input: &str,
     selection: Option<&Pair<Rule>>,
-    where_pair: Option<&Pair<Rule>>,
+    match_where_recs: &[Pair<Rule>],
     bare: &Pair<Rule>,
-    bare_where: Option<&Pair<Rule>>,
+    bare_where_recs: &[Pair<Rule>],
     statements_at: Option<usize>,
 ) -> Refusal {
     let mut pieces = Pieces::default();
@@ -2168,24 +2056,24 @@ fn bare_elements(
         if let Some(list) = child(m, Rule::elements) {
             pieces.collect(&list);
         }
-        if let Some(w) = child(m, Rule::inner_where_rec) {
-            pieces.preds.push(where_expr_text(&w));
+        for w in children(m, Rule::where_rec) {
+            pieces.push_element(where_expr_text(&w));
         }
     }
-    if let Some(w) = where_pair {
-        pieces.preds.push(where_expr_text(w));
+    for w in match_where_recs {
+        pieces.push_element(where_expr_text(w));
     }
     pieces.collect_items(
         bare.clone()
             .into_inner()
             .filter(|p| p.as_rule() == Rule::element),
     );
-    if let Some(w) = bare_where {
-        pieces.preds.push(where_expr_text(w));
+    for w in bare_where_recs {
+        pieces.push_element(where_expr_text(w));
     }
     let rebuilt = pieces.render_match();
     let (bs, be) = span_of(bare);
-    let be = bare_where.map_or(be, |w| w.as_span().end());
+    let be = bare_where_recs.last().map_or(be, |w| w.as_span().end());
     let be = input[..be].trim_end().len();
     let mut edits = Vec::new();
     match statements_at {
@@ -2197,7 +2085,9 @@ fn bare_elements(
             edits.push(edit(ts, be, ""));
             match selection {
                 Some(m) => {
-                    let end = where_pair.map_or(m.as_span().end(), |w| w.as_span().end());
+                    let end = match_where_recs
+                        .last()
+                        .map_or(m.as_span().end(), |w| w.as_span().end());
                     let end = input[..end].trim_end().len();
                     edits.push(edit(m.as_span().start(), end, rebuilt));
                 }
@@ -2218,7 +2108,7 @@ fn bare_elements(
             refusal(
                 input,
                 Q013,
-                "a write's elements are written in `match { … }`, and its filters in the `where` after the braces",
+                "a write's elements, its tests among them, are written in `match { … }`",
                 (start, be),
                 edits,
                 MACHINE,
@@ -2302,7 +2192,7 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 variable: var.as_str()[1..].to_string(),
             })
         }
-        Rule::where_stmt => Err(where_statement(s, None, None, &[])),
+        Rule::where_stmt => Err(where_statement(s, None, &[])),
         Rule::create_rec => {
             let word = s
                 .clone()
@@ -2539,12 +2429,7 @@ fn assignment_list(input: &str, pairs: &[Pair<Rule>]) -> R<Vec<Assignment>> {
 /// written in, in written order, and each `T … where` statement follows as
 /// its own group. A statement written after `update T … where φ` keeps the
 /// one run it had, rather than running once per updated row.
-fn where_statement(
-    s: Pair<Rule>,
-    selection: Option<&Pair<Rule>>,
-    where_pair: Option<&Pair<Rule>>,
-    tail: &[Pair<Rule>],
-) -> Refusal {
+fn where_statement(s: Pair<Rule>, selection: Option<&Pair<Rule>>, tail: &[Pair<Rule>]) -> Refusal {
     let input = input_of(&s);
     let span = span_of(&s);
     let span = (span.0, input[..span.1].trim_end().len());
@@ -2583,43 +2468,25 @@ fn where_statement(
         };
         let filter = qualify_bare_names(&predicate, name).trim().to_string();
         let message = format!(
-            "a statement takes no `where`; the group's `match` and `where` select the rows `{var}` names"
+            "a statement takes no `where`; the group's `match` selects the rows `{var}` names, its predicate a test in the list"
         );
-        let Some(m) = selection else {
+        let Some(at) = selection.and_then(list_end) else {
             return refusal_note(
                 input,
                 Q008,
                 message,
                 span,
-                format!("match {{ {var}: <Type> }} where {filter}  {statement}"),
+                format!("match {{ {var}: <Type>, {filter} }}  {statement}"),
             );
         };
-        let mut edits = vec![edit(span.0, span.1, statement)];
-        match where_pair {
-            Some(w) => {
-                let e = child(w, Rule::expr).expect("grammar: a where holds its expression");
-                let (es, ee) = (e.as_span().start(), tend(input, &e));
-                let conjunct = if top_level_or(&predicate) {
-                    format!("({filter})")
-                } else {
-                    filter.clone()
-                };
-                if top_level_or(&e) {
-                    edits.push(edit(es, es, "("));
-                    edits.push(edit(ee, ee, format!(") and {conjunct}")));
-                } else {
-                    edits.push(edit(ee, ee, format!(" and {conjunct}")));
-                }
-            }
-            None => {
-                let end = input[..m.as_span().end()].trim_end().len();
-                edits.push(edit(end, end, format!(" where {filter}")));
-            }
-        }
+        let edits = vec![
+            edit(at, at, format!(", {filter}")),
+            edit(span.0, span.1, statement),
+        ];
         return refusal(input, Q008, message, span, edits, MACHINE);
     }
     let message = format!(
-        "`{kind} {type_name} … where …` is not a statement: a statement names a bound variable, and the group's `match` and `where` select its rows"
+        "`{kind} {type_name} … where …` is not a statement: a statement names a bound variable, and the group's `match` selects its rows"
     );
     fn typed_where<'i>(q: &Pair<'i, Rule>) -> Option<Pair<'i, Rule>> {
         let inner = q.clone().into_inner().next().unwrap();
@@ -2721,7 +2588,7 @@ fn where_statement(
     )
 }
 
-/// `T … where φ` as its own group, `match { $x: T } where φ′  <statement>`,
+/// `T … where φ` as its own group, `match { $x: T, φ′ }  <statement>`,
 /// `$x` a name the declaration does not use yet; the name is taken, so the
 /// next group binds another.
 fn type_where_group(s: &Pair<Rule>) -> String {
@@ -2758,7 +2625,7 @@ fn type_where_group(s: &Pair<Rule>) -> String {
         _ => format!("delete ${v}"),
     };
     format!(
-        "match {{ ${v}: {type_name} }} where {}  {statement}",
+        "match {{ ${v}: {type_name}, {} }}  {statement}",
         filter.trim()
     )
 }
@@ -2830,7 +2697,7 @@ fn lone<'i>(pair: &Pair<'i, Rule>, rule: Rule) -> Option<Pair<'i, Rule>> {
         if !matches!(
             p.as_rule(),
             Rule::element
-                | Rule::filter_rec
+                | Rule::test
                 | Rule::expr
                 | Rule::or_expr
                 | Rule::and_expr
@@ -2877,8 +2744,8 @@ fn top_level_or(e: &Pair<Rule>) -> bool {
     })
 }
 
-/// An expression's text as one conjunct of a `where`: parenthesized when
-/// its top level is an `or`.
+/// An expression's text as one conjunct of an `and`: parenthesized when its
+/// top level is an `or`.
 fn pred_text(e: &Pair<Rule>) -> String {
     let text = token_text(e).to_string();
     if top_level_or(e) {
@@ -2888,29 +2755,35 @@ fn pred_text(e: &Pair<Rule>) -> String {
     }
 }
 
-/// A predicate written among a pattern's elements, as the conjunct the fix
-/// moves to the `where`: [`pred_text`], each block in it that holds only
-/// filters written as the scalar it folds to ([`folded_text`]).
-fn moved_pred_text(e: &Pair<Rule>) -> String {
-    let text = folded_text(e);
-    if top_level_or(e) {
-        format!("({text})")
-    } else {
-        text
-    }
-}
-
-/// The expression of a `where` (`where_clause` or `inner_where_rec`), as a
-/// conjunct.
+/// The expression of a `where`, as the test the fix writes in its place:
+/// the same term.
 fn where_expr_text(w: &Pair<Rule>) -> String {
     let e = child(w, Rule::expr).expect("grammar: a where holds its expression");
-    pred_text(&e)
+    token_text(&e).trim().to_string()
 }
 
-/// The predicates of a block (`not { … }`, `exists { … }`, an aggregate's)
-/// whose every element is a filter, in written order, its own `where` last;
-/// `None` for any other block. Such a block binds nothing: it tests the row
-/// it is written on.
+/// Every child of `p` that is a `rule`, in order.
+fn children<'i>(p: &Pair<'i, Rule>, rule: Rule) -> Vec<Pair<'i, Rule>> {
+    p.clone()
+        .into_inner()
+        .filter(|c| c.as_rule() == rule)
+        .collect()
+}
+
+/// Where an element appended to a `match { … }` list is written: just after
+/// its last element's last token.
+fn list_end(m: &Pair<Rule>) -> Option<usize> {
+    let list = child(m, Rule::elements)?;
+    let last = list
+        .into_inner()
+        .filter(|c| c.as_rule() == Rule::element)
+        .last()?;
+    Some(token_end(&last))
+}
+
+/// The tests of a `not { … }` block whose every element is a test, in
+/// written order, a `where` in it last; `None` for any other block. Such a
+/// block binds nothing: it tests the row it is written on.
 fn only_filters(block: &Pair<Rule>) -> Option<Vec<String>> {
     let body = child(block, Rule::block_body)?;
     let elements = child(&body, Rule::elements)?;
@@ -2920,131 +2793,24 @@ fn only_filters(block: &Pair<Rule>) -> Option<Vec<String>> {
         .filter(|e| e.as_rule() == Rule::element)
     {
         let k = kind(&e);
-        if k.as_rule() != Rule::filter_rec || keyword_filter(&k).is_some() {
+        if k.as_rule() != Rule::test || keyword_filter(&k).is_some() {
             return None;
         }
         let x = k.clone().into_inner().next()?;
-        if !expression_but_for_folds(&x) {
-            return None;
-        }
-        preds.push(moved_pred_text(&x));
+        expr(x.clone()).ok()?;
+        preds.push(pred_text(&x));
     }
-    if let Some(w) = child(&body, Rule::where_clause) {
-        preds.push(where_expr_text(&w));
+    for w in children(&body, Rule::where_rec) {
+        let e = child(&w, Rule::expr)?;
+        preds.push(pred_text(&e));
     }
     (!preds.is_empty()).then_some(preds)
 }
 
-/// The written text of `e`, each block in it that holds only filters
-/// written as the scalar it folds to ([`block_fold`]), so that one edit
-/// moving a predicate also repairs the blocks inside it.
-fn folded_text(e: &Pair<Rule>) -> String {
-    fn folds(p: &Pair<Rule>, out: &mut Vec<((usize, usize), String)>) {
-        crate::stack::deep(|| {
-            for c in p.clone().into_inner() {
-                if c.as_rule() == Rule::block_value
-                    && let Some(fold) = block_fold(&c)
-                {
-                    out.push((span_of(&c), fold));
-                    continue;
-                }
-                folds(&c, out);
-            }
-        })
-    }
-    let input = input_of(e);
-    let (start, end) = span_of(e);
-    let mut found = Vec::new();
-    folds(e, &mut found);
-    let mut text = String::new();
-    let mut at = start;
-    for ((s, f), fold) in found {
-        text.push_str(&input[at..s]);
-        text.push_str(&fold);
-        at = f;
-    }
-    text.push_str(&input[at..end]);
-    text
-}
-
-/// Whether `x` builds as an expression once each block in it that holds
-/// only filters is folded: it builds, or its first refusal is such a
-/// block's, which [`moved_pred_text`] repairs in the text it writes.
-fn expression_but_for_folds(x: &Pair<Rule>) -> bool {
-    fn starts(p: &Pair<Rule>, out: &mut Vec<usize>) {
-        crate::stack::deep(|| {
-            for c in p.clone().into_inner() {
-                if c.as_rule() == Rule::block_value && filter_only_block(&c).is_some() {
-                    out.push(c.as_span().start());
-                }
-                starts(&c, out);
-            }
-        })
-    }
-    match expr(x.clone()) {
-        Ok(_) => true,
-        Err(r) => {
-            let mut folded = Vec::new();
-            starts(x, &mut folded);
-            r.diagnostic.code == Q017 && r.span.is_some_and(|(s, _)| folded.contains(&s))
-        }
-    }
-}
-
-/// The block value `block` (`exists`, `count` or an aggregate's) and the
-/// predicates it holds when its every element is a filter: it binds
-/// nothing, so it reads the row it is written on where those predicates
-/// hold, a null one excluded. `None` for any other block.
-fn filter_only_block(block: &Pair<Rule>) -> Option<(BlockFunc, Option<String>, Vec<String>)> {
-    let preds = only_filters(block)?;
-    let func = match child(block, Rule::agg_name) {
-        Some(name) => BlockFunc::Agg(agg_func(&name.as_str().to_ascii_lowercase())),
-        None => BlockFunc::Exists,
-    };
-    let arg = child(block, Rule::expr).map(|a| pred_text(&a));
-    Some((func, arg, preds))
-}
-
-/// The scalar a block value of filters alone folds to
-/// ([`print::outer_row_block`]): `exists { φ }` is `coalesce(φ, false)`,
-/// `count { φ }` is `if(coalesce(φ, false), 1, 0)`. `None` for any other
-/// block, and for an aggregate no fold equals.
-fn block_fold(block: &Pair<Rule>) -> Option<String> {
-    let (func, arg, preds) = filter_only_block(block)?;
-    let cond = format!("coalesce({}, false)", preds.join(" and "));
-    print::outer_row_block(func, arg.as_deref(), Some(&cond))
-}
-
-/// `Q017` for a block value (`exists`, `count` or an aggregate) whose every
-/// element is a filter: the fix writes the scalar the block folds to over
-/// the one row it tests ([`print::outer_row_block`]), `exists { φ }` as
-/// `coalesce(φ, false)` and `count { φ }` as `if(coalesce(φ, false), 1, 0)`.
-/// An aggregate no fold equals (`collect`, `stddev`, `percentile`) gets the
-/// refusal and no edit.
-fn filter_only_refusal(input: &str, block: &Pair<Rule>, span: (usize, usize)) -> Refusal {
-    let message = "a block holding only filters binds nothing and tests the row it is written on: the block is the scalar it folds to over that row";
-    match block_fold(block) {
-        Some(fold) => refusal(
-            input,
-            Q017,
-            message,
-            span,
-            vec![edit(span.0, span.1, fold)],
-            MACHINE,
-        ),
-        None => refusal_note(
-            input,
-            Q017,
-            message,
-            span,
-            "bind a name of the block's own, or write the filter in the `where`",
-        ),
-    }
-}
-
-/// A `not { … }` block's content rewritten as a block's braces hold it
-/// (elements, then its own `where`), its nested blocks included; `None` when
-/// an element is refused on its own, whose text then stays as written.
+/// A `not { … }` block's content rewritten as a block's braces hold it,
+/// its nested blocks included, a `where` in it a test where it stands;
+/// `None` when an element is refused on its own, whose text then stays as
+/// written.
 fn rendered_block(negation: &Pair<Rule>) -> Option<String> {
     let body = child(negation, Rule::block_body)?;
     let list = child(&body, Rule::elements)?;
@@ -3052,8 +2818,8 @@ fn rendered_block(negation: &Pair<Rule>) -> Option<String> {
     if pieces.collect(&list).is_some() {
         return None;
     }
-    if let Some(w) = child(&body, Rule::where_clause) {
-        pieces.preds.push(where_expr_text(&w));
+    for w in children(&body, Rule::where_rec) {
+        pieces.push_element(where_expr_text(&w));
     }
     Some(pieces.render_block())
 }
@@ -3067,25 +2833,16 @@ fn inner_text(p: &Pair<Rule>) -> String {
 }
 
 /// What a list of elements holds when it is rewritten: the elements as
-/// written, the predicates written among them (which belong in the `where`),
-/// and the first problem found, by position. A rebuilt `match { … } where …`
-/// is one suggestion that repairs every problem of the list at once.
+/// written or repaired, in written order, and the first problem found, by
+/// position. A rebuilt `match { … }` is one suggestion that repairs every
+/// problem of the list at once.
 #[derive(Default)]
 struct Pieces {
     elements: Vec<String>,
-    preds: Vec<String>,
     /// The comments written before the element being read, which the
     /// first piece it writes carries ([`super::trivia::carried`]).
     leading: String,
-    /// Whether the last piece written is a conjunct of the `where`.
-    last_is_pred: bool,
     problem: Option<(QueryCode, String, usize)>,
-    /// The names the elements before the one being read bind.
-    bound_before: BTreeSet<String>,
-    /// How many elements after the one being read bind each name. A name
-    /// counted here and not bound before is one a block written here did
-    /// not correlate on.
-    bound_after: HashMap<String, usize>,
 }
 
 /// One problem of an element list.
@@ -3106,37 +2863,6 @@ impl Pieces {
     fn push_element(&mut self, text: String) {
         let lead = std::mem::take(&mut self.leading);
         self.elements.push(format!("{lead}{text}"));
-        self.last_is_pred = false;
-    }
-
-    /// A conjunct of the rebuilt `where`, after the comments written before
-    /// the element it came from.
-    fn push_pred(&mut self, text: String) {
-        let lead = std::mem::take(&mut self.leading);
-        self.preds.push(format!("{lead}{text}"));
-        self.last_is_pred = true;
-    }
-
-    /// A predicate written among the elements, as `text`: a conjunct of the
-    /// `where`. A block in it that names a name only a later element binds
-    /// read that name as its own, since a block written among the elements
-    /// correlated only on the names bound before it; in the `where` it
-    /// would correlate on the later binding. The predicate then stays where
-    /// it was written as `let $block = …`, which correlates on the names
-    /// bound before it alone, and the conjunct reads `$block`.
-    fn predicate(&mut self, written: &Pair<Rule>, text: String) {
-        let mut names = BTreeSet::new();
-        block_names(written, false, &mut names);
-        let later = |n: &String| {
-            self.bound_after.get(n).is_some_and(|c| *c > 0) && !self.bound_before.contains(n)
-        };
-        if !names.iter().any(later) {
-            self.push_pred(text);
-            return;
-        }
-        let name = fresh_var("block");
-        self.push_element(format!("let ${name} = {text}"));
-        self.push_pred(format!("${name}"));
     }
 
     /// The elements of an `elements` pair, a missing comma among them a
@@ -3148,47 +2874,13 @@ impl Pieces {
         // Where the last element's last token ends: a missing comma goes
         // there, before any comment or line break after it.
         let mut last_end: Option<usize> = None;
-        let binds: Vec<BTreeSet<String>> = list
-            .clone()
-            .into_inner()
-            .filter(|c| c.as_rule() == Rule::element)
-            .map(|c| {
-                let mut out = BTreeSet::new();
-                element_binds(&kind(&c), &mut out);
-                out
-            })
-            .collect();
-        self.bound_before.clear();
-        self.bound_after.clear();
-        for name in binds.iter().flatten() {
-            *self.bound_after.entry(name.clone()).or_default() += 1;
-        }
-        let mut index = 0;
         for c in list.clone().into_inner() {
             match c.as_rule() {
                 Rule::missing_comma_rec => {
                     gap = Some(last_end.unwrap_or(c.as_span().start()));
                 }
                 Rule::element => {
-                    for name in &binds[index] {
-                        if let Some(n) = self.bound_after.get_mut(name) {
-                            *n -= 1;
-                        }
-                    }
-                    if index > 0 {
-                        self.bound_before.extend(binds[index - 1].iter().cloned());
-                    }
-                    index += 1;
-                    // A predicate written without a comma before it moves to
-                    // the `where`, so its own refusal names it.
-                    let predicate = matches!(
-                        kind(&c).as_rule(),
-                        Rule::filter_rec
-                            | Rule::negation_rec
-                            | Rule::blockless_rec
-                            | Rule::prefix_rec
-                    );
-                    if let Some(at) = gap.take().filter(|_| !predicate) {
+                    if let Some(at) = gap.take() {
                         note_problem(
                             &mut self.problem,
                             Q016,
@@ -3219,12 +2911,7 @@ impl Pieces {
             if !after.is_empty() {
                 let indent = super::trivia::indent_at(input, from).to_string();
                 let tail = format!(" {}", super::trivia::carried(&after, &indent));
-                let last = if self.last_is_pred {
-                    self.preds.last_mut()
-                } else {
-                    self.elements.last_mut()
-                };
-                if let Some(last) = last {
+                if let Some(last) = self.elements.last_mut() {
                     last.push_str(&tail);
                 }
             }
@@ -3239,29 +2926,25 @@ impl Pieces {
         }
     }
 
-    /// One element: kept, or moved to the predicates; true when it is
-    /// refused on its own.
+    /// One element: kept, or repaired in place; true when it is refused on
+    /// its own.
     fn item(&mut self, e: &Pair<Rule>) -> bool {
         let k = kind(e);
         let at = k.as_span().start();
         match k.as_rule() {
-            Rule::filter_rec
-                if keyword_filter(&k).is_none()
-                    && expression_but_for_folds(&k.clone().into_inner().next().unwrap()) =>
+            // A test that is a lone element keyword, or whose expression is
+            // refused on its own (a bare name), is refused on its own.
+            Rule::test
+                if keyword_filter(&k).is_some()
+                    || expr(k.clone().into_inner().next().unwrap()).is_err() =>
             {
-                let x = k.clone().into_inner().next().unwrap();
-                self.predicate(&k, moved_pred_text(&x));
-                note_problem(
-                    &mut self.problem,
-                    Q017,
-                    "a filter is not an element of `match { … }`: a predicate belongs in the `where` after the braces",
-                    at,
-                );
+                self.push_element(token_text(e).to_string());
+                return true;
             }
             Rule::negation_rec => {
-                // A block whose only content is a filter of outer names
-                // (`not { $p.name = "bob" }`) kept the rows its filter did
-                // not hold on, a null one included: the respelling map's
+                // A block whose only content is a test of outer names
+                // (`not { $p.name = "bob" }`) kept the rows its test did not
+                // hold on, a null one included: the respelling map's
                 // `not coalesce(φ, false)`. Any other block is `not exists`.
                 let filters = only_filters(&k);
                 let text = match filters {
@@ -3273,11 +2956,11 @@ impl Pieces {
                         rendered_block(&k).unwrap_or_else(|| inner_text(&k))
                     ),
                 };
-                self.predicate(&k, text);
+                self.push_element(text);
                 note_problem(
                     &mut self.problem,
                     Q012,
-                    "`not { … }` is `not exists { … }`, a predicate in `where`",
+                    "`not { … }` is the test `not exists { … }`",
                     at,
                 );
             }
@@ -3290,13 +2973,12 @@ impl Pieces {
                     let mut kv = pm.into_inner();
                     let key = kv.next().unwrap().as_str();
                     let value = kv.next().unwrap();
-                    self.preds
-                        .push(format!("{var}.{key} = {}", token_text(&value).trim()));
+                    self.push_element(format!("{var}.{key} = {}", token_text(&value).trim()));
                 }
                 note_problem(
                     &mut self.problem,
                     Q010,
-                    "a binding takes no property map: `$x: T { p: v }` is the equality `$x.p = v` in `where`",
+                    "a binding takes no property map: `$x: T { p: v }` is the binding and the test `$x.p = v` after it",
                     at,
                 );
             }
@@ -3312,19 +2994,19 @@ impl Pieces {
                     match it.as_rule() {
                         Rule::prop_match => {
                             let value = token_text(&parts.next().unwrap()).trim();
-                            self.push_pred(format!("{var}.{key} = {value}"));
+                            self.push_element(format!("{var}.{key} = {value}"));
                         }
                         _ => {
                             let op = parts.next().unwrap().as_str();
                             let value = token_text(&parts.next().unwrap()).trim();
-                            self.push_pred(format!("{var}.{key} {op} {value}"));
+                            self.push_element(format!("{var}.{key} {op} {value}"));
                         }
                     }
                 }
                 note_problem(
                     &mut self.problem,
                     Q010,
-                    "a binding takes no braces: a comparison on its property belongs in `where`",
+                    "a binding takes no braces: a comparison on its property is a test after it",
                     at,
                 );
             }
@@ -3338,13 +3020,12 @@ impl Pieces {
                     let mut kv = pm.into_inner();
                     let key = kv.next().unwrap().as_str();
                     let value = kv.next().unwrap();
-                    self.preds
-                        .push(format!("{var}.{key} = {}", token_text(&value).trim()));
+                    self.push_element(format!("{var}.{key} = {}", token_text(&value).trim()));
                 }
                 note_problem(
                     &mut self.problem,
                     Q014,
-                    "a binding is `$x: Type`; its property tests are comparisons in `where`",
+                    "a binding is `$x: Type`; its property tests are comparisons after it",
                     at,
                 );
             }
@@ -3356,28 +3037,21 @@ impl Pieces {
                 } else {
                     "exists"
                 };
-                self.preds
-                    .push(format!("{w} {{ {} }}", token_text(&pattern).trim()));
+                self.push_element(format!("{w} {{ {} }}", token_text(&pattern).trim()));
                 note_problem(
                     &mut self.problem,
                     Q014,
-                    "a pattern test takes its pattern in braces, and is a predicate in `where`: `where not exists { … }`",
+                    "a pattern test takes its pattern in braces: `not exists { … }`",
                     at,
                 );
             }
             Rule::prefix_rec => {
                 let inner = k.clone().into_inner().nth(1).unwrap();
-                let ik = kind(&inner);
-                if ik.as_rule() == Rule::filter_rec {
-                    self.preds
-                        .push(pred_text(&ik.clone().into_inner().next().unwrap()));
-                } else {
-                    self.push_element(token_text(&inner).to_string());
-                }
+                self.push_element(token_text(&inner).trim().to_string());
                 note_problem(
                     &mut self.problem,
                     Q014,
-                    "`filter` is not GQ: a filter is a conjunct of the `where` after the `match` braces",
+                    "`filter` is not GQ: a filter is a test, an element of the `match` list",
                     at,
                 );
             }
@@ -3385,7 +3059,8 @@ impl Pieces {
             | Rule::from_clause
             | Rule::optional_block
             | Rule::binding
-            | Rule::traversal => self.push_element(token_text(e).to_string()),
+            | Rule::traversal
+            | Rule::test => self.push_element(token_text(e).to_string()),
             _ => {
                 self.push_element(token_text(e).to_string());
                 return true;
@@ -3394,22 +3069,14 @@ impl Pieces {
         false
     }
 
-    /// `match { elements } [where predicates]`.
+    /// `match { elements }`.
     fn render_match(&self) -> String {
-        let mut out = format!("match {{ {} }}", self.elements.join(", "));
-        if !self.preds.is_empty() {
-            out.push_str(&format!(" where {}", self.preds.join(" and ")));
-        }
-        out
+        format!("match {{ {} }}", self.elements.join(", "))
     }
 
-    /// `elements [where predicates]`, a block's braces' content.
+    /// `elements`, a block's braces' content.
     fn render_block(&self) -> String {
-        let mut out = self.elements.join(", ");
-        if !self.preds.is_empty() {
-            out.push_str(&format!(" where {}", self.preds.join(" and ")));
-        }
-        out
+        self.elements.join(", ")
     }
 }
 
@@ -3444,28 +3111,14 @@ fn build_elements(
     }
     if let Some((code, message, at)) = problem {
         let end = input[..region.1].trim_end().len();
-        // A list whose every element is a predicate keeps no element once
-        // they move to the `where`, and a pattern holds at least one: no
-        // text of the grammar is the rewrite, so the refusal prints none
-        // (`optional { $p.age > 3 }` keeps every row either way).
-        let mut refused = if pieces.elements.is_empty() {
-            refusal_note(
-                input,
-                code,
-                message,
-                (region.0, end),
-                "a pattern holds at least one element: bind a name in it, or write the test as a predicate of the enclosing `where`",
-            )
-        } else {
-            refusal(
-                input,
-                code,
-                message,
-                (region.0, end),
-                vec![edit(region.0, end, rebuild(&pieces))],
-                MACHINE,
-            )
-        };
+        let mut refused = refusal(
+            input,
+            code,
+            message,
+            (region.0, end),
+            vec![edit(region.0, end, rebuild(&pieces))],
+            MACHINE,
+        );
         refused.diagnostic.position = Some(Position::at(input, at));
         return Err(refused);
     }
@@ -3500,72 +3153,124 @@ fn element_span(p: &Pair<Rule>) -> SourceSpan {
     span
 }
 
-/// A `match { … }` (a read's or a write group's) and the `where` after it.
-fn match_pattern(m: &Pair<Rule>, w: Option<&Pair<Rule>>) -> R<Pattern> {
+/// The message of `Q025`, a `where` in any scope.
+const WHERE_MESSAGE: &str = "`where` is not GQ 3: a test is an element of the `match` list, joined to the others by `and`; its expression moves into the list as the last element";
+
+/// `Q025` for the `where`s of one element list, when they are its only
+/// problem: each expression appended to the list as its last element, the
+/// same term, and each `where` removed, so the rest of the text keeps its
+/// layout. `region` is the list's construct, the `match` and the `where`s
+/// after it, whose repaired text the printed fix shows.
+fn where_refusal(list: &Pair<Rule>, where_recs: &[Pair<Rule>], region: (usize, usize)) -> Refusal {
+    let input = input_of(list);
+    let last = list
+        .clone()
+        .into_inner()
+        .filter(|c| c.as_rule() == Rule::element)
+        .last()
+        .expect("grammar: a list holds an element");
+    let at = token_end(&last);
+    let appended: String = where_recs
+        .iter()
+        .map(|w| format!(", {}", where_expr_text(w)))
+        .collect();
+    let mut edits = vec![edit(at, at, appended)];
+    for w in where_recs {
+        let (ws, we) = span_of(w);
+        let we = input[..we].trim_end().len();
+        // The whitespace before the word goes with it, unless a line
+        // comment ends there, whose line break stays; a `where` written
+        // inside the braces, right after the last element, starts there.
+        let trimmed = input[..ws].trim_end().len();
+        let line = input[..trimmed].rfind('\n').map_or(0, |n| n + 1);
+        let ws = if super::trivia::comment_spans(input)
+            .iter()
+            .any(|(cs, ce)| *ce == trimmed && *cs >= line && input[*cs..].starts_with("//"))
+        {
+            ws
+        } else {
+            trimmed.max(at)
+        };
+        if ws == at {
+            edits[0] = edit(at, we, edits[0].replacement.clone());
+        } else {
+            edits.push(edit(ws, we, ""));
+        }
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    let first = &where_recs[0];
+    let mut refused = refusal(input, Q025, WHERE_MESSAGE, region, edits, MACHINE);
+    refused.diagnostic.position = Some(Position::at(input, first.as_span().start()));
+    refused
+}
+
+/// A `match { … }` (a read's or a write group's) and any `where` written
+/// after it or inside its braces.
+fn match_pattern(m: &Pair<Rule>, after: &[Pair<Rule>]) -> R<Pattern> {
     let input = input_of(m);
     let list = child(m, Rule::elements).expect("grammar: match holds its elements");
+    let mut where_recs = children(m, Rule::where_rec);
+    where_recs.extend(after.iter().cloned());
     let mut pieces = Pieces::default();
     let own = pieces.collect(&list);
-    if let Some(inner) = child(m, Rule::inner_where_rec) {
-        pieces.preds.push(where_expr_text(&inner));
-        note_problem(
-            &mut pieces.problem,
-            Q017,
-            "`where` follows the `match` braces, not inside them: `match { … } where <expression>`",
-            inner.as_span().start(),
-        );
-    }
-    if let Some(w) = w {
-        pieces.preds.push(where_expr_text(w));
-    }
     let region = (
         m.as_span().start(),
-        w.map_or(m.as_span().end(), |w| w.as_span().end()),
+        after
+            .last()
+            .map_or(m.as_span().end(), |w| w.as_span().end()),
     );
+    if !where_recs.is_empty() {
+        if pieces.problem.is_none() && own.is_none() {
+            return Err(where_refusal(&list, &where_recs, region));
+        }
+        for w in &where_recs {
+            pieces.push_element(where_expr_text(w));
+            note_problem(
+                &mut pieces.problem,
+                Q025,
+                WHERE_MESSAGE,
+                w.as_span().start(),
+            );
+        }
+    }
     let (elements, spans) = build_elements(&list, pieces, own, region, Pieces::render_match)?;
     let close = input[..m.as_span().end()].trim_end().len();
-    let (predicate, predicate_span) = match w {
-        Some(w) => {
-            let e = child(w, Rule::expr).expect("grammar: a where holds its expression");
-            (recovered(expr(e.clone())), Some(source_span(&e)))
-        }
-        None => (None, None),
-    };
     Ok(Pattern {
         elements,
-        predicate,
         spans: PatternSpans {
             elements: spans,
-            predicate: predicate_span,
             close: Some(close),
         },
     })
 }
 
-/// A block's or an `optional`'s braces: its elements and its own `where`.
+/// A block's or an `optional`'s braces: its element list, a `where` in it
+/// refused.
 fn block_pattern(body: &Pair<Rule>) -> R<Pattern> {
     let list = child(body, Rule::elements).expect("grammar: a block holds its elements");
-    let w = child(body, Rule::where_clause);
+    let where_recs = children(body, Rule::where_rec);
     let mut pieces = Pieces::default();
     let own = pieces.collect(&list);
-    if let Some(w) = &w {
-        pieces.preds.push(where_expr_text(w));
+    if !where_recs.is_empty() {
+        if pieces.problem.is_none() && own.is_none() {
+            return Err(where_refusal(&list, &where_recs, span_of(body)));
+        }
+        for w in &where_recs {
+            pieces.push_element(where_expr_text(w));
+            note_problem(
+                &mut pieces.problem,
+                Q025,
+                WHERE_MESSAGE,
+                w.as_span().start(),
+            );
+        }
     }
     let region = span_of(body);
     let (elements, spans) = build_elements(&list, pieces, own, region, Pieces::render_block)?;
-    let (predicate, predicate_span) = match &w {
-        Some(w) => {
-            let e = child(w, Rule::expr).expect("grammar: a where holds its expression");
-            (recovered(expr(e.clone())), Some(source_span(&e)))
-        }
-        None => (None, None),
-    };
     Ok(Pattern {
         elements,
-        predicate,
         spans: PatternSpans {
             elements: spans,
-            predicate: predicate_span,
             close: None,
         },
     })
@@ -3721,8 +3426,7 @@ fn compose_inner(outer: Vec<TextEdit>, inner: Result<Element, Refusal>) -> R<Vec
 }
 
 /// One element; `before` are the elements written before it in its list.
-/// A recognizer is refused with its fix; a predicate never reaches here
-/// (its list is refused first).
+/// A recognizer is refused with its fix.
 fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
     crate::stack::deep(|| {
         let input = input_of(&pair);
@@ -3789,9 +3493,9 @@ fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
                 Err(refusal_note(
                     input,
                     Q010,
-                    "a binding takes no braces; a test of its properties is a comparison in `where`",
+                    "a binding takes no braces; a test of its properties is a comparison after the binding",
                     span,
-                    format!("match {{ {var}: {ty} }} where {var}.<property> = <value>"),
+                    format!("match {{ {var}: {ty}, {var}.<property> = <value> }}"),
                 ))
             }
             Rule::binding_paren_rec => {
@@ -3926,34 +3630,38 @@ fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
                     MACHINE,
                 ))
             }
-            Rule::filter_rec => {
+            Rule::test => {
                 if let Some(r) = keyword_filter(&c) {
                     return Err(r);
                 }
-                expr(c.clone().into_inner().next().unwrap())?;
-                Err(refusal_note(
-                    input,
-                    Q017,
-                    "a filter is not an element of `match { … }`: a predicate belongs in the `where` after the braces",
-                    span,
-                    "match { … } where <predicate>",
-                ))
+                Ok(Element::Test(expr(c.into_inner().next().unwrap())?))
             }
             Rule::stray_braces_rec => Err(refusal_note(
                 input,
                 Q010,
-                "an element does not start with `{`; a test of a binding's properties is a comparison in `where`",
+                "an element does not start with `{`; a test of a binding's properties is a comparison after the binding",
                 span,
-                "match { $x: Type } where $x.<property> = <value>",
+                "match { $x: Type, $x.<property> = <value> }",
             )),
-            // A predicate inside a recognizer's own elements.
-            _ => Err(refusal_note(
-                input,
-                Q017,
-                "a predicate is not an element of `match { … }`: it belongs in the `where` after the braces",
-                span,
-                "match { … } where <predicate>",
-            )),
+            // A recognizer the list repairs in place (`not { … }`, a
+            // property map, a blockless pattern test, `filter`), met inside
+            // another recognizer's own elements: its repair alone.
+            _ => {
+                let mut pieces = Pieces::default();
+                pieces.item(&pair);
+                let (code, message, _) = pieces
+                    .problem
+                    .take()
+                    .expect("an element the list repairs notes its problem");
+                Err(refusal(
+                    input,
+                    code,
+                    message,
+                    span,
+                    vec![edit(span.0, span.1, pieces.render_block())],
+                    MACHINE,
+                ))
+            }
         }
     })
 }
@@ -4189,7 +3897,7 @@ fn list_to_rows(c: Pair<Rule>) -> Refusal {
                 Q012,
                 message,
                 span,
-                format!("`from {l}` for its rows, or `$x.<property> in {l}` in `where` for a list"),
+                format!("`from {l}` for its rows, or the test `$x.<property> in {l}` for a list"),
             )
         }
         None => refusal_note(input, Q012, message, span, "from <relation>"),
@@ -4745,7 +4453,7 @@ fn bare_name(word: Pair<Rule>) -> Refusal {
     let w = word.as_str();
     let fixed: Option<(&str, &str)> = match w {
         "where" | "filter" => Some((
-            "drop it: a filter is a conjunct of the `where` after the `match` braces",
+            "drop it: a test is an element of the `match` list, written as it is",
             "",
         )),
         "distinct" => None,
@@ -4827,15 +4535,6 @@ fn operand(pair: Pair<Rule>) -> R<Expr> {
         match inner.as_rule() {
             Rule::expr => expr(inner),
             Rule::block_value => {
-                // A block holding only filters of outer names binds nothing:
-                // it reads the row it is written on where its filter holds,
-                // a null one excluded, as `not { φ }` is
-                // `not coalesce(φ, false)`. Moving the filter to the block's
-                // own `where` would leave a block of no element, which does
-                // not parse; the fix writes the scalar the block folds to.
-                if filter_only_block(&inner).is_some() {
-                    return Err(filter_only_refusal(input, &inner, span));
-                }
                 let at = source_span(&inner);
                 let mut func = None;
                 let mut arg = None;
@@ -5134,7 +4833,7 @@ fn keyword_form(word: &str) -> String {
         "let" => "let $x = <value>".to_string(),
         "from" => "from { match { … } return { … } }".to_string(),
         "optional" | "exists" | "match" => format!("{word} {{ … }}"),
-        "where" => "match { … } where <predicate>".to_string(),
+        "where" => "match { …, <predicate> }".to_string(),
         "return" | "order" => format!("{word} {{ … }}"),
         "limit" => "limit <n>".to_string(),
         "distinct" => "return distinct { … }, or count(distinct <value>)".to_string(),

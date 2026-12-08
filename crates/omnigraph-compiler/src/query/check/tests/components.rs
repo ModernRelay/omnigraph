@@ -42,13 +42,13 @@ fn repaired(src: &str, applicability: Applicability, intended: &str) {
 #[test]
 fn a_key_pinned_product_is_accepted_and_an_unpinned_one_refused() {
     for pinned in [
-        r#"query q() { match { $p: Person, $c: Company } where $c.slug = "acme" return { $p.name, $c.name } }"#,
-        r#"query q($s: String) { match { $p: Person, $c: Company } where $s = $c.slug and $p.age > 3 return { $p.name } }"#,
-        r#"query q() { match { $c: Company, $p: Person, $p knows $q } where $c.slug = "acme" return { $q.name } }"#,
-        r#"query q() { match { $p: Person, $c: Company, $d: Doc } where $p.handle = "a" and $d.id = "d" return { $c.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.slug = "acme" } return { $p.name, $c.name } }"#,
+        r#"query q($s: String) { match { $p: Person, $c: Company, $s = $c.slug and $p.age > 3 } return { $p.name } }"#,
+        r#"query q() { match { $c: Company, $p: Person, $p knows $q, $c.slug = "acme" } return { $q.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $d: Doc, $p.handle = "a" and $d.id = "d" } return { $c.name } }"#,
         // `@id` pins as the key does, against a literal or a parameter.
-        r#"query q() { match { $p: Person, $c: Company } where $c.@id = "acme" return { $p.name } }"#,
-        r#"query q($i: String) { match { $p: Person, $d: Doc } where $i = $d.@id return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.@id = "acme" } return { $p.name } }"#,
+        r#"query q($i: String) { match { $p: Person, $d: Doc, $i = $d.@id } return { $p.name } }"#,
     ] {
         ok(pinned);
     }
@@ -56,25 +56,25 @@ fn a_key_pinned_product_is_accepted_and_an_unpinned_one_refused() {
         "query q() { match { $p: Person, $c: Company } return { $p.name, $c.name } }",
         // A property that is not the key, and a key compared by another
         // operator, pin nothing.
-        r#"query q() { match { $p: Person, $c: Company } where $c.name = "Acme" return { $p.name } }"#,
-        r#"query q() { match { $p: Person, $c: Company } where $c.slug != "acme" return { $p.name } }"#,
-        r#"query q() { match { $p: Person, $c: Company } where $c.slug in ["a", "b"] return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.name = "Acme" } return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.slug != "acme" } return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.slug in ["a", "b"] } return { $p.name } }"#,
         // The key equated with another component's property is a join by
         // value, not a pin.
-        "query q() { match { $p: Person, $c: Company } where $c.slug = $p.handle return { $p.name } }",
+        "query q() { match { $p: Person, $c: Company, $c.slug = $p.handle } return { $p.name } }",
         // A pinned binding with a triple is a component of many rows.
-        r#"query q() { match { $p: Person, $p knows $q, $c: Company } where $p.handle = "a" return { $q.name } }"#,
+        r#"query q() { match { $p: Person, $p knows $q, $c: Company, $p.handle = "a" } return { $q.name } }"#,
         // Under `or` a conjunct pins nothing.
-        r#"query q() { match { $p: Person, $c: Company } where $c.slug = "a" or $p.age > 3 return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $c: Company, $c.slug = "a" or $p.age > 3 } return { $p.name } }"#,
         // `@id` compared by another operator, or with another component's
         // column, pins nothing.
-        r#"query q() { match { $p: Person, $c: Company } where $c.@id != "acme" return { $p.name } }"#,
-        "query q() { match { $p: Person, $c: Company } where $c.@id = $p.handle return { $p.name } }",
+        r#"query q() { match { $p: Person, $c: Company, $c.@id != "acme" } return { $p.name } }"#,
+        "query q() { match { $p: Person, $c: Company, $c.@id = $p.handle } return { $p.name } }",
         // A component of two elements is never pinned, whatever its
         // binding's key and `@id` equate.
-        r#"query q() { match { $p: Person, $p knows $q, $d: Doc } where $p.@id = "a" and $p.handle = "a" return { $q.name } }"#,
+        r#"query q() { match { $p: Person, $p knows $q, $d: Doc, $p.@id = "a" and $p.handle = "a" } return { $q.name } }"#,
         // A triple between two outer names is a component, not a pin.
-        r#"query q() { match { $p: Person, $q: Person, $p knows $q } where count { $p knows $q, $d: Doc } > 1 return { $p.name } }"#,
+        r#"query q() { match { $p: Person, $q: Person, $p knows $q, count { $p knows $q, $d: Doc } > 1 } return { $p.name } }"#,
     ] {
         t81(unpinned);
     }
@@ -93,14 +93,12 @@ fn a_composite_key_pins_with_every_column() {
     };
     assert_eq!(
         code(
-            r#"query q() { match { $i: Item, $p: Pair } where $p.first = "ada" and $p.last = "byron" return { $i.slug } }"#
+            r#"query q() { match { $i: Item, $p: Pair, $p.first = "ada" and $p.last = "byron" } return { $i.slug } }"#
         ),
         "ok"
     );
     assert_eq!(
-        code(
-            r#"query q() { match { $i: Item, $p: Pair } where $p.first = "ada" return { $i.slug } }"#
-        ),
+        code(r#"query q() { match { $i: Item, $p: Pair, $p.first = "ada" } return { $i.slug } }"#),
         "T81"
     );
 }
@@ -115,7 +113,7 @@ fn the_refusal_is_at_the_second_component_and_names_the_edge_and_the_product() {
     assert_eq!((at.line, at.column), (2, 24));
     assert_eq!(
         d.message,
-        "`$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter"
+        "`$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter"
     );
     assert_eq!(
         d.fix.as_deref(),
@@ -142,8 +140,7 @@ fn without_one_connecting_triple_the_fix_is_the_named_relation() {
         "query q() { match { $p: Person, let $cs = { match { $c: Collection } return { $c } }, from $cs } return { $p.name, $c.slug } }",
     );
     // Two orientations of one edge type: the fix names both.
-    let src =
-        "query q() { match { $p: Person, $q: Person } where $p.age > $q.age return { $p.name } }";
+    let src = "query q() { match { $p: Person, $q: Person, $p.age > $q.age } return { $p.name } }";
     let d = t81(src);
     assert_eq!(
         d.fix.as_deref(),
@@ -154,7 +151,7 @@ fn without_one_connecting_triple_the_fix_is_the_named_relation() {
     repaired(
         src,
         Applicability::NeedsReview,
-        "query q() { match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs } where $p.age > $q.age return { $p.name } }",
+        "query q() { match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age } return { $p.name } }",
     );
     // A component of several elements moves whole, a binding restating a
     // type it binds included.
@@ -170,7 +167,7 @@ fn without_one_connecting_triple_the_fix_is_the_named_relation() {
 #[test]
 fn every_scope_applies_the_rule() {
     t81(
-        "query q() { match { $p: Person } where exists { $q: Person, $p knows $q, $c: Company } return { $p.name } }",
+        "query q() { match { $p: Person, exists { $q: Person, $p knows $q, $c: Company } } return { $p.name } }",
     );
     t81("query q() { match { $p: Person, optional { $c: Company } } return { $p.name } }");
     t81(
@@ -178,12 +175,12 @@ fn every_scope_applies_the_rule() {
     );
     t81("query w() { match { $p: Person, $c: Company } update $p set { age: 1 } }");
     ok(
-        r#"query w() { match { $p: Person, $c: Company } where $c.slug = "acme" update $p set { age: 1 } }"#,
+        r#"query w() { match { $p: Person, $c: Company, $c.slug = "acme" } update $p set { age: 1 } }"#,
     );
     // A block reading the outer variable correlates on the outer row, which
     // is one row.
     ok(
-        r#"query q() { match { $p: Person } where exists { $c: Company where $p.name = $c.name and $c.slug = "acme" } return { $p.name } }"#,
+        r#"query q() { match { $p: Person, exists { $c: Company, $p.name = $c.name and $c.slug = "acme" } } return { $p.name } }"#,
     );
 }
 
@@ -194,10 +191,10 @@ fn every_scope_applies_the_rule() {
 #[test]
 fn only_an_element_that_produces_rows_joins_components() {
     ok(
-        "query q() { match { $p: Person, from { match { $q: Person } where $q.age = $p.age return { $q } } } return { $q.name } }",
+        "query q() { match { $p: Person, from { match { $q: Person, $q.age = $p.age } return { $q } } } return { $q.name } }",
     );
     ok(
-        "query q() { match { $p: Person, let $a = $p.age, from { match { $q: Person } where $q.age = $a return { $q } } } return { $q.name } }",
+        "query q() { match { $p: Person, let $a = $p.age, from { match { $q: Person, $q.age = $a } return { $q } } } return { $q.name } }",
     );
     ok(
         "query q() { match { $p: Person, from { match { $c: Company } return { $c } } } return { $p.name, $c.name } }",
@@ -208,11 +205,9 @@ fn only_an_element_that_produces_rows_joins_components() {
     t81(
         "query q() { match { $p: Person, $c: Company, let $n = concat($p.name, $c.name) } return { $n } }",
     );
-    t81(
-        "query q() { match { $p: Person, $c: Company } where $p.name = $c.name return { $p.name } }",
-    );
+    t81("query q() { match { $p: Person, $c: Company, $p.name = $c.name } return { $p.name } }");
     let d = t81(
-        "query q() { match { $p: Person, $c: Company } where exists { $p worksAt $c } return { $p.name } }",
+        "query q() { match { $p: Person, $c: Company, exists { $p worksAt $c } } return { $p.name } }",
     );
     assert!(
         d.fix

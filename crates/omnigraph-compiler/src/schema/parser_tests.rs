@@ -1964,3 +1964,30 @@ fn full_text_index_after_a_property_is_refused_beside_a_property_named_fulltext(
             .any(|c| matches!(c, Constraint::Index(v) if v == &["fulltext"]))
     );
 }
+
+/// A reserved word names no edge (the GQ 3 RFC, section 3): a schema being
+/// admitted that declares an edge whose triple spelling, its name with the
+/// first letter lower-cased, is one of `and or not is null in` is refused,
+/// naming the edge and the `@rename_from` fix; an accepted schema that
+/// already declares one still opens. Any other edge name, a node or a
+/// property named so, is admitted.
+#[test]
+fn an_edge_named_with_a_reserved_word_is_refused_at_admission_and_opens_when_accepted() {
+    for word in ["In", "And", "Or", "Not", "Is", "Null"] {
+        let source = format!("node A {{ k: String @key }}\nedge {word}: A -> A\n");
+        let refused = parse_schema(&source).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("edge `{word}` is named with a reserved word"))
+                && refused.contains(&format!("@rename_from(\"{word}\")")),
+            "{word}: {refused}"
+        );
+        parse_persisted_schema_contract(&source).unwrap_or_else(|e| panic!("{word}: {e}"));
+    }
+    for admitted in [
+        "node A { k: String @key }\nedge InCollection: A -> A\n",
+        "node A { k: String @key }\nedge Inside: A -> A\n",
+        "node In { k: String @key  in: String? }\n",
+    ] {
+        parse_schema(admitted).unwrap_or_else(|e| panic!("{admitted}: {e}"));
+    }
+}

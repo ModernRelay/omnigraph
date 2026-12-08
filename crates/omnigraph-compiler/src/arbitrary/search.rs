@@ -209,14 +209,14 @@ pub struct SearchRead {
     pub params: Vec<(String, Literal)>,
     /// Whether the rows are ordered (an `order` with `limit`).
     pub ordered: bool,
-    /// Set when the whole `where` is one `match_terms`.
+    /// Set when the whole test is one `match_terms`.
     pub lexical: Option<Lexical>,
     /// Set for an `rrf` read: the parts its source is written from.
     pub rrf: Option<Rrf>,
     /// Set for a read of one ranking call: the call, and the `limit` of its
     /// `order` when it has one.
     pub ranking: Option<(Arm, Option<usize>)>,
-    /// The population's `where`, written inside its `let`.
+    /// The population's test, written inside its `let`.
     pub population: String,
 }
 
@@ -279,7 +279,7 @@ fn ranking_source(
     tail: &str,
 ) -> String {
     format!(
-        "query q({}) {{\n  match {{\n    let $pop = {{ match {{ $x: D }}{population} return {{ $x }} }},\n    from {call} as $s\n  }}\n  return {{ $x.k, $s }}{tail}\n}}\n",
+        "query q({}) {{\n  match {{\n    let $pop = {{ match {{ $x: D{population} }} return {{ $x }} }},\n    from {call} as $s\n  }}\n  return {{ $x.k, $s }}{tail}\n}}\n",
         declarations(params)
     )
 }
@@ -524,7 +524,7 @@ impl SearchCase {
 
     fn read(&self, c: &mut Choices) -> SearchRead {
         let population = if c.flag(40) {
-            format!(" where {}", self.predicate(c).0)
+            format!(", {}", self.predicate(c).0)
         } else {
             String::new()
         };
@@ -538,7 +538,7 @@ impl SearchCase {
                 };
                 SearchRead {
                     source: format!(
-                        "query q() {{\n  match {{ $x: D }}\n  where {pred}\n  return {{ $x.k }}\n}}\n"
+                        "query q() {{\n  match {{ $x: D, {pred} }}\n  return {{ $x.k }}\n}}\n"
                     ),
                     params,
                     ordered: false,

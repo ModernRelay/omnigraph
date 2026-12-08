@@ -1,6 +1,6 @@
 //! Plan acceptance's placement check, derived from the core term alone.
 //!
-//! The type checker writes a scope's `where` conjuncts after its elements,
+//! The type checker writes a scope's tests' conjuncts where they are written,
 //! in written order, each with whether it can fail. This check reads that
 //! order and those facts from the checked core read itself, not from the
 //! shape the planner plans nor from any helper of the optimizer, and holds
@@ -183,7 +183,7 @@ fn shared_nodes(t: &Term) -> BTreeSet<*const Term> {
     shared
 }
 
-/// Every scope of `t`: a run of `where` conjuncts over the elements below
+/// Every scope of `t`: a run of test conjuncts over the elements below
 /// them, with the blocks read as values and guard columns among them. A
 /// stored node is read once; a scope under a node in `shared` is marked so.
 fn collect(

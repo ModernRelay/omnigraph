@@ -182,7 +182,7 @@ fn element_matches(element: &Element, kinds: &[ElementKind], name: Option<&str>)
         Element::From { .. } => (ElementKind::From, None),
         Element::Optional(_) => (ElementKind::Optional, None),
         Element::Binding { variable, .. } => (ElementKind::Binding, Some(variable.as_str())),
-        Element::Traversal(_) => return false,
+        Element::Traversal(_) | Element::Test(_) => return false,
     };
     kinds.contains(&kind) && (name.is_none() || binds.is_none() || binds == name)
 }
@@ -210,11 +210,12 @@ fn element_span<'p>(
     })
 }
 
-/// The comparison a block is an operand of, in `pattern`'s `where` or a
-/// pattern it holds; the `where` itself when no comparison holds one.
+/// The comparison a block is an operand of, in a test of `pattern` or a
+/// pattern it holds; the test itself when no comparison holds one.
 fn block_span(pattern: &Pattern) -> Option<&SourceSpan> {
-    if let Some(predicate) = &pattern.predicate
-        && let Some(span) = compared_block(predicate).or(pattern.spans.predicate.as_ref())
+    if let Some(span) = pattern
+        .tests_spanned()
+        .find_map(|(t, span)| compared_block(t).or(span))
     {
         return Some(span);
     }

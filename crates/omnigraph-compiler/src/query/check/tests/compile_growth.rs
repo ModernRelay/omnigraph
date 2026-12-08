@@ -102,7 +102,7 @@ pub(super) fn source(family: Family, n: usize) -> String {
                 elements.push(format!("let $s{i} = concat($s{}, $s{})", i - 1, i - 1));
             }
             format!(
-                "query q() {{ match {{ {} }} where $s{n} != \"x\" return {{ $p.handle }} order {{ $s{n} }} }}",
+                "query q() {{ match {{ {}, $s{n} != \"x\" }} return {{ $p.handle }} order {{ $s{n} }} }}",
                 elements.join(", ")
             )
         }
@@ -140,27 +140,25 @@ pub(super) fn source(family: Family, n: usize) -> String {
             let mut block = format!("count {{ $b{n}: Person, $b{} knows $b{n} }}", n - 1);
             for i in (1..n).rev() {
                 block = format!(
-                    "count {{ $b{i}: Person, $b{} knows $b{i} where {block} > 0 }}",
+                    "count {{ $b{i}: Person, $b{} knows $b{i}, {block} > 0 }}",
                     i - 1
                 );
             }
-            format!(
-                "query q() {{ match {{ $b0: Person }} where {block} > 0 return {{ $b0.handle }} }}"
-            )
+            format!("query q() {{ match {{ $b0: Person, {block} > 0 }} return {{ $b0.handle }} }}")
         }
         Family::NestedGuardedBlocks => {
             let mut block = format!(
-                "count {{ $g{n}: Person, $g{} knows $g{n} where 10 / $g{n}.age > 1 }}",
+                "count {{ $g{n}: Person, $g{} knows $g{n}, 10 / $g{n}.age > 1 }}",
                 n - 1
             );
             for i in (1..n).rev() {
                 block = format!(
-                    "count {{ $g{i}: Person, $g{} knows $g{i} where $g{i}.age = 0 or {block} > 0 }}",
+                    "count {{ $g{i}: Person, $g{} knows $g{i}, $g{i}.age = 0 or {block} > 0 }}",
                     i - 1
                 );
             }
             format!(
-                "query q() {{ match {{ $g0: Person }} where $g0.age = 0 or {block} > 0 return {{ $g0.handle }} }}"
+                "query q() {{ match {{ $g0: Person, $g0.age = 0 or {block} > 0 }} return {{ $g0.handle }} }}"
             )
         }
         Family::NestedInlineOptionals => {
@@ -189,10 +187,10 @@ pub(super) fn source(family: Family, n: usize) -> String {
             )
         }
         Family::NestedUnions => {
-            let mut rel = "{ match { $u: Person } where $u.age = 0 return { $u } }".to_string();
+            let mut rel = "{ match { $u: Person, $u.age = 0 } return { $u } }".to_string();
             for i in 1..=n {
                 rel = format!(
-                    "{{ match {{ from union({rel}, {{ match {{ $u: Person }} where $u.age = {i} return {{ $u }} }}) }} return {{ $u }} }}"
+                    "{{ match {{ from union({rel}, {{ match {{ $u: Person, $u.age = {i} }} return {{ $u }} }}) }} return {{ $u }} }}"
                 );
             }
             format!("query q() {{ match {{ from {rel} }} return {{ $u.handle }} }}")
@@ -202,16 +200,16 @@ pub(super) fn source(family: Family, n: usize) -> String {
             for _ in 1..=n {
                 e = format!("({e} + 1)");
             }
-            format!("query q() {{ match {{ $p: Person }} where {e} > 0 return {{ $p.handle }} }}")
+            format!("query q() {{ match {{ $p: Person, {e} > 0 }} return {{ $p.handle }} }}")
         }
         Family::OrChainOfFailingBlocks => {
             let mut chain = "$p.age = 0".to_string();
             for i in 1..=n {
                 chain.push_str(&format!(
-                    " or count {{ $x{i}: Person, $p knows $x{i} where 10 / $x{i}.age > {i} }} > 0"
+                    " or count {{ $x{i}: Person, $p knows $x{i}, 10 / $x{i}.age > {i} }} > 0"
                 ));
             }
-            format!("query q() {{ match {{ $p: Person }} where {chain} return {{ $p.handle }} }}")
+            format!("query q() {{ match {{ $p: Person, {chain} }} return {{ $p.handle }} }}")
         }
         Family::FilteredLetRun => {
             let lets: Vec<String> = (1..=n)
@@ -219,7 +217,7 @@ pub(super) fn source(family: Family, n: usize) -> String {
                 .collect();
             let conjuncts: Vec<String> = (1..=n).map(|i| format!("$v{i} > {i}")).collect();
             format!(
-                "query q() {{ match {{ $p: Person, {} }} where {} return {{ $p.handle }} }}",
+                "query q() {{ match {{ $p: Person, {}, {} }} return {{ $p.handle }} }}",
                 lets.join(", "),
                 conjuncts.join(" and ")
             )

@@ -1869,6 +1869,7 @@ fn walk_pattern(
     for element in &pattern.elements {
         match element {
             Element::Binding { .. } | Element::Traversal(_) => {}
+            Element::Test(e) => walk_expr(e, params, needs_indices)?,
             Element::Optional(inner) => walk_pattern(inner, params, needs_indices)?,
             Element::Let { value, .. } => match value {
                 LetValue::Relation(body) => walk_read(body, params, needs_indices)?,
@@ -1880,9 +1881,6 @@ fn walk_pattern(
                 RelExpr::Variable(_) => {}
             },
         }
-    }
-    if let Some(predicate) = &pattern.predicate {
-        walk_expr(predicate, params, needs_indices)?;
     }
     Ok(())
 }
@@ -6311,7 +6309,7 @@ async fn readback_row(
             .collect(),
     );
     let source = format!(
-        "query readback() {{ match {{ $r: {table} }} where $r.{column} = {literal} return {{ {} }} }}",
+        "query readback() {{ match {{ $r: {table}, $r.{column} = {literal} }} return {{ {} }} }}",
         projection.join(", ")
     );
     let actual = door

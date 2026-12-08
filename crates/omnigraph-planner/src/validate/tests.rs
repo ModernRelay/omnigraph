@@ -167,14 +167,14 @@ fn node_ids(plan: &PhysicalPlan, want: impl Fn(&PhysicalNode) -> bool) -> Vec<us
 }
 
 const FILTERED: &str = r#"query q($min: I64) {
-    match { $d: Doc } where $d.open = true and $d.year >= $min
+    match { $d: Doc, $d.open = true and $d.year >= $min }
     return { $d.slug, $d.year as year }
     order { $d.year desc }
     limit 2
 }"#;
 
 const RANKED: &str = r#"query q($v: Vector(2)) {
-    match { let $pop = { match { $d: Doc } where $d.year > 2000 return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $score }
+    match { let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $score }
     return { $d.slug, $score as score }
     order { $score, $d.year }
     limit 3
@@ -204,7 +204,7 @@ node Doc {
 "#;
 
 const EXACT_BM25: &str = r#"query q($q: String) {
-    match { let $pop = { match { $d: Doc } where $d.year > 2000 return { $d } }, from bm25($pop, $d.body, terms($q, mode: all, max_edits: 1)) as $score }
+    match { let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } }, from bm25($pop, $d.body, terms($q, mode: all, max_edits: 1)) as $score }
     return { $d.slug, $score as score }
     order { $score desc }
 }"#;
@@ -350,7 +350,7 @@ fn the_planned_plans_are_accepted() {
     }
     let outside = Fixture::new(
         r#"query q() {
-    match { $d: Doc } where contains($d.title, "graph")
+    match { $d: Doc, contains($d.title, "graph") }
     return { $d.slug }
 }"#,
         &[],
@@ -461,7 +461,7 @@ fn a_dropped_conjunct_fails_predicate_retention() {
 fn an_optional_tests_its_conjuncts_inside_its_inner_tree() {
     let fixture = Fixture::new(
         r#"query q() {
-    match { $d: Doc, optional { $e: Doc, $d cites $e where $e.year > 2000 } }
+    match { $d: Doc, optional { $e: Doc, $d cites $e, $e.year > 2000 } }
     return { $d.slug, $e.slug }
 }"#,
         &[],
@@ -514,11 +514,11 @@ fn an_optional_tests_its_conjuncts_inside_its_inner_tree() {
 fn two_optionals_on_one_binding_match_their_own_joins() {
     for query in [
         r#"query q() {
-    match { $d: Doc, optional { $e: Doc, $d cites $e }, optional { $f: Doc, $d cites $f where $f.year > 2000 } }
+    match { $d: Doc, optional { $e: Doc, $d cites $e }, optional { $f: Doc, $d cites $f, $f.year > 2000 } }
     return { $d.slug, $e.slug, $f.slug }
 }"#,
         r#"query q() {
-    match { $d: Doc, optional { $f: Doc, $d cites $f where $f.year > 2000 }, optional { $e: Doc, $d cites $e } }
+    match { $d: Doc, optional { $f: Doc, $d cites $f, $f.year > 2000 }, optional { $e: Doc, $d cites $e } }
     return { $d.slug, $e.slug, $f.slug }
 }"#,
     ] {
@@ -537,7 +537,7 @@ fn two_optionals_on_one_binding_match_their_own_joins() {
 fn an_inline_read_with_its_own_cut_tests_its_conjuncts_under_the_cut() {
     let fixture = Fixture::new(
         r#"query q() {
-    match { $d: Doc, from { match { $e: Doc, $d cites $e } where $e.year > 2000 return { $e } order { $e.year desc } limit 1 } }
+    match { $d: Doc, from { match { $e: Doc, $d cites $e, $e.year > 2000 } return { $e } order { $e.year desc } limit 1 } }
     return { $d.slug, $e.slug }
 }"#,
         &[],
@@ -602,7 +602,7 @@ fn a_strategy_its_inner_tree_lacks_fails_block_strategy() {
     use crate::source::PlanSource;
     use omnigraph_compiler::types::Direction;
     let mut fixture = Fixture::new(
-        "query q($s: String) { match { $d: Doc } where not exists { $d cites $e, $e: Doc where $e.slug = $s } return { $d.slug } }",
+        "query q($s: String) { match { $d: Doc, not exists { $d cites $e, $e: Doc, $e.slug = $s } } return { $d.slug } }",
         &[("s", Literal::String("x".to_string()))],
     );
     let strategies = |plan: &PhysicalPlan| -> Vec<crate::AntiJoinStrategy> {
@@ -690,7 +690,7 @@ fn an_unwritten_conjunct_fails_predicate_origin() {
 }
 
 const KEYED: &str = r#"query q($s: String) {
-    match { $d: Doc } where $d.slug = $s
+    match { $d: Doc, $d.slug = $s }
     return { $d.title }
 }"#;
 
@@ -992,7 +992,7 @@ fn other_fusion_weights_fail_search_identity() {
 #[test]
 fn an_altered_fusion_arm_is_refused() {
     let fixture = Fixture::new(
-        "query q($v: Vector(2)) { match { let $recent = { match { $d: Doc } where $d.year > 2000 return { $d } }, let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($recent, $d.embedding, $v, k: 2), distance($all, $d.embedding, [1.0, 0.0]), { match { $d: Doc } return { $d } order { $d.year desc } limit 3 }, weights: [2.0, 1.0, 0.5]) as $score } return { $d.slug } order { $score desc } limit 2 }",
+        "query q($v: Vector(2)) { match { let $recent = { match { $d: Doc, $d.year > 2000 } return { $d } }, let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($recent, $d.embedding, $v, k: 2), distance($all, $d.embedding, [1.0, 0.0]), { match { $d: Doc } return { $d } order { $d.year desc } limit 3 }, weights: [2.0, 1.0, 0.5]) as $score } return { $d.slug } order { $score desc } limit 2 }",
         &[(
             "v",
             Literal::List(vec![Literal::Float(0.0), Literal::Float(1.0)]),
@@ -1049,7 +1049,7 @@ fn an_altered_fusion_arm_is_refused() {
 #[test]
 fn a_window_cut_of_another_k_fails_the_row_cut() {
     let windowed = Fixture::new(
-        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance } where $d.year > 2000 return { $d.slug } }",
+        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance, $d.year > 2000 } return { $d.slug } }",
         &[],
     );
     windowed
@@ -1095,8 +1095,7 @@ fn a_conjunct_tested_in_another_scope_is_refused() {
     // A conjunct written after an `optional` copied into its inner tree.
     let optional = Fixture::new(
         r#"query q() {
-    match { $d: Doc, optional { $e: Doc, $d cites $e } }
-    where $d.year > 2000
+    match { $d: Doc, optional { $e: Doc, $d cites $e }, $d.year > 2000 }
     return { $d.slug, $e.slug }
 }"#,
         &[],
@@ -1125,8 +1124,8 @@ fn a_conjunct_tested_in_another_scope_is_refused() {
     let union = Fixture::new(
         r#"query q() {
     match { from union(
-        { match { $d: Doc } where $d.year > 2000 return { $d } },
-        { match { $d: Doc } where $d.open = true return { $d } }) }
+        { match { $d: Doc, $d.year > 2000 } return { $d } },
+        { match { $d: Doc, $d.open = true } return { $d } }) }
     return { $d.slug }
 }"#,
         &[],
@@ -1152,7 +1151,7 @@ fn a_conjunct_tested_in_another_scope_is_refused() {
     // A conjunct written after a `nearest` window copied below its cut,
     // where it would choose the window's targets.
     let windowed = Fixture::new(
-        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance } where $d.year > 2000 return { $d.slug } }",
+        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance, $d.year > 2000 } return { $d.slug } }",
         &[],
     );
     let mut plan = windowed.plan();
@@ -1178,7 +1177,7 @@ fn a_conjunct_tested_in_another_scope_is_refused() {
     // second's instead. The written region no longer tests it.
     let siblings = Fixture::new(
         r#"query q() {
-    match { $d: Doc, optional { $e: Doc, $d cites $e where $d.year > 2000 }, optional { $f: Doc, $d cites $f } }
+    match { $d: Doc, optional { $e: Doc, $d cites $e, $d.year > 2000 }, optional { $f: Doc, $d cites $f } }
     return { $d.slug, $e.slug, $f.slug }
 }"#,
         &[],
@@ -1202,7 +1201,7 @@ fn a_conjunct_tested_in_another_scope_is_refused() {
     let reads = Fixture::new(
         r#"query q() {
     match { $d: Doc,
-        from { match { $e: Doc, $d cites $e } where $d.year > 2000 return { $e } order { $e.year desc } limit 1 },
+        from { match { $e: Doc, $d cites $e, $d.year > 2000 } return { $e } order { $e.year desc } limit 1 },
         from { match { $f: Doc, $d cites $f } return { $f } order { $f.year desc } limit 1 } }
     return { $d.slug, $e.slug, $f.slug }
 }"#,
@@ -1269,7 +1268,7 @@ fn move_conjunct(plan: &PhysicalPlan, scopes: &[(usize, usize)], written: &str) 
 #[test]
 fn a_window_without_its_target_cut_fails_the_row_cut() {
     let windowed = Fixture::new(
-        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance } where $d.year > 2000 return { $d.slug } }",
+        "query q() { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance, $d.year > 2000 } return { $d.slug } }",
         &[],
     );
     let mut plan = windowed.plan();
@@ -1354,7 +1353,7 @@ fn an_unwritten_row_cut_fails_the_row_cut() {
     };
 
     let unlimited = Fixture::new(
-        "query q() { match { $d: Doc } where contains($d.title, \"graph\") return { $d.slug } }",
+        "query q() { match { $d: Doc, contains($d.title, \"graph\") } return { $d.slug } }",
         &[],
     );
     let mut plan = unlimited.plan();
@@ -1611,7 +1610,7 @@ fn another_alias_or_item_fails_the_projection() {
 #[test]
 fn changed_aggregate_comparison_returns_are_refused() {
     let fixture = Fixture::new(
-        "query q() { match { $d: Doc } where $d.open = true return { $d.title as n, count($d.year) > 1 as many } }",
+        "query q() { match { $d: Doc, $d.open = true } return { $d.title as n, count($d.year) > 1 as many } }",
         &[],
     );
     for mutation in ["alias", "constant", "distinct", "group", "unused"] {
@@ -1684,7 +1683,7 @@ fn changed_aggregate_comparison_returns_are_refused() {
 #[test]
 fn a_second_projection_cannot_introduce_grouping() {
     let fixture = Fixture::new(
-        "query q() { match { $d: Doc } where contains($d.title, \"graph\") return { $d.year } }",
+        "query q() { match { $d: Doc, contains($d.title, \"graph\") } return { $d.year } }",
         &[],
     );
     let mut plan = fixture.plan();
@@ -1858,7 +1857,7 @@ fn a_prepass_by_a_hop_not_every_ranked_row_takes_fails_the_declared_policy() {
             leading,
         ),
         ranked(
-            "{ match { $d: Doc } where not exists { $e: Doc, $d cites $e } return { $d } }",
+            "{ match { $d: Doc, not exists { $e: Doc, $d cites $e } } return { $d } }",
             leading,
         ),
         ranked(
@@ -1921,7 +1920,7 @@ fn a_prepass_by_a_hop_not_every_ranked_row_takes_fails_the_declared_policy() {
 #[test]
 fn a_far_side_off_its_hops_filtered_build_fails_the_declared_policy() {
     let fixture = Fixture::new(
-        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc, $d cites $e, $e: Doc } where $e.year = 3 return { $d, $e } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $d.slug } order { $distance } limit 3 }",
+        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc, $d cites $e, $e: Doc, $e.year = 3 } return { $d, $e } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $d.slug } order { $distance } limit 3 }",
         &[(
             "v",
             Literal::List(vec![Literal::Float(0.0), Literal::Float(1.0)]),
@@ -1968,12 +1967,12 @@ fn scope_of(query: &str, params: &[(&str, Literal)]) -> ValidationScope {
 fn membership_admits_the_fragment_and_nothing_else() {
     let members = [
         "query q() { match { $d: Doc } return { $d.slug } }",
-        "query q() { match { $d: Doc } where $d.open = true return { $d.slug } }",
-        "query q($y: I64) { match { $d: Doc } where $d.year >= $y return { $d.slug } }",
-        "query q() { match { $d: Doc } where $d.year != 3 and not ($d.title < \"m\" or $d.open) return { $d.slug } }",
-        "query q() { match { $d: Doc } where ($d.rank is null or $d.rank > 2) return { $d.slug, $d.rank } }",
-        "query q() { match { $d: Doc } where $d.open return { $d.title as t } order { $d.year desc, $d.title } limit 4 }",
-        "query q($t: String) { match { $d: Doc } where $d.title = $t return { $d.slug } limit 0 }",
+        "query q() { match { $d: Doc, $d.open = true } return { $d.slug } }",
+        "query q($y: I64) { match { $d: Doc, $d.year >= $y } return { $d.slug } }",
+        "query q() { match { $d: Doc, $d.year != 3 and not ($d.title < \"m\" or $d.open) } return { $d.slug } }",
+        "query q() { match { $d: Doc, ($d.rank is null or $d.rank > 2) } return { $d.slug, $d.rank } }",
+        "query q() { match { $d: Doc, $d.open } return { $d.title as t } order { $d.year desc, $d.title } limit 4 }",
+        "query q($t: String) { match { $d: Doc, $d.title = $t } return { $d.slug } limit 0 }",
     ];
     for query in members {
         let params = [
@@ -1993,18 +1992,18 @@ fn membership_admits_the_fragment_and_nothing_else() {
         );
     }
     let outside = [
-        "query q() { match { $d: Doc } where contains($d.title, \"g\") return { $d.slug } }",
-        "query q() { match { $d: Doc } where $d.score > 1.5 return { $d.slug } }",
-        "query q() { match { $d: Doc } where $d.born > date(\"2020-01-01\") return { $d.slug } }",
-        "query q() { match { $d: Doc } where \"a\" in $d.tags return { $d.slug } }",
+        "query q() { match { $d: Doc, contains($d.title, \"g\") } return { $d.slug } }",
+        "query q() { match { $d: Doc, $d.score > 1.5 } return { $d.slug } }",
+        "query q() { match { $d: Doc, $d.born > date(\"2020-01-01\") } return { $d.slug } }",
+        "query q() { match { $d: Doc, \"a\" in $d.tags } return { $d.slug } }",
         "query q() { match { $d: Doc, $d cites $e } return { $d.slug } }",
         "query q() { match { $d: Doc, let $es = { match { $e: Doc } return { $e } }, from $es } return { $d.slug } }",
-        "query q() { match { $d: Doc } where not exists { $e: Doc, $d cites $e } return { $d.slug } }",
+        "query q() { match { $d: Doc, not exists { $e: Doc, $d cites $e } } return { $d.slug } }",
         "query q() { match { $d: Doc } return { count($d) as n } }",
         "query q() { match { $d: Doc } return { $d } }",
         "query q() { match { $d: Doc } return { $d.@id } }",
         "query q() { match { $d: Doc } return { $d.slug } order { $d.score } }",
-        "query q() { match { $d: Doc } where match_terms($d.title, terms(\"g\", mode: any)) return { $d.slug } }",
+        "query q() { match { $d: Doc, match_terms($d.title, terms(\"g\", mode: any)) } return { $d.slug } }",
         "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 2) as $distance } return { $d.slug } order { $distance } limit 2 }",
         "query q($q: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score } return { $score as s, $d.slug } order { $score desc, $d.slug desc } limit 2 }",
         "query q($v: Vector(2), $w: Vector(2)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2), k: 60) as $score, $d: Doc } return { $d.slug } order { $score desc } limit 2 }",
@@ -2097,7 +2096,7 @@ fn derivation_cost_grows_with_the_query() {
             .map(|index| format!("$d.year != {index}"))
             .collect();
         let query = format!(
-            "query q() {{ match {{ $d: Doc }} where {} return {{ $d.slug }} order {{ $d.year }} limit 10 }}",
+            "query q() {{ match {{ $d: Doc, {} }} return {{ $d.slug }} order {{ $d.year }} limit 10 }}",
             filter.join(" and ")
         );
         let fixture = Fixture::new(&query, &[]);
@@ -2140,7 +2139,7 @@ fn the_derivation_arena_keeps_only_current_nodes() {
         .map(|index| format!("$d.title != \"{index}\""))
         .collect();
     let query = format!(
-        "query q() {{ match {{ $d: Doc }} where {} return {{ $d.slug }} order {{ $d.year }} limit 10 }}",
+        "query q() {{ match {{ $d: Doc, {} }} return {{ $d.slug }} order {{ $d.year }} limit 10 }}",
         filter.join(" and ")
     );
     let fixture = Fixture::new(&query, &[]);
@@ -2264,19 +2263,17 @@ fn a_distinct_return_sorts_its_groups() {
 #[test]
 fn a_full_text_call_plans_without_an_index() {
     let search = r#"query q($q: String) {
-    match { $d: Doc } where match_terms($d.title, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.title, terms($q, mode: any)) }
     return { $d.slug }
 }"#;
     let inherited = r#"query q($q: String) {
-    match { $d: Doc } where not exists { $x: Doc, $d cites $x where match_terms($d.title, terms($q, mode: any)) }
+    match { $d: Doc, not exists { $x: Doc, $d cites $x, match_terms($d.title, terms($q, mode: any)) } }
     return { $d.slug }
 }"#;
     let nested = r#"query q($q: String) {
-    match { $p: Doc }
-    where not exists {
-        $d: Doc, $p cites $d
-        where not exists { $x: Doc, $d cites $x where match_terms($d.title, terms($q, mode: any, max_edits: 2)) }
-    }
+    match { $p: Doc, not exists {
+        $d: Doc, $p cites $d, not exists { $x: Doc, $d cites $x, match_terms($d.title, terms($q, mode: any, max_edits: 2)) }
+    } }
     return { $p.slug }
 }"#;
     for query in [search, RANKED, inherited, nested] {
@@ -2290,7 +2287,7 @@ fn a_full_text_call_plans_without_an_index() {
 /// A conjunct that can fail written first, then one that cannot: the
 /// planner keeps both in written order above the scan.
 const FAILING_FIRST: &str = r#"query q() {
-    match { $d: Doc } where 10 / $d.year > 1 and $d.open = true
+    match { $d: Doc, 10 / $d.year > 1 and $d.open = true }
     return { $d.slug }
 }"#;
 
@@ -2352,7 +2349,7 @@ fn a_conjunct_at_or_after_the_first_that_can_fail_keeps_its_written_place() {
 fn a_conjunct_before_the_first_that_can_fail_may_run_in_its_scan() {
     let fixture = Fixture::new(
         r#"query q() {
-    match { $d: Doc } where $d.open = true and 10 / $d.year > 1
+    match { $d: Doc, $d.open = true and 10 / $d.year > 1 }
     return { $d.slug }
 }"#,
         &[],

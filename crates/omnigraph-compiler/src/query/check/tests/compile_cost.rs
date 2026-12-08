@@ -126,7 +126,7 @@ fn grown(
                 ));
             }
             decls.push(format!(
-                "query zr{n}() {{ match {{ $zp: {ty} }} where $zp.k = \"a\" return {{ $zp }} }}"
+                "query zr{n}() {{ match {{ $zp: {ty}, $zp.k = \"a\" }} return {{ $zp }} }}"
             ));
             elements.push("from zr1()".to_string());
         }

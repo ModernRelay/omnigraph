@@ -9,7 +9,7 @@
 //! group (`AggregateExec` over the inner rows, grouped by the tag and the
 //! keys, built at lowering and fed from its own slot), its value columns on
 //! every row of the read, its order (the keys, then the tie rule) and its
-//! cut, each partitioned by the tag, so an outer `where` or `limit` never
+//! cut, each partitioned by the tag, so an outer test or `limit` never
 //! reaches the read's own cut. Each outer row leaves once per row of its
 //! read: the outer columns, then the read's reference columns (a group key
 //! carries its binding's columns from the group's first inner row) and its

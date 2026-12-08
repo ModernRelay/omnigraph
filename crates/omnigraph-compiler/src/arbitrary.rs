@@ -633,9 +633,9 @@ pub struct ReadOptions {
     pub nesting: bool,
     pub aggregates: bool,
     pub order_limit: bool,
-    /// The placement law's reads: a `where` of two to five conjuncts mixing
+    /// The placement law's reads: a test of two to five conjuncts mixing
     /// pure ones with ones that can fail (arithmetic over a zero or an
-    /// extreme, a block read as a value whose own `where` can fail, a guard
+    /// extreme, a block read as a value whose own test can fail, a guard
     /// over them) in every written position, after elements that can fail
     /// (a `let`, a correlated `from` and an `optional` over a division).
     pub placement: bool,
@@ -689,7 +689,7 @@ struct ReadGen<'s, 'c, 'd> {
     /// `substring`): the shaper's fixed element order runs a later triple
     /// before an uncorrelated grouped `from` and a block a `let` binds, so
     /// where the triple matches nothing they never run, and the engine
-    /// computes a block in `return` on rows the `where` removes, defects
+    /// computes a block in `return` on rows the tests remove, defects
     /// pinned as hunts (law_engine_reference.rs).
     pure: bool,
     /// A block drawn now is pure: the expression is a `let`'s value or a
@@ -775,11 +775,11 @@ impl GenBlobWrite {
         for _ in 0..g.c.below(3) {
             g.element(&mut scope, &mut elements, 1);
         }
-        let mut text = format!("  match {{ {} }}", elements.join(", "));
         if g.c.flag(30) {
             let w = g.expr(Class::Bool, &scope, 1);
-            let _ = write!(text, "\n  where {w}");
+            elements.push(w);
         }
+        let mut text = format!("  match {{ {} }}", elements.join(", "));
         let value = g.blob_value(&scope, 2);
         let targets: Vec<(String, usize)> = ReadGen::node_vars(&scope)
             .into_iter()
@@ -841,7 +841,7 @@ impl ReadGen<'_, '_, '_> {
         format!("${prefix}{}", self.fresh)
     }
 
-    /// The top-level read: elements, `where`, `return`, `order`, `limit`.
+    /// The top-level read: elements and a test, `return`, `order`, `limit`.
     fn read_body(&mut self) -> (String, bool) {
         let mut scope = Vec::new();
         let mut elements = Vec::new();
@@ -853,14 +853,19 @@ impl ReadGen<'_, '_, '_> {
         if self.options.placement {
             self.failing_elements(&mut scope, &mut elements);
         }
-        let mut text = format!("  match {{ {} }}", elements.join(", "));
-        if self.options.placement {
-            let w = self.placement_where(&scope);
-            let _ = write!(text, "\n  where {w}");
+        // A test after the elements, the last element of the list, written
+        // on a line of its own so a law can rewrite it.
+        let test = if self.options.placement {
+            Some(self.placement_where(&scope))
         } else if self.c.flag(45) {
-            let w = self.expr(Class::Bool, &scope, self.options.max_depth);
-            let _ = write!(text, "\n  where {w}");
-        }
+            Some(self.expr(Class::Bool, &scope, self.options.max_depth))
+        } else {
+            None
+        };
+        let mut text = match test {
+            Some(w) => format!("  match {{ {},\n    {w} }}", elements.join(", ")),
+            None => format!("  match {{ {} }}", elements.join(", ")),
+        };
         let (ret, aliases) = self.return_clause(&scope);
         let _ = write!(text, "\n  {ret}");
         let mut ordered = false;
@@ -983,7 +988,7 @@ impl ReadGen<'_, '_, '_> {
         }
     }
 
-    /// A block read as a value, its own `where` a conjunct that can fail
+    /// A block read as a value, its own test a conjunct that can fail
     /// or not.
     fn block_conjunct(&mut self, scope: &[Var]) -> Option<String> {
         let (t, new) = self.traversal(scope, false, true, true)?;
@@ -994,7 +999,7 @@ impl ReadGen<'_, '_, '_> {
         } else {
             self.pure_conjunct(&inner)
         };
-        let body = format!("{{ {t} where {w} }}");
+        let body = format!("{{ {t}, {w} }}");
         Some(match self.c.below(4) {
             0 => format!("(exists {body})"),
             1 => format!("(not exists {body})"),
@@ -1030,7 +1035,7 @@ impl ReadGen<'_, '_, '_> {
         }
     }
 
-    /// The placement law's `where`: two to five conjuncts in written order.
+    /// The placement law's test: two to five conjuncts in written order.
     fn placement_where(&mut self, scope: &[Var]) -> String {
         let n = 2 + self.c.below(4);
         let conjuncts: Vec<String> = (0..n).map(|_| self.placement_conjunct(scope)).collect();
@@ -1039,8 +1044,8 @@ impl ReadGen<'_, '_, '_> {
 
     /// Elements that can fail, each with some chance, after the read's
     /// others: a `let` over a division, a correlated `from` summing one, and
-    /// an `optional` whose own `where` holds one. The `where` after them
-    /// may move below none of them.
+    /// an `optional` whose own test holds one. The test after them may move
+    /// below none of them.
     fn failing_elements(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let ints = self.int_leaves(scope);
         if !ints.is_empty() && self.c.flag(30) {
@@ -1096,7 +1101,7 @@ impl ReadGen<'_, '_, '_> {
                 let mut inner = scope.clone();
                 inner.extend(new.clone());
                 let w = self.failing_conjunct(&inner);
-                elements.push(format!("optional {{ {t} where {w} }}"));
+                elements.push(format!("optional {{ {t}, {w} }}"));
                 self.nullable_nodes
                     .extend(new.iter().map(|v| v.name.clone()));
                 scope.extend(new);
@@ -1167,13 +1172,13 @@ impl ReadGen<'_, '_, '_> {
             self.pure = true;
             let w = self.expr(Class::Bool, &inner, 1);
             self.pure = false;
-            format!(" where {w}")
+            format!(", {w}")
         } else {
             String::new()
         };
         inner.clear();
         elements.push(format!(
-            "from {{ match {{ {x}: {} }}{w} return {{ {} }} }}",
+            "from {{ match {{ {x}: {}{w} }} return {{ {} }} }}",
             self.schema.nodes[t].name,
             items.join(", ")
         ));
@@ -1199,12 +1204,12 @@ impl ReadGen<'_, '_, '_> {
             kind: VarKind::Node(t),
         }];
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, 1))
+            format!(", {}", self.expr(Class::Bool, &inner, 1))
         } else {
             String::new()
         };
         elements.push(format!(
-            "let {pop} = {{ match {{ {d}: {ty} }}{w} return {{ {d} }} }}"
+            "let {pop} = {{ match {{ {d}: {ty}{w} }} return {{ {d} }} }}"
         ));
         let qv = self.vector_param();
         let k = 1 + self.c.below(4);
@@ -1240,7 +1245,7 @@ impl ReadGen<'_, '_, '_> {
     /// A ranking after the read's first element, a read of its own: over
     /// the first type's population as written, one with its own `order`
     /// and `limit` or `distinct`, or one correlated on an outer node through
-    /// its `where`; `nearest`, `distance`, `bm25`, or an `rrf`, fused per
+    /// a test; `nearest`, `distance`, `bm25`, or an `rrf`, fused per
     /// outer row when its population is correlated.
     fn later_ranking(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let t = 0;
@@ -1270,7 +1275,7 @@ impl ReadGen<'_, '_, '_> {
                 correlated = true;
                 let o = self.c.pick(&outer).clone();
                 let p = self.c.pick(&ints).clone();
-                format!("{{ match {{ {d}: {ty} }} where {d}.{p} = {o}.{p} return {{ {d} }} }}")
+                format!("{{ match {{ {d}: {ty}, {d}.{p} = {o}.{p} }} return {{ {d} }} }}")
             }
             1 => format!(
                 "{{ match {{ {d}: {ty} }} return {{ {d} }} order {{ {d}.k desc }} limit {} }}",
@@ -1513,7 +1518,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.clone();
         inner.extend(new.clone());
         let w = if depth > 0 && self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1571,7 +1576,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.clone();
         inner.extend(new1.clone());
         let w1 = if depth > 0 && self.c.flag(50) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1582,7 +1587,7 @@ impl ReadGen<'_, '_, '_> {
             kind: VarKind::Node(ty),
         }];
         let w2 = if depth > 0 && self.c.flag(60) {
-            format!(" where {}", self.expr(Class::Bool, &inner2, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner2, depth - 1))
         } else {
             String::new()
         };
@@ -1600,7 +1605,7 @@ impl ReadGen<'_, '_, '_> {
             String::new()
         };
         elements.push(format!(
-            "from union({{ match {{ {t1} }}{w1} return {{ {x1} as {un}{v1} }}{cut} }}, {{ match {{ {x2}: {} }}{w2} return {{ {x2} as {un}{v2} }} }})",
+            "from union({{ match {{ {t1}{w1} }} return {{ {x1} as {un}{v1} }}{cut} }}, {{ match {{ {x2}: {}{w2} }} return {{ {x2} as {un}{v2} }} }})",
             self.schema.nodes[ty].name
         ));
         scope.push(Var {
@@ -1712,7 +1717,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.to_vec();
         inner.extend(new.clone());
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1848,7 +1853,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.to_vec();
         inner.extend(new);
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, 0))
+            format!(", {}", self.expr(Class::Bool, &inner, 0))
         } else {
             String::new()
         };

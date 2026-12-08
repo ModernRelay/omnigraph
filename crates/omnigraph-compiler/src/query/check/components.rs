@@ -3,15 +3,16 @@
 //! of `match`"): two patterns that share no variable multiply their rows by a
 //! product, which a scope admits only when every component but one is
 //! key-pinned, a single node binding whose every `@key` property, or whose
-//! `@id`, its `where` equates with a literal or a parameter; otherwise `T81`.
+//! `@id`, a test of the scope equates with a literal or a parameter;
+//! otherwise `T81`.
 //!
 //! A component is a set of elements that produce rows, connected through
 //! the variables they bind or read: a binding, a triple, an `optional` and a
 //! `from`, each with the columns it binds and the columns of the scope its
 //! inner term reads. A `let` value produces no row; reading its name reads
-//! the variables its value reads, so it connects nothing of its own. The
-//! `where` and every block in it filter the product rather than produce it,
-//! so they connect nothing either; its top-level conjuncts only pin. A
+//! the variables its value reads, so it connects nothing of its own. A test
+//! and every block in it filter the product rather than produce it, so they
+//! connect nothing either; a test's top-level conjuncts only pin. A
 //! `from` that reads nothing of the scope is the product written out, the
 //! form the fix recommends, and stays admitted.
 
@@ -97,6 +98,8 @@ impl Parts {
                 self.push(index, vars, bound, None, false);
             }
             Element::Optional(_) => self.push(index, read, bound, None, false),
+            // A test filters the product; its conjuncts pin (`key_pins`).
+            Element::Test(_) => {}
             Element::From { .. } => {
                 let uncorrelated = read.is_empty();
                 self.push(index, read, bound, None, uncorrelated);
@@ -215,8 +218,8 @@ impl Parts {
     }
 
     /// A component is key-pinned when it is one node binding whose every
-    /// `@key` property, or whose `@id`, a top-level conjunct of the scope's
-    /// `where` equates with a literal or a parameter. A component of two or
+    /// `@key` property, or whose `@id`, a top-level conjunct of a test of the
+    /// scope equates with a literal or a parameter. A component of two or
     /// more elements is never pinned, nor is a triple, an `optional` or a
     /// correlated `from`, whatever it reads.
     fn pinned(
@@ -277,7 +280,7 @@ impl Parts {
         let mut d = QueryDiagnostic::typecheck(
             T81,
             format!(
-                "`{other}` shares no variable with `{one}`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter"
+                "`{other}` shares no variable with `{one}`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter"
             ),
         );
         let spans = &pattern.spans.elements;
@@ -493,20 +496,17 @@ fn edge_word(name: &str) -> String {
     }
 }
 
-/// The properties, `@id` included, each variable's top-level `where`
+/// The properties, `@id` included, each variable's tests' top-level
 /// conjuncts equate with a literal or a parameter.
 fn key_pins(pattern: &Pattern, sc: &Scope) -> HashMap<String, HashSet<String>> {
     let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-    let Some(predicate) = &pattern.predicate else {
-        return out;
-    };
     let constant = |e: &Expr| match e {
         Expr::Literal(_) => true,
         Expr::Neg(inner) => matches!(inner.as_ref(), Expr::Literal(_)),
         Expr::Variable(v) => sc.params.contains_key(v),
         _ => false,
     };
-    for c in conjuncts(predicate) {
+    for c in pattern.tests().flat_map(conjuncts) {
         let Expr::Compare {
             op: CompOp::Eq,
             left,

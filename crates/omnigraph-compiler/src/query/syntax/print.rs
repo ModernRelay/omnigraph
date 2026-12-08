@@ -2,7 +2,7 @@
 //!
 //! It writes the text the grammar reads back to an equal tree, inserting a
 //! parenthesis only where precedence requires one: every list separated by
-//! commas, each pattern's `where` after its elements.
+//! commas, each pattern's tests among its elements.
 
 use std::fmt::Write as _;
 
@@ -199,21 +199,14 @@ pub fn read_body(body: &ReadBody) -> String {
     out
 }
 
-/// `match { … }` and its `where`.
+/// `match { … }`.
 pub fn match_pattern(p: &Pattern) -> String {
-    let mut out = format!("match {{ {} }}", elements(p));
-    if let Some(w) = &p.predicate {
-        let _ = write!(out, " where {}", expr(w));
-    }
-    out
+    format!("match {{ {} }}", elements(p))
 }
 
-/// A block's or an `optional`'s braces: its elements and its own `where`.
+/// A block's or an `optional`'s braces: its element list.
 pub(crate) fn braced(p: &Pattern) -> String {
-    match &p.predicate {
-        Some(w) => format!("{{ {} where {} }}", elements(p), expr(w)),
-        None => format!("{{ {} }}", elements(p)),
-    }
+    format!("{{ {} }}", elements(p))
 }
 
 pub(crate) fn elements(p: &Pattern) -> String {
@@ -274,6 +267,7 @@ pub fn element(c: &Element) -> String {
             let _ = write!(out, " ${}", t.dst);
             out
         }
+        Element::Test(e) => expr(e),
     })
 }
 

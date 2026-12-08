@@ -272,7 +272,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
     let rows: Vec<(&str, &str, Term)> = vec![
         (
             "match { … }: binders in written order, a filter after the last variable it names",
-            "query f() { match { $p: Person, $p knows $q } where $q.age > 3 return { $q } }",
+            "query f() { match { $p: Person, $p knows $q, $q.age > 3 } return { $q } }",
             filter(
                 p_knows_q(),
                 cmp(Gt, prop("q", "age", age()), int(3, ScalarType::I32)),
@@ -290,7 +290,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         ),
         (
             "exists { p }: count { p } > 0",
-            "query f() { match { $p: Person } where exists { $q: Person, $p knows $q } return { $p } }",
+            "query f() { match { $p: Person, exists { $q: Person, $p knows $q } } return { $p } }",
             filter(
                 block(scan("p", "Person"), knows_q_from_env(), "Block2"),
                 exists("Block2"),
@@ -298,7 +298,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         ),
         (
             "not exists { p }: Filter(¬ exists { p })",
-            "query f() { match { $p: Person } where not exists { $q: Person, $p knows $q } return { $p } }",
+            "query f() { match { $p: Person, not exists { $q: Person, $p knows $q } } return { $p } }",
             filter(
                 block(scan("p", "Person"), knows_q_from_env(), "Block2"),
                 not(exists("Block2")),
@@ -376,7 +376,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         ),
         (
             "two patterns sharing no variable, all but one pinned to a row by its key: Correlate with an inner term that has no free variables",
-            "query f() { match { $p: Person, $c: Company } where $c.slug = \"acme\" return { $p, $c } }",
+            "query f() { match { $p: Person, $c: Company, $c.slug = \"acme\" } return { $p, $c } }",
             filter(
                 corr(scan("p", "Person"), scan("c", "Company")),
                 cmp(
@@ -595,7 +595,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         matches!(match_term(&got), Term::Fuse { arms, k: Count::Literal(60), weights, .. } if arms.len() == 2 && weights == &vec![1.0, 1.0])
     );
     let got = lower(
-        "query g($h: String) { match { $p: Person } where $p.handle = $h return { $p } }\nquery f() { match { from g(\"a\") } return { $p } }",
+        "query g($h: String) { match { $p: Person, $p.handle = $h } return { $p } }\nquery f() { match { from g(\"a\") } return { $p } }",
     );
     assert!(matches!(match_term(&got), Term::Call { name, .. } if name == "g"));
     let got = lower(super::REACHABLE);
@@ -603,7 +603,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
     // A write body: one group per run of clauses and statements, the clauses'
     // term then one sink per statement.
     let got = lower(
-        "query w($h: String) { match { $p: Person } where $p.handle = $h  update $p set { city: null }  match { $c: Company } where $c.slug = $h  update $c set { name: $h } }",
+        "query w($h: String) { match { $p: Person, $p.handle = $h }  update $p set { city: null }  match { $c: Company, $c.slug = $h }  update $c set { name: $h } }",
     );
     let CoreDecl::Write(w) = &got else { panic!() };
     assert_eq!(w.groups.len(), 2);
@@ -620,7 +620,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
     );
     // The old `delete T where φ`, in the form the respelling map gives it:
     // Delete(Filter(Scan(T), φ), $x).
-    let got = lower("query w() { match { $x: Person } where $x.age > 3  delete $x }");
+    let got = lower("query w() { match { $x: Person, $x.age > 3 }  delete $x }");
     let CoreDecl::Write(w) = &got else { panic!() };
     assert_eq!(
         w.groups[0].input,
@@ -641,7 +641,7 @@ fn name_ty() -> Ty {
 const FORMS: &[(&str, &str)] = &[
     (
         "property_equality",
-        "query f($h: String) { match { $p: Person } where $p.handle = $h return { $p } }",
+        "query f($h: String) { match { $p: Person, $p.handle = $h } return { $p } }",
     ),
     // A triple is written in its edge's declared order, source first; the
     // reversed triple is `T82`, so the formatter has no order to restore.
@@ -651,23 +651,23 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "exists",
-        "query f() { match { $p: Person } where exists { $q: Person, $p knows $q } return { $p } }",
+        "query f() { match { $p: Person, exists { $q: Person, $p knows $q } } return { $p } }",
     ),
     (
         "count_gt_0",
-        "query f() { match { $p: Person } where count { $q: Person, $p knows $q } > 0 return { $p } }",
+        "query f() { match { $p: Person, count { $q: Person, $p knows $q } > 0 } return { $p } }",
     ),
     (
         "count_ge_1",
-        "query f() { match { $p: Person } where count { $q: Person, $p knows $q } >= 1 return { $p } }",
+        "query f() { match { $p: Person, count { $q: Person, $p knows $q } >= 1 } return { $p } }",
     ),
     (
         "not_exists",
-        "query f() { match { $p: Person } where not exists { $q: Person, $p knows $q } return { $p } }",
+        "query f() { match { $p: Person, not exists { $q: Person, $p knows $q } } return { $p } }",
     ),
     (
         "count_eq_0",
-        "query f() { match { $p: Person } where count { $q: Person, $p knows $q } = 0 return { $p } }",
+        "query f() { match { $p: Person, count { $q: Person, $p knows $q } = 0 } return { $p } }",
     ),
     (
         "union_flat",
@@ -727,7 +727,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "conjunction",
-        "query f() { match { $p: Person } where $p.age > 3 and $p.city = \"x\" return { $p } }",
+        "query f() { match { $p: Person, $p.age > 3 and $p.city = \"x\" } return { $p } }",
     ),
     (
         "bm25_string",
@@ -759,7 +759,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "filter",
-        "query f() { match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs } where $p.age > 3 return { $p, $q } }",
+        "query f() { match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > 3 } return { $p, $q } }",
     ),
     (
         "two_bindings",
@@ -779,11 +779,11 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "match_terms_any",
-        "query f($s: String) { match { $n: Note } where match_terms($n.text, terms($s, mode: any)) return { $n } }",
+        "query f($s: String) { match { $n: Note, match_terms($n.text, terms($s, mode: any)) } return { $n } }",
     ),
     (
         "match_terms_any_two_edits",
-        "query f($s: String) { match { $n: Note } where match_terms($n.text, terms($s, mode: any, max_edits: 2)) return { $n } }",
+        "query f($s: String) { match { $n: Note, match_terms($n.text, terms($s, mode: any, max_edits: 2)) } return { $n } }",
     ),
 ];
 
@@ -939,7 +939,7 @@ fn the_closure_table() {
     };
     rows.insert(
         "Correlate inner term",
-        accept(&format!("query q() {{ match {{ $x: Company, from {{ match {{ from {GROUPED} }} where $c = $x return {{ $n }} }} }} return {{ $x, $n }} }}")),
+        accept(&format!("query q() {{ match {{ $x: Company, from {{ match {{ from {GROUPED}, $c = $x }} return {{ $n }} }} }} return {{ $x, $n }} }}")),
     );
     rows.insert(
         "Union arms",
@@ -955,7 +955,7 @@ fn the_closure_table() {
     );
     rows.insert(
         "Group, Project, Filter, Order, Cut input",
-        accept(&format!("query q() {{ match {{ from {GROUPED} }} where $n > 1 return {{ avg($n) as mean, max($n) as largest, count($c) as k }} order {{ mean desc }} limit 1 }}")),
+        accept(&format!("query q() {{ match {{ from {GROUPED}, $n > 1 }} return {{ avg($n) as mean, max($n) as largest, count($c) as k }} order {{ mean desc }} limit 1 }}")),
     );
     rows.insert(
         "Expand source, a node column",
@@ -973,7 +973,7 @@ fn the_closure_table() {
     );
     rows.insert(
         "Score, ApproxTopK population, ranked column named",
-        accept("query q($v: Vector(3)) { match { let $pop = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as authors } } } where $authors > 1 return { $d, $authors } }, from nearest($pop, $d.embedding, $v, k: 5) as $distance } return { $d, $authors, $distance } }"),
+        accept("query q($v: Vector(3)) { match { let $pop = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as authors } }, $authors > 1 } return { $d, $authors } }, from nearest($pop, $d.embedding, $v, k: 5) as $distance } return { $d, $authors, $distance } }"),
     );
     rows.insert(
         "Score population, ranked column not a node column",
@@ -998,20 +998,20 @@ fn the_closure_table() {
     rows.insert(
         "Call argument, a relation",
         refuse(
-            &format!("query g($c: String) {{ match {{ $x: Company }} where $x.slug = $c return {{ $x }} }}\nquery q() {{ match {{ from g({GROUPED}) }} return {{ $x }} }}"),
+            &format!("query g($c: String) {{ match {{ $x: Company, $x.slug = $c }} return {{ $x }} }}\nquery q() {{ match {{ from g({GROUPED}) }} return {{ $x }} }}"),
             "T69",
             "an inline read is a relation",
         ),
     );
     rows.insert(
         "Call argument, a scalar",
-        accept("query g($c: String) { match { $x: Company } where $x.slug = $c return { $x } }\nquery q() { match { $p: Person, from g($p.handle) } return { $x } }"),
+        accept("query g($c: String) { match { $x: Company, $x.slug = $c } return { $x } }\nquery q() { match { $p: Person, from g($p.handle) } return { $x } }"),
     );
     rows.insert("Fix body, monotone", accept(super::REACHABLE));
     rows.insert(
         "Fix body, a negation over it",
         refuse(
-            "query bad($from: String) { match { from union({ match { $p: Person } where $p.handle = $from return { $p as m } }, { match { $q: Person } where not exists { from bad($from), $m knows $q } return { $q as m } }) } return distinct { $m } }",
+            "query bad($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as m } }, { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as m } }) } return distinct { $m } }",
             "T70",
             "not monotone",
         ),
@@ -1029,7 +1029,7 @@ fn the_closure_table() {
     rows.insert(
         "a sink's input",
         accept(&format!(
-            "query w() {{ match {{ from {GROUPED} }} where $n > 100  update $c set {{ name: \"big\" }} }}"
+            "query w() {{ match {{ from {GROUPED}, $n > 100 }}  update $c set {{ name: \"big\" }} }}"
         )),
     );
     rows.insert(

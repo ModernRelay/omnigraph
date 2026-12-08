@@ -27,20 +27,22 @@ codes! {
     // construct and carries a byte-range suggestion wherever one edit set
     // makes the text legal.
     Q007 = "a traversal is written with an arrow; the fix is the triple";
-    Q008 = "an update or delete statement carries a where; the fix is the group's match and where";
+    Q008 = "an update or delete statement carries a where; the fix is the group's match, the predicate its last test";
     Q009 = "`mutation` is not a declaration keyword; the fix is `query`";
-    Q010 = "a binding carries a property map or braces; the fix is the binding and a where conjunct";
+    Q010 = "a binding carries a property map or braces; the fix is the binding and the test after it";
     Q011 = "a read body carries `as commit` or `as unattached branch`";
     Q012 = "a respelling the language refuses; the fix prints the legal form";
     Q013 = "a write's elements are written without match, or after a statement; the fix is the group's match";
     Q014 = "a spelling from another language; the fix prints the GQ form";
     Q015 = "a form this release does not support yet; the message names the form";
     Q016 = "two items of a list are separated by whitespace alone; the fix is the comma";
-    Q017 = "a filter, a where or a comparison inside the match braces; the fix moves it to the where after them";
+    // Q017 is retired: it moved a filter out of the `match` list into a
+    // `where`, which GQ 3 no longer has (`Q025` moves it the other way).
     Q018 = "a bare name where a value is read; a bare name is a return alias in order only";
     Q019 = "a call named by a keyword or a reserved word, or `from` over a parenthesized relation";
     Q020 = "a read body's parts are missing, misplaced or unbraced";
     Q021 = "an annotation's named argument is written `name: value`; the fix is `name = value`";
+    Q025 = "a `where` clause, in any scope; the fix moves its expression into the `match` list as the last element";
 
     // Typechecker.
     T1 = "unknown node type";

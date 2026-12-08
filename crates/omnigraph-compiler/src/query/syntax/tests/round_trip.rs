@@ -119,9 +119,10 @@ const VARS: &[&str] = &["a", "b", "p", "q", "from", "let", "count", "x1"];
 const PROPS: &[&str] = &[
     "name", "age", "from", "let", "in", "order", "match", "count", "limit", "insert", "not",
 ];
+/// Edge names: any word but a reserved one, which names no edge (section 3).
 const EDGES: &[&str] = &[
-    "knows", "worksAt", "from", "let", "limit", "optional", "in", "and", "not", "is", "null",
-    "count", "exists", "true", "delete", "update", "where", "match",
+    "knows", "worksAt", "from", "let", "limit", "optional", "count", "exists", "true", "delete",
+    "update", "where", "match",
 ];
 const TYPES: &[&str] = &["Person", "Doc", "@Operator"];
 const META: &[&str] = &["id", "src", "dst", "type"];
@@ -507,16 +508,36 @@ fn element(depth: u32) -> BoxedStrategy<Element> {
     .boxed()
 }
 
-/// Elements and an optional `where`.
+/// Elements and an optional test after them. A test that prints as two
+/// variables joined by `*` or by an infix word is a triple (section 3), and
+/// one negated is the blockless pattern test, so none is drawn.
 fn pattern(depth: u32, n: std::ops::Range<usize>) -> BoxedStrategy<Pattern> {
     (
         proptest::collection::vec(element(depth), n),
         proptest::option::of(expr(depth.min(2))),
     )
-        .prop_map(|(elements, predicate)| Pattern {
-            elements,
-            predicate,
-            spans: Default::default(),
+        .prop_map(|(mut elements, test)| {
+            fn triple_spelled(t: &Expr) -> bool {
+                match t {
+                    Expr::Arith {
+                        op: ArithOp::Mul,
+                        left,
+                        right,
+                    }
+                    | Expr::InfixString { left, right, .. } => {
+                        matches!(left.as_ref(), Expr::Variable(_))
+                            && matches!(right.as_ref(), Expr::Variable(_))
+                    }
+                    // `not $a e $b` is the blockless pattern test.
+                    Expr::Not(inner) => triple_spelled(inner),
+                    _ => false,
+                }
+            }
+            elements.extend(test.filter(|t| !triple_spelled(t)).map(Element::Test));
+            Pattern {
+                elements,
+                spans: Default::default(),
+            }
         })
         .boxed()
 }
@@ -697,15 +718,10 @@ fn write_body() -> BoxedStrategy<WriteBody> {
             pattern(1, min..3),
             proptest::collection::vec(statement(), 1..3),
         )
-            .prop_map(|(mut pattern, statements)| {
-                if pattern.elements.is_empty() {
-                    pattern.predicate = None;
-                }
-                WriteGroup {
-                    spans: Default::default(),
-                    pattern,
-                    statements,
-                }
+            .prop_map(|(pattern, statements)| WriteGroup {
+                spans: Default::default(),
+                pattern,
+                statements,
             })
     };
     (group(0), proptest::collection::vec(group(1), 0..2))
@@ -904,6 +920,10 @@ fn print_then_parse_is_the_identity_on_generated_declarations_at_nightly_breadth
 /// `bare_name_rec`, which is also how a bare alias in `order` and a bare
 /// option value parse.
 const NOT_GENERATED: &[(&str, &[&str])] = &[
+    (
+        "refused only: `where` is a recognizer's word (`Q025`), never written by an accepted text",
+        &["kw_where"],
+    ),
     (
         "silent: a `_{ }` rule leaves no pair in the parse",
         &[
@@ -1157,7 +1177,7 @@ fn call_keywords() -> Vec<String> {
 }
 
 /// Section 7: a reserved word or keyword is never a call name. Written as
-/// one, in a `return` item, a `where` and an `order` key, it is `Q019`
+/// one, in a `return` item, a test and an `order` key, it is `Q019`
 /// with a printed fix; a word of the generator's call pool beside it
 /// parses as a call.
 #[test]
@@ -1165,7 +1185,7 @@ fn a_keyword_is_never_a_call_name() {
     for word in call_keywords() {
         for text in [
             format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a, $p.b) as x }} }}"),
-            format!("query q() {{ match {{ $p: Person }} where {word}($p.a) return {{ $p }} }}"),
+            format!("query q() {{ match {{ $p: Person, {word}($p.a) }} return {{ $p }} }}"),
             format!(
                 "query q() {{ match {{ $p: Person }} return {{ $p }} order {{ {word}($p.a) }} }}"
             ),
@@ -1173,7 +1193,9 @@ fn a_keyword_is_never_a_call_name() {
         .into_iter()
         // `not(x)` is the negation of a parenthesized operand; only a
         // second argument makes it a call.
-        .filter(|text| word != "not" || text.contains(", "))
+        .filter(|text| word != "not" || text.contains("not($p.a, "))
+        // A `where` at an element's start is the refused clause (`Q025`).
+        .filter(|text| word != "where" || !text.contains("Person, where("))
         {
             let d = parse_source(&text).expect_err(&text);
             assert_eq!(d.code.as_str(), "Q019", "{text}: {d}");
@@ -1188,11 +1210,12 @@ fn a_keyword_is_never_a_call_name() {
         let text = format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a) as x }} }}");
         parse_source(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
     }
-    // `where` after the pattern is the clause, parenthesized or not.
-    parse_source("query q() { match { $p: Person } where($p.a > 1) return { $p } }")
-        .expect("`where (…)` is the clause");
+    // `where` after the pattern is the refused clause, parenthesized or not.
+    let d = parse_source("query q() { match { $p: Person } where($p.a > 1) return { $p } }")
+        .expect_err("`where (…)` is the clause");
+    assert_eq!(d.code.as_str(), "Q025", "{d}");
     // An infix reserved word written as a call: the fix writes it infix.
-    let d = parse_source("query q() { match { $p: Person } where and($p.a, $p.b) return { $p } }")
+    let d = parse_source("query q() { match { $p: Person, and($p.a, $p.b) } return { $p } }")
         .expect_err("refused");
     let edits = &d.suggestion.as_ref().expect("a machine fix").edits;
     assert_eq!(edits[0].replacement, "$p.a and $p.b", "{d}");
@@ -1228,12 +1251,12 @@ fn an_annotation_without_arguments_takes_no_parentheses() {
 fn whitespace_may_follow_a_minus_sign() {
     for (spaced, tight) in [
         (
-            "query q($n: I64 = - 1) { match { $p: Person } where $p.a in [- 1, - 2.5] and - $p.b > - 3 return { $p } }",
-            "query q($n: I64 = -1) { match { $p: Person } where $p.a in [-1, -2.5] and -$p.b > -3 return { $p } }",
+            "query q($n: I64 = - 1) { match { $p: Person, $p.a in [- 1, - 2.5] and - $p.b > - 3 } return { $p } }",
+            "query q($n: I64 = -1) { match { $p: Person, $p.a in [-1, -2.5] and -$p.b > -3 } return { $p } }",
         ),
         (
-            "query q() { match { $p: Person } where $p.a in [-\n 1] return { $p } }",
-            "query q() { match { $p: Person } where $p.a in [-1] return { $p } }",
+            "query q() { match { $p: Person, $p.a in [-\n 1] } return { $p } }",
+            "query q() { match { $p: Person, $p.a in [-1] } return { $p } }",
         ),
     ] {
         assert_eq!(
@@ -1251,8 +1274,8 @@ fn whitespace_may_follow_a_minus_sign() {
 /// `value` returned as `v`, over `$x` of `node` with the generator's
 /// parameters.
 fn ir_query(params: &str, node: &str, predicate: Option<&str>, value: &str) -> String {
-    let filter = predicate.map_or(String::new(), |p| format!(" where {p}"));
-    format!("query q({params}) {{ match {{ $x: {node} }}{filter} return {{ {value} as v }} }}")
+    let test = predicate.map_or(String::new(), |p| format!(", {p}"));
+    format!("query q({params}) {{ match {{ $x: {node}{test} }} return {{ {value} as v }} }}")
 }
 
 /// The one declaration of `source`, checked; `None` when it is refused.
@@ -1377,7 +1400,7 @@ fn display_round_trip(case: &DisplayCase) -> Result<bool, String> {
         return Ok(false);
     };
     let (filters, stored) = filters_and_value(&core);
-    // The filters are one `where` split at its top-level `and`s, outermost
+    // The filters are one test split at its top-level `and`s, outermost
     // last.
     let displayed_filter = IRExpr::and_all(filters.into_iter().rev()).map(|f| f.to_string());
     let displayed_value = stored.to_string();

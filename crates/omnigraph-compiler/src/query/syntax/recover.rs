@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn declaration_units_name_each_declaration_and_what_it_calls() {
-        let text = "query helper($of: String) {\n  match { $p: Person } where $p.name = $of\n  return { $p.name }\n}\n\n// a comment naming helper(x)\nquery broken() {\n  match { $d: Doc { slug: \"helper(\" } }\n  return { count($d) }\n}\nquery caller() { from helper (\"a\") return { name } }\n";
+        let text = "query helper($of: String) {\n  match { $p: Person, $p.name = $of }\n  return { $p.name }\n}\n\n// a comment naming helper(x)\nquery broken() {\n  match { $d: Doc { slug: \"helper(\" } }\n  return { count($d) }\n}\nquery caller() { from helper (\"a\") return { name } }\n";
         let units = declaration_units(text);
         let named: Vec<_> = units
             .iter()
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_read_splits_into_its_units() {
-        let text = "query q($a: String, $b: I64) { match { $p: Person, $p knows $q } where $p.age > 3 return { $p.name, count($q) } order { $p.name } }";
+        let text = "query q($a: String, $b: I64) { match { $p: Person, $p knows $q, $p.age > 3 } return { $p.name, count($q) } order { $p.name } }";
         let got = units(text);
         let kinds: Vec<(UnitKind, &str)> = got
             .into_iter()
@@ -671,7 +671,7 @@ mod tests {
                 (UnitKind::Parameter, "$b: I64"),
                 (UnitKind::Element, "$p: Person"),
                 (UnitKind::Element, "$p knows $q"),
-                (UnitKind::Where, "where $p.age > 3"),
+                (UnitKind::Element, "$p.age > 3"),
                 (UnitKind::Item, "$p.name"),
                 (UnitKind::Item, "count($q)"),
                 (UnitKind::Argument, "$q"),
