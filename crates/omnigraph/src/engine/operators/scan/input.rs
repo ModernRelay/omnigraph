@@ -98,14 +98,18 @@ impl ScanExec {
 /// never fewer than [`SLICE_FLOOR`]. The room is what the pool has free when
 /// the batch arrives, so the operators beside the lookup keep what they hold;
 /// the number of reads may differ between runs whose producers ran ahead by
-/// different amounts, never the rows. The slices are the windows of a
-/// [`SourceWindows`] sized again from each input batch: the shape cuts them
-/// and hands each to [`Streamed::batch`], the last short one once the input
-/// has ended, so the lookup sends only from `batch`.
+/// different amounts, never the rows. The input is gathered by a
+/// [`SourceWindows`] sized again from each input batch: the shape cuts its
+/// windows and hands each to [`Streamed::batch`], the last short one once the
+/// input has ended, so the lookup sends only from `batch`. A window can hold
+/// more ids than the latest size, when that size fell after the window began
+/// to gather, so each window is read in slices of at most the latest size.
 pub(in crate::engine::operators) struct Lookup {
     spec: Arc<LookupSpec>,
     declared: SchemaRef,
     windows: SourceWindows,
+    /// The ids of a slice, as sized from the latest input batch.
+    slice: Arc<AtomicUsize>,
     /// The bytes of the largest batch a read returned, 0 before the first.
     read_peak: Arc<AtomicUsize>,
 }
@@ -132,9 +136,11 @@ impl Lookup {
         declared: SchemaRef,
     ) -> DfResult<Self> {
         let read_peak = Arc::new(AtomicUsize::new(0));
+        let slice = Arc::new(AtomicUsize::new(SLICE_FLOOR));
         let size = {
             let memory = Arc::clone(memory);
             let read_peak = Arc::clone(&read_peak);
+            let slice = Arc::clone(&slice);
             WindowSize::PerBatch(Box::new(move |batch: &RecordBatch| {
                 let row = memory.slice_bytes(batch, 0, batch.num_rows())? / batch.num_rows();
                 let room = match read_peak.load(Ordering::Relaxed) {
@@ -144,8 +150,10 @@ impl Lookup {
                         free.saturating_sub(peak.saturating_mul(2)) / 8
                     }
                 };
-                Ok((room / row.saturating_mul(4).saturating_add(ID_BYTES))
-                    .max(SLICE_FLOOR.min(batch.num_rows())))
+                let ids = (room / row.saturating_mul(4).saturating_add(ID_BYTES))
+                    .max(SLICE_FLOOR.min(batch.num_rows()));
+                slice.store(ids, Ordering::Relaxed);
+                Ok(ids)
             }))
         };
         let windows = SourceWindows::new(input, Arc::clone(memory), size, LOOKUP_WINDOW_LABELS)?;
@@ -153,6 +161,7 @@ impl Lookup {
             spec,
             declared,
             windows,
+            slice,
             read_peak,
         })
     }
@@ -174,19 +183,35 @@ impl Lookup {
         Ok(())
     }
 
-    /// Resolve one slice to destination rows with one read, and send them.
+    /// Resolve one window to destination rows, one read per slice of at most
+    /// the latest size, and send them.
     pub(in crate::engine::operators) async fn read(
         &mut self,
-        slice: RecordBatch,
+        window: RecordBatch,
         memory: &Arc<WorkMemory>,
         sender: &BatchSender,
     ) -> DfResult<()> {
-        if slice.num_rows() == 0 {
-            return Ok(());
+        let size = self.slice.load(Ordering::Relaxed).max(1);
+        let mut offset = 0;
+        while offset < window.num_rows() {
+            let rows = size.min(window.num_rows() - offset);
+            self.read_slice(&window.slice(offset, rows), memory, sender)
+                .await?;
+            offset += rows;
         }
+        Ok(())
+    }
+
+    /// Resolve one slice to destination rows with one read, and send them.
+    async fn read_slice(
+        &self,
+        slice: &RecordBatch,
+        memory: &Arc<WorkMemory>,
+        sender: &BatchSender,
+    ) -> DfResult<()> {
         let work = Arc::new(memory.child("destination scan batch")?);
         let output = read_candidates(
-            &slice,
+            slice,
             &self.spec.type_name,
             &self.spec.binding,
             &self.spec.filters,
