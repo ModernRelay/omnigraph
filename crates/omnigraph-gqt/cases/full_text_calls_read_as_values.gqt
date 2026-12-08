@@ -57,7 +57,7 @@ edge Cites: Doc -> Doc
 {"edge":"Cites","from":"d1","to":"d2"}
 
 --- query
-query q($s: String) { match { $d: Doc } return { $d.id, match_terms($d.body, terms($s, mode: any)) as hit } }
+query q($s: String) { match { $d: Doc } return { $d.id, match_terms($d.body, terms($s, mode: any)) as $hit } }
 
 --- params
 {"s": "graph"}
@@ -90,7 +90,7 @@ query q($s: String) { match { $d: Doc } return { $d.id } order { match_terms($d.
 d.id: String
 
 --- query
-query q($s: String) { match { $d: Doc } return { match_terms($d.body, terms($s)) as hit, count($d) as n } }
+query q($s: String) { match { $d: Doc } return { match_terms($d.body, terms($s, mode: all)) as $hit, count($d) as $n } }
 
 --- params
 {"s": "graph"}
@@ -104,7 +104,7 @@ hit: Bool
 n: I64
 
 --- query
-query q($s: String) { match { $p: Person, $p authored $d } return { $p.handle, sum(if(match_terms($d.body, terms($s, mode: any)), 1, 0)) as hits } }
+query q($s: String) { match { $p: Person, $p authored $d } return { $p.handle, sum(if(match_terms($d.body, terms($s, mode: any)), 1, 0)) as $hits } }
 
 --- params
 {"s": "graph"}
@@ -146,7 +146,7 @@ p.name: String
 n: F64?
 
 --- query
-query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s)) } return { $d.id, not match_terms($d.body, terms($s)) as miss } }
+query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: all)) } return { $d.id, not match_terms($d.body, terms($s, mode: all)) as $miss } }
 
 --- params
 {"s": "graph"}

@@ -747,7 +747,7 @@ async fn cluster_boot_injects_embedding_provider_config() {
 node Doc {
     slug: String @key
     title: String @index
-    embedding: Vector(4) @embed("title", model="cluster-mock") @index
+    embedding: Vector(4) @embed(title, model:"cluster-mock") @index
 }
 "#;
     const EMBED_QUERY: &str = r#"

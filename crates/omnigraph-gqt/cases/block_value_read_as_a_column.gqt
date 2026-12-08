@@ -74,7 +74,7 @@ n: I64
 --- query
 query friends_returned() {
     match { $p: Person }
-    return { $p.handle, count { $f: Person, $p knows $f } as n }
+    return { $p.handle, count { $f: Person, $p knows $f } as $n }
 }
 
 --- expect unordered

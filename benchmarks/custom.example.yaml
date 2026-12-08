@@ -15,7 +15,7 @@ scenarios:
       --- query branch: main
       query items() {
           match { $i: Item }
-          return { $i.key as key, $i.val as val }
+          return { $i.key as $key, $i.val as $val }
       }
 run:
 - custom-tiny-read

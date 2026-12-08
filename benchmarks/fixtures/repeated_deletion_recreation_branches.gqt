@@ -25,7 +25,7 @@ query add_temporary($v: I64) { insert Item { key: "temporary", value: $v } }
 --- expect affected: nodes=1 edges=0
 
 --- query branch: recycled
-query cycle_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query cycle_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 {"key":"temporary","value":${cycle}}
@@ -38,7 +38,7 @@ branch delete "recycled"
 --- expect ok
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 --- expect shape

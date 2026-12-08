@@ -30,7 +30,7 @@ edge Knows: Person -> Person {
 --- query
 query nearest_projected($v: Vector(2)) {
     match { let $pop = { match { $p: Person } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
-    return { $p.name, $distance as score }
+    return { $p.name, $distance as $score }
     order { $distance, $distance }
     limit 2
 }
@@ -49,7 +49,7 @@ score: F32
 --- query
 query nearest_projected_default_name($v: Vector(2)) {
     match { let $pop = { match { $p: Person } return { $p } }, from nearest($pop, $p.embedding, $v, k: 1) as $distance }
-    return { $p.name, $distance as _distance }
+    return { $p.name, $distance as $_distance }
     order { $distance, $distance }
     limit 1
 }
@@ -67,7 +67,7 @@ _distance: F32
 --- query
 query bm25_projected($q: String) {
     match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.bio, $q) as $score }
-    return { $p.name, $score as _score }
+    return { $p.name, $score as $_score }
     order { $score desc, $score desc }
     limit 3
 }
@@ -86,7 +86,7 @@ _score: F64
 --- query
 query nearest_projected_no_match($v: Vector(2)) {
     match { let $pop = { match { $p: Person, $p.name = "absent" } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
-    return { $p.name, $distance as score }
+    return { $p.name, $distance as $score }
     order { $distance }
     limit 2
 }
@@ -103,7 +103,7 @@ score: F32
 --- query
 query bm25_projected_no_match($q: String) {
     match { let $pop = { match { $p: Person, $p.name = "absent" } return { $p } }, from bm25($pop, $p.bio, $q) as $score }
-    return { $p.name, $score as score }
+    return { $p.name, $score as $score }
     order { $score desc }
     limit 3
 }
@@ -120,7 +120,7 @@ score: F64
 --- query
 query nearest_projected_without_retrieval($v: Vector(2)) {
     match { $p: Person }
-    return { $p.name, nearest($p.embedding, $v) as score }
+    return { $p.name, nearest($p.embedding, $v) as $score }
     order { $p.name }
     limit 2
 }
@@ -133,7 +133,7 @@ query nearest_projected_without_retrieval($v: Vector(2)) {
 --- query
 query nearest_projected_other_query($v: Vector(2)) {
     match { $p: Person }
-    return { $p.name, nearest($p.embedding, [0.0, 1.0]) as score }
+    return { $p.name, nearest($p.embedding, [0.0, 1.0]) as $score }
     order { nearest($p.embedding, $v) }
     limit 2
 }
@@ -146,7 +146,7 @@ query nearest_projected_other_query($v: Vector(2)) {
 --- query
 query nearest_projected_under_aggregate($v: Vector(2)) {
     match { $p: Person }
-    return { max(nearest($p.embedding, $v)) as best }
+    return { max(nearest($p.embedding, $v)) as $best }
 }
 
 --- params
@@ -156,8 +156,8 @@ query nearest_projected_under_aggregate($v: Vector(2)) {
 
 --- query
 query rrf_projected($q: String, $v: Vector(2)) {
-    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $v, k: 3), bm25($all, $p.bio, $q), k: 60) as $score, $p: Person }
-    return { $p.name, $score as fused }
+    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $v, k: 3), bm25($all, $p.bio, $q), rank_constant: 60) as $score, $p: Person }
+    return { $p.name, $score as $fused }
     order { $score desc, $score }
     limit 3
 }
@@ -176,7 +176,7 @@ fused: F64
 --- query
 query search_projected($q: String) {
     match { $p: Person }
-    return { $p.name, match_terms($p.bio, terms($q, mode: any)) as hit }
+    return { $p.name, match_terms($p.bio, terms($q, mode: any)) as $hit }
 }
 
 --- params
@@ -193,11 +193,11 @@ hit: Bool
 --- query
 query alias_projected_again() {
     match { $p: Person }
-    return { $p.name as s, s as t }
+    return { $p.name as $s, s as $t }
     limit 1
 }
 
---- expect error: Q018: `s` is a bare name, which is not a value in a read: a property is `$x.s`, a parameter `$s`, a string `"s"`; a bare name is a return alias in `order` only
+--- expect error: Q024: `s` is a bare name, which is not a value in a read: a property is `$x.s`, a parameter or a return alias `$s`, a string `"s"`
 
 --- query
 query nearest_projected_through_traversal($v: Vector(2)) {
@@ -205,7 +205,7 @@ query nearest_projected_through_traversal($v: Vector(2)) {
       let $pop = { match { $p: Person, $f: Person, $p knows $f } return { $p, $f } },
       from nearest($pop, $p.embedding, $v, k: 3) as $distance,
     }
-    return { $f.name, $distance as score }
+    return { $f.name, $distance as $score }
     order { $distance, $f.name }
     limit 3
 }

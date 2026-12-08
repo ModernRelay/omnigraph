@@ -21,7 +21,7 @@ node Person {
 --- query
 query tagged_people() {
     match { $p: Person }
-    return { $p, 1 as one, 2.5 as ratio, "x" as tag, true as flag }
+    return { $p, 1 as $one, 2.5 as $ratio, "x" as $tag, true as $flag }
 }
 
 --- expect unordered
@@ -40,8 +40,8 @@ flag: Bool
 query numeric_list_literals() {
     match { $p: Person, $p.name = "alice" }
     return {
-        [1, 2.5] as integer_first,
-        [2.5, 1] as float_first
+        [1, 2.5] as $integer_first,
+        [2.5, 1] as $float_first
     }
 }
 
@@ -58,7 +58,7 @@ result columns [integer_first: [F64], float_first: [F64]]
 --- query
 query empty_list_literal() {
     match { $p: Person, $p.name = "alice" }
-    return { [] as empty }
+    return { [] as $empty }
 }
 
 --- expect error: T7: nothing fixes the element type of this empty list
@@ -66,7 +66,7 @@ query empty_list_literal() {
 --- query
 query incompatible_list_literal() {
     match { $p: Person }
-    return { [1, "x"] as xs }
+    return { [1, "x"] as $xs }
 }
 
 --- expect error: T53: list literal elements must share a compatible scalar type
@@ -74,7 +74,7 @@ query incompatible_list_literal() {
 --- query
 query nested_list_literal() {
     match { $p: Person }
-    return { [[1], [2]] as xs }
+    return { [[1], [2]] as $xs }
 }
 
 --- expect error: T52: nested list literals are not supported

@@ -105,7 +105,7 @@ query tiny_work_budget() { match { $p: Person, $p (knows | likes) $q, $p.name = 
 --- query
 query empty_wildcard_identity() {
     match { $a: Doc, $b: Doc, $a $e:* $b }
-    return { $e.@type as edge_type, $e.@id as edge_id, $e.@src as source, $e.@dst as destination }
+    return { $e.@type as $edge_type, $e.@id as $edge_id, $e.@src as $source, $e.@dst as $destination }
 }
 
 --- expect unordered
@@ -122,7 +122,7 @@ expand $a $b: selection wildcard []
 --- query
 query after_budget_error() {
     match { $p: Person, $p (knows | likes) $q, $p.name = "a" }
-    return { $q.name as destination }
+    return { $q.name as $destination }
 }
 
 --- expect unordered

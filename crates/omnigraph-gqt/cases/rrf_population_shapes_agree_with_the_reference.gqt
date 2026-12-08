@@ -15,7 +15,7 @@ environments:
 --- schema
 node Chunk {
     slug: String @key
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(2) @index
 }
 node Artifact {
@@ -48,7 +48,7 @@ edge ChunkCites: Chunk -> Chunk
 query single_hop($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $a: Artifact, $c chunkOfArtifact $a } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -72,7 +72,7 @@ score: F64
 query filtered_population($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $a: Artifact, $c chunkOfArtifact $a, match_terms($c.text, terms($q1, mode: any)) } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -95,7 +95,7 @@ score: F64
 query multi_hop($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $d: Chunk, $c chunkCites{1,2} $d } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -119,7 +119,7 @@ score: F64
 query multi_hop_min_two($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $d: Chunk, $c chunkCites{2,2} $d } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -142,7 +142,7 @@ score: F64
 query destination_filtered($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $a: Artifact, $c chunkOfArtifact $a, $a.slug = "art-0" } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -164,7 +164,7 @@ score: F64
 query direction_both($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $d: Chunk, $c <chunkCites> $d } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -189,7 +189,7 @@ score: F64
 query direction_in($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $d: Chunk, $d chunkCites $c } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -213,7 +213,7 @@ score: F64
 query several_expands($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, $a: Artifact, $d: Chunk, $c chunkOfArtifact $a, $c chunkCites $d } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -235,7 +235,7 @@ score: F64
 query block_only($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk, not exists { $a: Artifact, $c chunkOfArtifact $a } } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -259,7 +259,7 @@ score: F64
 query ranked_destination($q1: String, $q2: String) {
     match {
       let $pop = { match { $d: Chunk, $c: Chunk, $d chunkCites $c } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }
@@ -283,7 +283,7 @@ score: F64
 query no_traversal($q1: String, $q2: String) {
     match {
       let $pop = { match { $c: Chunk } return { $c } },
-      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), k: 60) as $score,
+      from rrf(bm25($pop, $c.text, $q1), bm25($pop, $c.text, $q2), nearest($pop, $c.embedding, [0.0, 0.0], k: 2), rank_constant: 60) as $score,
     }
     return { $c.slug, $score }
     order { $score desc, $c.slug }

@@ -46,7 +46,7 @@ edge Owns: Person -> Doc
 --- query
 query same_id_edges_have_a_total_order() {
     match { $from: Person, $from $edge:(knows | likes) $to, $from.name = "a" and $edge.@id = "shared" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
     order { $from.name }
     limit 2
 }
@@ -66,7 +66,7 @@ sort tiebreak [$from.@id, $to.@id, $edge.@type, $edge.@id]
 --- query
 query same_id_order_keeps_type_tiebreak() {
     match { $from: Person, $from $edge:(knows | likes) $to, $from.name = "a" and $edge.@id = "shared" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
     order { $edge.@id }
     limit 1
 }
@@ -84,8 +84,8 @@ sort tiebreak [$from.@id, $to.@id, $edge.@type]
 --- query
 query same_id_alias_order_keeps_wildcard_type_tiebreak() {
     match { $from: Person, $to: Person, $from $edge:* $to, $from.name = "a" and $edge.@id = "shared" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
-    order { edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
+    order { $edge_id }
     limit 1
 }
 
@@ -103,7 +103,7 @@ sort tiebreak [$from.@id, $to.@id, $edge.@type]
 --- query
 query union_explicit_one() {
     match { $from: Person, $from (knows | likes){1,1} $to, $from.name = "a" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -117,7 +117,7 @@ destination: String
 --- query
 query wildcard_default() {
     match { $from: Person, $to: Person, $from * $to, $from.name = "a" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -131,7 +131,7 @@ destination: String
 --- query
 query wildcard_explicit_one() {
     match { $from: Person, $to: Person, $from *{1,1} $to, $from.name = "a" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -145,7 +145,7 @@ destination: String
 --- query
 query undirected_union_default() {
     match { $from: Person, $from <knows | likes> $to, $from.name = "e" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -157,7 +157,7 @@ destination: String
 --- query
 query undirected_union_explicit_one() {
     match { $from: Person, $from <knows | likes>{1,1} $to, $from.name = "e" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -169,7 +169,7 @@ destination: String
 --- query
 query undirected_wildcard_default() {
     match { $from: Person, $to: Person, $from <*> $to, $from.name = "e" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -181,7 +181,7 @@ destination: String
 --- query
 query undirected_wildcard_explicit_one() {
     match { $from: Person, $to: Person, $from <*>{1,1} $to, $from.name = "e" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -192,8 +192,8 @@ destination: String
 
 --- query
 query duplicate_members() {
-    match { $from: Person, $from (knows | kNOWS | likes | likes) $to, $from.name = "a" }
-    return { $to.name as destination }
+    match { $from: Person, $from (knows | knows | likes | likes) $to, $from.name = "a" }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -205,9 +205,17 @@ query duplicate_members() {
 destination: String
 
 --- query
+query member_in_another_letter_case() {
+    match { $from: Person, $from (knows | kNOWS) $to }
+    return { $to.name as $destination }
+}
+
+--- expect error: T4: unknown edge type `kNOWS`: a triple writes the edge `Knows` as `knows`
+
+--- query
 query wildcard_mixed_path() {
     match { $from: Person, $to: Person, $from *{3,3} $to, $from.name = "a" }
-    return { $to.name as destination }
+    return { $to.name as $destination }
 }
 
 --- expect unordered
@@ -219,7 +227,7 @@ destination: String
 --- query
 query bound_union_explicit_one() {
     match { $from: Person, $from $edge:(knows | likes){1,1} $to, $from.name = "a" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
 }
 
 --- expect unordered
@@ -236,7 +244,7 @@ edge_id: String
 --- query
 query bound_wildcard_explicit_one() {
     match { $from: Person, $to: Person, $from $edge:*{1,1} $to, $from.name = "a" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
 }
 
 --- expect unordered
@@ -253,7 +261,7 @@ edge_id: String
 --- query
 query bound_undirected_union() {
     match { $from: Person, $from $edge:<knows | likes> $to, $from.name = "a" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
 }
 
 --- expect unordered
@@ -271,7 +279,7 @@ edge_id: String
 --- query
 query bound_undirected_wildcard() {
     match { $from: Person, $to: Person, $from $edge:<*> $to, $from.name = "a" }
-    return { $edge.@type as edge_type, $edge.@id as edge_id }
+    return { $edge.@type as $edge_type, $edge.@id as $edge_id }
 }
 
 --- expect unordered
@@ -289,7 +297,7 @@ edge_id: String
 --- query
 query count_distinct_neighbors() {
     match { $from: Person, $from.name = "a" and count { $to: Person, $from (knows | likes) $to } = 3 }
-    return { $from.name as name }
+    return { $from.name as $name }
 }
 
 --- expect unordered
@@ -301,7 +309,7 @@ name: String
 --- query
 query count_physical_edges() {
     match { $from: Person, $from.name = "a" and count { $to: Person, $from $edge:(knows | likes) $to } = 5 }
-    return { $from.name as name }
+    return { $from.name as $name }
 }
 
 --- expect unordered
@@ -313,7 +321,7 @@ name: String
 --- query
 query exists_mixed_path() {
     match { $from: Person, $from.name = "a" and exists { $to: Person, $from (knows | likes){3,3} $to } }
-    return { $from.name as name }
+    return { $from.name as $name }
 }
 
 --- expect unordered
@@ -325,7 +333,7 @@ name: String
 --- query
 query not_mixed_path() {
     match { $from: Person, $from.name = "a" and not exists { $to: Person, $from (knows | likes){4,4} $to } }
-    return { $from.name as name }
+    return { $from.name as $name }
 }
 
 --- expect unordered
@@ -343,7 +351,7 @@ query huge_finite_bound_before_selection() {
         $b (knows | likes) $c,
         $a.name = "a" and $b.name = "b",
     }
-    return { $c.name as destination }
+    return { $c.name as $destination }
 }
 
 --- expect unordered
@@ -356,7 +364,7 @@ destination: String
 --- query
 query named_type_count_preserves_parallel_edges() {
     match { $a: Person, $a $e:knows $b, $a.name = "a" }
-    return { count($e.@type) as total }
+    return { count($e.@type) as $total }
 }
 --- expect unordered
 {"total":4}
@@ -366,7 +374,7 @@ total: I64
 --- query
 query type_filter_selects_one_member() {
     match { $a: Person, $a $e:(knows | likes) $b, $a.name = "a" and $e.@type = "Likes" }
-    return { $b.name as destination, $e.@id as edge_id }
+    return { $b.name as $destination, $e.@id as $edge_id }
 }
 --- expect unordered
 {"destination":"b","edge_id":"shared"}
@@ -377,7 +385,7 @@ edge_id: String
 --- query
 query group_by_concrete_type() {
     match { $a: Person, $a $e:(knows | likes) $b, $a.name = "a" }
-    return { $e.@type as kind, count($e.@id) as total }
+    return { $e.@type as $kind, count($e.@id) as $total }
 }
 --- expect unordered
 {"kind":"Knows","total":4}
@@ -389,7 +397,7 @@ total: I64
 --- query
 query type_metadata_inside_count_block() {
     match { $a: Person, $a.name = "a" and count($e.@type) { $b: Person, $a $e:(knows | likes) $b, $e.@type = "Likes" } = 1 }
-    return { $a.name as name }
+    return { $a.name as $name }
 }
 --- expect unordered
 {"name":"a"}
@@ -399,7 +407,7 @@ name: String
 --- query
 query undirected_recursive_alternation() {
     match { $a: Person, $b: Person, $a <knows | likes>{1,3} $b, $a.name = "e" }
-    return { $b.name as destination }
+    return { $b.name as $destination }
 }
 --- expect unordered
 {"destination":"d"}
@@ -414,7 +422,7 @@ expand $a $b: selection alternation [Knows both, Likes both]
 --- query
 query undirected_recursive_wildcard() {
     match { $a: Person, $b: Person, $a <*>{2,3} $b, $a.name = "e" }
-    return { $b.name as destination }
+    return { $b.name as $destination }
 }
 --- expect unordered
 {"destination":"b"}
@@ -428,7 +436,7 @@ expand $a $b: selection wildcard [Knows both, Likes both]
 --- query
 query source_cycle_without_self_loop() {
     match { $a: Person, $a (knows | likes){1,3} $b, $a.name = "b" }
-    return { $b.name as destination }
+    return { $b.name as $destination }
 }
 --- expect unordered
 {"destination":"a"}
@@ -441,7 +449,7 @@ destination: String
 --- query
 query named_unprojected_type_order() {
     match { $a: Person, $a $e:knows $b, $a.name = "a" }
-    return { $b.name as destination }
+    return { $b.name as $destination }
     order { $e.@type }
     limit 1
 }
@@ -455,7 +463,7 @@ sort tiebreak [$a.@id, $b.@id, $e.@id]
 --- query
 query singleton_selection_type_order() {
     match { $a: Person, $a $e:(knows | knows) $b, $a.name = "a" }
-    return { $b.name as destination }
+    return { $b.name as $destination }
     order { $e.@type }
     limit 1
 }
@@ -469,8 +477,8 @@ sort tiebreak [$a.@id, $b.@id, $e.@type, $e.@id]
 --- query
 query named_aliased_type_order() {
     match { $a: Person, $a $e:knows $b, $a.name = "a" }
-    return { $e.@type as kind, $b.name as destination }
-    order { kind }
+    return { $e.@type as $kind, $b.name as $destination }
+    order { $kind }
     limit 1
 }
 --- expect ordered
@@ -484,7 +492,7 @@ sort tiebreak [$a.@id, $b.@id, $e.@id]
 --- query
 query named_constant_only_order() {
     match { $a: Person, $a $e:knows $b, $a.name = "a" }
-    return { $e.@type as kind }
+    return { $e.@type as $kind }
     order { $e.@type }
     limit 1
 }
@@ -498,7 +506,7 @@ sort no tiebreak
 --- query
 query named_type_aggregate_order() {
     match { $a: Person, $a $e:knows $b, $a.name = "a" }
-    return { count($e.@type) as total }
+    return { count($e.@type) as $total }
     order { count($e.@type) }
     limit 1
 }

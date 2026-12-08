@@ -64,7 +64,7 @@ branch merge b0 into main
 --- expect error: branch-merge retained validation key bytes
 
 --- query
-query docs_after_refusal() { match { $d: Doc } return { count($d) as n } }
+query docs_after_refusal() { match { $d: Doc } return { count($d) as $n } }
 --- expect unordered
 {"n": 1}
 --- expect shape
@@ -83,7 +83,7 @@ branch merge b0 into main
 --- expect outcome: merged
 
 --- query
-query docs_after_stages() { match { $d: Doc } return { count($d) as n } }
+query docs_after_stages() { match { $d: Doc } return { count($d) as $n } }
 --- expect unordered
 {"n": 4}
 --- expect shape

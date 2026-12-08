@@ -51,7 +51,7 @@ edge InGroup: Cell -> Group
 --- query
 query cancellation_total_stays_one() {
     match { $g: Group, $g.name = "cancel" and sum($c.signed) { $c: Cell, $c inGroup $g } = 1 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 {"group_name":"cancel"}
@@ -65,7 +65,7 @@ cast 1: I64 -> F64
 --- query
 query single_sum_rounds_before_comparison() {
     match { $g: Group, $g.name = "single" and sum($c.signed) { $c: Cell, $c inGroup $g } > 9007199254740992 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 --- expect shape
@@ -79,7 +79,7 @@ no cast sum($c.signed)
 query overflow_order_a_rounds_final_total() {
     match { $g: Group, $g.name = "overflow_a"
       and sum($c.signed) { $c: Cell, $c inGroup $g } > 9223372036854775806 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 --- expect shape
@@ -92,7 +92,7 @@ cast 9223372036854775806: I64 -> F64
 query overflow_order_b_rounds_final_total() {
     match { $g: Group, $g.name = "overflow_b"
       and sum($c.signed) { $c: Cell, $c inGroup $g } > 9223372036854775806 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 --- expect shape
@@ -105,7 +105,7 @@ cast 9223372036854775806: I64 -> F64
 query unsigned_sum_rounds_once() {
     match { $g: Group, $g.name = "unsigned_sum"
       and sum($c.unsigned) { $c: Cell, $c inGroup $g } > 9223372036854775807 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 {"group_name":"unsigned_sum"}
@@ -118,7 +118,7 @@ cast 9223372036854775807: I64 -> F64
 --- query
 query unsigned_min_retains_exact_value($bound: I64) {
     match { $g: Group, $g.name = "unsigned_boundary" and min($c.unsigned) { $c: Cell, $c inGroup $g } > $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":9223372036854775807}
@@ -134,7 +134,7 @@ cast $bound: I64 -> exact_integer
 --- query
 query unsigned_max_retains_exact_value($bound: I64) {
     match { $g: Group, $g.name = "unsigned_boundary" and max($c.unsigned) { $c: Cell, $c inGroup $g } > $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":9223372036854775807}
@@ -150,7 +150,7 @@ cast $bound: I64 -> exact_integer
 --- query
 query integer_max_widens_for_a_float_literal() {
     match { $g: Group, $g.name = "single" and max($c.signed) { $c: Cell, $c inGroup $g } > 9007199254740992.0 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 --- expect shape
@@ -163,7 +163,7 @@ no cast 9007199254740992.0
 --- query
 query integer_max_widens_for_declared_float($bound: F64) {
     match { $g: Group, $g.name = "single" and max($c.signed) { $c: Cell, $c inGroup $g } > $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":9007199254740992.0}
@@ -179,7 +179,7 @@ no cast $bound
 --- query
 query integer_avg_divides_an_exact_total() {
     match { $g: Group, $g.name = "cancel" and avg($c.signed) { $c: Cell, $c inGroup $g } = 0.5 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 {"group_name":"cancel"}
@@ -193,7 +193,7 @@ no cast 0.5
 --- query
 query empty_sum_stays_null() {
     match { $g: Group, $g.name = "empty" and sum($c.signed) { $c: Cell, $c inGroup $g } >= 0 }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- expect unordered
 --- expect shape
@@ -205,7 +205,7 @@ type sum($c.signed): F64?
 --- query
 query integer_max_keeps_declared_float_domain_for_second_value($bound: F64) {
     match { $g: Group, $g.name = "single" and max($c.signed) { $c: Cell, $c inGroup $g } > $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":2.5}
@@ -221,7 +221,7 @@ no cast $bound
 --- query
 query row_count_f64_bound_0($bound: F64) {
     match { $g: Group, count { $c: Cell, $c inGroup $g } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":2.0}
@@ -241,7 +241,7 @@ no cast $bound
 --- query
 query row_count_f64_bound_1($bound: F64) {
     match { $g: Group, count { $c: Cell, $c inGroup $g } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":3.0}
@@ -260,7 +260,7 @@ no cast $bound
 --- query
 query row_count_u64_bound_0($bound: U64) {
     match { $g: Group, count { $c: Cell, $c inGroup $g } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":2}
@@ -280,7 +280,7 @@ cast $bound: U64 -> exact_integer
 --- query
 query row_count_u64_bound_1($bound: U64) {
     match { $g: Group, count { $c: Cell, $c inGroup $g } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":3}
@@ -299,7 +299,7 @@ cast $bound: U64 -> exact_integer
 --- query
 query null_unsigned_row_count_bound_satisfies_nothing($bound: U64?) {
     match { $g: Group, count { $c: Cell, $c inGroup $g } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":null}
@@ -314,7 +314,7 @@ cast $bound: U64? -> exact_integer?
 --- query
 query filtered_row_count_uses_the_same_float_comparison($bound: F64) {
     match { $g: Group, count { $c: Cell, $c inGroup $g, $c.signed > 0 } >= $bound }
-    return { $g.name as group_name }
+    return { $g.name as $group_name }
 }
 --- params
 {"bound":2.0}

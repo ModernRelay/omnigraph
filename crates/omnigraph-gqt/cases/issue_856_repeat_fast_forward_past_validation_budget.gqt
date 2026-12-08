@@ -38,7 +38,7 @@ branch merge b0 into main
 --- expect outcome: fast_forward
 
 --- query branch: main
-query main_docs() { match { $d: Doc } return { count($d) as n } }
+query main_docs() { match { $d: Doc } return { count($d) as $n } }
 --- expect unordered
 {"n": 3}
 --- expect shape

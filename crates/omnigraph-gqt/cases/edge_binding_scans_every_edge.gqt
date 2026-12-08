@@ -64,7 +64,7 @@ k.@dst: String
 --- query
 query counted() {
     match { $k: Knows }
-    return { count($k.@src) as edges, count(distinct $k.@src) as sources }
+    return { count($k.@src) as $edges, count(distinct $k.@src) as $sources }
 }
 
 --- expect unordered

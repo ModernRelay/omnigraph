@@ -42,7 +42,7 @@ node S {
 --- query
 query case_mapping() {
     match { $x: S }
-    return { $x.k, lower($x.s) as lo, upper($x.s) as up, length(lower($x.s)) as lo_len, length(upper($x.s)) as up_len }
+    return { $x.k, lower($x.s) as $lo, upper($x.s) as $up, length(lower($x.s)) as $lo_len, length(upper($x.s)) as $up_len }
 }
 
 --- expect unordered
@@ -68,7 +68,7 @@ up_len: I64?
 --- query
 query trimming() {
     match { $x: S }
-    return { $x.k, trim($x.s) as t, ltrim($x.s) as lt, rtrim($x.s) as rt, length(trim($x.s)) as t_len }
+    return { $x.k, trim($x.s) as $t, ltrim($x.s) as $lt, rtrim($x.s) as $rt, length(trim($x.s)) as $t_len }
 }
 
 --- expect unordered
@@ -96,18 +96,18 @@ query lengths_and_windows() {
     match { $x: S }
     return {
         $x.k,
-        length($x.s) as len,
-        left($x.s, 2) as l2,
-        right($x.s, 2) as r2,
-        left($x.s, 0) as l0,
-        left($x.s, 100) as l100,
-        right($x.s, 100) as r100,
-        substring($x.s, 2, 3) as s23,
-        substring($x.s, 0, 3) as s03,
-        substring($x.s, -2, 5) as sm25,
-        substring($x.s, 5, 100) as s5,
-        substring($x.s, 100, 2) as s100,
-        substring($x.s, 3, 0) as s30
+        length($x.s) as $len,
+        left($x.s, 2) as $l2,
+        right($x.s, 2) as $r2,
+        left($x.s, 0) as $l0,
+        left($x.s, 100) as $l100,
+        right($x.s, 100) as $r100,
+        substring($x.s, 2, 3) as $s23,
+        substring($x.s, 0, 3) as $s03,
+        substring($x.s, -2, 5) as $sm25,
+        substring($x.s, 5, 100) as $s5,
+        substring($x.s, 100, 2) as $s100,
+        substring($x.s, 3, 0) as $s30
     }
 }
 
@@ -144,14 +144,14 @@ query null_in_every_position() {
     match { $x: S, $x.k in ["nulls", "nulln", "ascii"] }
     return {
         $x.k,
-        left($x.s, $x.n) as l,
-        right($x.s, $x.n) as r,
-        substring($x.s, $x.n, 2) as s_start,
-        substring($x.s, 1, $x.n) as s_len,
-        substring("abcdef", $x.n, $x.n) as s_both,
-        lower($x.s) as lo,
-        trim($x.s) as t,
-        length($x.s) as len
+        left($x.s, $x.n) as $l,
+        right($x.s, $x.n) as $r,
+        substring($x.s, $x.n, 2) as $s_start,
+        substring($x.s, 1, $x.n) as $s_len,
+        substring("abcdef", $x.n, $x.n) as $s_both,
+        lower($x.s) as $lo,
+        trim($x.s) as $t,
+        length($x.s) as $len
     }
 }
 
@@ -173,21 +173,21 @@ len: I64?
 
 --- query
 query left_negative_count() {
-    match { $x: S } return { $x.k, left($x.s, $x.n) as l }
+    match { $x: S } return { $x.k, left($x.s, $x.n) as $l }
 }
 
 --- expect error: E5
 
 --- query
 query right_negative_count() {
-    match { $x: S } return { $x.k, right($x.s, $x.n) as r }
+    match { $x: S } return { $x.k, right($x.s, $x.n) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query substring_negative_length() {
-    match { $x: S } return { $x.k, substring($x.s, 1, $x.n) as s }
+    match { $x: S } return { $x.k, substring($x.s, 1, $x.n) as $s }
 }
 
 --- expect error: E5
@@ -215,7 +215,7 @@ x.k: String
 --- query
 query guard_inside_if() {
     match { $x: S }
-    return { $x.k, if($x.n >= 0, right($x.s, $x.n), "") as r }
+    return { $x.k, if($x.n >= 0, right($x.s, $x.n), "") as $r }
 }
 
 --- expect unordered
@@ -237,21 +237,21 @@ r: String
 
 --- query
 query length_over_a_list() {
-    match { $x: S } return { length($x.tags) as n }
+    match { $x: S } return { length($x.tags) as $n }
 }
 
 --- expect error: T7: `length` counts a String's characters; a list's elements are `size`
 
 --- query
 query lower_over_a_number() {
-    match { $x: S } return { lower($x.n) as v }
+    match { $x: S } return { lower($x.n) as $v }
 }
 
 --- expect error: T7: `lower` takes a String, got I64?
 
 --- query
 query left_with_a_float_count() {
-    match { $x: S } return { left($x.s, 1.5) as v }
+    match { $x: S } return { left($x.s, 1.5) as $v }
 }
 
 --- expect error: T7: `left`'s count is an I64, I32 or U32, got F64

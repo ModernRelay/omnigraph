@@ -8402,11 +8402,11 @@ load csv "row_limit.csv" into node:Text mode overwrite header
 --- expect ok
 
 --- query
-query overwrite_has_no_row_cap() { match { $n: Text } return { count($n) as n } }
+query overwrite_has_no_row_cap() { match { $n: Text } return { count($n) as $count } }
 --- expect unordered
-{"n":8194}
+{"count":8194}
 --- expect shape
-n: I64
+count: I64
 
 --- csv wide_counters.csv
 id
@@ -28423,8 +28423,8 @@ load write: overwrite fragments
 load executed: partitions 1 rows 20000
 
 --- query
-query per_batch_bound_admits_the_whole_input() { match { $n: Counter } return { count($n) as n } }
+query per_batch_bound_admits_the_whole_input() { match { $n: Counter } return { count($n) as $count } }
 --- expect unordered
-{"n":20000}
+{"count":20000}
 --- expect shape
-n: I64
+count: I64

@@ -55,7 +55,7 @@ result columns [p.name: String, f: Person]
 --- query
 query friends_per_person() {
     match { $p: Person, $p knows $f }
-    return { $p, count($f) as friends }
+    return { $p, count($f) as $friends }
 }
 
 --- expect unordered

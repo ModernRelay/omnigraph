@@ -34,10 +34,10 @@
 //! its rows fail in different ways ([`refused_in_two_ways`]).
 //!
 //! The metamorphic layer reruns each read rewritten to an equal one: a
-//! tautology conjoined to its `where`, its top-level conjuncts reversed
-//! when none can fail, the read respelled with the admitted non-canonical
-//! spellings (`case`, `||`, `<>`, single quotes and another letter case,
-//! by `arbitrary::respell_spellings` from the parse tree), and an `rrf`'s
+//! tautology conjoined to its tests, its top-level conjuncts reversed
+//! when none can fail, the read respelled with the admitted second
+//! spelling (`case`, by `arbitrary::respell_spellings` from the parse
+//! tree), and an `rrf`'s
 //! arms swapped with their weights (the fusion is invariant under
 //! permuting its arms).
 //!
@@ -312,7 +312,7 @@ fn rrf_arms_swapped(source: &str) -> Option<String> {
     let inner = &source[start..end];
     let split = inner.find(", bm25(")?;
     let (first, rest) = (&inner[..split], &inner[split + 2..]);
-    let tail_at = rest.find(", k: ")?;
+    let tail_at = rest.find(", rank_constant: ")?;
     let (second, tail) = (&rest[..tail_at], &rest[tail_at..]);
     let tail = match tail.split_once(", weights: [") {
         Some((k, weights)) => {
@@ -455,10 +455,11 @@ async fn check(sample: &Sample) -> Result<(), String> {
     if let Some(reversed) = rewritten(source, "", true) {
         judge(&session, sample, &reversed, "conjuncts reversed").await?;
     }
-    // The admitted spellings (`case`, `||`, `<>`, single quotes, another
-    // letter case) parse to their canonical forms' trees, so the respelled
-    // read answers as the reference does for the canonical one.
-    let (respelled, written) = respell_spellings(source, spelling_seed(source), &Spelling::ALL);
+    // The admitted second spelling (`case`) parses to its canonical form's
+    // tree, so the respelled read answers as the reference does for the
+    // canonical one.
+    let (respelled, written) =
+        respell_spellings(source, spelling_seed(source), &Spelling::ADMITTED);
     if !written.is_empty() {
         RESPELLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         judge(&session, sample, &respelled, "respelled").await?;
@@ -501,7 +502,7 @@ fn run_law(cases: u32) {
 }
 
 /// Generated reads of the placement law (the GQ 3 RFC, section 2): a
-/// `where` of two to five conjuncts that mix pure ones with ones that can
+/// run of two to five tests that mix pure ones with ones that can
 /// fail, in every written position, after elements that can fail.
 const PLACEMENT_CASES: u32 = 64;
 const PLACEMENT_NIGHTLY: u32 = 2_000;
@@ -588,7 +589,7 @@ fn run_placement_law(cases: u32) {
     eprintln!("{nonempty} of {total} generated placement reads returned a row");
 }
 
-/// The placement law: a `where`'s conjuncts before the first one that can
+/// The placement law: a run of tests' conjuncts before the first one that can
 /// fail move freely, that one and every one after it filter in written
 /// order above every element, and nothing moves below an element that can
 /// fail. The engine must answer each generated read as the reference does,
@@ -643,25 +644,25 @@ fn min_and_max_over_both_zeros_follow_the_fixed_value_order() {
     };
     let reads = [
         (
-            "query q() { match { $p: P } return { $p.g, min($p.s) as mn, max($p.s) as mx, min($p.t) as tn, max($p.t) as tx } }",
+            "query q() { match { $p: P } return { $p.g, min($p.s) as $mn, max($p.s) as $mx, min($p.t) as $tn, max($p.t) as $tx } }",
             vec![
                 with(serde_json::json!({"p.g": "x"})),
                 with(serde_json::json!({"p.g": "y"})),
             ],
         ),
         (
-            "query q() { match { $p: P } return { min($p.s) as mn, max($p.s) as mx, min($p.t) as tn, max($p.t) as tx } }",
+            "query q() { match { $p: P } return { min($p.s) as $mn, max($p.s) as $mx, min($p.t) as $tn, max($p.t) as $tx } }",
             vec![zeros.clone()],
         ),
         (
-            "query q() { match { $p: P, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, min($o.s) { $o: P, $o.g = $p.g } as mn, max($o.s) { $o: P, $o.g = $p.g } as mx, min($o.t) { $o: P, $o.g = $p.g } as tn, max($o.t) { $o: P, $o.g = $p.g } as tx } }",
+            "query q() { match { $p: P, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, min($o.s) { $o: P, $o.g = $p.g } as $mn, max($o.s) { $o: P, $o.g = $p.g } as $mx, min($o.t) { $o: P, $o.g = $p.g } as $tn, max($o.t) { $o: P, $o.g = $p.g } as $tx } }",
             vec![
                 with(serde_json::json!({"p.k": "a"})),
                 with(serde_json::json!({"p.k": "c"})),
             ],
         ),
         (
-            "query q() { match { $p: P, let $m = min($o.s) { $o: P, $o.g = $p.g }, let $n = max($o.t) { $o: P, $o.g = $p.g }, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, $m as mn, $n as tx } }",
+            "query q() { match { $p: P, let $m = min($o.s) { $o: P, $o.g = $p.g }, let $n = max($o.t) { $o: P, $o.g = $p.g }, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, $m as $mn, $n as $tx } }",
             vec![
                 serde_json::json!({"p.k": "a", "mn": -0.0, "tx": 0.0}),
                 serde_json::json!({"p.k": "c", "mn": -0.0, "tx": 0.0}),
@@ -719,7 +720,7 @@ fn min_and_max_over_both_zeros_follow_the_fixed_value_order() {
 fn limit_zero_evaluates_a_return_item_that_can_fail() {
     let schema = "node A {\n    k: String @key\n    p: I32?\n}\n";
     let seed = r#"{"type":"A","data":{"k":"a","p":0}}"#;
-    let source = "query q() { match { $n1: A } return { (1 / $n1.p) as c0 } limit 0 }";
+    let source = "query q() { match { $n1: A } return { (1 / $n1.p) as $c0 } limit 0 }";
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let db = Omnigraph::init(dir.path().to_str().unwrap(), schema)
@@ -747,7 +748,7 @@ fn limit_zero_evaluates_a_return_item_that_can_fail() {
 
 /// The shrunk case of a defect the placement law found, which predated it:
 /// after a correlated `union`, a triple from the union's binding and an
-/// `optional` over its destination whose own `where` can fail, the engine
+/// `optional` over its destination whose own test can fail, the engine
 /// refused its own rows (`$n6.__id` held nulls against its non-null type)
 /// where the reference returns none. The shaper placed a triple from a
 /// correlated read's column after every `optional`, so the `optional` bound
@@ -796,9 +797,9 @@ edge Rel2: B -> A
 {"edge":"Rel2","from":"e","to":"d","data":{}}
 {"edge":"Rel2","from":"c","to":"b","data":{}}"#;
     let source = r#"query q() {
-  match { $n1: A, from union({ match { $n3: B, $n3 $k2:rel2 $n1, ($n3.p0 >= $n1.p0) } return { $n3 as u4 } }, { match { $n5: B, if(false, true, true) } return { $n5 as u4 } }), $u4 rel2 $n6, optional { $n7: C, $n7 rel1 $n6, ((1 % $n7.p1) = 0) }, if(($n7.p1 != 0), (((-1) / $n7.p1) > 2), false) and (($n7.p1 * 2147483647) > 10) and ($u4.p0 >= (-7)) and ($n7.p1 < 10) }
-  return { (coalesce(datetime("2023-12-31T23:59:59Z"), datetime("2024-01-01T00:00:00Z")) >= datetime("2023-12-31T23:59:59Z")) as c0 }
-  order { c0 desc }
+  match { $n1: A, from union({ match { $n3: B, $n3 $k2:rel2 $n1, ($n3.p0 >= $n1.p0) } return { $n3 as $u4 } }, { match { $n5: B, if(false, true, true) } return { $n5 as $u4 } }), $u4 rel2 $n6, optional { $n7: C, $n7 rel1 $n6, ((1 % $n7.p1) = 0) }, if(($n7.p1 != 0), (((-1) / $n7.p1) > 2), false) and (($n7.p1 * 2147483647) > 10) and ($u4.p0 >= (-7)) and ($n7.p1 < 10) }
+  return { (coalesce(datetime("2023-12-31T23:59:59Z"), datetime("2024-01-01T00:00:00Z")) >= datetime("2023-12-31T23:59:59Z")) as $c0 }
+  order { $c0 desc }
   limit 3
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -849,8 +850,8 @@ edge Rel0: A -> A
 {"type":"A","data":{"k":"b","p0":0}}
 {"edge":"Rel0","from":"a","to":"b","data":{}}"#;
     let source = r#"query q() {
-  match { $n1: A, from { match { $m: A, $n1 rel0 $m } return { $m } order { $m.k } limit 5 }, $m rel0 $x, from { match { $y: A, $n1 rel0{1,2} $y } return { sum((10 / $y.p0)) as s } }, $n1.k = "a" }
-  return { $n1.k as c0 }
+  match { $n1: A, from { match { $m: A, $n1 rel0 $m } return { $m } order { $m.k } limit 5 }, $m rel0 $x, from { match { $y: A, $n1 rel0{1,2} $y } return { sum((10 / $y.p0)) as $s } }, $n1.k = "a" }
+  return { $n1.k as $c0 }
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -888,13 +889,13 @@ edge Rel0: A -> A
 fn a_zero_cosine_query_vector_is_refused_over_an_empty_population() {
     let schema = r#"node A {
     k: String @key
-    v: Vector(3, distance = "cosine")?
-    t: String? @index(fulltext, analyzer = "english_v1")
+    v: Vector(3, distance: cosine)?
+    t: String? @index(fulltext, analyzer: english_v1)
 }
 "#;
     let source = r#"query q($qv: Vector(3)) {
-  match { let $pop = { match { $d: A, false } return { $d } }, from rrf(nearest($pop, $d.v, $qv, k: 1), bm25($pop, $d.t, "graph"), k: 1) as $s }
-  return { 0 as c0 }
+  match { let $pop = { match { $d: A, false } return { $d } }, from rrf(nearest($pop, $d.v, $qv, k: 1), bm25($pop, $d.t, "graph"), rank_constant: 1) as $s }
+  return { 0 as $c0 }
 }"#;
     let params: ParamMap = [(
         "qv".to_string(),
@@ -938,8 +939,8 @@ fn an_uncorrelated_from_that_can_fail_runs_beside_an_empty_triple() {
     let schema = "node A {\n    k: String @key\n    t: String?\n}\nedge Rel0: A -> A\n";
     let seed = r#"{"type":"A","data":{"k":"a"}}"#;
     let source = r#"query q($z: I64) {
-  match { from { match { $g: A, ((1 / $z) > 0) } return { $g.t as t, count($g) as n } }, $a: A, $a rel0 $b }
-  return { $a.k as c0 }
+  match { from { match { $g: A, ((1 / $z) > 0) } return { $g.t as $t, count($g) as $n } }, $a: A, $a rel0 $b }
+  return { $a.k as $c0 }
 }"#;
     let params: ParamMap = [(
         "z".to_string(),
@@ -983,7 +984,7 @@ fn a_let_block_that_can_fail_runs_before_a_later_empty_triple() {
 {"edge":"Rel1","from":"a","to":"a","data":{}}"#;
     let source = r#"query q() {
   match { $a: A, let $s = (sum((1 / $b.z)) { $b: A, $a rel1 $b }), $a rel0 $c }
-  return { $s as c0 }
+  return { $s as $c0 }
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1025,7 +1026,7 @@ fn a_return_block_that_can_fail_runs_on_the_rows_the_where_keeps() {
 {"edge":"Rel0","from":"a","to":"a","data":{}}"#;
     let source = r#"query q() {
   match { $a: A, ($a.k = "b") }
-  return { (count { $b: A, $a rel0 $b, ((1 / $a.z) > 0) }) as c0 }
+  return { (count { $b: A, $a rel0 $b, ((1 / $a.z) > 0) }) as $c0 }
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1066,7 +1067,7 @@ fn an_argument_of_another_kind_is_refused_by_every_reader() {
     let schema = "node A { k: String @key p: I64? }";
     let seed = "{\"type\":\"A\",\"data\":{\"k\":\"a\",\"p\":1}}\n\
                 {\"type\":\"A\",\"data\":{\"k\":\"b\",\"p\":2}}";
-    let source = "query q($n: I64) { match { $x: A, $x.p = $n } return { $x.k as k } }";
+    let source = "query q($n: I64) { match { $x: A, $x.p = $n } return { $x.k as $k } }";
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let db = Omnigraph::init(dir.path().to_str().unwrap(), schema)

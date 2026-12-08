@@ -99,7 +99,7 @@ query delete_disjoint_negated_disjuncts() {
 --- query
 query survivors() {
     match { $i: Item }
-    return { count($i) as n }
+    return { count($i) as $n }
 }
 
 --- expect unordered

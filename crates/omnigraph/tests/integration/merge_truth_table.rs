@@ -572,7 +572,7 @@ fn build_case(left: OpVariant, right: OpVariant) -> MergeCase {
             DeleteAlice,
             InsertAliceCarol,
             conflict(MergeConflictKind::OrphanEdge, "edge:Knows", None),
-            "delete Alice on left races edge that needs Alice as src",
+            "delete Alice on left races edge that needs Alice as $src",
         ),
         (RemoveNode, RemoveEdge) => mk(
             DeleteAlice,

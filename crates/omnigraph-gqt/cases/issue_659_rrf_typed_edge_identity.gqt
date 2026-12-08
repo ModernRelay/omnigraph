@@ -14,7 +14,7 @@ environments:
 --- schema
 node Person {
     name: String @key
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
 }
 edge Knows: Person -> Person
 edge Likes: Person -> Person
@@ -29,11 +29,11 @@ edge Likes: Person -> Person
 query fused_types() {
     match {
       let $all = { match { $p: Person } return { $p } },
-      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), rank_constant: 60) as $score,
       $p: Person,
       $p $e:(likes | knows) $q,
     }
-    return { $e.@type as edge_type, $e.@id as edge_id }
+    return { $e.@type as $edge_type, $e.@id as $edge_id }
     order { $score desc }
     limit 2
 }
@@ -55,11 +55,11 @@ sort tiebreak [$p, $q, $e.@type, $e.@id]
 query fused_type_page() {
     match {
       let $all = { match { $p: Person } return { $p } },
-      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), rank_constant: 60) as $score,
       $p: Person,
       $p $e:(likes | knows) $q,
     }
-    return { $e.@type as edge_type, $e.@id as edge_id }
+    return { $e.@type as $edge_type, $e.@id as $edge_id }
     order { $score desc }
     limit 1
 }
@@ -75,12 +75,12 @@ edge_id: String
 query fused_wildcard_type_page() {
     match {
       let $all = { match { $p: Person } return { $p } },
-      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $p.text, "needle"), bm25($all, $p.text, "hay"), rank_constant: 60) as $score,
       $p: Person,
       $q: Person,
       $p $e:* $q,
     }
-    return { $e.@type as edge_type, $e.@id as edge_id }
+    return { $e.@type as $edge_type, $e.@id as $edge_id }
     order { $score desc }
     limit 1
 }

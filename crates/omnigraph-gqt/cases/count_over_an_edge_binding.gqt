@@ -30,7 +30,7 @@ edge Likes: Person -> Person
 --- query
 query edges_of_a() {
     match { $p: Person, $q: Person, $p $k:knows $q, $p.handle = "a" }
-    return { count($k) as n }
+    return { count($k) as $n }
 }
 
 --- expect unordered
@@ -42,7 +42,7 @@ n: I64
 --- query
 query distinct_edges() {
     match { $p: Person, $q: Person, $p $k:knows $q }
-    return { count(distinct $k) as n }
+    return { count(distinct $k) as $n }
 }
 
 --- expect unordered
@@ -54,7 +54,7 @@ n: I64
 --- query
 query edges_per_person() {
     match { $p: Person, $q: Person, $p $k:knows $q }
-    return { $p.handle, count($k) as n }
+    return { $p.handle, count($k) as $n }
 }
 
 --- expect unordered
@@ -68,7 +68,7 @@ n: I64
 --- query
 query edges_of_two_types() {
     match { $p: Person, $q: Person, $p $k:(knows | likes) $q }
-    return { count($k) as n, count(distinct $k) as d }
+    return { count($k) as $n, count(distinct $k) as $d }
 }
 
 --- expect unordered

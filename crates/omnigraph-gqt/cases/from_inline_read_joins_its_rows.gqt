@@ -63,7 +63,7 @@ p.handle: String
 c.slug: String
 
 --- query
-query from_alias() { match { from { match { $p: Person, $p.age > 20 } return { $p, $p.city as town } }, $town = "London" } return { $p.handle, $town } }
+query from_alias() { match { from { match { $p: Person, $p.age > 20 } return { $p, $p.city as $town } }, $town = "London" } return { $p.handle, $town } }
 
 --- expect unordered
 {"p.handle":"ada","town":"London"}
@@ -133,7 +133,7 @@ q.handle: String
 query from_grouped_with_a_block_in_its_where() {
     match {
         $p: Person,
-        from { match { $q: Person, $p knows $q, exists { $g: Person, $q knows $g } } return { count($q) as n } },
+        from { match { $q: Person, $p knows $q, exists { $g: Person, $q knows $g } } return { count($q) as $n } },
     }
     return { $p.handle, $n }
 }
@@ -150,7 +150,7 @@ n: I64?
 
 --- query
 query from_over_a_grouped_read() {
-    match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } } }
+    match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } } }
     return { $c.slug, $n }
 }
 
@@ -164,7 +164,7 @@ n: I64?
 
 --- query
 query from_distinct() {
-    match { from { match { $p: Person } return distinct { $p.city as town } } }
+    match { from { match { $p: Person } return distinct { $p.city as $town } } }
     return { $town }
 }
 
@@ -217,7 +217,7 @@ p.handle: String
 
 --- query
 query friends_per_person() {
-    match { $p: Person, from { match { $q: Person, $p knows $q } return { count($q) as friends } } }
+    match { $p: Person, from { match { $q: Person, $p knows $q } return { count($q) as $friends } } }
     return { $p.handle, $friends }
 }
 
@@ -236,7 +236,7 @@ query friends_per_acquaintance() {
     match {
         $p: Person,
         $p knows $x,
-        from { match { $q: Person, $p knows $q } return { count($q) as friends } },
+        from { match { $q: Person, $p knows $q } return { count($q) as $friends } },
     }
     return { $p.handle, $x.handle, $friends }
 }
@@ -273,7 +273,7 @@ p.handle: String
 query oldest_friend() {
     match {
         $p: Person,
-        from { match { $q: Person, $p knows $q } return { $q, $q.age as age } order { $q.age desc } limit 1 },
+        from { match { $q: Person, $p knows $q } return { $q, $q.age as $age } order { $q.age desc } limit 1 },
     }
     return { $p.handle, $q.handle, $age }
 }
@@ -291,7 +291,7 @@ age: I32?
 query staff_per_company() {
     match {
         $c: Company,
-        from { match { $p: Person, $p worksAt $c } return { $p.city as town, count($p) as n } },
+        from { match { $p: Person, $p worksAt $c } return { $p.city as $town, count($p) as $n } },
     }
     return { $c.slug, $town, $n }
 }

@@ -64,7 +64,7 @@ load csv "items.csv" into node:Item mode overwrite header
 --- expect error: query_memory_bytes: actual 72525, limit 72524
 
 --- query
-query unchanged() { match { $i: Item } return { count($i) as n } }
+query unchanged() { match { $i: Item } return { count($i) as $n } }
 --- expect unordered
 {"n": 1}
 --- expect shape
@@ -78,7 +78,7 @@ load csv "items.csv" into node:Item mode overwrite header
 load executed: partitions 1 rows 30
 
 --- query
-query replaced() { match { $i: Item } return { count($i) as n } }
+query replaced() { match { $i: Item } return { count($i) as $n } }
 --- expect unordered
 {"n": 30}
 --- expect shape

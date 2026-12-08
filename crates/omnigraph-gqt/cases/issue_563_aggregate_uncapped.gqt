@@ -44,7 +44,7 @@ query recall_count($q: String) {
       let $pop = { match { $c: Chunk, match_terms($c.text, terms($q, mode: any)) } return { $c } },
       from bm25($pop, $c.text, $q) as $score,
     }
-    return { count($c) as total }
+    return { count($c) as $total }
     limit 2
 }
 

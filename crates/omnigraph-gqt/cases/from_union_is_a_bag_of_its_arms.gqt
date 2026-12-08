@@ -46,7 +46,7 @@ query older_or_known() {
     match {
         from union(
             { match { $p: Person, $p.age > 30 } return { $p } },
-            { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }),
+            { match { $a: Person, $q: Person, $a knows $q } return { $q as $p } }),
     }
     return { $p.handle }
 }
@@ -65,8 +65,8 @@ query arms_named_alike() {
     match {
         from union(
             { match { $p: Person, $p.handle = "ada" } return { $p } },
-            { match { $q: Person, $q.handle = "cy" } return { $q as p } },
-            { match { $r: Person, $r.handle = "ada" } return { $r as p } }),
+            { match { $q: Person, $q.handle = "cy" } return { $q as $p } },
+            { match { $r: Person, $r.handle = "ada" } return { $r as $p } }),
             $p.age > 30,
     }
     return { $p.handle, $p.age }
@@ -105,7 +105,7 @@ query distinct_union() {
     match {
         from union(
             { match { $p: Person, $p.age > 30 } return { $p } },
-            { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }),
+            { match { $a: Person, $q: Person, $a knows $q } return { $q as $p } }),
     }
     return distinct { $p.handle }
 }
@@ -125,7 +125,7 @@ query counted() {
             { match { $p: Person } return { $p } },
             { match { $p: Person, $p.age > 30 } return { $p } }),
     }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -158,8 +158,8 @@ p.name: String
 query arms_returning_a_value() {
     match {
         from union(
-            { match { $p: Person, $p.age > 30 } return { $p, 1 as d } },
-            { match { $a: Person, $q: Person, $a knows $q } return { $q as p, 2 as d } }),
+            { match { $p: Person, $p.age > 30 } return { $p, 1 as $d } },
+            { match { $a: Person, $q: Person, $a knows $q } return { $q as $p, 2 as $d } }),
     }
     return { $p.handle, $d }
 }
@@ -179,7 +179,7 @@ query arms_with_their_own_cut() {
     match {
         from union(
             { match { $p: Person } return { $p } order { $p.age desc } limit 1 },
-            { match { $q: Person } return { $q as p } order { $q.age } limit 1 }),
+            { match { $q: Person } return { $q as $p } order { $q.age } limit 1 }),
     }
     return { $p.handle }
 }
@@ -197,7 +197,7 @@ query arms_reading_the_enclosing_scope() {
         $c: Company,
         from union(
             { match { $p: Person, $p worksAt $c } return { $p } },
-            { match { $a: Person, $q: Person, $a worksAt $c, $a knows $q } return { $q as p } }),
+            { match { $a: Person, $q: Person, $a worksAt $c, $a knows $q } return { $q as $p } }),
     }
     return { $c.slug, $p.handle }
 }
@@ -217,7 +217,7 @@ query union_inside_an_inline_read() {
         from { match {
             from union(
                 { match { $p: Person, $p.age > 30 } return { $p } },
-                { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }),
+                { match { $a: Person, $q: Person, $a knows $q } return { $q as $p } }),
         } return { $p } },
     }
     return { $p.handle }

@@ -19,7 +19,7 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
 }
 
 --- seed

@@ -95,7 +95,7 @@ query distinct_edges() { match { $p: Person, $p $k:knows $q } return distinct { 
 k: edge Knows
 
 --- query
-query counted_per_edge() { match { $p: Person, $p $k:knows $q } return { $k, count($q) as n } }
+query counted_per_edge() { match { $p: Person, $p $k:knows $q } return { $k, count($q) as $n } }
 
 --- expect unordered
 {"k":{"@id":"ada->bob","@src":"ada","@dst":"bob","since":2001,"note":"met"},"n":1}

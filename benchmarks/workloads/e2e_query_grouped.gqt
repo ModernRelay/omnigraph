@@ -12,7 +12,7 @@ environments:
 --- query
 query grouped() {
     match { $p: Person }
-    return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+    return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
 }
 --- expect unordered
 {"p.team":"g0","total":450,"mean":45.0,"n":10}
@@ -34,7 +34,7 @@ n: I64
 --- query
 query grouped() {
     match { $p: Person }
-    return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+    return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
 }
 --- expect unordered
 {"p.team":"g0","total":450,"mean":45.0,"n":10}
@@ -58,7 +58,7 @@ n: I64
 --- query
 query grouped() {
     match { $p: Person }
-    return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+    return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
 }
 --- expect unordered
 {"p.team":"g0","total":450,"mean":45.0,"n":10}

@@ -95,7 +95,7 @@ query lookalikes($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude
     },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -132,7 +132,7 @@ query twice_on_excluded($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude
     } >= 2,
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -167,7 +167,7 @@ query heavy_on_excluded($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude
     } > 3,
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -203,7 +203,7 @@ query not_through_the_web($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude and $e.via = "web"
     },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -238,7 +238,7 @@ query never_forked($channel: String) {
         $t0 touchpointByIdentity $x, $t0.action = "fork"
     },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -275,7 +275,7 @@ query no_heavier_on_excluded($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude and $t0.weight > $t.weight
     },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params
@@ -313,7 +313,7 @@ query lookalikes_by_weight($channel: String, $exclude: String) {
         $t0 touchpointByIdentity $x, $s0.slug = $exclude and 10 / $t0.weight > 0
     },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 
 --- params

@@ -683,7 +683,7 @@ fn schema_apply_json_applies_supported_migration() {
     // This preserves the old HTTP mirror's AddProperty row-preservation
     // assertion at the supported standalone CLI boundary.
     let after = read(
-        "query people() { match { $p: Person } return { $p.name, $p.age, $p.nickname is null as nickname_is_null } order { $p.name } }",
+        "query people() { match { $p: Person } return { $p.name, $p.age, $p.nickname is null as $nickname_is_null } order { $p.name } }",
     );
     assert_eq!(after["row_count"], before["row_count"]);
     let mut rows = after["rows"].as_array().unwrap().clone();
@@ -820,7 +820,7 @@ fn schema_plan_and_apply_name_each_one_way_construct() {
     fs::write(&omitted, "node Doc { slug: String @key emb: Vector(2) }\n").unwrap();
     fs::write(
         &explicit,
-        "node Doc { slug: String @key emb: Vector(2, distance = \"l2\") }\n",
+        "node Doc { slug: String @key emb: Vector(2, distance: l2) }\n",
     )
     .unwrap();
     output_success(cli().arg("init").arg("--schema").arg(&omitted).arg(&graph));
@@ -855,7 +855,7 @@ fn schema_apply_json_renames_type_and_updates_snapshot() {
 
     let renamed_schema = fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+        .replace("node Person {\n", "node Human @rename_from(Person) {\n")
         .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
         .replace(
             "edge WorksAt: Person -> Company",
@@ -897,7 +897,7 @@ fn schema_apply_json_renames_property_and_updates_catalog() {
 
     let renamed_schema = fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("age: I32?", "years: I32? @rename_from(\"age\")");
+        .replace("age: I32?", "years: I32? @rename_from(age)");
     fs::write(&schema_path, renamed_schema).unwrap();
 
     let output = output_success(

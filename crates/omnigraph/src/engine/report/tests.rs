@@ -179,7 +179,7 @@ query none_ordered() {
 }
 query count_by_age() {
     match { $p: Person }
-    return { count($p) as n, $p.age }
+    return { count($p) as $n, $p.age }
     order { $p.age }
 }
 "#;
@@ -952,13 +952,13 @@ query by_text($t: String) {
     limit 3
 }
 query fused($q: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), rank_constant: 60) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 3
 }
 query fused_then_slug($q: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), rank_constant: 60) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc, $d.slug }
     limit 3
@@ -1189,7 +1189,7 @@ edge Knows: Person -> Person {
     let source = r#"
 query pairs() {
     match { $p: Person, $p $e:knows $q, $p.name = "a" }
-    return { max($e.payload) as last }
+    return { max($e.payload) as $last }
 }
 "#;
     // At 4 and 5 MiB this fixture runs at the edge of a `query_memory_bytes`

@@ -5349,7 +5349,7 @@ async fn optimize_materializes_index_after_type_rename() {
     .unwrap();
 
     // Rename Doc -> Item; rows are preserved on the new table key.
-    let v2 = "node Item @rename_from(\"Doc\") {\n    slug: String @key\n    rank: I32 @index\n}\n";
+    let v2 = "node Item @rename_from(Doc) {\n    slug: String @key\n    rank: I32 @index\n}\n";
     let result = db.apply_schema(v2).await.expect("rename apply");
     assert!(result.applied);
     assert_eq!(

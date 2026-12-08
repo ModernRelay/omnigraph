@@ -842,7 +842,7 @@ async fn apply_schema_noop_returns_not_applied() {
     let omitted = "node Doc { slug: String @key emb: Vector(2) }\n";
     let db = Omnigraph::init(vectors_uri, omitted).await.unwrap();
     let head = db.list_commits(None).await.unwrap();
-    let explicit = omitted.replace("Vector(2)", "Vector(2, distance = \"l2\")");
+    let explicit = omitted.replace("Vector(2)", "Vector(2, distance: l2)");
     let result = db.apply_schema(&explicit).await.unwrap();
     assert!(!result.applied && result.commit.is_none());
     assert_eq!(db.list_commits(None).await.unwrap(), head);
@@ -1854,7 +1854,7 @@ node Tag {
     let desired = r#"
 node Document {
     title: String @key
-    score: I32? @rename_from("rank") @index
+    score: I32? @rename_from(rank) @index
     content: Blob?
     summary: String?
     thumb: Blob?
@@ -1862,7 +1862,7 @@ node Document {
 
 node Tag {
     name: String @key
-    strength: I32? @rename_from("weight") @index
+    strength: I32? @rename_from(weight) @index
 }
 "#;
     let probes = omnigraph::instrumentation::MergeWriteProbes::default();
@@ -2192,7 +2192,7 @@ node Document {
     let renamed = r#"
 node Document {
     title: String @key
-    body: Blob? @rename_from("content")
+    body: Blob? @rename_from(content)
 }
 "#;
     let db = Omnigraph::init(uri, initial).await.unwrap();
@@ -2733,7 +2733,7 @@ async fn apply_schema_pure_type_rename_preserves_identity_path_and_version() {
     };
 
     let desired = r#"
-node Human @rename_from("Person") {
+node Human @rename_from(Person) {
     name: String @key
     age: I32?
     avatar: Blob?
@@ -2862,7 +2862,7 @@ async fn apply_schema_rename_and_property_drop_then_cleanup_reclaims_source_inca
     let before = before_snapshot.dataset("node:Person").unwrap().clone();
 
     let desired = r#"
-node Human @rename_from("Person") {
+node Human @rename_from(Person) {
     name: String @key
 }
 
@@ -2957,10 +2957,10 @@ async fn apply_schema_renames_node_type_via_rename_from_and_preserves_rows() {
     // Blob property avatar -> portrait.
     // Edges that referenced Person must update to Human in the same migration.
     let desired = r#"
-node Human @rename_from("Person") {
-    full_name: String @key @rename_from("name")
+node Human @rename_from(Person) {
+    full_name: String @key @rename_from(name)
     age: I32?
-    portrait: Blob? @rename_from("avatar")
+    portrait: Blob? @rename_from(avatar)
 }
 
 node Company {
@@ -3087,8 +3087,8 @@ node Pair {
 "#;
     let desired = r#"
 node Pair {
-    aaaa: String @rename_from("zeta")
-    zzzz: String @rename_from("alpha")
+    aaaa: String @rename_from(zeta)
+    zzzz: String @rename_from(alpha)
     label: String
     @key(aaaa, zzzz)
 }
@@ -3480,7 +3480,7 @@ async fn full_text_analyzer_survives_schema_evolution_issue_904() {
 
     // Renaming the column keeps its segment (no second declaration), and an
     // added full-text property gets its own.
-    let evolved = "node Doc {\n    slug: String @key\n    text: String @rename_from(\"body\") @index(fulltext)\n    summary: String? @index(fulltext)\n}\n";
+    let evolved = "node Doc {\n    slug: String @key\n    text: String @rename_from(body) @index(fulltext)\n    summary: String? @index(fulltext)\n}\n";
     assert!(db.apply_schema(evolved).await.unwrap().applied);
     assert_eq!(segments("text").await, [Some(0)]);
     assert_eq!(segments("summary").await, [Some(0)]);
@@ -3619,7 +3619,7 @@ async fn full_text_analyzer_change_is_applied_in_place_with_its_profile() {
     let result = db
         .apply_schema(&schema(
             "body",
-            r#"@index(fulltext, analyzer = "standard_v1")"#,
+            r#"@index(fulltext, analyzer: standard_v1)"#,
             "",
         ))
         .await
@@ -3700,8 +3700,8 @@ async fn full_text_analyzer_change_is_applied_in_place_with_its_profile() {
     // A rename keeps the fingerprint, so the index and its proof stay.
     let renamed = schema(
         "text",
-        r#"@index(fulltext, analyzer = "standard_v1")"#,
-        r#"@rename_from("body") "#,
+        r#"@index(fulltext, analyzer: standard_v1)"#,
+        r#"@rename_from(body) "#,
     );
     assert!(db.apply_schema(&renamed).await.unwrap().applied);
     assert_eq!(fingerprint("text"), Some(standard.clone()));
@@ -3711,7 +3711,7 @@ async fn full_text_analyzer_change_is_applied_in_place_with_its_profile() {
 
     // Changing the profile replaces the index again; `english_v1` stems and
     // folds.
-    let english = schema("text", r#"@index(fulltext, analyzer = "english_v1")"#, "");
+    let english = schema("text", r#"@index(fulltext, analyzer: english_v1)"#, "");
     assert!(db.apply_schema(&english).await.unwrap().applied);
     let english_fingerprint = fingerprint("text").unwrap();
     assert_ne!(english_fingerprint, standard);
@@ -4613,7 +4613,8 @@ async fn issue_721_deleted_null_row_is_purged_by_promotion() {
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn issue_721_promotion_with_a_rename_in_the_same_apply() {
-    let renamed = "node Decision {\n    slug: String @key\n    code: String @unique @rename_from(\"ref\")\n}\n";
+    let renamed =
+        "node Decision {\n    slug: String @key\n    code: String @unique @rename_from(ref)\n}\n";
     for (rows, refusal) in [
         (
             "{\"type\":\"Decision\",\"data\":{\"slug\":\"a\",\"ref\":\"D-1\"}}\n\
@@ -4781,7 +4782,7 @@ query scored($q: Vector(4)) {
         let $pop = { match { $d: Doc } return { $d } },
         from distance($pop, $d.embedding, $q) as $distance,
     }
-    return { $d.slug, $distance as distance }
+    return { $d.slug, $distance as $distance }
     order { $distance }
 }
 query ranked($q: Vector(4)) {
@@ -4789,7 +4790,7 @@ query ranked($q: Vector(4)) {
         let $pop = { match { $d: Doc } return { $d } },
         from nearest($pop, $d.embedding, $q, k: 2) as $distance,
     }
-    return { $d.slug, $distance as distance }
+    return { $d.slug, $distance as $distance }
     order { $distance }
 }
 query ranked_all($q: Vector(4)) {
@@ -4797,7 +4798,7 @@ query ranked_all($q: Vector(4)) {
         let $pop = { match { $d: Doc } return { $d } },
         from nearest($pop, $d.embedding, $q, k: 5) as $distance,
     }
-    return { $d.slug, $distance as distance }
+    return { $d.slug, $distance as $distance }
     order { $distance }
 }
 "#;
@@ -4903,7 +4904,7 @@ query ranked_all($q: Vector(4)) {
     // The apply is one in-place step that writes no table: the dataset keeps
     // its version and its `l2` index.
     let result = db
-        .apply_schema(&schema(r#"Vector(4, distance = "cosine")"#))
+        .apply_schema(&schema(r#"Vector(4, distance: cosine)"#))
         .await
         .unwrap();
     assert!(result.applied);

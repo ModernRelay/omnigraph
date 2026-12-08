@@ -18,7 +18,7 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    title: String? @index(fulltext, analyzer = "standard_folded_v1")
+    title: String? @index(fulltext, analyzer: standard_folded_v1)
     year: I64
 }
 node Person {
@@ -54,7 +54,7 @@ d.slug: String
 
 --- query
 query every_term_by_default_repeated_and_reordered() {
-    match { $d: Doc, match_terms($d.title, terms("engines graph graph", max_edits: 0)) }
+    match { $d: Doc, match_terms($d.title, terms("engines graph graph", mode: all, max_edits: 0)) }
     return { $d.slug }
 }
 
@@ -80,7 +80,7 @@ d.slug: String
 
 --- query
 query every_term_from_a_parameter($q: String) {
-    match { $d: Doc, match_terms($d.title, terms($q)) }
+    match { $d: Doc, match_terms($d.title, terms($q, mode: all)) }
     return { $d.slug }
 }
 
@@ -95,7 +95,7 @@ d.slug: String
 
 --- query
 query not_every_term() {
-    match { $d: Doc, not match_terms($d.title, terms("graph engines")) }
+    match { $d: Doc, not match_terms($d.title, terms("graph engines", mode: all)) }
     return { $d.slug }
 }
 
@@ -110,7 +110,7 @@ d.slug: String
 
 --- query
 query every_term_or_old() {
-    match { $d: Doc, match_terms($d.title, terms("search engines")) or $d.year < 2000 }
+    match { $d: Doc, match_terms($d.title, terms("search engines", mode: all)) or $d.year < 2000 }
     return { $d.slug }
 }
 
@@ -123,7 +123,7 @@ d.slug: String
 
 --- query
 query compared_with_false() {
-    match { $d: Doc, match_terms($d.title, terms("graph")) = false }
+    match { $d: Doc, match_terms($d.title, terms("graph", mode: all)) = false }
     return { $d.slug }
 }
 
@@ -149,7 +149,7 @@ d.slug: String
 
 --- query
 query wrote_about_engines() {
-    match { $p: Person, count { $d: Doc, $p wrote $d, match_terms($d.title, terms("engines")) } > 0 }
+    match { $p: Person, count { $d: Doc, $p wrote $d, match_terms($d.title, terms("engines", mode: all)) } > 0 }
     return { $p.name }
 }
 
@@ -162,7 +162,7 @@ p.name: String
 
 --- query
 query wrote_nothing_but_engines() {
-    match { $p: Person, not exists { $d: Doc, $p wrote $d, not match_terms($d.title, terms("engines")) } }
+    match { $p: Person, not exists { $d: Doc, $p wrote $d, not match_terms($d.title, terms("engines", mode: all)) } }
     return { $p.name }
 }
 
@@ -177,7 +177,7 @@ p.name: String
 --- query
 query counted() {
     match { $d: Doc, match_terms($d.title, terms("graph search", mode: any)) }
-    return { count($d) as n }
+    return { count($d) as $n }
 }
 
 --- expect unordered
@@ -196,7 +196,7 @@ query twins() {
 
 --- query
 query every_term_after_insert() {
-    match { $d: Doc, match_terms($d.title, terms("graph engines")) }
+    match { $d: Doc, match_terms($d.title, terms("graph engines", mode: all)) }
     return { $d.slug }
 }
 
@@ -222,7 +222,7 @@ d.slug: String
 
 --- mutate
 query backdate_search_engines() {
-    match { $d: Doc, match_terms($d.title, terms("engines search")) }
+    match { $d: Doc, match_terms($d.title, terms("engines search", mode: all)) }
     update $d set { year: 1990 }
 }
 

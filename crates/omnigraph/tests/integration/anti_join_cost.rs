@@ -61,8 +61,8 @@ const BLOCK: &str = r#"
 "#;
 
 const RETURN: &str = r#"
-    return { $x.slug, count($t) as repos, max($t.observed_at) as latest }
-    order { repos desc }
+    return { $x.slug, count($t) as $repos, max($t.observed_at) as $latest }
+    order { $repos desc }
     limit 500
 "#;
 

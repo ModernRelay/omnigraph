@@ -152,7 +152,7 @@ query closest($q: Vector(3)) {
         let $pop = { match { $x: Doc } return { $x } },
         from distance($pop, $x.embedding, $q) as $distance,
     }
-    return { min($distance) as closest, count($x) as scored }
+    return { min($distance) as $closest, count($x) as $scored }
 }
 
 --- params

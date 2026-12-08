@@ -16,7 +16,7 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    title: String @index(fulltext, analyzer = "standard_v1")
+    title: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(3) @index
 }
 
@@ -27,7 +27,7 @@ node Doc {
 
 --- query
 query unweighted() {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), k: 60) as $s }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), rank_constant: 60) as $s }
     return { $d.slug, $s }
     order { $s desc }
 }
@@ -43,7 +43,7 @@ s: F64
 
 --- query
 query weighted() {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), k: 60, weights: [1.0, 5.0]) as $s }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), rank_constant: 60, weights: [1.0, 5.0]) as $s }
     return { $d.slug, $s }
     order { $s desc }
 }
@@ -59,7 +59,7 @@ s: F64
 
 --- query
 query unit_weights() {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), k: 60, weights: [1, 1]) as $s }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0, 0.0], k: 3), bm25($all, $d.title, "graph"), rank_constant: 60, weights: [1, 1]) as $s }
     return { $d.slug, $s }
     order { $s desc }
 }

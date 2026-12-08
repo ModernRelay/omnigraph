@@ -41,7 +41,7 @@ tables:
 set query_memory_bytes = 4194304;
 query four_mib() {
     match { $p: Person, $p $e:knows $q, $p.name = "a0" }
-    return { count($e.payload) as n }
+    return { count($e.payload) as $n }
 }
 
 --- expect unordered
@@ -54,7 +54,7 @@ n: I64
 set query_memory_bytes = 5242880;
 query five_mib() {
     match { $p: Person, $p $e:knows $q, $p.name = "a0" }
-    return { count($e.payload) as n }
+    return { count($e.payload) as $n }
 }
 
 --- expect unordered
@@ -67,7 +67,7 @@ n: I64
 set query_memory_bytes = 6291456;
 query six_mib() {
     match { $p: Person, $p $e:knows $q, $p.name = "a0" }
-    return { count($e.payload) as n }
+    return { count($e.payload) as $n }
 }
 
 --- expect unordered
@@ -80,7 +80,7 @@ n: I64
 set query_memory_bytes = 8388608;
 query eight_mib() {
     match { $p: Person, $p $e:knows $q, $p.name = "a0" }
-    return { count($e.payload) as n }
+    return { count($e.payload) as $n }
 }
 
 --- expect unordered
@@ -93,7 +93,7 @@ n: I64
 set query_memory_bytes = 16777216;
 query sixteen_mib() {
     match { $p: Person, $p $e:knows $q, $p.name = "a0" }
-    return { count($e.payload) as n }
+    return { count($e.payload) as $n }
 }
 
 --- expect unordered

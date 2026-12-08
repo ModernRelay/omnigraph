@@ -26,7 +26,7 @@ edge Knows: Doc -> Doc
 
 --- query
 query count_empty() {
-    match { $e: Empty } return { count($e) as n, count($e) > 0 as has_rows }
+    match { $e: Empty } return { count($e) as $n, count($e) > 0 as $has_rows }
 }
 
 --- expect unordered
@@ -43,7 +43,7 @@ validation scope invariants_only
 
 --- query
 query count_aliases() {
-    match { $d: Doc } return { count($d) as a, count($d) as b } order { a desc } limit 1
+    match { $d: Doc } return { count($d) as $a, count($d) as $b } order { $a desc } limit 1
 }
 
 --- expect unordered
@@ -74,7 +74,7 @@ result columns [d: I64?]
 
 --- query
 query count_limit_zero() {
-    match { $d: Doc } return { count($d) as n } limit 0
+    match { $d: Doc } return { count($d) as $n } limit 0
 }
 
 --- expect unordered
@@ -89,7 +89,7 @@ result columns [n: I64?]
 
 --- query
 query count_property() {
-    match { $d: Doc } return { count($d.score) as n }
+    match { $d: Doc } return { count($d.score) as $n }
 }
 
 --- expect unordered
@@ -103,7 +103,7 @@ not pass aggregate_pushdown
 
 --- query
 query count_filtered() {
-    match { $d: Doc, $d.score > 0 } return { count($d) as n }
+    match { $d: Doc, $d.score > 0 } return { count($d) as $n }
 }
 
 --- expect unordered
@@ -117,7 +117,7 @@ not pass aggregate_pushdown
 
 --- query
 query count_grouped() {
-    match { $d: Doc } return { $d.score, count($d) as n, count($d) > 1 as multiple }
+    match { $d: Doc } return { $d.score, count($d) as $n, count($d) > 1 as $multiple }
 }
 
 --- expect unordered
@@ -135,7 +135,7 @@ validation scope invariants_only
 
 --- query
 query count_traversal() {
-    match { $d: Doc, $d knows $t } return { count($d) as n }
+    match { $d: Doc, $d knows $t } return { count($d) as $n }
 }
 
 --- expect unordered
@@ -149,7 +149,7 @@ not pass aggregate_pushdown
 
 --- query
 query count_pairs() {
-    match { $d: Doc, let $es = { match { $e: Doc } return { $e } }, from $es } return { count($d) as n }
+    match { $d: Doc, let $es = { match { $e: Doc } return { $e } }, from $es } return { count($d) as $n }
 }
 
 --- expect unordered
@@ -163,7 +163,7 @@ not pass aggregate_pushdown
 
 --- query
 query count_mixed() {
-    match { $d: Doc } return { count($d) as n, sum($d.score) as total }
+    match { $d: Doc } return { count($d) as $n, sum($d.score) as $total }
 }
 
 --- expect unordered

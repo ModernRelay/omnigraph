@@ -133,7 +133,7 @@ p.value: I64
 --- query branch: tgt
 query text_read() {
     match { $p: Person, match_terms($p.text, terms("needle", mode: any)) }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered

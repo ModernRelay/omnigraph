@@ -202,7 +202,7 @@ m.mid: String
 --- query
 query integers_beside_floats_projected() {
     match { $m: Matter }
-    return { $m.mid, $m.code in [1, 2.5] as member }
+    return { $m.mid, $m.code in [1, 2.5] as $member }
 }
 
 --- expect unordered

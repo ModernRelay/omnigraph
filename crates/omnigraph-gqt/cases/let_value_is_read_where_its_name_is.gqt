@@ -112,7 +112,7 @@ p.handle: String
 --- query
 query let_in_an_aggregate() {
     match { $p: Person, $p worksAt $c, let $firm = $c.name }
-    return { $firm, count($p) as n }
+    return { $firm, count($p) as $n }
     order { $firm }
 }
 
@@ -181,7 +181,7 @@ r: I32?
 --- query
 query the_value_in_return_runs_after_where() {
     match { $p: Person, $p.handle = "ada" }
-    return { $p.handle, 100 / ($p.age - 25) as r }
+    return { $p.handle, 100 / ($p.age - 25) as $r }
 }
 
 --- expect unordered

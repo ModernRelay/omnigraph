@@ -60,7 +60,7 @@ scan Doc as $d: sent <= 10
 --- query
 query own_filter() {
     match { $d: Doc, $d.state = "open" }
-    return { count($d) as n }
+    return { count($d) as $n }
 }
 --- expect unordered
 {"n": 8}

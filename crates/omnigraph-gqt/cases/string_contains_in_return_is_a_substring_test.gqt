@@ -24,7 +24,7 @@ node Person {
 --- query
 query substring_and_membership() {
     match { $p: Person }
-    return { $p.slug, contains($p.name, "li") as hit, "rust" in $p.tags as tagged }
+    return { $p.slug, contains($p.name, "li") as $hit, "rust" in $p.tags as $tagged }
 }
 
 --- expect unordered

@@ -32836,7 +32836,7 @@ load csv "conversion_before_null.csv" into node:Flags mode overwrite header
 --- query
 query unchanged() {
     match { $f: Flags }
-    return { count($f) as n }
+    return { count($f) as $n }
 }
 
 --- expect unordered

@@ -50,7 +50,7 @@ p.name: String
 --- query
 query endpoints() {
     match { $p: Person, $p $e:knows $f }
-    return { $e.@src as from, $e.@dst as to, $e.since }
+    return { $e.@src as $from, $e.@dst as $to, $e.since }
 }
 
 --- expect unordered
@@ -117,7 +117,7 @@ e.@dst: String?
 --- query
 query grouped_identity_order() {
     match { $p: Person }
-    return { $p.@id, count($p.name) as n }
+    return { $p.@id, count($p.name) as $n }
     order { $p.@id desc }
 }
 
@@ -132,7 +132,7 @@ n: I64
 --- query
 query grouped_endpoint_order() {
     match { $p: Person, $p $e:knows $f }
-    return { $e.@src, count($e.@id) as n }
+    return { $e.@src, count($e.@id) as $n }
     order { $e.@src }
 }
 

@@ -40,19 +40,19 @@ const BATCH: usize = 1_000_000;
 
 fn reads() -> Vec<(&'static str, String)> {
     let grouped = |column: &str| {
-        format!("query q() {{ match {{ $r: Row }} return {{ $r.{column}, sum($r.x) as s }} }}")
+        format!("query q() {{ match {{ $r: Row }} return {{ $r.{column}, sum($r.x) as $s }} }}")
     };
     vec![
         (
             "ungrouped",
-            "query q() { match { $r: Row } return { sum($r.x) as s } }".to_string(),
+            "query q() { match { $r: Row } return { sum($r.x) as $s } }".to_string(),
         ),
         ("10 groups", grouped("g10")),
         ("10^4 groups", grouped("g10k")),
         ("10^6 groups", grouped("g1m")),
         (
             "10^6 promoted",
-            "query q() { match { $r: Row } return { $r.g1m, sum($r.xa) as s } }".to_string(),
+            "query q() { match { $r: Row } return { $r.g1m, sum($r.xa) as $s } }".to_string(),
         ),
     ]
 }

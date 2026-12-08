@@ -34,7 +34,7 @@ query wrong_element() { match { $x: Sample, $x.key = "existing" } update $x set 
 --- expect error: property `xs` has type [I64] but got [String]
 
 --- query
-query values() { match { $s: Sample } return { $s.key as key, $s.xs as xs } }
+query values() { match { $s: Sample } return { $s.key as $key, $s.xs as $xs } }
 
 --- expect unordered
 {"key":"existing","xs":[]}

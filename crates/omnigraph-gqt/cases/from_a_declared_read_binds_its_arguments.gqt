@@ -109,7 +109,7 @@ query colleagues($h: String) {
 }
 query colleagues_of_colleagues($of: String) {
     match {
-        from { match { from colleagues($of) } return { $q.handle as h } },
+        from { match { from colleagues($of) } return { $q.handle as $h } },
         from colleagues($h),
     }
     return { $h, $q.handle }
@@ -131,7 +131,7 @@ q.handle: String
 --- query
 query aged($min: I32) {
     match { $p: Person, $p.age >= $min }
-    return { $p, $p.age as years }
+    return { $p, $p.age as $years }
 }
 query thirty_and_over() {
     match { from aged(30), $years < 40 }

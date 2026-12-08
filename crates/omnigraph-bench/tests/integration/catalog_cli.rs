@@ -825,7 +825,7 @@ fn check_runs_a_workload_on_an_empty_graph_and_names_the_step_that_fails() {
     let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
     fs::write(
         directory.path().join("workloads/broken_read.gqt"),
-        read.replace("$i.val as val", "$i.nope as val"),
+        read.replace("$i.val as $val", "$i.nope as $val"),
     )
     .unwrap();
     for (workload, name) in [
@@ -960,7 +960,7 @@ fn check_sources_probes_every_load_csv_source_once_by_the_engine() {
         ),
     )
     .unwrap();
-    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as $key, $i.val as $val }\n      }\n";
     fs::write(
         directory.path().join("sources.yaml"),
         format!(
@@ -1228,7 +1228,7 @@ fn catalog_flags_refuse_the_conflict_a_missing_catalog_and_the_legacy_route() {
     fs::write(directory.path().join("tiny-read"), "not a case\n").unwrap();
     fs::write(
         directory.path().join("benchmarks.yaml"),
-        "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as key } }\n",
+        "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as $key } }\n",
     )
     .unwrap();
     let legacy = run(directory.path(), &["run", "tiny-read", "--json"], false);

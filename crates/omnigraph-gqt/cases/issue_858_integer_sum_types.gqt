@@ -21,7 +21,7 @@ node Numbers {
 --- query
 query typed_totals() {
     match { $n: Numbers }
-    return { sum($n.signed) as signed, sum($n.unsigned) as unsigned, sum($n.small) as small, sum($n.large) as large }
+    return { sum($n.signed) as $signed, sum($n.unsigned) as $unsigned, sum($n.small) as $small, sum($n.large) as $large }
 }
 --- expect unordered
 {"signed":2147483648.0,"unsigned":4294967296.0,"small":1.75,"large":1.75}
@@ -39,7 +39,7 @@ aggregate large: sum(F64) float64 round_to_nearest -> F64?
 --- query
 query parameters($amount: I32, $fraction: F32) {
     match { $n: Numbers }
-    return { sum($amount) as total, min($amount) as smallest, max($fraction) as largest }
+    return { sum($amount) as $total, min($amount) as $smallest, max($fraction) as $largest }
 }
 --- params
 {"amount":7,"fraction":1.25}
@@ -57,7 +57,7 @@ aggregate largest: max(F32) extremum error -> F32?
 --- query
 query fraction_average() {
     match { $n: Numbers }
-    return { avg($n.small) as mean }
+    return { avg($n.small) as $mean }
 }
 --- expect unordered
 {"mean":0.875}

@@ -46,7 +46,7 @@ p.handle: String
 --- query
 query edge_kinds() {
     match { $p: Person, optional { $c: Company, $p $e:worksAt $c } }
-    return { $p.handle, $e.@type as kind }
+    return { $p.handle, $e.@type as $kind }
 }
 
 --- expect unordered
@@ -71,8 +71,8 @@ query drop_both() {
 --- query
 query edges_left() {
     match { $p: Person }
-    return { count { $q: Person, $p knows $q } as knows, count { $c: Company, $p worksAt $c } as works }
-    order { knows }
+    return { count { $q: Person, $p knows $q } as $knows, count { $c: Company, $p worksAt $c } as $works }
+    order { $knows }
 }
 
 --- expect ordered

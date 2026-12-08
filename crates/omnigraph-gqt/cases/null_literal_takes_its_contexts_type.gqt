@@ -64,7 +64,7 @@ r: I64?
 --- query
 query branches() {
     match { $p: Person }
-    return { $p.handle, if($p.age > 30, null, "young") as band, coalesce(null, $p.city, null) as town }
+    return { $p.handle, if($p.age > 30, null, "young") as $band, coalesce(null, $p.city, null) as $town }
 }
 
 --- expect unordered
@@ -98,12 +98,12 @@ p.handle: String
 p.city: String?
 
 --- query
-query untyped() { match { $p: Person } return { $p.handle, null as nothing } }
+query untyped() { match { $p: Person } return { $p.handle, null as $nothing } }
 
 --- expect error: type error: T7: nothing fixes the type of this `null`
 
 --- query
-query both_null() { match { $p: Person } return { $p.handle, if($p.age > 30, null, null) as nothing } }
+query both_null() { match { $p: Person } return { $p.handle, if($p.age > 30, null, null) as $nothing } }
 
 --- expect error: type error: T7: nothing fixes the type of this `null`
 

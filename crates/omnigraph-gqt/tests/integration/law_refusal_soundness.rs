@@ -101,7 +101,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
                 claim: Claim::NullComparison,
                 shape: "null in return",
                 source: format!(
-                    "query q() {{ match {{ $x: {tn} }} return {{ $x.k as k, ({cmp}) as c }} }}"
+                    "query q() {{ match {{ $x: {tn} }} return {{ $x.k as $k, ({cmp}) as $c }} }}"
                 ),
                 expect: Expect::NullColumn,
             });
@@ -153,7 +153,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
             claim: Claim::ReversedTriple,
             shape: "reversed triple",
             source: format!(
-                "query q() {{ match {{ $b: {to}, $a: {from}, $b {name} $a }} return {{ $a.k as a, $b.k as b }} }}"
+                "query q() {{ match {{ $b: {to}, $a: {from}, $b {name} $a }} return {{ $a.k as $ak, $b.k as $bk }} }}"
             ),
             expect: Expect::NoRows,
         });
@@ -162,7 +162,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
             claim: Claim::HopPastDistinctEndpoints,
             shape: "hop range past one hop",
             source: format!(
-                "query q() {{ match {{ $a: {from}, $a {name}{{{lo},{hi}}} $b }} return {{ $a.k as a, $b.k as b }} }}"
+                "query q() {{ match {{ $a: {from}, $a {name}{{{lo},{hi}}} $b }} return {{ $a.k as $ak, $b.k as $bk }} }}"
             ),
             expect: Expect::NoRows,
         });
@@ -171,7 +171,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
             claim: Claim::ReferencesOfTwoTypes,
             shape: "references of two types under =",
             source: format!(
-                "query q() {{ match {{ $a: {from}, $a {name} $b, $a = $b }} return {{ $a.k as a }} }}"
+                "query q() {{ match {{ $a: {from}, $a {name} $b, $a = $b }} return {{ $a.k as $ak }} }}"
             ),
             expect: Expect::NoRows,
         });
@@ -185,7 +185,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
                     claim: Claim::ReversedTriple,
                     shape: "reversed selection",
                     source: format!(
-                        "query q() {{ match {{ $b: {to}, $a: {from}, $b ({} | {}) $a }} return {{ $a.k as a, $b.k as b }} }}",
+                        "query q() {{ match {{ $b: {to}, $a: {from}, $b ({} | {}) $a }} return {{ $a.k as $ak, $b.k as $bk }} }}",
                         e.surface(),
                         f.surface()
                     ),
@@ -385,8 +385,7 @@ fn every_refusal_resting_on_a_claim_about_every_graph_holds_it_at_nightly_breadt
 fn an_admitted_selection_returns_rows_on_some_generated_graph() {
     let schema_text = "node A {\n    k: String @key\n}\nnode B {\n    k: String @key\n}\nedge Fwd: A -> B\nedge Back: B -> A\n";
     let catalog = build_catalog(&parse_schema(schema_text).unwrap()).unwrap();
-    let source =
-        "query q() { match { $a: A, $b: B, $a (fwd | back) $b } return { $a.k as a, $b.k as b } }";
+    let source = "query q() { match { $a: A, $b: B, $a (fwd | back) $b } return { $a.k as $ak, $b.k as $bk } }";
     let checked = check_source(&catalog, source).unwrap();
     let Some((_, Ok(checked))) = checked.into_iter().find(|(n, _)| n == "q") else {
         panic!("the selection with one member along the written order is refused");

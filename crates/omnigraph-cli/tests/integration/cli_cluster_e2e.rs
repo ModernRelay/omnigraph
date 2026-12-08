@@ -2141,7 +2141,7 @@ impl LiveBindingsFixture {
             "kind: openai-compatible\nbase_url: {}/v1\nmodel: space-a\napi_key: ${{OMNIGRAPH_LIFECYCLE_EMBED_KEY}}\n",
             self.first.http_origin
         )).unwrap();
-        fs::write(config_dir.join("bindings.pg"), "node SearchDoc { name: String @key text: String embedding: Vector(3) @embed(\"text\") }\nnode Asset { name: String @key content: Blob? }\n").unwrap();
+        fs::write(config_dir.join("bindings.pg"), "node SearchDoc { name: String @key text: String embedding: Vector(3) @embed(text) }\nnode Asset { name: String @key content: Blob? }\n").unwrap();
         bindings_edit_config(config_dir, |config| {
             config["graphs"]["bindings"] = yaml_serde::from_str("schema: ./bindings.pg\nembedding_provider: first\nexternal_blobs:\n  allow:\n    - base: s3://lifecycle-assets/first\n      scope: server_safe\n").unwrap();
             config["providers"] = yaml_serde::from_str("embedding: {}\n").unwrap();

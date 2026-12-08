@@ -93,7 +93,7 @@ query add_docs($s00: String, $s01: String, $s02: String, $s03: String, $s04: Str
 --- query
 query doc_count() {
     match { $d: Doc }
-    return { count($d) as docs }
+    return { count($d) as $docs }
 }
 
 --- expect unordered

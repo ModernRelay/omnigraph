@@ -43,7 +43,7 @@ edge Rel2: B -> A
 query destination_and_its_optional() {
     match {
         $n1: A,
-        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as u4 } }, { match { $n5: B } return { $n5 as u4 } }),
+        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as $u4 } }, { match { $n5: B } return { $n5 as $u4 } }),
         $u4 rel2 $n6,
         optional { $n7: C, $n7 rel1 $n6, (1 % $n7.p1) = 0 }
     }
@@ -70,7 +70,7 @@ n7.k: String?
 query optional_that_can_fail_after_the_triple() {
     match {
         $n1: A,
-        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as u4 } }, { match { $n5: B } return { $n5 as u4 } }),
+        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as $u4 } }, { match { $n5: B } return { $n5 as $u4 } }),
         $u4 rel2 $n6,
         optional { $n7: C, $n7 rel1 $n6, (1 / $n7.p1) = 1 }
     }
@@ -95,7 +95,7 @@ n7.k: String?
 query triple_after_an_optional_that_can_fail() {
     match {
         $n1: A,
-        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as u4 } }, { match { $n5: B } return { $n5 as u4 } }),
+        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as $u4 } }, { match { $n5: B } return { $n5 as $u4 } }),
         optional { $n7: C, $n7 rel1 $n1, (1 / $n7.p1) = 1 },
         $u4 rel2 $n1
     }
@@ -108,7 +108,7 @@ query triple_after_an_optional_that_can_fail() {
 query triple_before_an_optional_that_can_fail() {
     match {
         $n1: A,
-        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as u4 } }, { match { $n5: B } return { $n5 as u4 } }),
+        from union({ match { $n3: B, $n3 rel2 $n1 } return { $n3 as $u4 } }, { match { $n5: B } return { $n5 as $u4 } }),
         $u4 rel2 $n1,
         optional { $n7: C, $n7 rel1 $n1, (1 / $n7.p1) = 1 }
     }

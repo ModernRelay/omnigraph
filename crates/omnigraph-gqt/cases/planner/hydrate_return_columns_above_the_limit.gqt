@@ -112,8 +112,8 @@ hash join $b
 --- query
 query by_title() {
     match { $d: Doc }
-    return { $d.slug, $d.title as t }
-    order { t desc }
+    return { $d.slug, $d.title as $t }
+    order { $t desc }
     limit 2
 }
 

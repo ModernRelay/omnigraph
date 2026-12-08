@@ -29,7 +29,7 @@ node Person {
 --- query
 query truth_table() {
     match { $p: Person }
-    return { $p.slug, $p.x = 1 or $p.flag as either, $p.x = 1 and $p.flag as both }
+    return { $p.slug, $p.x = 1 or $p.flag as $either, $p.x = 1 and $p.flag as $both }
 }
 
 --- expect unordered

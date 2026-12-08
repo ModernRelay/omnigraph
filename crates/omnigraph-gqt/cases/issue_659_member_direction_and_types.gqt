@@ -26,7 +26,7 @@ edge InGroup: Person -> Person { label: String }
 --- query
 query concrete_orientations() {
     match { $p: Person, $p $e:(owns | ownedBy) $d, $p.name = "p" }
-    return { $d.name as destination, $e.@type as edge_type, $e.@id as edge_id, $e.@src as source, $e.@dst as target, $e.label as label }
+    return { $d.name as $destination, $e.@type as $edge_type, $e.@id as $edge_id, $e.@src as $source, $e.@dst as $target, $e.label as $label }
 }
 
 --- expect unordered
@@ -47,7 +47,7 @@ expand $p $d: selection alternation [OwnedBy in, Owns out]
 --- query
 query cross_type_wildcard() {
     match { $p: Person, $d: Doc, $p $e:* $d, $p.name = "p" }
-    return { $d.name as destination, $e.@type as edge_type }
+    return { $d.name as $destination, $e.@type as $edge_type }
 }
 
 --- expect unordered
@@ -61,7 +61,7 @@ edge_type: String
 --- query
 query cross_type_wildcard_from_the_other_end() {
     match { $p: Person, $d: Doc, $d $e:* $p, $p.name = "p" }
-    return { $d.name as source_doc, $e.@type as edge_type, $e.@src as source }
+    return { $d.name as $source_doc, $e.@type as $edge_type, $e.@src as $source }
 }
 
 --- expect unordered
@@ -76,7 +76,7 @@ source: String
 --- query
 query distinct_cross_type_destination() {
     match { $p: Person, $p (owns | ownedBy) $d, $p.name = "p" }
-    return { $d.name as destination }
+    return { $d.name as $destination }
 }
 
 --- expect unordered
@@ -104,7 +104,7 @@ query asymmetric_recursion() {
 --- query
 query repeated_member() {
     match { $p: Person, $p $e:(inGroup | inGroup) $q, $p.name = "p" }
-    return { $q.name as destination, $e.@type as edge_type, $e.@id as edge_id }
+    return { $q.name as $destination, $e.@type as $edge_type, $e.@id as $edge_id }
 }
 
 --- expect unordered
@@ -118,7 +118,7 @@ edge_id: String
 --- query
 query correlated_common_string_argument() {
     match { $p: Person, count(contains($e.label, "own")) { $d: Doc, $p $e:(owns | ownedBy) $d } = 2 }
-    return { $p.name as name }
+    return { $p.name as $name }
 }
 
 --- expect unordered

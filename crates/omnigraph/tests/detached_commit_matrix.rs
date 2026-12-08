@@ -127,7 +127,7 @@ fn city_schema() -> String {
         .replace("age: I32?", "age: I32?\n    city: String?")
         .replace(
             "since: Date?",
-            "met: Date? @rename_from(\"since\")\n    weight: I32?",
+            "met: Date? @rename_from(since)\n    weight: I32?",
         )
 }
 

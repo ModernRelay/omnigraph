@@ -79,7 +79,7 @@ d.slug: String
 query rrf_named() {
     match {
         let $all = { match { $d: Doc } return { $d } },
-        from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), bm25($all, $d.text, "needle"), k: 60) as $fused,
+        from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), bm25($all, $d.text, "needle"), rank_constant: 60) as $fused,
     }
     return { $d.slug }
     order { $fused desc }

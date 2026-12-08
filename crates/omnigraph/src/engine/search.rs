@@ -437,7 +437,7 @@ pub(super) fn resolve_rrf_weights(expr: Option<&IRExpr>, arms: usize) -> Result<
 }
 
 /// Resolve the nearest() target property's vector dimension and the embedding
-/// model recorded for it via `@embed("…", model="…")` (`None` if unrecorded).
+/// model recorded for it via `@embed(…, model: "…")` (`None` if unrecorded).
 pub(super) fn nearest_property_dim_and_model(
     catalog: &Catalog,
     type_name: &str,

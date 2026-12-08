@@ -154,7 +154,7 @@ p.rating: F32?
 --- query
 query a_group_key_keeps_both_zeros() {
     match { $p: Person, $p.score <= 0.0 }
-    return { $p.score, $p.rating, count($p) as n }
+    return { $p.score, $p.rating, count($p) as $n }
 }
 
 --- expect unordered
@@ -170,7 +170,7 @@ n: I64
 query a_correlated_read_groups_both_zeros() {
     match {
         $a: Person,
-        from { match { $b: Person, $b.score <= 0.0 } return { $b.score as s, count($b) as n } },
+        from { match { $b: Person, $b.score <= 0.0 } return { $b.score as $s, count($b) as $n } },
         $a.handle = "p1"
     }
     return { $s, $n }
@@ -187,7 +187,7 @@ n: I64
 --- query
 query min_and_max_of_a_group_take_the_fixed_value_order() {
     match { $p: Person }
-    return { $p.score <= 0.0 as nonpositive, min($p.score) as smallest, max($p.score) as largest, min($p.rating) as least_rating, max($p.rating) as greatest_rating }
+    return { $p.score <= 0.0 as $nonpositive, min($p.score) as $smallest, max($p.score) as $largest, min($p.rating) as $least_rating, max($p.rating) as $greatest_rating }
 }
 
 --- expect unordered
@@ -204,7 +204,7 @@ greatest_rating: F32?
 --- query
 query min_and_max_of_the_read_take_the_fixed_value_order() {
     match { $p: Person, $p.score <= 0.0 }
-    return { min($p.score) as smallest, max($p.score) as largest, min($p.rating) as least_rating, max($p.rating) as greatest_rating }
+    return { min($p.score) as $smallest, max($p.score) as $largest, min($p.rating) as $least_rating, max($p.rating) as $greatest_rating }
 }
 
 --- expect unordered
@@ -219,7 +219,7 @@ greatest_rating: F32?
 --- query
 query min_and_max_of_a_block_take_the_fixed_value_order() {
     match { $a: Person, $a.handle = "p1" }
-    return { min($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as smallest, max($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as largest, min($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as least_rating, max($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as greatest_rating }
+    return { min($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as $smallest, max($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as $largest, min($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as $least_rating, max($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as $greatest_rating }
 }
 
 --- expect unordered
@@ -234,7 +234,7 @@ greatest_rating: F32?
 --- query
 query a_negative_zero_divisor_is_a_zero_divisor() {
     match { $p: Person, $p.handle = "p5" }
-    return { 1.0 / $p.score as r }
+    return { 1.0 / $p.score as $r }
 }
 
 --- expect error: E2

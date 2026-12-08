@@ -59,7 +59,7 @@ p.handle: String
 c: Company?
 
 --- query
-query friend_objects() { match { $p: Person, optional { $f: Person, $p knows $f } } return { $p.handle, $f as friend } }
+query friend_objects() { match { $p: Person, optional { $f: Person, $p knows $f } } return { $p.handle, $f as $friend } }
 
 --- expect unordered
 {"p.handle":"ada","friend":{"@id":"bob","handle":"bob","name":"Bob"}}
@@ -71,7 +71,7 @@ p.handle: String
 friend: Person?
 
 --- query
-query employers_counted() { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $c, count($p) as n } }
+query employers_counted() { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $c, count($p) as $n } }
 
 --- expect unordered
 {"c":{"@id":"acme","slug":"acme","name":"Acme","founded":1990},"n":1}

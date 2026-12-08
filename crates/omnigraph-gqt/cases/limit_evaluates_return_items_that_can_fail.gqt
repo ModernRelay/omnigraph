@@ -26,7 +26,7 @@ node A {
 --- query
 query item_under_limit_zero() {
     match { $n: A }
-    return { (1 / $n.p) as c }
+    return { (1 / $n.p) as $c }
     limit 0
 }
 
@@ -35,7 +35,7 @@ query item_under_limit_zero() {
 --- query
 query item_under_limit_one() {
     match { $n: A }
-    return { $n.k, (1 / $n.p) as c }
+    return { $n.k, (1 / $n.p) as $c }
     order { $n.k }
     limit 1
 }
@@ -55,7 +55,7 @@ query order_key_under_limit_zero() {
 --- query
 query aggregate_under_limit_zero() {
     match { $n: A }
-    return { sum(1 / $n.p) as s }
+    return { sum(1 / $n.p) as $s }
     limit 0
 }
 
@@ -64,7 +64,7 @@ query aggregate_under_limit_zero() {
 --- query
 query inline_read_under_limit_zero() {
     match {
-      from { match { $n: A } return { $n, (10 / $n.p) as c } limit 0 },
+      from { match { $n: A } return { $n, (10 / $n.p) as $c } limit 0 },
     }
     return { $n.k }
 }
@@ -74,7 +74,7 @@ query inline_read_under_limit_zero() {
 --- query
 query total_item_under_limit_zero() {
     match { $n: A }
-    return { $n.k, ($n.p + 1) as c }
+    return { $n.k, ($n.p + 1) as $c }
     limit 0
 }
 

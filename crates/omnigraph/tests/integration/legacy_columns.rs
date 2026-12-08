@@ -304,7 +304,7 @@ async fn legacy_vintage_graph_mutates_diffs_evolves_and_reopens() {
 
     let result = query_main(
         &db,
-        "query coworkers() {\n    match { $p: Person, $p worksat $c }\n    return { $p.name, $c.name }\n}",
+        "query coworkers() {\n    match { $p: Person, $p worksAt $c }\n    return { $p.name, $c.name }\n}",
         "coworkers",
         &ParamMap::new(),
     )
@@ -318,7 +318,7 @@ async fn legacy_vintage_graph_mutates_diffs_evolves_and_reopens() {
 
     let result = query_main(
         &db,
-        "query ids() {\n    match { $p: Person, $p $w:worksat $c }\n    return { $p.@id, $w.@src, $w.@dst }\n    order { $p.@id asc }\n}",
+        "query ids() {\n    match { $p: Person, $p $w:worksAt $c }\n    return { $p.@id, $w.@src, $w.@dst }\n    order { $p.@id asc }\n}",
         "ids",
         &ParamMap::new(),
     )

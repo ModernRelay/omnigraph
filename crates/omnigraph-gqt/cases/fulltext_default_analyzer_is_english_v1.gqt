@@ -21,7 +21,7 @@ environments:
 node Doc {
     slug: String @key
     body: String @index(fulltext)
-    english: String @index(fulltext, analyzer = "english_v1")
+    english: String @index(fulltext, analyzer: english_v1)
 }
 
 --- seed
@@ -105,7 +105,7 @@ d.slug: String
 
 --- query
 query ranked($q: String) {
-    match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($q)) as $score }
+    match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($q, mode: all)) as $score }
     return { $d.slug, $score }
     order { $score desc, $d.slug }
 }

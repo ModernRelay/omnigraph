@@ -67,7 +67,7 @@ no cast 9007199254740996.0
 --- query
 query returns_the_float_comparison() {
     match { $x: Number }
-    return { $x.key, $x.n >= 9007199254740994.0 as at_least }
+    return { $x.key, $x.n >= 9007199254740994.0 as $at_least }
 }
 --- expect unordered
 {"x.key":"p53","at_least":false}

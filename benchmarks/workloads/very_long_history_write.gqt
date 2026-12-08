@@ -12,7 +12,7 @@ query next_write() { match { $x: HistoryRow, $x.key = "hot" }  update $x set { v
 --- expect affected: nodes=1 edges=0
 
 --- query branch: main
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"hot","value":1,"payload":"fixed"}
 --- expect shape
@@ -23,7 +23,7 @@ payload: String
 --- restart
 
 --- query branch: main
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"hot","value":1,"payload":"fixed"}
 --- expect shape

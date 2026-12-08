@@ -44,7 +44,7 @@ set traversal_work_limit = 1000000000000;
 set query_memory_bytes = 33554432;
 query reach() {
     match { $t: Person, $c knows{1,4} $t, $t.name = "p00000" }
-    return { count($c) as n }
+    return { count($c) as $n }
 }
 
 --- expect unordered

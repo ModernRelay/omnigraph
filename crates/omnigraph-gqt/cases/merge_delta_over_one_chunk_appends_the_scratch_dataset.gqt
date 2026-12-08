@@ -45,7 +45,7 @@ branch merge work
 --- expect outcome: merged
 
 --- query
-query people() { match { $p: Person } return { count($p) as n } }
+query people() { match { $p: Person } return { count($p) as $n } }
 
 --- expect unordered
 {"n": 9002}

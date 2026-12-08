@@ -135,7 +135,7 @@ pub(super) const RANKED_DOCS: &str = r#"node Doc {
 
 pub(super) const UNRANKED_BODY: &str = r#"node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "english_v1", scorer = "none")
+    body: String @index(fulltext, analyzer: english_v1, scorer: none)
 }
 
 "#;
@@ -299,9 +299,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   order { in desc }
 }"#,
         message: "",
-        fix: Some("as in_; and `in_` for `in`"),
+        fix: Some("as $in_; and `$in_` for `in`"),
         intended: Some(
-            "query q() { match { $p: Person } return { $p.age as in_ } order { in_ desc } }",
+            "query q() { match { $p: Person } return { $p.age as $in_ } order { $in_ desc } }",
         ),
     },
     Row {
@@ -314,9 +314,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   order { in desc }
 }"#,
         message: "",
-        fix: Some("as in_; and `in_` for `in`"),
+        fix: Some("as $in_; and `$in_` for `in`"),
         intended: Some(
-            "query q() { match { $p: Person } return { $p.age as in_, $p.order_id } order { in_ desc } }",
+            "query q() { match { $p: Person } return { $p.age as $in_, $p.order_id } order { $in_ desc } }",
         ),
     },
     Row {
@@ -329,9 +329,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   order { in }
 }"#,
         message: "",
-        fix: Some("as in_; and `in_` for `in`"),
+        fix: Some("as $in_; and `$in_` for `in`"),
         intended: Some(
-            r#"query q() { match { $p: Person, $p.note = "order { in }" } return { $p.age as in_ } order { in_ } }"#,
+            r#"query q() { match { $p: Person, $p.note = "order { in }" } return { $p.age as $in_ } order { $in_ } }"#,
         ),
     },
     Row {
@@ -920,24 +920,24 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: CHECKED,
         source: r#"query q() {
   match { $p: Person }
-  return { count(*) as n }
+  return { count(*) as $n }
 }"#,
         message: "",
         fix: Some("count($p)"),
-        intended: Some("query q() { match { $p: Person } return { count($p) as n } }"),
+        intended: Some("query q() { match { $p: Person } return { count($p) as $n } }"),
     },
     Row {
         code: "Q014",
         shape: "Cypher's WITH",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p worksAt $c, with $c, count($p) as n }
+  match { $p worksAt $c, with $c, count($p) as $n }
   return { $c.name }
 }"#,
         message: "",
-        fix: Some("from { match { $p worksAt $c } return { $c, count($p) as n } }"),
+        fix: Some("from { match { $p worksAt $c } return { $c, count($p) as $n } }"),
         intended: Some(
-            "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as n } } } return { $c.name } }",
+            "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as $n } } } return { $c.name } }",
         ),
     },
     Row {
@@ -1050,12 +1050,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: CHECKED,
         source: r#"query q() {
   match { $p worksAt $c }
-  return { $c.name, count($p) as n }
+  return { $c.name, count($p) as $n }
   group by $c.name
 }"#,
         message: "",
         fix: Some("remove `group by $c.name`"),
-        intended: Some("query q() { match { $p worksAt $c } return { $c.name, count($p) as n } }"),
+        intended: Some("query q() { match { $p worksAt $c } return { $c.name, count($p) as $n } }"),
     },
     Row {
         code: "Q014",
@@ -1217,8 +1217,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name as "Name" }
 }"#,
         message: "",
-        fix: Some("as name"),
-        intended: Some("query q() { match { $p: Person } return { $p.name as name } }"),
+        fix: Some("as $name"),
+        intended: Some("query q() { match { $p: Person } return { $p.name as $name } }"),
     },
     Row {
         code: "Q014",
@@ -1309,18 +1309,18 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { n = $p.name }
 }"#,
         message: "",
-        fix: Some("$p.name as n"),
-        intended: Some("query q() { match { $p: Person } return { $p.name as n } }"),
+        fix: Some("$p.name as $n"),
+        intended: Some("query q() { match { $p: Person } return { $p.name as $n } }"),
     },
     Row {
         code: "Q014",
         shape: "`&&` in a parenthesized predicate of a `union` arm, which a read that begins with `match` never reads as one without it",
         schema: COMMON,
-        source: "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 && true) } return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
+        source: "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 && true) } return { $b as $u } }, { match { $c: Person } return { $c as $u } }) } return { $a.name } }",
         message: "",
         fix: Some("($b.age = 1 and true)"),
         intended: Some(
-            "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 and true) } return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
+            "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 and true) } return { $b as $u } }, { match { $c: Person } return { $c as $u } }) } return { $a.name } }",
         ),
     },
     Row {
@@ -1489,7 +1489,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return {
     $p.name
     "a
-// b" as note
+// b" as $note
   }
 }"#,
         message: "",
@@ -1497,12 +1497,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
             r#"return {
     $p.name,
     "a
-// b" as note
+// b" as $note
   }"#,
         ),
         intended: Some(
             r#"query q() { match { $p: Person } return { $p.name, "a
-// b" as note } }"#,
+// b" as $note } }"#,
         ),
     },
     Row {
@@ -1561,7 +1561,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some(r#"query w() { insert Person { handle: "h", name: "n" } }"#),
     },
     Row {
-        code: "Q018",
+        code: "Q024",
         shape: "bare name",
         schema: COMMON,
         source: r#"query q() { match { $p: Person, name = "x" } return { $p.name } }"#,
@@ -1570,7 +1570,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some(r#"query q() { match { $p: Person, $p.name = "x" } return { $p.name } }"#),
     },
     Row {
-        code: "Q018",
+        code: "Q024",
         shape: "a bare property name",
         schema: CHECKED,
         source: r#"query q() {
@@ -1582,7 +1582,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some(r#"query q() { match { $p: Person, $p.name = "x" } return { $p.name } }"#),
     },
     Row {
-        code: "Q018",
+        code: "Q024",
         shape: "a bare parameter name",
         schema: CHECKED,
         source: r#"query q($h: String) {
@@ -1610,7 +1610,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "Q019",
         shape: "element keyword call (2)",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return { $p.name, where($p.city) as w } }",
+        source: "query q() { match { $p: Person } return { $p.name, where($p.city) as $w } }",
         message: "`where` is a keyword, and a call is never named one",
         fix: Some("match { …, <predicate> }"),
         intended: None,
@@ -1736,27 +1736,141 @@ query q() { match { $p: Person } return { $p.name } }"#,
         ),
     },
     Row {
-        code: "Q021",
-        shape: "annotation argument with colon",
+        code: "Q023",
+        shape: "annotation argument with =",
         schema: COMMON,
-        source: "query q() @budget(plan: 10) { match { $p: Person } return { $p.name } }",
+        source: "query q() @budget(plan = 10) { match { $p: Person } return { $p.name } }",
         message: "",
-        fix: Some("@budget(plan = 10)"),
-        intended: Some("query q() @budget(plan = 10) { match { $p: Person } return { $p.name } }"),
+        fix: Some("@budget(plan: 10)"),
+        intended: Some("query q() @budget(plan: 10) { match { $p: Person } return { $p.name } }"),
     },
     Row {
-        code: "Q021",
-        shape: "an annotation argument with a colon",
+        code: "Q023",
+        shape: "an annotation argument with =",
         schema: CHECKED,
-        source: r#"query q() @budget(plan: 1000) {
+        source: r#"query q() @budget(plan = 1000) {
   match { $p: Person }
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("@budget(plan = 1000)"),
+        fix: Some("@budget(plan: 1000)"),
+        intended: Some("query q() @budget(plan: 1000) { match { $p: Person } return { $p.name } }"),
+    },
+    Row {
+        code: "Q024",
+        shape: "a bare return alias in order",
+        schema: COMMON,
+        source: "query q() { match { $p: Person } return { $p.name as $n } order { n } }",
+        message: "",
+        fix: Some("$n"),
+        intended: Some("query q() { match { $p: Person } return { $p.name as $n } order { $n } }"),
+    },
+    Row {
+        code: "Q026",
+        shape: "a bare alias after as",
+        schema: COMMON,
+        source: "query q() { match { $p: Person } return { $p.name as n } }",
+        message: "",
+        fix: Some("$n"),
+        intended: Some("query q() { match { $p: Person } return { $p.name as $n } }"),
+    },
+    Row {
+        code: "Q026",
+        shape: "a bare score name after from",
+        schema: COMMON,
+        source: "query q($v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from nearest($all, $d.embedding, $v, k: 3) as dist } return { $d.title, $dist } }",
+        message: "",
+        fix: Some("$dist"),
         intended: Some(
-            "query q() @budget(plan = 1000) { match { $p: Person } return { $p.name } }",
+            "query q($v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from nearest($all, $d.embedding, $v, k: 3) as $dist } return { $d.title, $dist } }",
         ),
+    },
+    Row {
+        code: "Q012",
+        shape: "a quoted edge name",
+        schema: COMMON,
+        source: r#"query q() { match { $p: Person, $p "knows" $f } return { $f.name } }"#,
+        message: "",
+        fix: Some("knows"),
+        intended: Some("query q() { match { $p: Person, $p knows $f } return { $f.name } }"),
+    },
+    Row {
+        code: "Q014",
+        shape: "|| for concat",
+        schema: COMMON,
+        source: r#"query q() { match { $p: Person } return { $p.name || "!" as $n } }"#,
+        message: "",
+        fix: Some(r#"concat($p.name, "!")"#),
+        intended: Some(
+            r#"query q() { match { $p: Person } return { concat($p.name, "!") as $n } }"#,
+        ),
+    },
+    Row {
+        code: "Q014",
+        shape: "<> for !=",
+        schema: COMMON,
+        source: r#"query q() { match { $p: Person, $p.name <> "ada" } return { $p.name } }"#,
+        message: "",
+        fix: Some("!="),
+        intended: Some(
+            r#"query q() { match { $p: Person, $p.name != "ada" } return { $p.name } }"#,
+        ),
+    },
+    Row {
+        code: "Q014",
+        shape: "a single-quoted string",
+        schema: COMMON,
+        source: "query q() { match { $p: Person, $p.name = 'ada' } return { $p.name } }",
+        message: "",
+        fix: Some(r#""ada""#),
+        intended: Some(r#"query q() { match { $p: Person, $p.name = "ada" } return { $p.name } }"#),
+    },
+    Row {
+        code: "Q014",
+        shape: "a keyword in another letter case",
+        schema: COMMON,
+        source: "query q() { MATCH { $p: Person } return { $p.name } }",
+        message: "",
+        fix: Some("match"),
+        intended: Some("query q() { match { $p: Person } return { $p.name } }"),
+    },
+    Row {
+        code: "T4",
+        shape: "a triple spelled in another letter case",
+        schema: COMMON,
+        source: "query q() { match { $p: Person, $p Knows $f } return { $f.name } }",
+        message: "",
+        fix: Some("knows"),
+        intended: Some("query q() { match { $p: Person, $p knows $f } return { $f.name } }"),
+    },
+    Row {
+        code: "T71",
+        shape: "rrf's constant named k",
+        schema: COMMON,
+        source: "query q($v: Vector(3), $s: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, terms($s, mode: any)), k: 30) as $score } return { $d.title } }",
+        message: "",
+        fix: Some("rank_constant"),
+        intended: Some(
+            "query q($v: Vector(3), $s: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, terms($s, mode: any)), rank_constant: 30) as $score } return { $d.title } }",
+        ),
+    },
+    Row {
+        code: "T71",
+        shape: "terms without a mode",
+        schema: COMMON,
+        source: "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s)) } return { $d.title } }",
+        message: "`terms` needs `mode:`",
+        fix: Some("terms(<text>, mode: all) or terms(<text>, mode: any)"),
+        intended: None,
+    },
+    Row {
+        code: "T68",
+        shape: "a return alias naming a bound variable",
+        schema: COMMON,
+        source: "query q() { match { $p: Person, $q: Person, $p knows $q } return { $q.name as $p } }",
+        message: "the return alias `$p` names `$p`",
+        fix: Some("another alias: `as $p_2`"),
+        intended: None,
     },
     Row {
         code: "Q025",
@@ -2054,7 +2168,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COLLECTED,
         source: r#"query embeddings() {
     match { $p: Person }
-    return { collect($p.embedding) as embeddings }
+    return { collect($p.embedding) as $embeddings }
 }"#,
         message: "",
         fix: None,
@@ -2066,7 +2180,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COMMON,
         source: "query q() { match { $p: Person, count($p) > 1 } return { $p.name } }",
         message: "",
-        fix: Some("return { count($p) as count_p }"),
+        fix: Some("return { count($p) as $count_p }"),
         intended: None,
     },
     Row {
@@ -2208,7 +2322,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T24",
         shape: "blob nullness in return",
         schema: COMMON,
-        source: "query q() { match { $d: Doc } return { $d.title, $d.payload is null as empty } }",
+        source: "query q() { match { $d: Doc } return { $d.title, $d.payload is null as $empty } }",
         message: "Blob property `d.payload` is not a read value",
         fix: None,
         intended: None,
@@ -2244,7 +2358,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T25",
         shape: "duplicate result column",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return { $p.name as n, $p.handle as n } }",
+        source: "query q() { match { $p: Person } return { $p.name as $n, $p.handle as $n } }",
         message: "",
         fix: None,
         intended: None,
@@ -2300,7 +2414,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T42",
         shape: "order alias not returned",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return { $p.name } order { missing } }",
+        source: "query q() { match { $p: Person } return { $p.name } order { $missing } }",
         message: "",
         fix: None,
         intended: None,
@@ -2390,7 +2504,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T56",
         shape: "distinct over aggregates",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return distinct { count($p) as n } }",
+        source: "query q() { match { $p: Person } return distinct { count($p) as $n } }",
         message: "",
         fix: None,
         intended: None,
@@ -2399,7 +2513,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T57",
         shape: "distinct of sum",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return { sum(distinct $p.age) as s } }",
+        source: "query q() { match { $p: Person } return { sum(distinct $p.age) as $s } }",
         message: "",
         fix: None,
         intended: None,
@@ -2454,16 +2568,16 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T68",
         shape: "from column collision",
         schema: COMMON,
-        source: "query q() { match { $c: Company, from { match { $x: Company } return { $x as c } } } return { $c.name } }",
+        source: "query q() { match { let $r = { match { $x: Company } return { $x as $c } }, $c: Company, from $r } return { $c.name } }",
         message: "",
-        fix: Some("alias it on the inner `return`: `$c as c2`"),
+        fix: Some("alias it on the inner `return`: `$c as $c2`"),
         intended: None,
     },
     Row {
         code: "T69",
         shape: "relation where a scalar is read",
         schema: COMMON,
-        source: "query q() { match { let $r = { match { $p: Person } return { $p } }, $r = 1 } return { 1 as one } }",
+        source: "query q() { match { let $r = { match { $p: Person } return { $p } }, $r = 1 } return { 1 as $one } }",
         message: "",
         fix: Some("draw it with `from $r`, or aggregate over it: `count { from $r }`"),
         intended: None,
@@ -2492,7 +2606,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T72",
         shape: "arithmetic over a string",
         schema: COMMON,
-        source: "query q() { match { $p: Person } return { $p.name + 1 as n } }",
+        source: "query q() { match { $p: Person } return { $p.name + 1 as $n } }",
         message: "",
         fix: None,
         intended: None,
@@ -2501,7 +2615,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T73",
         shape: "union arms disagree",
         schema: COMMON,
-        source: "query q() { match { from union({ match { $p: Person } return { $p.name as v } }, { match { $p: Person } return { $p.age as v } }) } return { $v } }",
+        source: "query q() { match { from union({ match { $p: Person } return { $p.name as $v } }, { match { $p: Person } return { $p.age as $v } }) } return { $v } }",
         message: "",
         fix: None,
         intended: None,
@@ -2510,9 +2624,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T74",
         shape: "column not variable shaped",
         schema: COMMON,
-        source: "query q() { match { from { match { $p: Person } return { $p.name } } } return { 1 as one } }",
+        source: "query q() { match { from { match { $p: Person } return { $p.name } } } return { 1 as $one } }",
         message: "",
-        fix: Some("alias it on the inner `return`: `$p.name as p_name`"),
+        fix: Some("alias it on the inner `return`: `$p.name as $p_name`"),
         intended: None,
     },
     Row {
@@ -2555,7 +2669,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T79",
         shape: "ranked column not a node",
         schema: COMMON,
-        source: "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d.embedding as e } }, from nearest($pop, $e.x, $v, k: 3) as $distance } return { $e } }",
+        source: "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d.embedding as $e } }, from nearest($pop, $e.x, $v, k: 3) as $distance } return { $e } }",
         message: "",
         fix: None,
         intended: None,
@@ -2564,7 +2678,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T80",
         shape: "unknown annotation",
         schema: COMMON,
-        source: "query q() @cache(ttl = 5) { match { $p: Person } return { $p.name } }",
+        source: "query q() @cache(ttl: 5) { match { $p: Person } return { $p.name } }",
         message: "",
         fix: None,
         intended: Some("query q() { match { $p: Person } return { $p.name } }"),
@@ -2683,11 +2797,11 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         code: "T84",
         shape: "triple names a name no binding introduces (2)",
         schema: OPTIONAL_SCOPES,
-        source: "query headcounts() { match { from { match { $p worksAt $c } return { $c, count($p) as n } } } return { $c.name, $n } }",
+        source: "query headcounts() { match { from { match { $p worksAt $c } return { $c, count($p) as $n } } } return { $c.name, $n } }",
         message: "`$p`, `$c` are named in a triple of this inline read but bound nowhere",
         fix: Some("bind them in the inline read: `$p: Person`, `$c: Company`"),
         intended: Some(
-            "query headcounts() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } } } return { $c.name, $n } }",
+            "query headcounts() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } } } return { $c.name, $n } }",
         ),
     },
     Row {
@@ -2795,7 +2909,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         schema: COLLECTED,
         source: r#"query friends() {
     match { $p: Person, $p knows $f }
-    return { $p.handle as handle, collect($f) as friends }
+    return { $p.handle as $handle, collect($f) as $friends }
 }"#,
         message: "",
         fix: None,
@@ -2807,7 +2921,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         schema: COLLECTED,
         source: r#"query friend_edges() {
     match { $p: Person, $p $k:knows $f }
-    return { $p.handle as handle, collect($k) as edges }
+    return { $p.handle as $handle, collect($k) as $edges }
 }"#,
         message: "",
         fix: None,
@@ -2820,8 +2934,8 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         source: r#"query reachable($from: String) {
     match {
         from union(
-            { match { $p: Person, $p.handle = $from } return { $p as q } },
-            { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
+            { match { $p: Person, $p.handle = $from } return { $p as $q } },
+            { match { from reachable($from), $r: Person, $q knows $r } return { $r as $q } }),
     }
     return distinct { $q }
 }"#,
@@ -2836,7 +2950,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         source: "query ranked($q: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $q) as $score } return { $d.slug, $score } order { $score desc } limit 2 }",
         message: "",
         fix: Some(
-            r#"match without a score, `match_terms($d.body, terms(…))` as a test, or declare `scorer = "bm25_v1"` on the index"#,
+            r#"match without a score, `match_terms($d.body, terms(…, mode: all))` as a test, or declare `scorer: bm25_v1` on the index"#,
         ),
         intended: None,
     },
@@ -2890,7 +3004,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         code: "T90",
         shape: "triple reads a reference an optional introduced (4)",
         schema: OPTIONAL_SCOPES,
-        source: "query friends_employers_drawn() { match { $p: Person, from { match { $f: Person, $p knows $f, optional { $g: Person, $f knows $g } } return { $g.handle as h, $g } }, $g worksAt $c } return { $p.name, $c.name } }",
+        source: "query friends_employers_drawn() { match { $p: Person, from { match { $f: Person, $p knows $f, optional { $g: Person, $f knows $g } } return { $g.handle as $h, $g } }, $g worksAt $c } return { $p.name, $c.name } }",
         message: "`$g worksAt $c` reads `$g` outside the `optional` that introduces it",
         fix: Some(
             "move `$g worksAt $c` inside the `optional`, or drop the `optional` if only the rows it matches were meant",

@@ -75,7 +75,7 @@ f: F64
 fuse $d: arms [bm25, nearest] per outer row
 
 --- query
-query weighted_per_author($s: String, $v: Vector(3)) { match { $p: Person, from rrf(nearest({ match { $d: Doc, $p authored $d } return { $d } }, $d.embedding, $v, k: 1), bm25({ match { $d: Doc, $p authored $d } return { $d } }, $d.body, $s), k: 1, weights: [2.0, 1.0]) as $f } return { $p.handle, $d.id, $f } order { $p.handle, $f desc, $d.id } }
+query weighted_per_author($s: String, $v: Vector(3)) { match { $p: Person, from rrf(nearest({ match { $d: Doc, $p authored $d } return { $d } }, $d.embedding, $v, k: 1), bm25({ match { $d: Doc, $p authored $d } return { $d } }, $d.body, $s), rank_constant: 1, weights: [2.0, 1.0]) as $f } return { $p.handle, $d.id, $f } order { $p.handle, $f desc, $d.id } }
 
 --- params
 {"s": "graph", "v": [0.0, 1.0, 0.0]}

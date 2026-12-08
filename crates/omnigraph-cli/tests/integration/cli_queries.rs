@@ -846,7 +846,7 @@ fn set_flag_reaches_the_embedded_session_and_a_set_line_wins_over_it() {
     );
 }
 
-/// A declared `@budget(plan = n)` above `plan_budget_limit` is refused with
+/// A declared `@budget(plan: n)` above `plan_budget_limit` is refused with
 /// `T89` before the declaration is compiled: embedded, under the
 /// invocation's `--set`, and served, where `--set` travels as the request's
 /// `settings` field and lowers the server's ceiling for it.
@@ -855,8 +855,8 @@ fn a_declared_plan_budget_above_plan_budget_limit_is_refused() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     init_graph(&graph);
-    let within = "query q() @budget(plan = 100) { match { $p: Person } return { $p.name } }";
-    let above = "query q() @budget(plan = 101) { match { $p: Person } return { $p.name } }";
+    let within = "query q() @budget(plan: 100) { match { $p: Person } return { $p.name } }";
+    let above = "query q() @budget(plan: 101) { match { $p: Person } return { $p.name } }";
     output_success(
         embedded("query", &graph)
             .arg("-e")

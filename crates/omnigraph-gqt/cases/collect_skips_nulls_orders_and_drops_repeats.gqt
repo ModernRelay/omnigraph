@@ -37,7 +37,7 @@ node Item {
 --- query
 query tags_per_group() {
     match { $i: Item }
-    return { $i.grp as grp, collect($i.tag) as tags, collect(distinct $i.tag) as kinds, count($i) as items }
+    return { $i.grp as $grp, collect($i.tag) as $tags, collect(distinct $i.tag) as $kinds, count($i) as $items }
 }
 
 --- expect unordered
@@ -55,12 +55,12 @@ items: I64
 query every_value() {
     match { $i: Item }
     return {
-        collect($i.score) as scores,
-        collect(distinct $i.score) as distinct_scores,
-        collect($i.n) as ns,
-        collect(distinct $i.n) as distinct_ns,
-        collect($i.day) as days,
-        collect($i.ok) as oks
+        collect($i.score) as $scores,
+        collect(distinct $i.score) as $distinct_scores,
+        collect($i.n) as $ns,
+        collect(distinct $i.n) as $distinct_ns,
+        collect($i.day) as $days,
+        collect($i.ok) as $oks
     }
 }
 
@@ -78,7 +78,7 @@ oks: [Bool]
 --- query
 query no_rows_no_keys() {
     match { $i: Item, $i.id = "none" }
-    return { collect($i.tag) as tags, count($i) as items }
+    return { collect($i.tag) as $tags, count($i) as $items }
 }
 
 --- expect unordered
@@ -91,7 +91,7 @@ items: I64
 --- query
 query no_rows_with_keys() {
     match { $i: Item, $i.id = "none" }
-    return { $i.grp as grp, collect($i.tag) as tags }
+    return { $i.grp as $grp, collect($i.tag) as $tags }
 }
 
 --- expect unordered
@@ -103,7 +103,7 @@ tags: [String]
 --- query
 query only_nulls() {
     match { $i: Item, $i.grp = "y" }
-    return { collect($i.score) as scores }
+    return { collect($i.score) as $scores }
 }
 
 --- expect unordered

@@ -13,7 +13,7 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "standard_v1")
+    body: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(3) @index
 }
 node Tag {

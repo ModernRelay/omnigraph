@@ -910,7 +910,7 @@ query likes_nothing() {
     match { $p: Person, not exists { $d: Doc, $p likes $d } }
     return { $p.name }
 }
-query people() { match { $p: Person } return { count($p) as n } }
+query people() { match { $p: Person } return { count($p) as $n } }
 "#;
 
     fn compile(catalog: &Catalog, name: &str) -> CompiledQuery {

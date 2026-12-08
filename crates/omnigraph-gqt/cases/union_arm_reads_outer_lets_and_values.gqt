@@ -22,7 +22,7 @@ edge Rel0: A -> A
 {"edge":"Rel0","from":"a","to":"b"}
 
 --- query
-query q() { match { from { match { $g: A } return { $g.k as k2, count($g) as m3 } }, $n4: A, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as u6 } }, { match { $n7: A } return { $n7 as u6 } }) } return { $m3 as c0, $u6.k as c1 } }
+query q() { match { from { match { $g: A } return { $g.k as $k2, count($g) as $m3 } }, $n4: A, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as $u6 } }, { match { $n7: A } return { $n7 as $u6 } }) } return { $m3 as $c0, $u6.k as $c1 } }
 
 --- expect unordered
 {"c0":1,"c1":"a"}
@@ -41,7 +41,7 @@ c0: I64
 c1: String
 
 --- query
-query q() { match { from { match { $g: A } return { $g.k as k2, $g.p0 as m3 } }, $n4: A, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as u6 } }, { match { $n7: A } return { $n7 as u6 } }) } return { $m3 as c0, $u6.k as c1 } }
+query q() { match { from { match { $g: A } return { $g.k as $k2, $g.p0 as $m3 } }, $n4: A, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as $u6 } }, { match { $n7: A } return { $n7 as $u6 } }) } return { $m3 as $c0, $u6.k as $c1 } }
 
 --- expect unordered
 {"c0":1,"c1":"a"}
@@ -59,7 +59,7 @@ c0: I64?
 c1: String
 
 --- query
-query q() { match { $n4: A, let $m3 = 1, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as u6 } }, { match { $n7: A } return { $n7 as u6 } }) } return { $m3 as c0, $u6.k as c1 } }
+query q() { match { $n4: A, let $m3 = 1, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as $u6 } }, { match { $n7: A } return { $n7 as $u6 } }) } return { $m3 as $c0, $u6.k as $c1 } }
 
 --- expect unordered
 {"c0":1,"c1":"a"}
@@ -73,7 +73,7 @@ c0: I64
 c1: String
 
 --- query
-query q() { match { $n4: A, let $m3 = count { $x: A, $n4 rel0 $x }, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as u6 } }, { match { $n7: A } return { $n7 as u6 } }) } return { $m3 as c0, $u6.k as c1 } }
+query q() { match { $n4: A, let $m3 = count { $x: A, $n4 rel0 $x }, from union({ match { $n5: A, $n4 rel0 $n5, $m3 > 0 } return { $n5 as $u6 } }, { match { $n7: A } return { $n7 as $u6 } }) } return { $m3 as $c0, $u6.k as $c1 } }
 
 --- expect unordered
 {"c0":0,"c1":"a"}

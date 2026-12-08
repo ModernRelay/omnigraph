@@ -35,7 +35,7 @@ tables:
 set query_memory_bytes = 262144;
 query collected_keys_refused() {
     match { $i: Item }
-    return { collect($i.id) as ids }
+    return { collect($i.id) as $ids }
 }
 
 --- expect error: resource limit exceeded for query_memory_bytes
@@ -44,7 +44,7 @@ query collected_keys_refused() {
 set query_memory_bytes = 262144;
 query largest_key_fits() {
     match { $i: Item, $i.v >= 0 }
-    return { max($i.v) as top, count($i) as items }
+    return { max($i.v) as $top, count($i) as $items }
 }
 
 --- expect unordered
@@ -58,7 +58,7 @@ items: I64
 set query_memory_bytes = 262144;
 query collected_values_fit() {
     match { $i: Item, $i.v < 3 }
-    return { collect($i.v) as vs }
+    return { collect($i.v) as $vs }
 }
 
 --- expect unordered

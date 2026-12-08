@@ -108,7 +108,7 @@ p.name: String
 --- query
 query ages_then_names() {
     match { $p: Person }
-    return distinct { $p.age as age, $p.name as name }
+    return distinct { $p.age as $age, $p.name as $name }
     order { $p.age desc }
 }
 
@@ -141,7 +141,7 @@ p: Person
 --- query
 query seniority() {
     match { $p: Person }
-    return distinct { $p.age > 35 as senior }
+    return distinct { $p.age > 35 as $senior }
 }
 
 --- expect unordered
@@ -154,7 +154,7 @@ senior: Bool
 --- query
 query distinct_with_aggregate() {
     match { $p: Person }
-    return distinct { $p.name, count($p) as n }
+    return distinct { $p.name, count($p) as $n }
 }
 
 --- expect error: T56: `return distinct` does not apply to an aggregated return
@@ -171,7 +171,7 @@ query order_key_outside_projection() {
 --- query
 query projected_identity() {
     match { $p: Person }
-    return distinct { $p.@id, $p.@id as id }
+    return distinct { $p.@id, $p.@id as $id }
     order { $p.@id }
 }
 
@@ -188,7 +188,7 @@ id: String
 --- query
 query projected_endpoints() {
     match { $f: Forum, $f $e:hasMember $p }
-    return distinct { $e.@src, $e.@dst as member }
+    return distinct { $e.@src, $e.@dst as $member }
     order { $e.@src, $e.@dst }
 }
 

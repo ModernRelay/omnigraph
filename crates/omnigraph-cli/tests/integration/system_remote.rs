@@ -473,8 +473,8 @@ fn remote_read_deep_past_the_corpus_keeps_the_server_serving() {
     fs::write(
         &deep,
         format!(
-            "query chain() @budget(plan = 1000000) {{ match {{ $p: Person, {chain} or $p.name = \"Alice\" }} return {{ count($p) as n }} }}\n\
-             query nested() {{ match {{ $p: Person, {nested} > 29 }} return {{ count($p) as n }} }}"
+            "query chain() @budget(plan: 1000000) {{ match {{ $p: Person, {chain} or $p.name = \"Alice\" }} return {{ count($p) as $n }} }}\n\
+             query nested() {{ match {{ $p: Person, {nested} > 29 }} return {{ count($p) as $n }} }}"
         ),
     )
     .unwrap();

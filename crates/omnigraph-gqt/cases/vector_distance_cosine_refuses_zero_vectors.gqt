@@ -16,11 +16,11 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    embedding: Vector(2, distance = "cosine")? @index
-    raw: Vector(2, distance = "dot")?
+    embedding: Vector(2, distance: cosine)? @index
+    raw: Vector(2, distance: dot)?
 }
 edge Cites: Doc -> Doc {
-    signal: Vector(2, distance = "cosine")?
+    signal: Vector(2, distance: cosine)?
 }
 
 --- seed

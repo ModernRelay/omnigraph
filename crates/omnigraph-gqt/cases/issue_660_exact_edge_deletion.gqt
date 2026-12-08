@@ -70,7 +70,7 @@ query delete_the_pair() {
 --- query branch: exact
 query edges_on_the_branch() {
     match { $p: Person, $p $e:knows $q }
-    return { $e.@id as id }
+    return { $e.@id as $id }
 }
 
 --- expect unordered
@@ -83,7 +83,7 @@ id: String
 --- query branch: main
 query edges_on_main_before_merge() {
     match { $p: Person, $p $e:knows $q }
-    return { $e.@id as id }
+    return { $e.@id as $id }
 }
 
 --- expect unordered
@@ -105,7 +105,7 @@ branch merge exact
 --- query branch: main
 query edges_on_main_after_merge_and_restart() {
     match { $p: Person, $p $e:knows $q }
-    return { $e.@id as id }
+    return { $e.@id as $id }
 }
 
 --- expect unordered
@@ -129,7 +129,7 @@ query delete_by_parameters($src: String, $dst: String) {
 --- query branch: main
 query the_last_edge() {
     match { $p: Person, $p $e:knows $q }
-    return { $e.@id as id }
+    return { $e.@id as $id }
 }
 
 --- expect unordered

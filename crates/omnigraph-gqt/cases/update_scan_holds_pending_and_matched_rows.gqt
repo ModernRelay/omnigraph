@@ -39,7 +39,7 @@ query update_every_row_three_times() {
 --- query
 query values_after_three_updates() {
     match { $i: Item }
-    return { $i.n, count($i) as rows }
+    return { $i.n, count($i) as $rows }
 }
 
 --- expect unordered
@@ -73,7 +73,7 @@ query update_every_row_twice() {
 --- query
 query values_after_refusal() {
     match { $i: Item }
-    return { $i.n, count($i) as rows }
+    return { $i.n, count($i) as $rows }
 }
 
 --- expect unordered

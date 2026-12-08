@@ -298,7 +298,7 @@ node Anchor { name: String @key }
 
     db.apply_schema(
         r#"
-node Human @rename_from("Person") { name: String @key }
+node Human @rename_from(Person) { name: String @key }
 node Anchor { name: String @key }
 "#,
     )
@@ -2028,7 +2028,7 @@ node Document {
 
     db.apply_schema(
         r#"
-node Article @rename_from("Document") {
+node Article @rename_from(Document) {
     title: String @key
     payload: String?
 }

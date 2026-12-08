@@ -257,29 +257,29 @@ edge Has: BenchmarkPoint -> Level {
 {"edge":"Hosted","id":"hosted:inv-3","from":"m-1","to":"inv-3","data":{}}
 
 --- query
-query series_for_scenario($scenario: String) {
+query series_for_scenario($name: String) {
     match {
         $s: Scenario,
         $r ran $s,
         $r measures $p,
         $r built $c,
-        $s.name = $scenario,
+        $s.name = $name,
     }
     return {
-        $s.name as scenario,
-        $p.point_name as point,
-        $c.sha as commit,
-        $r.invoked_at_unix_ms as invoked_at_unix_ms,
-        $r.min_us as min_us,
-        $r.p50_us as p50_us,
-        $r.max_us as max_us,
-        $r.observed_repetitions as repetitions,
-        $r.claim_eligible as claim_eligible
+        $s.name as $scenario,
+        $p.point_name as $point,
+        $c.sha as $commit,
+        $r.invoked_at_unix_ms as $invoked_at_unix_ms,
+        $r.min_us as $min_us,
+        $r.p50_us as $p50_us,
+        $r.max_us as $max_us,
+        $r.observed_repetitions as $repetitions,
+        $r.claim_eligible as $claim_eligible
     }
-    order { invoked_at_unix_ms }
+    order { $invoked_at_unix_ms }
 }
 --- params
-{"scenario": "branch-merge-d50"}
+{"name": "branch-merge-d50"}
 --- expect ordered
 {"scenario": "branch-merge-d50", "point": "gqt-cold-pt1", "commit": "aaaa0001", "invoked_at_unix_ms": 1000, "min_us": 95, "p50_us": 100, "max_us": 110, "repetitions": 5, "claim_eligible": true}
 {"scenario": "branch-merge-d50", "point": "gqt-cold-pt1", "commit": "bbbb0002", "invoked_at_unix_ms": 2000, "min_us": 85, "p50_us": 90, "max_us": 99, "repetitions": 5, "claim_eligible": true}
@@ -304,13 +304,13 @@ query suite_series($suite: String) {
         $u.name = $suite,
     }
     return {
-        $s.name as scenario,
-        $c.sha as commit,
-        $r.invoked_at_unix_ms as invoked_at_unix_ms,
-        $r.p50_us as p50_us,
-        $r.claim_eligible as claim_eligible
+        $s.name as $scenario,
+        $c.sha as $commit,
+        $r.invoked_at_unix_ms as $invoked_at_unix_ms,
+        $r.p50_us as $p50_us,
+        $r.claim_eligible as $claim_eligible
     }
-    order { scenario, invoked_at_unix_ms }
+    order { $scenario, $invoked_at_unix_ms }
 }
 --- params
 {"suite": "regression"}
@@ -334,15 +334,15 @@ query runs_for_commit($sha: String) {
         $c.sha = $sha,
     }
     return {
-        $s.name as scenario,
-        $p.point_name as point,
-        $r.invocation_id as invocation_id,
-        $r.invoked_at_unix_ms as invoked_at_unix_ms,
-        $r.p50_us as p50_us,
-        $r.acquisition_status as acquisition_status,
-        $r.claim_eligible as claim_eligible
+        $s.name as $scenario,
+        $p.point_name as $point,
+        $r.invocation_id as $invocation_id,
+        $r.invoked_at_unix_ms as $invoked_at_unix_ms,
+        $r.p50_us as $p50_us,
+        $r.acquisition_status as $acquisition_status,
+        $r.claim_eligible as $claim_eligible
     }
-    order { scenario, invoked_at_unix_ms }
+    order { $scenario, $invoked_at_unix_ms }
 }
 --- params
 {"sha": "bbbb0002"}
@@ -368,12 +368,12 @@ query scenarios_in_suite($suite: String) {
         $u.name = $suite,
     }
     return {
-        $s.name as scenario,
-        $s.measured_step as measured_step,
-        $w.path as workload,
-        $f.kind as fixture_kind
+        $s.name as $scenario,
+        $s.measured_step as $measured_step,
+        $w.path as $workload,
+        $f.kind as $fixture_kind
     }
-    order { scenario }
+    order { $scenario }
 }
 --- params
 {"suite": "regression"}
@@ -394,19 +394,19 @@ query all_series() {
         $r built $c,
     }
     return {
-        $s.name as scenario,
-        $p.point_name as point,
-        $c.sha as commit,
-        $r.invocation_id as invocation_id,
-        $r.invoked_at_unix_ms as invoked_at_unix_ms,
-        $r.min_us as min_us,
-        $r.p50_us as p50_us,
-        $r.max_us as max_us,
-        $r.observed_repetitions as repetitions,
-        $r.acquisition_status as acquisition_status,
-        $r.claim_eligible as claim_eligible
+        $s.name as $scenario,
+        $p.point_name as $point,
+        $c.sha as $commit,
+        $r.invocation_id as $invocation_id,
+        $r.invoked_at_unix_ms as $invoked_at_unix_ms,
+        $r.min_us as $min_us,
+        $r.p50_us as $p50_us,
+        $r.max_us as $max_us,
+        $r.observed_repetitions as $repetitions,
+        $r.acquisition_status as $acquisition_status,
+        $r.claim_eligible as $claim_eligible
     }
-    order { scenario, invoked_at_unix_ms }
+    order { $scenario, $invoked_at_unix_ms }
 }
 --- expect ordered
 {"scenario": "branch-merge-alias", "point": "gqt-cold-pt1", "commit": "bbbb0002", "invocation_id": "inv-3", "invoked_at_unix_ms": 3000, "min_us": 65, "p50_us": 70, "max_us": 80, "repetitions": 5, "acquisition_status": "complete", "claim_eligible": true}
@@ -432,10 +432,10 @@ query suite_members() {
         $u groups $s,
     }
     return {
-        $u.name as suite,
-        $s.name as scenario
+        $u.name as $suite,
+        $s.name as $scenario
     }
-    order { suite, scenario }
+    order { $suite, $scenario }
 }
 --- expect ordered
 {"suite": "regression", "scenario": "branch-merge-d50"}
@@ -451,15 +451,15 @@ query scenario_facts() {
         $s uses $f,
     }
     return {
-        $s.name as scenario,
-        $s.measured_step as measured_step,
-        $s.repetitions as repetitions,
-        $w.path as workload,
-        $w.sha256 as workload_sha256,
-        $f.kind as fixture_kind,
-        $f.path as fixture
+        $s.name as $scenario,
+        $s.measured_step as $measured_step,
+        $s.repetitions as $repetitions,
+        $w.path as $workload,
+        $w.sha256 as $workload_sha256,
+        $f.kind as $fixture_kind,
+        $f.path as $fixture
     }
-    order { scenario }
+    order { $scenario }
 }
 --- expect ordered
 {"scenario": "branch-merge-d50", "measured_step": "branch merge w0 into main", "repetitions": 5, "workload": "workloads/merge_one.gqt", "workload_sha256": "wl-1", "fixture_kind": "file", "fixture": "fixtures/branches_16.gqt"}
@@ -480,14 +480,14 @@ query run_hosts() {
         $m hosted $r,
     }
     return {
-        $r.invocation_id as invocation_id,
-        $h.sha as harness,
-        $m.label as machine,
-        $m.cpu_model as cpu_model,
-        $m.architecture as architecture,
-        $m.logical_cores as logical_cores
+        $r.invocation_id as $invocation_id,
+        $h.sha as $harness,
+        $m.label as $machine,
+        $m.cpu_model as $cpu_model,
+        $m.architecture as $architecture,
+        $m.logical_cores as $logical_cores
     }
-    order { invocation_id }
+    order { $invocation_id }
 }
 --- expect ordered
 {"invocation_id": "inv-1", "harness": "cccc0003", "machine": "c8gd.2xlarge", "cpu_model": "Neoverse-V2", "architecture": "aarch64", "logical_cores": 8}
@@ -509,10 +509,10 @@ query point_levels($point: String) {
         $p.point_id = $point,
     }
     return {
-        $l.factor as factor,
-        $l.value as value
+        $l.factor as $factor,
+        $l.value as $value
     }
-    order { factor }
+    order { $factor }
 }
 --- params
 {"point": "pt-2"}
@@ -534,10 +534,10 @@ query points_at($scenario: String, $factor: String, $value: String) {
         $s.name = $scenario and $l.factor = $factor and $l.value = $value,
     }
     return {
-        $p.point_id as point,
-        $p.point_name as point_name
+        $p.point_id as $point,
+        $p.point_name as $point_name
     }
-    order { point }
+    order { $point }
 }
 --- params
 {"scenario": "branch-merge-d50", "factor": "protocol.deadline_seconds", "value": "90"}

@@ -17,7 +17,7 @@ query add() as unattached branch { insert Item { key: "c", val: 3 } }
 --- query snapshot: $m
 query items_at_snapshot() {
     match { $i: Item }
-    return { $i.key as key, $i.val as val }
+    return { $i.key as $key, $i.val as $val }
 }
 --- expect unordered
 {"key":"a","val":1}
@@ -30,7 +30,7 @@ val: I64
 --- query branch: main
 query items_on_main() {
     match { $i: Item }
-    return { $i.key as key, $i.val as val }
+    return { $i.key as $key, $i.val as $val }
 }
 --- expect unordered
 {"key":"a","val":1}

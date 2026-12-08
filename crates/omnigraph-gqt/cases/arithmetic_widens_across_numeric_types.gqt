@@ -45,11 +45,11 @@ query mixed_widths() {
     match { $p: Person, $p.handle != "p2" }
     return {
         $p.handle,
-        $p.age + $p.karma as int_wide,
-        $p.score * $p.karma as float_int,
-        $p.age * $p.score as int_float,
-        $p.small + $p.age as unsigned_signed,
-        $p.karma / $p.age as truncated,
+        $p.age + $p.karma as $int_wide,
+        $p.score * $p.karma as $float_int,
+        $p.age * $p.score as $int_float,
+        $p.small + $p.age as $unsigned_signed,
+        $p.karma / $p.age as $truncated,
     }
     order { $p.handle }
 }
@@ -69,7 +69,7 @@ truncated: I64?
 --- query
 query overflow_at_the_widened_type() {
     match { $p: Person, $p.handle = "p2" }
-    return { $p.age + $p.karma as x }
+    return { $p.age + $p.karma as $x }
 }
 
 --- expect error: E1
@@ -78,13 +78,13 @@ query overflow_at_the_widened_type() {
 query negative_literals() {
     match { $p: Person, $p.handle = "p1" }
     return {
-        $p.age - -3 as minus_negative,
-        $p.age + (-3) as plus_negative,
-        $p.age * -1 as times_negative,
-        $p.age / -5 as divided,
-        $p.age % -5 as remainder,
-        -$p.age % 5 as negated_remainder,
-        $p.age - (0 - 3) as computed,
+        $p.age - -3 as $minus_negative,
+        $p.age + (-3) as $plus_negative,
+        $p.age * -1 as $times_negative,
+        $p.age / -5 as $divided,
+        $p.age % -5 as $remainder,
+        -$p.age % 5 as $negated_remainder,
+        $p.age - (0 - 3) as $computed,
     }
 }
 
@@ -103,7 +103,7 @@ computed: I64?
 --- query
 query a_negative_literal_overflows_at_i32() {
     match { $p: Person, $p.handle = "p1" }
-    return { $p.age * -100000000 as x }
+    return { $p.age * -100000000 as $x }
 }
 
 --- expect error: E1
@@ -111,7 +111,7 @@ query a_negative_literal_overflows_at_i32() {
 --- query
 query float32_with_a_float_literal() {
     match { $d: Doc, $d.rating * 1.5 <= 4.0 }
-    return { $d.slug, $d.rating * 1.5 as scaled }
+    return { $d.slug, $d.rating * 1.5 as $scaled }
 }
 
 --- expect unordered
@@ -126,10 +126,10 @@ query conditional_rows_widen_their_arguments() {
     match { $p: Person, $p.handle != "p2" }
     return {
         $p.handle,
-        coalesce($p.age, -1) as age_or_negative,
-        coalesce($p.age, $p.karma) as age_or_karma,
-        coalesce($p.score, $p.age) as score_or_age,
-        if($p.score > 1.0, $p.age, $p.karma) as chosen,
+        coalesce($p.age, -1) as $age_or_negative,
+        coalesce($p.age, $p.karma) as $age_or_karma,
+        coalesce($p.score, $p.age) as $score_or_age,
+        if($p.score > 1.0, $p.age, $p.karma) as $chosen,
     }
     order { $p.handle }
 }
@@ -148,7 +148,7 @@ chosen: I64?
 --- query
 query coalesce_widens_a_division_it_never_evaluates() {
     match { $p: Person, $p.handle = "p1" }
-    return { coalesce($p.age, 1 / 0) as x }
+    return { coalesce($p.age, 1 / 0) as $x }
 }
 
 --- expect unordered
@@ -160,7 +160,7 @@ x: I64
 --- query
 query coalesce_evaluates_the_division_where_the_value_is_null() {
     match { $p: Person, $p.handle = "p3" }
-    return { coalesce($p.age, 1 / 0) as x }
+    return { coalesce($p.age, 1 / 0) as $x }
 }
 
 --- expect error: E2
@@ -168,7 +168,7 @@ query coalesce_evaluates_the_division_where_the_value_is_null() {
 --- query
 query a_null_dividend_over_a_zero_divisor_is_null($z: I32) {
     match { $p: Person, $p.handle = "p3" }
-    return { $p.handle, $p.age / $z as quotient, $p.age % $z as remainder }
+    return { $p.handle, $p.age / $z as $quotient, $p.age % $z as $remainder }
 }
 
 --- params
@@ -185,7 +185,7 @@ remainder: I32?
 --- query
 query unary_minus_over_an_unsigned_value() {
     match { $p: Person }
-    return { -$p.small as x }
+    return { -$p.small as $x }
 }
 
 --- expect error: type error: T72:

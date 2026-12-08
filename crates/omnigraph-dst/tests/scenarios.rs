@@ -4261,7 +4261,7 @@ query bm25_notes($s: String) {
 fn analyzer_redeclaration_cost_rows(replay: &str) -> String {
     let schema = |analyzer: &str| {
         format!(
-            "node Doc {{\n    slug: String @key\n    body: String @index(fulltext, analyzer = \"{analyzer}\")\n}}\n"
+            "node Doc {{\n    slug: String @key\n    body: String @index(fulltext, analyzer: {analyzer})\n}}\n"
         )
     };
     const LABEL: &str = "SchemaApplyAnalyzerChange";

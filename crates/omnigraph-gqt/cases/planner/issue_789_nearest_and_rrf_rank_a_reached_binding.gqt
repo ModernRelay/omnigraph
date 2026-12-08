@@ -16,7 +16,7 @@ node Person {
 }
 node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "standard_v1")
+    body: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(2) @index
 }
 edge Knows: Person -> Doc
@@ -82,7 +82,7 @@ scan Doc as $d: ranked nearest fetch 2
 query rrf_over_one_destination($q: Vector(2)) {
     match {
       let $all = { match { $d: Doc } return { $d } },
-      from rrf(nearest($all, $d.embedding, $q, k: 2), bm25($all, $d.body, "needle"), k: 60) as $score,
+      from rrf(nearest($all, $d.embedding, $q, k: 2), bm25($all, $d.body, "needle"), rank_constant: 60) as $score,
       $p: Person,
       $p knows $d,
       $p.name = "p1",

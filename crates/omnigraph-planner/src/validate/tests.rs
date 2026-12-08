@@ -168,14 +168,14 @@ fn node_ids(plan: &PhysicalPlan, want: impl Fn(&PhysicalNode) -> bool) -> Vec<us
 
 const FILTERED: &str = r#"query q($min: I64) {
     match { $d: Doc, $d.open = true and $d.year >= $min }
-    return { $d.slug, $d.year as year }
+    return { $d.slug, $d.year as $year }
     order { $d.year desc }
     limit 2
 }"#;
 
 const RANKED: &str = r#"query q($v: Vector(2)) {
     match { let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score, $d.year }
     limit 3
 }"#;
@@ -197,15 +197,15 @@ fn ranked() -> Fixture {
 const DECLARED_SCHEMA: &str = r#"
 node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "standard_v1")
-    title: String @index(fulltext, analyzer = "standard_v1")
+    body: String @index(fulltext, analyzer: standard_v1)
+    title: String @index(fulltext, analyzer: standard_v1)
     year: I64
 }
 "#;
 
 const EXACT_BM25: &str = r#"query q($q: String) {
     match { let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } }, from bm25($pop, $d.body, terms($q, mode: all, max_edits: 1)) as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
 }"#;
 
@@ -301,8 +301,8 @@ fn an_exact_bm25_is_one_score_retaining_its_predicate_over_its_field_corpus() {
     let mut undeclared = exact_bm25();
     undeclared.catalog = build_catalog(
         &parse_schema(&DECLARED_SCHEMA.replace(
-            r#"body: String @index(fulltext, analyzer = "standard_v1")"#,
-            r#"body: String @index(fulltext, scorer = "none")"#,
+            r#"body: String @index(fulltext, analyzer: standard_v1)"#,
+            r#"body: String @index(fulltext, scorer: none)"#,
         ))
         .unwrap(),
     )
@@ -839,11 +839,11 @@ fn fused_and_grouped_searches_sort_as_the_query_requires() {
         ),
     ];
     let fused = Fixture::new(
-        "query q($v: Vector(2), $w: Vector(2)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), nearest($all, $d.embedding, $w, k: 3), k: 60) as $score, $d: Doc } return { $d.slug } order { $score desc, $d.slug desc } limit 2 }",
+        "query q($v: Vector(2), $w: Vector(2)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), nearest($all, $d.embedding, $w, k: 3), rank_constant: 60) as $score, $d: Doc } return { $d.slug } order { $score desc, $d.slug desc } limit 2 }",
         &vectors,
     );
     let grouped = Fixture::new(
-        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $score } return { $d.open, count($d) as n } order { n desc } }",
+        "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $score } return { $d.open, count($d) as $n } order { $n desc } }",
         &vectors[..1],
     );
     for fixture in [fused, grouped] {
@@ -944,7 +944,7 @@ fn fusion_weights(plan: &mut PhysicalPlan) -> &mut Option<IRExpr> {
 fn other_fusion_weights_fail_search_identity() {
     let fused = |weights: &str| {
         format!(
-            "query q($v: Vector(2), $w: Vector(2)) {{ match {{ let $all = {{ match {{ $d: Doc }} return {{ $d }} }}, from rrf(nearest($all, $d.embedding, $v, k: 3), nearest($all, $d.embedding, $w, k: 3), k: 60{weights}) as $score, $d: Doc }} return {{ $d.slug }} order {{ $score desc }} limit 2 }}"
+            "query q($v: Vector(2), $w: Vector(2)) {{ match {{ let $all = {{ match {{ $d: Doc }} return {{ $d }} }}, from rrf(nearest($all, $d.embedding, $v, k: 3), nearest($all, $d.embedding, $w, k: 3), rank_constant: 60{weights}) as $score, $d: Doc }} return {{ $d.slug }} order {{ $score desc }} limit 2 }}"
         )
     };
     let params = [
@@ -1398,11 +1398,11 @@ fn an_unwritten_row_cut_fails_the_row_cut() {
 fn a_constant_key_bound_to_a_return_alias_is_accepted() {
     for (query, params) in [
         (
-            "query q($x: I64) { match { $d: Doc } return { $d.slug, $x as x } order { $x } }",
+            "query q($x: I64) { match { $d: Doc } return { $d.slug, $x as $x } order { $x } }",
             vec![("x", Literal::Integer(7))],
         ),
         (
-            "query q() { match { $d: Doc } return { $d.slug, now() as t } order { now() } }",
+            "query q() { match { $d: Doc } return { $d.slug, now() as $t } order { now() } }",
             vec![],
         ),
     ] {
@@ -1453,7 +1453,7 @@ fn a_dropped_or_reversed_key_fails_the_order() {
 fn a_dropped_or_moved_null_placement_fails_the_order() {
     let query = r#"query q() {
     match { $d: Doc }
-    return { $d.slug, $d.rank as rank }
+    return { $d.slug, $d.rank as $rank }
     order { $d.rank desc nulls first, $d.year nulls last }
     limit 2
 }"#;
@@ -1610,7 +1610,7 @@ fn another_alias_or_item_fails_the_projection() {
 #[test]
 fn changed_aggregate_comparison_returns_are_refused() {
     let fixture = Fixture::new(
-        "query q() { match { $d: Doc, $d.open = true } return { $d.title as n, count($d.year) > 1 as many } }",
+        "query q() { match { $d: Doc, $d.open = true } return { $d.title as $n, count($d.year) > 1 as $many } }",
         &[],
     );
     for mutation in ["alias", "constant", "distinct", "group", "unused"] {
@@ -1865,7 +1865,7 @@ fn a_prepass_by_a_hop_not_every_ranked_row_takes_fails_the_declared_policy() {
             leading,
         ),
         ranked(
-            "{ match { $d: Doc, from { match { $e: Doc, $d cites $e } return { count($e) as m } } } return { $d } }",
+            "{ match { $d: Doc, from { match { $e: Doc, $d cites $e } return { count($e) as $m } } } return { $d } }",
             leading,
         ),
         "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance, $e: Doc, $d cites $e } return { $d.slug } order { $d.slug } }".to_string(),
@@ -1971,7 +1971,7 @@ fn membership_admits_the_fragment_and_nothing_else() {
         "query q($y: I64) { match { $d: Doc, $d.year >= $y } return { $d.slug } }",
         "query q() { match { $d: Doc, $d.year != 3 and not ($d.title < \"m\" or $d.open) } return { $d.slug } }",
         "query q() { match { $d: Doc, ($d.rank is null or $d.rank > 2) } return { $d.slug, $d.rank } }",
-        "query q() { match { $d: Doc, $d.open } return { $d.title as t } order { $d.year desc, $d.title } limit 4 }",
+        "query q() { match { $d: Doc, $d.open } return { $d.title as $t } order { $d.year desc, $d.title } limit 4 }",
         "query q($t: String) { match { $d: Doc, $d.title = $t } return { $d.slug } limit 0 }",
     ];
     for query in members {
@@ -1999,14 +1999,14 @@ fn membership_admits_the_fragment_and_nothing_else() {
         "query q() { match { $d: Doc, $d cites $e } return { $d.slug } }",
         "query q() { match { $d: Doc, let $es = { match { $e: Doc } return { $e } }, from $es } return { $d.slug } }",
         "query q() { match { $d: Doc, not exists { $e: Doc, $d cites $e } } return { $d.slug } }",
-        "query q() { match { $d: Doc } return { count($d) as n } }",
+        "query q() { match { $d: Doc } return { count($d) as $n } }",
         "query q() { match { $d: Doc } return { $d } }",
         "query q() { match { $d: Doc } return { $d.@id } }",
         "query q() { match { $d: Doc } return { $d.slug } order { $d.score } }",
         "query q() { match { $d: Doc, match_terms($d.title, terms(\"g\", mode: any)) } return { $d.slug } }",
         "query q($v: Vector(2)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $v, k: 2) as $distance } return { $d.slug } order { $distance } limit 2 }",
-        "query q($q: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score } return { $score as s, $d.slug } order { $score desc, $d.slug desc } limit 2 }",
-        "query q($v: Vector(2), $w: Vector(2)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2), k: 60) as $score, $d: Doc } return { $d.slug } order { $score desc } limit 2 }",
+        "query q($q: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score } return { $score as $s, $d.slug } order { $score desc, $d.slug desc } limit 2 }",
+        "query q($v: Vector(2), $w: Vector(2)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2), rank_constant: 60) as $score, $d: Doc } return { $d.slug } order { $score desc } limit 2 }",
     ];
     for query in outside {
         let params = [
@@ -2185,7 +2185,7 @@ fn a_constant_return_needs_no_tiebreak() {
     let fixture = Fixture::new(
         r#"query q() {
     match { $p: Doc, $d: Doc, $p $e:cites $d }
-    return { $p.slug as source, $d.slug as target, $e.@type as edge_type }
+    return { $p.slug as $source, $d.slug as $target, $e.@type as $edge_type }
     order { $p.slug, $d.slug, $e.@type }
 }"#,
         &[],
@@ -2211,7 +2211,7 @@ fn a_constant_return_needs_no_tiebreak() {
 fn a_constant_order_still_sorts() {
     let query = r#"query q() {
     match { $p: Doc, $d: Doc, $p $e:cites $d }
-    return { $d.slug as target }
+    return { $d.slug as $target }
     order { $e.@type }
 }"#;
     let fixture = Fixture::new(query, &[]);
@@ -2243,7 +2243,7 @@ fn a_distinct_return_sorts_its_groups() {
 }"#,
         r#"query q() {
     match { $d: Doc }
-    return distinct { $d.title, 1 as one }
+    return distinct { $d.title, 1 as $one }
     order { $d.title desc, 1 }
 }"#,
     ] {

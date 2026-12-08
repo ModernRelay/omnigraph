@@ -79,7 +79,7 @@ query add_carol() {
 --- query
 query count_after_second_insert() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered

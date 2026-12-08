@@ -4142,7 +4142,7 @@ f.role: String
 --- query
 query pair_count() {
     match { $p: Person, $p knows{1,2} $f }
-    return { count($f) as n }
+    return { count($f) as $n }
 }
 
 --- expect unordered

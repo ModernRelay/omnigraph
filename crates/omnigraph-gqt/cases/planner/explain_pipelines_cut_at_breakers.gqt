@@ -78,8 +78,8 @@ pipeline 2: AntiJoin -> Projection => consumer after 0, 1
 --- query
 query counted() {
     match { $p: Person }
-    return { $p.name, count($p) as n }
-    order { n desc }
+    return { $p.name, count($p) as $n }
+    order { $n desc }
 }
 --- expect unordered
 {"p.name":"alice","n":1}

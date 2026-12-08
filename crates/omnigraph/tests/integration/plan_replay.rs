@@ -16,7 +16,7 @@ use crate::helpers::*;
 
 const WILDCARD_LIKES_QUERY: &str = r#"query selected() {
     match { $p: Person, $d: Doc, $p $e:* $d }
-    return { $p.name as person, $d.title as title, $e.@type as edge_type }
+    return { $p.name as $person, $d.title as $title, $e.@type as $edge_type }
     order { $p.name, $d.title, $e.@type }
 }"#;
 
@@ -48,7 +48,7 @@ async fn a_fusion_ranks_targets_and_the_selected_edges_after_it_replay_issue_659
         &db,
         r#"query destinations() {
             match { $p: Person, $p.name != "hub" }
-            return { $p.name as name, $p.@id as id }
+            return { $p.name as $name, $p.@id as $id }
         }"#,
         "destinations",
         &ParamMap::new(),
@@ -71,8 +71,8 @@ async fn a_fusion_ranks_targets_and_the_selected_edges_after_it_replay_issue_659
     db.load_jsonl(&edges, LoadMode::Insert).await.unwrap();
     db.ensure_indices_as(None).await.unwrap();
     let query = r#"query selected_page() {
-        match { let $pop = { match { $p: Person, $q: Person, $p $e:(knows | likes) $q } return { $p } }, from rrf(bm25($pop, $p.text, "needle"), bm25($pop, $p.text, "needle needle"), k: 60) as $score, $p $e:(knows | likes) $q }
-        return { $e.@type as edge_type, $e.@id as edge_id, $q.name as target }
+        match { let $pop = { match { $p: Person, $q: Person, $p $e:(knows | likes) $q } return { $p } }, from rrf(bm25($pop, $p.text, "needle"), bm25($pop, $p.text, "needle needle"), rank_constant: 60) as $score, $p $e:(knows | likes) $q }
+        return { $e.@type as $edge_type, $e.@id as $edge_id, $q.name as $target }
         order { $score desc }
         limit 1
     }"#;
@@ -463,30 +463,30 @@ query none_ordered() {
 }
 query count_people() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 query count_by_age() {
     match { $p: Person }
-    return { count($p) as n, $p.age }
+    return { count($p) as $n, $p.age }
     order { $p.age }
 }
 query sum_ages() {
     match { $p: Person }
-    return { sum($p.age) as total }
+    return { sum($p.age) as $total }
 }
 query collected_ages() {
     match { $p: Person }
-    return { collect(distinct $p.age) as ages, collect($p.name) as names }
+    return { collect(distinct $p.age) as $ages, collect($p.name) as $names }
 }
 query spread_ages($f: F64) {
     match { $p: Person }
-    return { stddev($p.age) as sd, percentile($p.age, $f) as at, percentile($p.age, 0.5) as median }
+    return { stddev($p.age) as $sd, percentile($p.age, $f) as $at, percentile($p.age, 0.5) as $median }
 }
 query old_or_liking() {
     match {
         from union(
             { match { $p: Person, $p.age > 40 } return { $p } },
-            { match { $q: Person, $d: Doc, $q likes $d } return { $q as p } }),
+            { match { $q: Person, $d: Doc, $q likes $d } return { $q as $p } }),
     }
     return { $p.name }
 }
@@ -503,7 +503,7 @@ query liked_d0_or_not() {
 query likes_per_person() {
     match {
         $p: Person,
-        from { match { $d: Doc, $p likes $d } return { count($d) as n, max($d.title) as last } },
+        from { match { $d: Doc, $p likes $d } return { count($d) as $n, max($d.title) as $last } },
     }
     return { $p.name, $n, $last }
 }
@@ -545,7 +545,7 @@ query window_then_where($q: Vector(4)) {
     order { $d.slug }
 }
 query fused($r: Vector(4), $q: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), k: 60, weights: [2.0, 1.0]) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), rank_constant: 60, weights: [2.0, 1.0]) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 3
@@ -576,7 +576,7 @@ query fused_three($q: Vector(4), $r: Vector(4)) {
     limit 4
 }
 query fused_vectors($q: Vector(4), $r: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), rank_constant: 60) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 3
@@ -1658,29 +1658,29 @@ async fn a_read_reports_its_ranking() {
 
     const RANKED: &str = r#"
 query two_vectors($q: Vector(4), $r: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, $r, k: 3), rank_constant: 60) as $score, $d: Doc }
     return {
         $d.slug,
-        $score as fused,
-        $score as again
+        $score as $fused,
+        $score as $again
     }
     order { $score desc }
     limit 3
 }
 query closest($q: Vector(4)) {
     match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $q, k: 2) as $distance }
-    return { $d.slug, $distance as _distance }
+    return { $d.slug, $distance as $_distance }
     order { $distance }
     limit 2
 }
 query distinct_scores($a: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $a) as $score }
-    return distinct { $d.slug, $score as relevance }
+    return distinct { $d.slug, $score as $relevance }
     limit 3
 }
 query computed_score($a: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $a) as $score }
-    return { $d.slug, $score as relevance, $score > 0.0 as hit }
+    return { $d.slug, $score as $relevance, $score > 0.0 as $hit }
     order { $score desc }
     limit 3
 }
@@ -2380,7 +2380,7 @@ async fn a_bound_now_replays_from_the_value_table() {
     let source = r#"
 query instants() {
     match { $p: Person }
-    return { $p.name, now() as instant }
+    return { $p.name, now() as $instant }
     order { $p.name }
 }
 "#;
@@ -2636,7 +2636,7 @@ async fn sibling_detached_edge_pins_refuse_traversal_plan_replay() {
 async fn an_exact_subset_member_replays_only_with_its_derivation() {
     const SOURCE: &str = r#"query elders($min: I64) {
     match { $p: Person, $p.age >= $min }
-    return { $p.name, $p.age as age }
+    return { $p.name, $p.age as $age }
     order { $p.age desc }
     limit 2
 }"#;
@@ -2731,7 +2731,7 @@ async fn an_envelope_of_another_version_asks_for_the_query_again() {
 async fn an_exact_bm25_replays_over_a_partially_indexed_property() {
     const SOURCE: &str = r#"query recent($t: String) {
     match { let $pop = { match { $d: Doc, $d.year >= 2000 } return { $d } }, from bm25($pop, $d.text, $t) as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
 }"#;
     let dir = tempfile::tempdir().unwrap();
@@ -2776,7 +2776,7 @@ async fn saved_result_schemas_and_node_declarations_refuse_drift() {
     let dir = tempfile::tempdir().unwrap();
     let db = people(&dir).await;
     let query =
-        "query nodes() { match { $p: Person } return { $p as person } order { $p.name } limit 2 }";
+        "query nodes() { match { $p: Person } return { $p as $person } order { $p.name } limit 2 }";
     let run = db
         .query_inspected("main", query, "nodes", &ParamMap::new())
         .await
@@ -3034,7 +3034,7 @@ async fn saved_count_variable_types_refuse_drift_with_metadata_or_empty_aggregat
     let db = people(&dir).await;
     let empty = r#"query empty_count() {
         match { $p: Person, $p.age > 100 }
-        return { count($p) as n }
+        return { count($p) as $n }
     }"#;
     for (source, name, kind) in [
         (PEOPLE_QUERIES, "count_people", "MetadataCount"),
@@ -3095,8 +3095,8 @@ async fn saved_sort_alias_type_refuses_drift_even_when_limit_skips_input() {
     let db = people(&dir).await;
     let source = r#"query sorted() {
         match { $p: Person }
-        return { $p.age as years }
-        order { years desc }
+        return { $p.age as $years }
+        order { $years desc }
         limit 0
     }"#;
     let run = db
@@ -3160,7 +3160,7 @@ async fn saved_temporal_params_keep_fresh_shape_refusals_on_empty_input() {
     ] {
         for predicate in ["$p.age > 0", "$p.age > 100"] {
             let source = format!(
-                "query temporal($values: {type_name}) {{ match {{ $p: Person, {predicate} }} return {{ $values as values }} }}"
+                "query temporal($values: {type_name}) {{ match {{ $p: Person, {predicate} }} return {{ $values as $values }} }}"
             );
             let params = ParamMap::from([("values".into(), Literal::List(vec![valid.clone()]))]);
             let run = db
@@ -3219,7 +3219,7 @@ async fn saved_return_leaf_types_refuse_drift_when_limit_skips_input() {
     let db = people(&dir).await;
     let source = r#"query returned($x: I32) {
         match { $p: Person }
-        return { $x as parameter, 1 as literal }
+        return { $x as $parameter, 1 as $literal }
         limit 0
     }"#;
     let params = ParamMap::from([("x".into(), Literal::Integer(1))]);

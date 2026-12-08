@@ -14,7 +14,7 @@ environments:
 node Doc {
     slug: String @key
     n: I64
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
 }
 node Probe {
     slug: String @key
@@ -93,7 +93,7 @@ node Probe {
 query fused_v2($t: String) {
     match {
       let $all = { match { $d: Doc } return { $d } },
-      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), rank_constant: 60) as $score,
       $d: Doc,
       $p: Probe,
       $d.n = $p.n,
@@ -120,7 +120,7 @@ p.slug: String
 query fused_explicit_id($t: String) {
     match {
       let $all = { match { $d: Doc } return { $d } },
-      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), rank_constant: 60) as $score,
       $d: Doc,
       $p: Probe,
       $d.n = $p.n,
@@ -146,7 +146,7 @@ fuse $d: arms [bm25, bm25]
 query fused_covered_return($t: String) {
     match {
       let $all = { match { $d: Doc } return { $d } },
-      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
+      from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), rank_constant: 60) as $score,
       $d: Doc,
       $p: Probe,
       $d.n = $p.n,

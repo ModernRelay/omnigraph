@@ -1,6 +1,6 @@
 # issue: none
 # notes: The context rules of the shared expression model as typed errors: a non-Boolean operand of `and`/`or`/`not`, a non-Boolean test in a read
-# notes: or a write's selection (T41), an aggregate in a filter (T7), a Boolean item in an aggregate return (T9), an unaliased comparison in return (T43), an aggregate or search call in an assignment (T44), and a bare property name in an assignment or a test (Q018);
+# notes: or a write's selection (T41), an aggregate in a filter (T7), a Boolean item in an aggregate return (T9), an unaliased comparison in return (T43), an aggregate or search call in an assignment (T44), and a bare property name in an assignment or a test (Q024);
 # notes: a search predicate in a write's selection is no error: the group's selection runs it as a read does.
 
 --- runner
@@ -51,7 +51,7 @@ query unaliased_comparison_in_return() {
     return { $p.slug, $p.age > 30 }
 }
 
---- expect error: T43: a comparison in return needs an alias; write `… as <name>`
+--- expect error: T43: a comparison in return needs an alias; write `… as $name`
 
 --- mutate
 query count_in_a_mutation_where() {
@@ -67,7 +67,7 @@ query property_leaf_in_an_assignment() {
     update $x set { adult: age > 30 }
 }
 
---- expect error: Q018: `age` is a bare name, which is not a value in a read: a property is `$x.age`, a parameter `$age`, a string `"age"`; a bare name is a return alias in `order` only
+--- expect error: Q024: `age` is a bare name, which is not a value in a read: a property is `$x.age`, a parameter or a return alias `$age`, a string `"age"`
 
 --- query
 query property_leaf_in_a_where() {
@@ -75,7 +75,7 @@ query property_leaf_in_a_where() {
     return { $p.slug }
 }
 
---- expect error: Q018: `age` is a bare name, which is not a value in a read: a property is `$x.age`, a parameter `$age`, a string `"age"`; a bare name is a return alias in `order` only
+--- expect error: Q024: `age` is a bare name, which is not a value in a read: a property is `$x.age`, a parameter or a return alias `$age`, a string `"age"`
 
 --- mutate
 query search_in_a_mutation_where() {
@@ -119,7 +119,7 @@ query string_as_a_mutation_where() {
 --- query
 query boolean_item_in_an_aggregate_return() {
     match { $p: Person }
-    return { $p.name, count($p) as n, $p.age > 30 as adult }
+    return { $p.name, count($p) as $n, $p.age > 30 as $adult }
 }
 
 --- expect unordered

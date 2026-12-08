@@ -51,7 +51,7 @@ const REASONS: &[(&str, &str)] = &[
     ),
     (
         "map.ranking-normalized",
-        "Section 6's ranking rows hold after its normalisation: N7 makes `k: 60` on `rrf` the default, and the printed fix and the hand rewrite differ only in a rank key that a leading equal key decides.",
+        "Section 6's ranking rows hold after its normalisation: N7 makes `rank_constant: 60` on `rrf` the default, and the printed fix and the hand rewrite differ only in a rank key that a leading equal key decides.",
     ),
     (
         "hand.renamed-variables",
@@ -720,7 +720,7 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         counts.does_not_converge.len(),
     );
     println!(
-        "declarations compiled: {}; IR equal to the hand rewrite: {}; keyed `insert` left as written (the hand rewrite's `replace`): {}; listed differences: {}; no counterpart: {}",
+        "declarations compiled: {}; IR equal to the hand rewrite: {}; keyed `insert` left as $written (the hand rewrite's `replace`): {}; listed differences: {}; no counterpart: {}",
         counts.declarations,
         counts.ir_equal,
         counts.keyed_insert,

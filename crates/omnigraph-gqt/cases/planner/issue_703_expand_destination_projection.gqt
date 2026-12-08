@@ -42,8 +42,8 @@ edge SegmentOf: Segment -> Artifact
 --- query
 query grouped_fanout() {
     match { $s: Segment, $s segmentOf $t }
-    return { $t.slug, count($s) as segments }
-    order { segments desc, $t.slug }
+    return { $t.slug, count($s) as $segments }
+    order { $segments desc, $t.slug }
     limit 2
 }
 --- expect unordered
@@ -59,7 +59,7 @@ pass projection_pushdown
 --- query
 query destination_count() {
     match { $s: Segment, $s segmentOf $t }
-    return { count($t) as targets }
+    return { count($t) as $targets }
 }
 --- expect unordered
 {"targets":4}
@@ -133,7 +133,7 @@ scan Artifact as $t: columns [__id, slug]
 --- query
 query unused_destination() {
     match { $s: Segment, $s segmentOf $t }
-    return { count($s) as segments }
+    return { count($s) as $segments }
 }
 --- expect unordered
 {"segments":4}

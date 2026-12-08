@@ -23,7 +23,7 @@ node Doc {
 --- query
 query by_contains() {
     match { $d: Doc }
-    return { "a" in $d.tags as a, "a" in $d.tags as b }
+    return { "a" in $d.tags as $a, "a" in $d.tags as $b }
     order { "a" in $d.tags }
 }
 
@@ -38,8 +38,8 @@ b: Bool
 --- query
 query by_alias() {
     match { $d: Doc }
-    return { "a" in $d.tags as a, "a" in $d.tags as b }
-    order { a desc }
+    return { "a" in $d.tags as $a, "a" in $d.tags as $b }
+    order { $a desc }
 }
 
 --- expect ordered

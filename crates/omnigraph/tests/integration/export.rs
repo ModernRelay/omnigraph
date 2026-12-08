@@ -115,8 +115,8 @@ query move_membership($tenant: String, $next_slot: U32) {
 
 const RENAMED_COMPOSITE_KEY_SCHEMA: &str = r#"
 node RenamedPair {
-    aaaa: Date @rename_from("zeta")
-    zzzz: U32 @rename_from("alpha")
+    aaaa: Date @rename_from(zeta)
+    zzzz: U32 @rename_from(alpha)
     label: String
     @key(aaaa, zzzz)
 }

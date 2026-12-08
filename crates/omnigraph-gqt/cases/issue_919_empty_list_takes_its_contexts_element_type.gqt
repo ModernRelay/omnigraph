@@ -106,7 +106,7 @@ t.k: String
 --- query
 query coalesce_empty() {
     match { $t: T, $t.k = "b" }
-    return { $t.k, coalesce($t.floats, []) as floats }
+    return { $t.k, coalesce($t.floats, []) as $floats }
 }
 --- expect unordered
 {"t.k":"b","floats":[]}
@@ -126,6 +126,6 @@ t.k: String
 --- query
 query nothing_fixes_it() {
     match { $t: T }
-    return { [] as xs }
+    return { [] as $xs }
 }
 --- expect error: T7: nothing fixes the element type of this empty list

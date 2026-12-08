@@ -4318,7 +4318,7 @@ async fn request_budgets_stop_at_the_server_ceiling() {
     assert_settings_refusal_needle(status, &body, "OMNIGRAPH_TRAVERSAL_WORK_LIMIT");
 }
 
-/// A declared `@budget(plan = n)` is admitted against the server's
+/// A declared `@budget(plan: n)` is admitted against the server's
 /// `plan_budget_limit`: above it the read is refused with `T89` before it
 /// is compiled, never clamped, and a request cannot raise the setting past
 /// the server's ceiling to admit it.
@@ -4333,8 +4333,8 @@ async fn a_declared_plan_budget_stops_at_the_server_ceiling() {
     let read = |source: &str, settings: Value| {
         json_post("/query", &json!({"query": source, "settings": settings}))
     };
-    let within = "query q() @budget(plan = 40) { match { $p: Person } return { $p.name } }";
-    let above = "query q() @budget(plan = 41) { match { $p: Person } return { $p.name } }";
+    let within = "query q() @budget(plan: 40) { match { $p: Person } return { $p.name } }";
+    let above = "query q() @budget(plan: 41) { match { $p: Person } return { $p.name } }";
     let (status, body) = json_response(&app, read(within, json!({}))).await;
     assert_eq!(status, StatusCode::OK, "at the ceiling: {body}");
     let (status, body) = json_response(&app, read(above, json!({}))).await;
@@ -6414,7 +6414,7 @@ async fn query_endpoint_does_not_emit_deprecation_headers() {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response.headers().get("deprecation").is_none(),
-        "POST /query is canonical and must not advertise itself as deprecated"
+        "POST /query is canonical and must not advertise itself as $deprecated"
     );
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
@@ -7259,8 +7259,8 @@ query fused($a: String) {
     match { let $all = { match { $d: Doc } return { $d } }, from bm25($all, $d.title, $a) as $score }
     return {
         $d.slug,
-        $score as fused,
-        $score as again
+        $score as $fused,
+        $score as $again
     }
     order { $score desc }
     limit 2

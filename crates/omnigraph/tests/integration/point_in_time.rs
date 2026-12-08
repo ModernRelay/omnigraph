@@ -89,7 +89,7 @@ async fn historical_explicit_unions_pin_all_members_and_refuse_a_member_absent_a
     let captured = version_main(&db).await.unwrap();
     let selected = r#"query neighbors() {
         match { $p: Person, $p $e:(knows | likes) $f, $p.name = "Alice" }
-        return { $e.@type as edge_type, $f.name }
+        return { $e.@type as $edge_type, $f.name }
     }"#;
     assert_eq!(
         db.run_query_at(captured, selected, "neighbors", &ParamMap::new())
@@ -302,7 +302,7 @@ async fn historical_query_resolves_rename_by_identity_but_rejects_reincarnation(
     let snapshot_before_rename = db.resolve_snapshot("main").await.unwrap();
 
     db.apply_schema(
-        "node Human @rename_from(\"Person\") { name: String @key }\n\
+        "node Human @rename_from(Person) { name: String @key }\n\
          node Anchor { name: String @key }\n",
     )
     .await
@@ -424,7 +424,7 @@ async fn historical_query_binds_properties_by_identity_issue_1058() {
     let commit = before_snapshot.as_str().to_string();
 
     db.apply_schema(
-        "node Person {\n    name: String @key\n    note: String?\n    remark: String? @rename_from(\"memo\")\n}\n\
+        "node Person {\n    name: String @key\n    note: String?\n    remark: String? @rename_from(memo)\n}\n\
          edge Knows: Person -> Person {\n    since: I32?\n}\n",
     )
     .await

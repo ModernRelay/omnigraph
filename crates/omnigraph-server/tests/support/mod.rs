@@ -517,7 +517,7 @@ edge Knows: Person -> Person {
 pub fn renamed_person_schema() -> String {
     fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+        .replace("node Person {\n", "node Human @rename_from(Person) {\n")
         .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
         .replace(
             "edge WorksAt: Person -> Company",
@@ -528,7 +528,7 @@ pub fn renamed_person_schema() -> String {
 pub fn renamed_age_schema() -> String {
     fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("age: I32?", "years: I32? @rename_from(\"age\")")
+        .replace("age: I32?", "years: I32? @rename_from(age)")
 }
 
 pub fn unsupported_schema_change() -> String {

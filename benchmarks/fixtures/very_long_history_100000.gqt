@@ -69,7 +69,7 @@ query restore_zero() { match { $x: HistoryRow, $x.key = "hot" }  update $x set {
 --- endloop
 
 --- query branch: main
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"hot","value":0,"payload":"fixed"}
 --- expect shape

@@ -263,7 +263,7 @@ i.n: I64
 --- query
 query agg() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered

@@ -24,7 +24,7 @@ node Doc {
 --- query
 query count_non_x_docs() {
     match { $d: Doc, not (starts_with($d.slug, "x")) }
-    return { count($d) as n }
+    return { count($d) as $n }
 }
 
 --- expect unordered

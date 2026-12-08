@@ -32,7 +32,7 @@ node Sale {
 --- query
 query at_fraction($p: F64) {
     match { $s: Sale }
-    return { $s.region as region, percentile($s.small, $p) as value }
+    return { $s.region as $region, percentile($s.small, $p) as $value }
 }
 
 --- params
@@ -49,7 +49,7 @@ value: F64?
 --- query
 query at_whole_fraction($p: I32) {
     match { $s: Sale }
-    return { percentile($s.small, $p) as value }
+    return { percentile($s.small, $p) as $value }
 }
 
 --- params
@@ -64,7 +64,7 @@ value: F64?
 --- query
 query at_fraction($p: F64) {
     match { $s: Sale }
-    return { percentile($s.small, $p) as value }
+    return { percentile($s.small, $p) as $value }
 }
 
 --- params
@@ -75,7 +75,7 @@ query at_fraction($p: F64) {
 --- query
 query at_fraction($p: F64) {
     match { $s: Sale, $s.id = "none" }
-    return { $s.region as region, percentile($s.small, $p) as value }
+    return { $s.region as $region, percentile($s.small, $p) as $value }
 }
 
 --- params
@@ -86,7 +86,7 @@ query at_fraction($p: F64) {
 --- query
 query at_optional_fraction($p: F64?) {
     match { $s: Sale }
-    return { percentile($s.small, $p) as value }
+    return { percentile($s.small, $p) as $value }
 }
 
 --- params
@@ -97,7 +97,7 @@ query at_optional_fraction($p: F64?) {
 --- query
 query literal_above_one() {
     match { $s: Sale }
-    return { percentile($s.small, 1.5) as value }
+    return { percentile($s.small, 1.5) as $value }
 }
 
 --- expect error: T8: `percentile`'s fraction p is in [0, 1], got 1.5
@@ -105,7 +105,7 @@ query literal_above_one() {
 --- query
 query negative_literal() {
     match { $s: Sale }
-    return { percentile($s.small, -0.5) as value }
+    return { percentile($s.small, -0.5) as $value }
 }
 
 --- expect error: T8: `percentile`'s fraction p is in [0, 1], got -0.5
@@ -113,7 +113,7 @@ query negative_literal() {
 --- query
 query fraction_from_a_column() {
     match { $s: Sale }
-    return { percentile($s.small, $s.share) as value }
+    return { percentile($s.small, $s.share) as $value }
 }
 
 --- expect error: T8: `percentile`'s fraction p is a number literal in [0, 1] or a numeric parameter, got F64?
@@ -121,7 +121,7 @@ query fraction_from_a_column() {
 --- query
 query fraction_missing() {
     match { $s: Sale }
-    return { percentile($s.small) as value }
+    return { percentile($s.small) as $value }
 }
 
 --- expect error: T8: `percentile` takes two arguments
@@ -129,7 +129,7 @@ query fraction_missing() {
 --- query
 query a_string_fraction() {
     match { $s: Sale }
-    return { percentile($s.small, "half") as value }
+    return { percentile($s.small, "half") as $value }
 }
 
 --- expect error: T8: `percentile`'s fraction p is a number literal in [0, 1] or a numeric parameter, got String
@@ -137,7 +137,7 @@ query a_string_fraction() {
 --- query
 query stddev_takes_one_argument() {
     match { $s: Sale }
-    return { stddev($s.small, 0.5) as value }
+    return { stddev($s.small, 0.5) as $value }
 }
 
 --- expect error: T8: `stddev` takes one argument
@@ -145,7 +145,7 @@ query stddev_takes_one_argument() {
 --- query
 query stddev_of_a_string() {
     match { $s: Sale }
-    return { stddev($s.region) as value }
+    return { stddev($s.region) as $value }
 }
 
 --- expect error: T8: stddev requires numeric type, got String?
@@ -153,7 +153,7 @@ query stddev_of_a_string() {
 --- query
 query distinct_stddev() {
     match { $s: Sale }
-    return { stddev(distinct $s.small) as value }
+    return { stddev(distinct $s.small) as $value }
 }
 
 --- expect error: T57: distinct applies only to count and collect
@@ -161,7 +161,7 @@ query distinct_stddev() {
 --- query
 query distinct_percentile() {
     match { $s: Sale }
-    return { percentile(distinct $s.small, 0.5) as value }
+    return { percentile(distinct $s.small, 0.5) as $value }
 }
 
 --- expect error: T57: distinct applies only to count and collect
@@ -169,7 +169,7 @@ query distinct_percentile() {
 --- query
 query count_takes_no_fraction() {
     match { $s: Sale }
-    return { count(distinct $s.small, 0.5) as value }
+    return { count(distinct $s.small, 0.5) as $value }
 }
 
 --- expect error: T8: `count` takes one argument
@@ -177,7 +177,7 @@ query count_takes_no_fraction() {
 --- query
 query pct($f: F64) {
     match { $s: Sale }
-    return { percentile($s.small, $f) as value }
+    return { percentile($s.small, $f) as $value }
 }
 query at_half() {
     match { from pct(0.5) }
@@ -193,7 +193,7 @@ value: F64?
 --- query
 query pct($f: F64) {
     match { $s: Sale }
-    return { percentile($s.small, $f) as value }
+    return { percentile($s.small, $f) as $value }
 }
 query at_caller_fraction($q: F64) {
     match { from pct($q) }
@@ -212,7 +212,7 @@ value: F64?
 --- query
 query pct($f: F64?) {
     match { $s: Sale }
-    return { percentile($s.small, $f) as value }
+    return { percentile($s.small, $f) as $value }
 }
 query per_sale_share() {
     match { $t: Sale, from pct($t.share) }
@@ -224,7 +224,7 @@ query per_sale_share() {
 --- query
 query pct($f: F64?) {
     match { $s: Sale }
-    return { percentile($s.small, $f) as value }
+    return { percentile($s.small, $f) as $value }
 }
 query relay($g: F64?) {
     match { from pct($g) }
@@ -240,7 +240,7 @@ query per_sale_share_relayed() {
 --- query
 query pct($f: F64) {
     match { $s: Sale }
-    return { percentile($s.small, $f) as value }
+    return { percentile($s.small, $f) as $value }
 }
 query above_one() {
     match { from pct(1.5) }

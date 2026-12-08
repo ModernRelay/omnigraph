@@ -12,7 +12,7 @@ branch create "recycled" from main
 --- expect ok
 
 --- query branch: recycled
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 --- expect shape
@@ -20,7 +20,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 --- expect shape
@@ -38,7 +38,7 @@ name: String
 --- restart
 
 --- query branch: recycled
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 --- expect shape
@@ -46,7 +46,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"baseline","value":0}
 --- expect shape

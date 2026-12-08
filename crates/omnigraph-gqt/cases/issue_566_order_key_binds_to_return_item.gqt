@@ -51,7 +51,7 @@ edge RelevantMarket: Deal -> Market {}
 --- query
 query per_market($slug: String) {
     match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m, $p.slug = $slug }
-    return { $m.name, count($d) as deals }
+    return { $m.name, count($d) as $deals }
     order { count($d) desc }
     limit 25
 }
@@ -70,7 +70,7 @@ deals: I64
 --- query
 query top_market($slug: String) {
     match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m, $p.slug = $slug }
-    return { $m.name, count($d) as deals }
+    return { $m.name, count($d) as $deals }
     order { count($d) desc }
     limit 1
 }
@@ -106,7 +106,7 @@ d: I64
 --- query
 query per_market_by_max() {
     match { $d: Deal, $d relevantMarket $m }
-    return { $m.name, count($d) as deals }
+    return { $m.name, count($d) as $deals }
     order { max($d.amount) }
 }
 
@@ -115,7 +115,7 @@ query per_market_by_max() {
 --- query
 query adults_first() {
     match { $p: Person }
-    return { $p.slug, $p.age > 30 as adult }
+    return { $p.slug, $p.age > 30 as $adult }
     order { $p.age > 30 desc, $p.slug }
 }
 

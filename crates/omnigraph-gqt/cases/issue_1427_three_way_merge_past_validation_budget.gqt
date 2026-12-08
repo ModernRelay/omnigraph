@@ -42,7 +42,7 @@ branch merge b0 into main
 --- expect outcome: merged
 
 --- query branch: main
-query main_docs() { match { $d: Doc } return { count($d) as n } }
+query main_docs() { match { $d: Doc } return { count($d) as $n } }
 --- expect unordered
 {"n": 4}
 --- expect shape

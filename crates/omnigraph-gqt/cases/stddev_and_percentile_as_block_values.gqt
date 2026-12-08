@@ -48,12 +48,12 @@ edge Sells: Shop -> Sale
 query spread_per_shop($p: F64) {
     match { $h: Shop }
     return {
-        $h.name as name,
-        stddev($s.amount) { $s: Sale, $h sells $s } as sd,
-        percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as median,
-        percentile($s.qty, $p) { $s: Sale, $h sells $s } as qty_at
+        $h.name as $name,
+        stddev($s.amount) { $s: Sale, $h sells $s } as $sd,
+        percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as $median,
+        percentile($s.qty, $p) { $s: Sale, $h sells $s } as $qty_at
     }
-    order { name }
+    order { $name }
 }
 
 --- params
@@ -75,7 +75,7 @@ qty_at: F64?
 --- query
 query spread_shops() {
     match { $h: Shop, stddev($s.amount) { $s: Sale, $h sells $s } > 1.5 }
-    return { $h.name as name }
+    return { $h.name as $name }
 }
 
 --- expect unordered
@@ -87,7 +87,7 @@ name: String
 --- query
 query median_above($m: F64) {
     match { $h: Shop, percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m }
-    return { $h.name as name }
+    return { $h.name as $name }
 }
 
 --- params
@@ -104,7 +104,7 @@ name: String
 --- query
 query median_above($m: F64) {
     match { $h: Shop, not (percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m) }
-    return { $h.name as name }
+    return { $h.name as $name }
 }
 
 --- params

@@ -5,8 +5,8 @@ query point_levels($point: String) {
         $p.point_id = $point,
     }
     return {
-        $l.factor as factor,
-        $l.value as value
+        $l.factor as $factor,
+        $l.value as $value
     }
-    order { factor }
+    order { $factor }
 }

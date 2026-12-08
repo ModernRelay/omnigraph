@@ -43,7 +43,7 @@ query add_a() {
 --- query
 query tied() {
     match { $p: P, $p $e:(a | b) $q }
-    return { $e.@type as t }
+    return { $e.@type as $t }
     order { $p.name }
 }
 
@@ -57,7 +57,7 @@ t: String
 --- query
 query by_edge() {
     match { $p: P, $p $e:(a | b) $q }
-    return { $e.@type as t }
+    return { $e.@type as $t }
     order { $e }
 }
 
@@ -71,7 +71,7 @@ t: String
 --- query
 query by_type_name() {
     match { $p: P, $p $e:(a | b) $q }
-    return { $e.@type as t }
+    return { $e.@type as $t }
     order { $e.@type }
 }
 
@@ -85,7 +85,7 @@ t: String
 --- query
 query edges() {
     match { $p: P, $p $e:(a | b) $q }
-    return { count($e) as n }
+    return { count($e) as $n }
 }
 
 --- expect unordered

@@ -128,7 +128,7 @@ branch list
 name: String
 
 --- query branch: main
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -200,7 +200,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: main
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -208,7 +208,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: main
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -216,7 +216,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: main
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -224,7 +224,7 @@ query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: source
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -298,7 +298,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: source
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -306,7 +306,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: source
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -314,7 +314,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: source
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -322,7 +322,7 @@ query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: target
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -395,7 +395,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: target
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -403,7 +403,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: target
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -411,7 +411,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: target
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -419,7 +419,7 @@ query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling1
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -491,7 +491,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: sibling1
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -499,7 +499,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling1
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -507,7 +507,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling1
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -515,7 +515,7 @@ query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling2
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -587,7 +587,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: sibling2
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -595,7 +595,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling2
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -603,7 +603,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling2
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -611,7 +611,7 @@ query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling3
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -683,7 +683,7 @@ slug: String
 embedding: Vector(4)
 
 --- query branch: sibling3
-query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra1 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -691,7 +691,7 @@ query extra_rows() { match { $e: Extra1 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling3
-query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra2 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}
@@ -699,7 +699,7 @@ query extra_rows() { match { $e: Extra2 } return { $e.slug as slug } }
 slug: String
 
 --- query branch: sibling3
-query extra_rows() { match { $e: Extra3 } return { $e.slug as slug } }
+query extra_rows() { match { $e: Extra3 } return { $e.slug as $slug } }
 
 --- expect unordered
 {"slug":"base"}

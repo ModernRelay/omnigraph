@@ -45,7 +45,7 @@ node Entry {
 --- query
 query by_team() {
     match { $e: Entry }
-    return { $e.team, sum($e.x) as total, avg($e.x) as mean, sum($e.w) as single }
+    return { $e.team, sum($e.x) as $total, avg($e.x) as $mean, sum($e.w) as $single }
 }
 --- expect unordered
 {"e.team":"a","total":1.0,"mean":0.3333333333333333,"single":1.0}
@@ -67,7 +67,7 @@ result columns [e.team: String, total: F64?, mean: F64?, single: F64?]
 --- query
 query whole() {
     match { $e: Entry, $e.team != "d" }
-    return { sum($e.x) as total, avg($e.x) as mean }
+    return { sum($e.x) as $total, avg($e.x) as $mean }
 }
 --- expect unordered
 {"total":3.0,"mean":0.3333333333333333}

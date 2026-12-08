@@ -7,25 +7,25 @@
 //! have the same typed IR, the same logical and physical explain plans, the
 //! same `logical_hash`, and the same rows.
 //!
-//! Four parts:
+//! Five parts:
 //!
 //! - every listed pair, once, over a fixed schema and graph. The pairs are
-//!   lint's codes `L203` and `L206` to `L216` (the RFC's list): the eight
-//!   kinds of collision the type checker spike pinned and the compiler's
-//!   desugaring test re-pins with the parser (the RFC names the five that
-//!   the surface removed but not the eight that remain; this law takes them
-//!   to be those eight kinds), and the five spellings section 3 admits:
-//!   `case` (searched, simple, without `else`, nested in a `where`), `||`,
-//!   `<>`, a single-quoted string and a keyword or registry name in another
-//!   letter case;
+//!   lint's codes `L203`, `L206` to `L212`, `L217` and `L218` (the RFC's
+//!   list): the eight kinds of collision the type checker spike pinned and
+//!   the compiler's desugaring test re-pins with the parser (the RFC names
+//!   the five that the surface removed but not the eight that remain; this
+//!   law takes them to be those eight kinds), `case` (searched, simple,
+//!   without `else`, nested in a test), an `is null` key folded into
+//!   `nulls first` or `nulls last`, and `{1,1}`;
 //! - the spellings the grammar refuses with a printed fix (section 5's
-//!   habits and the SQL and Cypher forms it does not admit): the fix,
-//!   applied, has the canonical spelling's typed IR;
+//!   habits, the SQL and Cypher forms it does not admit, and the second
+//!   spellings from other languages, `Q014`): the fixes, applied, have the
+//!   canonical spelling's typed IR;
 //! - generated reads (p21's generator) with the listed rewrites applied at
-//!   random positions, each rewritten read held to its original: the five
-//!   admitted spellings are written by `arbitrary::respell_spellings`, which
-//!   chooses the keywords and registry names from the parse tree, so
-//!   property, edge and alias names keep their spelling;
+//!   random positions, each rewritten read held to its original: `case` is
+//!   written by `arbitrary::respell_spellings` from the parse tree;
+//! - generated reads with each refused second spelling written by the same
+//!   function: refused with `Q014`, and the fixes give the read back;
 //! - every read of the GQT corpus that lint flags with a canonical form,
 //!   with lint's printed byte-range fix applied, held to the same typed IR
 //!   and `logical_hash`.
@@ -102,8 +102,8 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L206",
-        "query q() { match { from union(union({ match { $x: Person, $x.age > 30 } return { $x as u } }, { match { $y: Person, $y.age < 25 } return { $y as u } }), { match { $z: Person, $z.age is null } return { $z as u } }) } return { $u.name } }",
-        "query q() { match { from union({ match { $x: Person, $x.age > 30 } return { $x as u } }, { match { $y: Person, $y.age < 25 } return { $y as u } }, { match { $z: Person, $z.age is null } return { $z as u } }) } return { $u.name } }",
+        "query q() { match { from union(union({ match { $x: Person, $x.age > 30 } return { $x as $u } }, { match { $y: Person, $y.age < 25 } return { $y as $u } }), { match { $z: Person, $z.age is null } return { $z as $u } }) } return { $u.name } }",
+        "query q() { match { from union({ match { $x: Person, $x.age > 30 } return { $x as $u } }, { match { $y: Person, $y.age < 25 } return { $y as $u } }, { match { $z: Person, $z.age is null } return { $z as $u } }) } return { $u.name } }",
     ),
     (
         "L207",
@@ -127,12 +127,12 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L209",
-        "query q() { match { $p: Person } return { $p as p } }",
+        "query q() { match { $p: Person } return { $p as $p } }",
         "query q() { match { $p: Person } return { $p } }",
     ),
     (
         "L210",
-        "query q($v: Vector(2), $t: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.v, $v, k: 3), bm25($all, $d.text, $t), k: 60) as $s } return { $d.slug, $s } order { $s desc, $d.slug } }",
+        "query q($v: Vector(2), $t: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.v, $v, k: 3), bm25($all, $d.text, $t), rank_constant: 60) as $s } return { $d.slug, $s } order { $s desc, $d.slug } }",
         "query q($v: Vector(2), $t: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.v, $v, k: 3), bm25($all, $d.text, $t)) as $s } return { $d.slug, $s } order { $s desc, $d.slug } }",
     ),
     (
@@ -143,7 +143,7 @@ const LISTED: &[(&str, &str, &str)] = &[
     (
         "L210",
         "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t, mode: all, max_edits: 0)) } return { $d.slug } }",
-        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t)) } return { $d.slug } }",
+        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t, mode: all)) } return { $d.slug } }",
     ),
     (
         "L211",
@@ -152,23 +152,23 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L212",
-        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then \"older\" else \"younger\" end as band } }",
-        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, \"older\", \"younger\") as band } }",
+        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then \"older\" else \"younger\" end as $band } }",
+        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, \"older\", \"younger\") as $band } }",
     ),
     (
         "L212",
-        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then \"older\" end as band } }",
-        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, \"older\", null) as band } }",
+        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then \"older\" end as $band } }",
+        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, \"older\", null) as $band } }",
     ),
     (
         "L212",
-        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then 2 when $p.age > 18 then 1 else 0 end as band } }",
-        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, 2, if($p.age > 18, 1, 0)) as band } }",
+        "query q() { match { $p: Person } return { $p.name, case when $p.age > 30 then 2 when $p.age > 18 then 1 else 0 end as $band } }",
+        "query q() { match { $p: Person } return { $p.name, if($p.age > 30, 2, if($p.age > 18, 1, 0)) as $band } }",
     ),
     (
         "L212",
-        "query q() { match { $p: Person } return { $p.name, case $p.name when \"ada\" then 1 when \"bob\" then 2 else 0 end as n } }",
-        "query q() { match { $p: Person } return { $p.name, if($p.name = \"ada\", 1, if($p.name = \"bob\", 2, 0)) as n } }",
+        "query q() { match { $p: Person } return { $p.name, case $p.name when \"ada\" then 1 when \"bob\" then 2 else 0 end as $n } }",
+        "query q() { match { $p: Person } return { $p.name, if($p.name = \"ada\", 1, if($p.name = \"bob\", 2, 0)) as $n } }",
     ),
     (
         "L212",
@@ -176,52 +176,69 @@ const LISTED: &[(&str, &str, &str)] = &[
         "query q() { match { $p: Person, if($p.age is null, false, $p.age > 20) } return { $p.name } }",
     ),
     (
-        "L213",
-        "query q() { match { $p: Person } return { $p.name || \"!\" as n } }",
-        "query q() { match { $p: Person } return { concat($p.name, \"!\") as n } }",
+        "L217",
+        "query q() { match { $p: Person } return { $p.name, $p.age } order { $p.age is null desc, $p.age, $p.name } }",
+        "query q() { match { $p: Person } return { $p.name, $p.age } order { $p.age nulls first, $p.name } }",
     ),
     (
-        "L213",
-        "query q() { match { $p: Person, $p worksAt $c } return { $p.name || \"@\" || $c.name as n } }",
-        "query q() { match { $p: Person, $p worksAt $c } return { concat($p.name, \"@\", $c.name) as n } }",
+        "L217",
+        "query q() { match { $p: Person } return { $p.name, $p.age } order { $p.age is null, $p.age desc, $p.name } }",
+        "query q() { match { $p: Person } return { $p.name, $p.age } order { $p.age desc nulls last, $p.name } }",
     ),
     (
-        "L214",
-        "query q() { match { $p: Person, $p.name <> \"ada\" } return { $p.name } }",
-        "query q() { match { $p: Person, $p.name != \"ada\" } return { $p.name } }",
-    ),
-    (
-        "L215",
-        "query q() { match { $p: Person, $p.name = 'ada' } return { $p.name } }",
-        "query q() { match { $p: Person, $p.name = \"ada\" } return { $p.name } }",
-    ),
-    (
-        "L215",
-        "query q() { match { $p: Person, $p.name != 'it\\'s \"x\"' } return { $p.name } }",
-        "query q() { match { $p: Person, $p.name != \"it's \\\"x\\\"\" } return { $p.name } }",
-    ),
-    (
-        "L216",
-        "QUERY q() { MATCH { $p: Person, $p.age IS NOT NULL AND NOT ($p.name = \"bob\") } RETURN { $p.name, $p.age } ORDER { $p.age DESC NULLS LAST } LIMIT 2 }",
-        "query q() { match { $p: Person, $p.age is not null and not ($p.name = \"bob\") } return { $p.name, $p.age } order { $p.age desc nulls last } limit 2 }",
-    ),
-    (
-        "L216",
-        "query q() { match { $p: Person, Optional { $f: Person, $p knows $f }, Exists { $c: Company, $p worksAt $c } or $p.age Is Null } return Distinct { Upper($p.name) as n, Coalesce($f.name, \"-\") as f } }",
-        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, exists { $c: Company, $p worksAt $c } or $p.age is null } return distinct { upper($p.name) as n, coalesce($f.name, \"-\") as f } }",
-    ),
-    (
-        "L216",
-        "query q() { match { $p: Person } return { COUNT($p) as n, Max($p.age) as oldest, CAST(SUM($p.age), String) as total, IF(TRUE, 1, 0) as one } }",
-        "query q() { match { $p: Person } return { count($p) as n, max($p.age) as oldest, cast(sum($p.age), String) as total, if(true, 1, 0) as one } }",
+        "L218",
+        "query q() { match { $p: Person, $p knows{1,1} $f } return { $p.name, $f.name } }",
+        "query q() { match { $p: Person, $p knows $f } return { $p.name, $f.name } }",
     ),
 ];
 
 /// Spellings the grammar refuses whose refusal prints a fix (section 5),
-/// each with the canonical spelling its suggestion must reach. The five
-/// spellings of section 6's list it once refused are admitted now and are
-/// pairs of [`LISTED`].
+/// each with the canonical spelling its suggestions must reach: the habits
+/// and the second spellings from other languages (`Q014`: `||`, `<>`, a
+/// single-quoted string, a keyword or registry name in another letter
+/// case; the RFC's 2026-12-05 entry), whose fixes, applied one refusal at a
+/// time, reach the canonical form.
 const REFUSED: &[(&str, &str, &str)] = &[
+    (
+        "||",
+        "query q() { match { $p: Person } return { $p.name || \"!\" as $n } }",
+        "query q() { match { $p: Person } return { concat($p.name, \"!\") as $n } }",
+    ),
+    (
+        "||",
+        "query q() { match { $p: Person, $p worksAt $c } return { $p.name || \"@\" || $c.name as $n } }",
+        "query q() { match { $p: Person, $p worksAt $c } return { concat($p.name, \"@\", $c.name) as $n } }",
+    ),
+    (
+        "<>",
+        "query q() { match { $p: Person, $p.name <> \"ada\" } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name != \"ada\" } return { $p.name } }",
+    ),
+    (
+        "single quote",
+        "query q() { match { $p: Person, $p.name = 'ada' } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name = \"ada\" } return { $p.name } }",
+    ),
+    (
+        "single quote",
+        "query q() { match { $p: Person, $p.name != 'it\\'s \"x\"' } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name != \"it's \\\"x\\\"\" } return { $p.name } }",
+    ),
+    (
+        "letter case",
+        "QUERY q() { MATCH { $p: Person, $p.age IS NOT NULL AND NOT ($p.name = \"bob\") } RETURN { $p.name, $p.age } ORDER { $p.age DESC NULLS LAST } LIMIT 2 }",
+        "query q() { match { $p: Person, $p.age is not null and not ($p.name = \"bob\") } return { $p.name, $p.age } order { $p.age desc nulls last } limit 2 }",
+    ),
+    (
+        "letter case",
+        "query q() { match { $p: Person, Optional { $f: Person, $p knows $f }, Exists { $c: Company, $p worksAt $c } or $p.age Is Null } return Distinct { Upper($p.name) as $n, Coalesce($f.name, \"-\") as $friend } }",
+        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, exists { $c: Company, $p worksAt $c } or $p.age is null } return distinct { upper($p.name) as $n, coalesce($f.name, \"-\") as $friend } }",
+    ),
+    (
+        "letter case",
+        "query q() { match { $p: Person } return { COUNT($p) as $n, Max($p.age) as $oldest, CAST(SUM($p.age), String) as $total, IF(TRUE, 1, 0) as $one } }",
+        "query q() { match { $p: Person } return { count($p) as $n, max($p.age) as $oldest, cast(sum($p.age), String) as $total, if(true, 1, 0) as $one } }",
+    ),
     (
         "==",
         "query q() { match { $p: Person, $p.name == \"ada\" } return { $p.name } }",
@@ -395,38 +412,48 @@ fn refused_spellings_suggest_their_canonical_form() {
     let mut failures = Vec::new();
     for (label, written, canonical) in REFUSED {
         let want = typed_ir(&catalog, canonical).unwrap_or_else(|e| panic!("{label}: {e}"));
-        let refusal = match check_source(&catalog, written) {
-            Err(d) => d,
-            Ok(decls) => match decls.into_iter().find_map(|(_, r)| r.err()) {
-                Some(d) => d,
-                None => {
-                    failures.push(format!("{label}: accepted"));
-                    continue;
-                }
+        match fixed_until_accepted(&catalog, written) {
+            Ok(applied) => match typed_ir(&catalog, &applied) {
+                Ok(ir) if ir == want => {}
+                Ok(_) => failures.push(format!("{label}: the suggestion's IR differs: {applied}")),
+                Err(e) => failures.push(format!(
+                    "{label}: the suggestion is refused ({e}): {applied}"
+                )),
             },
-        };
-        let Some(suggestion) = refusal.suggestion.as_deref() else {
-            failures.push(format!(
-                "{label}: {} prints no suggestion: {}",
-                refusal.code, refusal.message
-            ));
-            continue;
-        };
-        let applied = apply_edits(written, &suggestion.edits);
-        match typed_ir(&catalog, &applied) {
-            Ok(ir) if ir == want => {}
-            Ok(_) => failures.push(format!("{label}: the suggestion's IR differs: {applied}")),
-            Err(e) => failures.push(format!(
-                "{label}: the suggestion is refused ({e}): {applied}"
-            )),
+            Err(e) => failures.push(format!("{label}: {e}")),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `written` with the suggestion of its first refusal applied, again until
+/// it is accepted: `Err` when it is accepted at once, or a refusal prints
+/// no suggestion, or the fixes do not converge.
+fn fixed_until_accepted(catalog: &Catalog, written: &str) -> Result<String, String> {
+    let mut text = written.to_string();
+    for round in 0..32 {
+        let refusal = match check_source(catalog, &text) {
+            Err(d) => d,
+            Ok(decls) => match decls.into_iter().find_map(|(_, r)| r.err()) {
+                Some(d) => d,
+                None if round == 0 => return Err("accepted".into()),
+                None => return Ok(text),
+            },
+        };
+        let Some(suggestion) = refusal.suggestion.as_deref() else {
+            return Err(format!(
+                "{} prints no suggestion: {}",
+                refusal.code, refusal.message
+            ));
+        };
+        text = apply_edits(&text, &suggestion.edits);
+    }
+    Err(format!("the fixes do not converge: {text}"))
+}
+
 /// lint's codes of section 6's canonical forms.
-const CANONICAL_CODES: [&str; 12] = [
-    "L203", "L206", "L207", "L208", "L209", "L210", "L211", "L212", "L213", "L214", "L215", "L216",
+const CANONICAL_CODES: [&str; 10] = [
+    "L203", "L206", "L207", "L208", "L209", "L210", "L211", "L212", "L217", "L218",
 ];
 
 /// Every canonical-form finding lint prints for `source`: its code and its
@@ -559,20 +586,21 @@ fn undirected_ends(s: &str, pick: usize) -> Option<String> {
     ))
 }
 
-/// `L210`: `rrf`'s `k: 60` dropped, or its options reordered.
+/// `L210`: `rrf`'s `rank_constant: 60` dropped, or its options reordered.
 fn rrf_options(s: &str, pick: usize) -> Option<String> {
-    if let Some(i) = s.find(", k: 60, weights: [") {
-        let w_at = i + ", k: 60, ".len();
+    const DEFAULT: &str = ", rank_constant: 60";
+    if let Some(i) = s.find(", rank_constant: 60, weights: [") {
+        let w_at = i + DEFAULT.len() + ", ".len();
         let w_end = w_at + s[w_at..].find(']')? + 1;
         let weights = &s[w_at..w_end];
         return Some(if pick.is_multiple_of(2) {
             format!("{}, {weights}{}", &s[..i], &s[w_end..])
         } else {
-            format!("{}, {weights}, k: 60{}", &s[..i], &s[w_end..])
+            format!("{}, {weights}{DEFAULT}{}", &s[..i], &s[w_end..])
         });
     }
-    let i = s.find(", k: 60) as ")?;
-    Some(format!("{}{}", &s[..i], &s[i + ", k: 60".len()..]))
+    let i = s.find(", rank_constant: 60) as ")?;
+    Some(format!("{}{}", &s[..i], &s[i + DEFAULT.len()..]))
 }
 
 /// `L211`: `bm25` over the String and over `terms(q, mode: any)`.
@@ -590,7 +618,7 @@ fn bm25_terms(s: &str, pick: usize) -> Option<String> {
     ))
 }
 
-/// One admitted spelling (`L212` to `L216`) written at places `pick`
+/// One second spelling written at places `pick`
 /// seeds, the next seeds tried where one writes none at a place the read
 /// has; `None` where none of four does.
 fn spelled(s: &str, pick: usize, form: Spelling) -> Option<String> {
@@ -604,22 +632,6 @@ fn case_spelling(s: &str, pick: usize) -> Option<String> {
     spelled(s, pick, Spelling::Case)
 }
 
-fn bars_spelling(s: &str, pick: usize) -> Option<String> {
-    spelled(s, pick, Spelling::Bars)
-}
-
-fn not_equal_spelling(s: &str, pick: usize) -> Option<String> {
-    spelled(s, pick, Spelling::NotEqual)
-}
-
-fn single_quote_spelling(s: &str, pick: usize) -> Option<String> {
-    spelled(s, pick, Spelling::SingleQuote)
-}
-
-fn letter_case_spelling(s: &str, pick: usize) -> Option<String> {
-    spelled(s, pick, Spelling::LetterCase)
-}
-
 /// The textual rewrites first: the admitted spellings, written from the
 /// parse tree, change the text they match.
 const REWRITES: &[(&str, Rewrite)] = &[
@@ -630,10 +642,6 @@ const REWRITES: &[(&str, Rewrite)] = &[
     ("L210", rrf_options),
     ("L211", bm25_terms),
     ("L212 case", case_spelling),
-    ("L213 ||", bars_spelling),
-    ("L214 <>", not_equal_spelling),
-    ("L215 single quote", single_quote_spelling),
-    ("L216 letter case", letter_case_spelling),
 ];
 
 static APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -710,7 +718,9 @@ fn run_rewrite_law(cases: u32) {
         .iter()
         .map(|(label, _)| *label)
         .filter(|label| {
-            Spelling::ALL.iter().any(|f| label.starts_with(f.code()))
+            Spelling::ADMITTED
+                .iter()
+                .any(|f| label.starts_with(f.code()))
                 && !by_rewrite.contains_key(label)
         })
         .collect();
@@ -741,6 +751,117 @@ fn generated_reads_keep_one_plan_under_the_listed_rewrites() {
 #[ignore = "nightly: 5,000 generated reads; the gate runs 200"]
 fn generated_reads_keep_one_plan_under_the_listed_rewrites_at_nightly_breadth() {
     run_rewrite_law(NIGHTLY);
+}
+
+// ---------------------------------------------------------------------------
+// The refused second spellings over generated reads.
+
+static REFUSED_WRITTEN: std::sync::Mutex<BTreeMap<&'static str, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Each refused second spelling (`||`, `<>`, a single-quoted string, a
+/// keyword or registry name in another letter case; the RFC's 2026-12-05
+/// entry) written into generated reads at random positions: the read is
+/// refused, every refusal on the way is `Q014`, and its fixes, applied
+/// until the read is accepted, give the generated read's typed IR. A
+/// compile-time law: no graph is opened.
+fn run_refused_spelling_law(cases: u32) {
+    let mut runner = law_runner(cases, "tests/regressions/law_canonical_forms_refused.txt");
+    let result = runner.run(
+        &(choices(64), choices(1024), choices(512), choices(16)),
+        |(s, g, q, r)| {
+            let sample = sample(&s, &g, &q, ReadOptions::default());
+            let source = sample.read.source.clone();
+            let catalog = build_catalog(
+                &parse_schema(&sample.schema.text())
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?,
+            )
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let Ok(want) = typed_ir(&catalog, &source) else {
+                return Ok(());
+            };
+            for (i, form) in Spelling::REFUSED.iter().enumerate() {
+                let pick = r.get(i).copied().unwrap_or(0) as usize;
+                let Some(written) = spelled(&source, pick, *form) else {
+                    continue;
+                };
+                *REFUSED_WRITTEN
+                    .lock()
+                    .unwrap()
+                    .entry(form.code())
+                    .or_default() += 1;
+                let mut text = written.clone();
+                let mut refused = 0;
+                loop {
+                    let refusal = match check_source(&catalog, &text) {
+                        Err(d) => d,
+                        Ok(decls) => match decls.into_iter().find_map(|(_, r)| r.err()) {
+                            Some(d) => d,
+                            None => break,
+                        },
+                    };
+                    refused += 1;
+                    if refusal.code.as_str() != "Q014" || refused > 64 {
+                        return Err(TestCaseError::fail(format!(
+                            "{}: refused {} ({}) after {refused} fixes\n{written}\n--- now\n{text}",
+                            form.code(),
+                            refusal.code,
+                            refusal.message
+                        )));
+                    }
+                    let Some(suggestion) = refusal.suggestion.as_deref() else {
+                        return Err(TestCaseError::fail(format!(
+                            "{}: no suggestion: {}\n{text}",
+                            form.code(),
+                            refusal.message
+                        )));
+                    };
+                    text = apply_edits(&text, &suggestion.edits);
+                }
+                if refused == 0 {
+                    return Err(TestCaseError::fail(format!(
+                        "{}: accepted\n{written}",
+                        form.code()
+                    )));
+                }
+                match typed_ir(&catalog, &text) {
+                    Ok(ir) if ir == want => {}
+                    other => {
+                        return Err(TestCaseError::fail(format!(
+                            "{}: the fixed read differs ({:?})\n{source}\n--- fixed\n{text}",
+                            form.code(),
+                            other.err()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    let written = REFUSED_WRITTEN.lock().unwrap();
+    let untaken: Vec<&str> = Spelling::REFUSED
+        .iter()
+        .map(|f| f.code())
+        .filter(|c| !written.contains_key(c))
+        .collect();
+    assert!(
+        untaken.is_empty(),
+        "no generated read took the refused spellings {untaken:?}"
+    );
+}
+
+#[test]
+fn generated_reads_refuse_every_second_spelling_with_a_fix_back() {
+    run_refused_spelling_law(CASES);
+}
+
+#[test]
+#[ignore = "nightly: 5,000 generated reads; the gate runs 200"]
+fn generated_reads_refuse_every_second_spelling_with_a_fix_back_at_nightly_breadth() {
+    run_refused_spelling_law(NIGHTLY);
 }
 
 // ---------------------------------------------------------------------------

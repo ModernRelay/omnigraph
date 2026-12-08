@@ -47,7 +47,7 @@ load csv "repeat.csv" into node:Person mode insert header
 --- expect error: @unique violation on Person.email: value 'e000003' held by 'p000003' and 'q000002'
 
 --- query
-query loaded() { match { $p: Person } return { count($p) as n } }
+query loaded() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 9}
 --- expect shape

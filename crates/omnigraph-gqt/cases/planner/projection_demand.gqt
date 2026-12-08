@@ -41,7 +41,7 @@ pass projection_pushdown
 --- query
 query contribute() {
     match { $c: T, $c.state = "open" }
-    return { $c.rank, count($c.slug) as n }
+    return { $c.rank, count($c.slug) as $n }
     order { $c.rank }
 }
 --- expect unordered

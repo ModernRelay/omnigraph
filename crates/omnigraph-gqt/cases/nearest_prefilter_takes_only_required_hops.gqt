@@ -182,7 +182,7 @@ d.slug: String
 --- query
 query a_hop_in_a_correlated_read($q: Vector(2)) {
     match {
-      let $pop = { match { $d: Doc, from { match { $t: Doc, $d knows $t } return { count($t) as m } } } return { $d } },
+      let $pop = { match { $d: Doc, from { match { $t: Doc, $d knows $t } return { count($t) as $m } } } return { $d } },
       from nearest($pop, $d.embedding, $q, k: 3) as $distance,
     }
     return { $d.slug }

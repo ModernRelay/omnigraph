@@ -1160,7 +1160,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
     let result = client
         .query(
             Some(ReadTarget::Branch("main".into())),
-            "query q() { return { 42 as value } }",
+            "query q() { return { 42 as $value } }",
             Some("q"),
             None,
             &[],

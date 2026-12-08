@@ -177,7 +177,7 @@ query no_author($tag: String) {
     match { $p: Person, exists {
             $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
         } }
-    return { count($p) as authors }
+    return { count($p) as $authors }
 }
 --- params
 {"tag": "unknown"}
@@ -238,7 +238,7 @@ anti join $p: key_set ran id_lookup
 --- query
 query not_an_author($tag: String) {
     match { $p: Person, not exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag } }
-    return { count($p) as others }
+    return { count($p) as $others }
 }
 --- params
 {"tag": "rare"}

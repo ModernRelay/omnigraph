@@ -49,8 +49,8 @@ edge HasRule: Chapter -> Rule
 --- query
 query rule_pairs() {
     match { $c: Chapter, $c hasRule $r }
-    return { $c.slug as chapter, $r.key as rule }
-    order { chapter, rule }
+    return { $c.slug as $chapter, $r.key as $rule }
+    order { $chapter, $rule }
 }
 
 --- expect ordered
@@ -66,8 +66,8 @@ rule: String
 --- query
 query rules_per_chapter() {
     match { $c: Chapter, $c hasRule $r }
-    return { $c.slug as chapter, collect($r.key) as rules }
-    order { chapter }
+    return { $c.slug as $chapter, collect($r.key) as $rules }
+    order { $chapter }
 }
 
 --- expect ordered
@@ -81,8 +81,8 @@ rules: [String]
 --- query
 query rules_per_chapter_of_a_book($b: String) {
     match { $c: Chapter, $c inBook $k, $k: Book, $k.slug = $b }
-    return { $c.slug as chapter, collect($r.key) { $r: Rule, $c hasRule $r } as rules }
-    order { chapter }
+    return { $c.slug as $chapter, collect($r.key) { $r: Rule, $c hasRule $r } as $rules }
+    order { $chapter }
 }
 
 --- params

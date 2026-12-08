@@ -61,7 +61,7 @@ result columns [p: Person]
 --- query
 query count_alone() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -76,7 +76,7 @@ result columns [n: I64?]
 --- query
 query friends_per_person() {
     match { $p: Person, $p knows $f }
-    return { $p, count($f) as friends }
+    return { $p, count($f) as $friends }
 }
 
 --- expect unordered
@@ -93,8 +93,8 @@ result columns [p: Person, friends: I64?]
 --- query
 query alias_ordered() {
     match { $p: Person }
-    return { $p as person }
-    order { person desc }
+    return { $p as $person }
+    order { $person desc }
 }
 
 --- expect ordered
@@ -111,7 +111,7 @@ result columns [person: Person]
 --- query
 query min_of_node() {
     match { $p: Person }
-    return { min($p) as first }
+    return { min($p) as $first }
 }
 
 --- expect error: T8: min cannot take a reference bare; access one of its properties
@@ -119,15 +119,15 @@ query min_of_node() {
 --- query
 query min_of_node_alias() {
     match { $p: Person }
-    return { $p as person, min(person) as first }
+    return { $p as $person, min(person) as $first }
 }
 
---- expect error: Q018: `person` is a bare name, which is not a value in a read: a property is `$x.person`, a parameter `$person`, a string `"person"`; a bare name is a return alias in `order` only
+--- expect error: Q024: `person` is a bare name, which is not a value in a read: a property is `$x.person`, a parameter or a return alias `$person`, a string `"person"`
 
 --- query
 query count_of_count() {
     match { $p: Person }
-    return { count(count($p)) as n }
+    return { count(count($p)) as $n }
 }
 
 --- expect error: T8: count cannot take an aggregate

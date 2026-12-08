@@ -12,7 +12,7 @@ query new_lifetime_write() { match { $x: Item, $x.key = "alice" }  update $x set
 --- expect affected: nodes=1 edges=0
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"new_main","value":20}
@@ -21,7 +21,7 @@ key: String
 value: I64
 
 --- query branch: feature
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":1}
 {"key":"new_main","value":20}
@@ -30,7 +30,7 @@ key: String
 value: I64
 
 --- query branch: old_child
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"old_only","value":10}
@@ -50,7 +50,7 @@ name: String
 --- restart
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"new_main","value":20}
@@ -59,7 +59,7 @@ key: String
 value: I64
 
 --- query branch: feature
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":1}
 {"key":"new_main","value":20}
@@ -68,7 +68,7 @@ key: String
 value: I64
 
 --- query branch: old_child
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"old_only","value":10}

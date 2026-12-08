@@ -46,11 +46,11 @@ query computed_items() {
     match { $p: Person, $p.age * 2 > 40 }
     return {
         $p.handle,
-        $p.age + 1 as next,
-        -$p.age as negated,
-        if($p.age > 30, "older", "younger") as band,
-        coalesce($p.city, "nowhere") as town,
-        concat($p.name, "!") as shout,
+        $p.age + 1 as $next,
+        -$p.age as $negated,
+        if($p.age > 30, "older", "younger") as $band,
+        coalesce($p.city, "nowhere") as $town,
+        concat($p.name, "!") as $shout,
     }
 }
 
@@ -70,7 +70,7 @@ shout: String
 --- query
 query aggregates_under_operators() {
     match { $p: Person }
-    return { coalesce(sum($p.age), 0) as total, -sum($p.age) as negated, -count($p) as n }
+    return { coalesce(sum($p.age), 0) as $total, -sum($p.age) as $negated, -count($p) as $n }
 }
 
 --- expect unordered
@@ -84,7 +84,7 @@ n: I64
 --- query
 query aggregate_under_a_call_over_no_rows() {
     match { $p: Person, $p.handle = "zz" }
-    return { coalesce(max($p.age), 0) as top }
+    return { coalesce(max($p.age), 0) as $top }
 }
 
 --- expect unordered

@@ -47,7 +47,7 @@ edge HasMember: Forum -> Person
 --- query
 query has_members() {
     match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
-    return { count($p) > 0 as has_member }
+    return { count($p) > 0 as $has_member }
 }
 
 --- expect unordered
@@ -59,7 +59,7 @@ has_member: Bool?
 --- query
 query no_members_is_false() {
     match { $f: Forum, $f hasMember $p, $f.slug = "f3" }
-    return { count($p) > 0 as has_member }
+    return { count($p) > 0 as $has_member }
 }
 
 --- expect unordered
@@ -71,7 +71,7 @@ has_member: Bool?
 --- query
 query literal_on_the_left() {
     match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
-    return { 1 < count($p) as several }
+    return { 1 < count($p) as $several }
 }
 
 --- expect unordered
@@ -83,8 +83,8 @@ several: Bool?
 --- query
 query popular_per_forum() {
     match { $f: Forum, $f hasMember $p }
-    return { $f.title as title, count($p) > 1 as popular, count($p) as members }
-    order { popular desc, title asc }
+    return { $f.title as $title, count($p) > 1 as $popular, count($p) as $members }
+    order { $popular desc, $title asc }
 }
 
 --- expect unordered
@@ -99,7 +99,7 @@ members: I64
 --- query
 query senior_per_forum() {
     match { $f: Forum, $f hasMember $p }
-    return { $f.title as title, max($p.age) > 40 as senior }
+    return { $f.title as $title, max($p.age) > 40 as $senior }
 }
 
 --- expect unordered
@@ -113,7 +113,7 @@ senior: Bool?
 --- query
 query node_group_keys() {
     match { $p: Person }
-    return { count($p) > 0 as present, $p as person }
+    return { count($p) > 0 as $present, $p as $person }
 }
 
 --- expect unordered
@@ -128,7 +128,7 @@ person: Person
 --- query
 query popular_ordered_by_expression() {
     match { $f: Forum, $f hasMember $p }
-    return { $f.title as title, count($p) > 1 as popular }
+    return { $f.title as $title, count($p) > 1 as $popular }
     order { count($p) > 1 desc }
     limit 1
 }
@@ -143,7 +143,7 @@ popular: Bool?
 --- query
 query nobody_has_an_age() {
     match { $f: Forum, $f hasMember $p, $f.slug = "f3" }
-    return { max($p.age) is null as nobody }
+    return { max($p.age) is null as $nobody }
 }
 
 --- expect unordered
@@ -155,7 +155,7 @@ nobody: Bool
 --- query
 query senior_club() {
     match { $f: Forum, $f hasMember $p, $f.slug = "f2" }
-    return { count($p) > 0 and max($p.age) > 40 as senior_club }
+    return { count($p) > 0 and max($p.age) > 40 as $senior_club }
 }
 
 --- expect unordered
@@ -167,7 +167,7 @@ senior_club: Bool?
 --- query
 query enough_members($min: I64) {
     match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
-    return { count($p) >= $min as enough }
+    return { count($p) >= $min as $enough }
 }
 
 --- params
@@ -182,7 +182,7 @@ enough: Bool?
 --- query
 query any_person() {
     match { $p: Person }
-    return { count($p) > 0 as any_person }
+    return { count($p) > 0 as $any_person }
 }
 
 --- expect unordered
@@ -202,7 +202,7 @@ query comparison_in_match() {
 --- query
 query property_beside_aggregate() {
     match { $f: Forum, $f hasMember $p }
-    return { $f.title, count($p) >= $f.min_members as big }
+    return { $f.title, count($p) >= $f.min_members as $big }
 }
 
 --- expect error: T9: `big` reads `$f` beside an aggregate, and no return item groups by it; return the column as an item, or aggregate it
@@ -218,7 +218,7 @@ query missing_alias() {
 --- query
 query comparison_order_key_not_returned() {
     match { $p: Person }
-    return { count($p) > 0 as present }
+    return { count($p) > 0 as $present }
     order { count($p) > 1 }
 }
 
@@ -228,11 +228,11 @@ query comparison_order_key_not_returned() {
 query composed_distinct_counts() {
     match { $f: Forum, $f hasMember $p, let $copies = { match { $copy: Person } return { $copy } }, from $copies, $f.slug = "f1" }
     return {
-        count(distinct $p) > 0 as has_member,
-        count(distinct $p) = 2 as two_members,
-        count($p) = 6 as repeated_rows,
-        count(distinct $p.age) = 1 as one_known_age,
-        count($p.age) = 3 as repeated_ages
+        count(distinct $p) > 0 as $has_member,
+        count(distinct $p) = 2 as $two_members,
+        count($p) = 6 as $repeated_rows,
+        count(distinct $p.age) = 1 as $one_known_age,
+        count($p.age) = 3 as $repeated_ages
     }
 }
 --- expect unordered
@@ -248,12 +248,12 @@ repeated_ages: Bool?
 query distinct_comparison_order_expression() {
     match { $f: Forum, $f hasMember $p, let $copies = { match { $copy: Person } return { $copy } }, from $copies }
     return {
-        $f.title as title,
-        count(distinct $p) > 1 as popular,
-        count(distinct $p) as members,
-        count($p) as visits
+        $f.title as $title,
+        count(distinct $p) > 1 as $popular,
+        count(distinct $p) as $members,
+        count($p) as $visits
     }
-    order { count(distinct $p) > 1 desc, title asc }
+    order { count(distinct $p) > 1 desc, $title asc }
     limit 1
 }
 --- expect unordered
@@ -267,7 +267,7 @@ visits: I64?
 --- query
 query unprojected_group_property() {
     match { $p: Person }
-    return { count($p) > 0 as present, $p as person }
+    return { count($p) > 0 as $present, $p as $person }
     order { $p.name }
 }
 --- expect error: T42:
@@ -275,7 +275,7 @@ query unprojected_group_property() {
 --- query
 query unprojected_plain_aggregate_property() {
     match { $p: Person }
-    return { count($p) as total, $p as person }
+    return { count($p) as $total, $p as $person }
     order { $p.name }
 }
 --- expect error: T42:
@@ -283,7 +283,7 @@ query unprojected_plain_aggregate_property() {
 --- query
 query projected_group_property() {
     match { $p: Person }
-    return { count($p) > 0 as present, $p as person, $p.name as name }
+    return { count($p) > 0 as $present, $p as $person, $p.name as $name }
     order { $p.name desc }
     limit 1
 }
@@ -309,7 +309,7 @@ p.slug: String
 --- query
 query aggregate_metadata_name_still_orders() {
     match { $p: Person }
-    return { count($p.@id), count($p) > 0 as present }
+    return { count($p.@id), count($p) > 0 as $present }
     order { $p.@id }
 }
 --- expect error: T42
@@ -317,7 +317,7 @@ query aggregate_metadata_name_still_orders() {
 --- query
 query constant_edge_type_still_orders_groups() {
     match { $f: Forum, $f $e:hasMember $p }
-    return { $f.title as title, count($p) > 0 as present }
+    return { $f.title as $title, count($p) > 0 as $present }
     order { $e.@type }
 }
 --- expect error: T42

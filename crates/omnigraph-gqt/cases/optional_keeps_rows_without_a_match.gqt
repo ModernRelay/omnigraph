@@ -119,7 +119,7 @@ c.slug: String?
 t.slug: String?
 
 --- query
-query counted() { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $p.handle, count($c) as employers } }
+query counted() { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $p.handle, count($c) as $employers } }
 
 --- expect unordered
 {"employers":2,"p.handle":"ada"}

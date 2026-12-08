@@ -881,8 +881,8 @@ fn the_read_through_route_runs_the_production_loop() {
 /// `tiny-slow-2` and `tiny-wrong` (one wrong row), under `suite` of `members`.
 #[cfg(not(debug_assertions))]
 fn budget_catalog(directory: &Path, suite: &str, members: &str) -> PathBuf {
-    let slow_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      set query_memory_bytes = 4000000000;\n      set read_work_limit = 100000000000;\n      query quadruples() {\n          match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n          return { count($a) as n }\n      }\n";
-    let read_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    let slow_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      set query_memory_bytes = 4000000000;\n      set read_work_limit = 100000000000;\n      query quadruples() {\n          match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n          return { count($a) as $n }\n      }\n";
+    let read_step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as $key, $i.val as $val }\n      }\n";
     let catalog = catalog_with(
         directory,
         &PAIR_YAML.replace(
@@ -905,7 +905,7 @@ fn budget_catalog(directory: &Path, suite: &str, members: &str) -> PathBuf {
     fs::write(
         catalog.join("workloads/tiny_slow.gqt"),
         format!(
-            "{budgeted}--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {{\n    match {{ $a: Item, count {{ $b: Item, $b.key != $a.key and count {{ $c: Item, $c.key != $b.key and $c.key != $a.key }} > 0 }} > 0 }}\n    return {{ count($a) as n }}\n}}\n--- expect unordered\n{{\"n\":1000}}\n--- expect shape\nn: I64\n"
+            "{budgeted}--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {{\n    match {{ $a: Item, count {{ $b: Item, $b.key != $a.key and count {{ $c: Item, $c.key != $b.key and $c.key != $a.key }} > 0 }} > 0 }}\n    return {{ count($a) as $n }}\n}}\n--- expect unordered\n{{\"n\":1000}}\n--- expect shape\nn: I64\n"
         ),
     )
     .unwrap();
@@ -1054,8 +1054,8 @@ fn a_setup_step_past_the_budget_is_not_held_to_it() {
     let directory = tempfile::tempdir().unwrap();
     let catalog = budget_catalog(directory.path(), "setup-slow", "tiny-read");
     let header = "# issue: none\n# notes: A slow preparation read before the measured count.\n\n--- runner\ntimeout_ms: 1000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
-    let slow = "--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {\n    match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n    return { count($a) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n\n";
-    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n";
+    let slow = "--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {\n    match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n    return { count($a) as $n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n\n";
+    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as $n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n";
     fs::write(
         catalog.join("workloads/prep_slow.gqt"),
         format!("{header}{slow}{count}"),
@@ -1064,7 +1064,7 @@ fn a_setup_step_past_the_budget_is_not_held_to_it() {
     let yaml_path = catalog.join("benchmarks.yaml");
     let yaml = fs::read_to_string(&yaml_path).unwrap().replace(
         "suites:\n  setup-slow: [tiny-read]\nrun: [setup-slow]\n",
-        "- id: tiny-prep-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/prep_slow.gqt\n  measured_step:\n    ordinal: 2\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as n }\n      }\nsuites:\n  setup-slow: [tiny-prep-slow]\nrun: [setup-slow]\n",
+        "- id: tiny-prep-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/prep_slow.gqt\n  measured_step:\n    ordinal: 2\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as $n }\n      }\nsuites:\n  setup-slow: [tiny-prep-slow]\nrun: [setup-slow]\n",
     );
     fs::write(&yaml_path, yaml).unwrap();
     let output = run_read_through_json(&catalog, directory.path(), "setup-slow");
@@ -1083,8 +1083,8 @@ fn a_verification_read_past_the_budget_is_not_held_to_it() {
     let directory = tempfile::tempdir().unwrap();
     let catalog = budget_catalog(directory.path(), "verify-slow", "tiny-read");
     let header = "# issue: none\n# notes: A fast measured count, then a slow verification read.\n\n--- runner\ntimeout_ms: 1000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n";
-    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n\n";
-    let slow = "--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {\n    match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n    return { count($a) as n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n";
+    let count = "--- query branch: main\nquery total() {\n    match { $i: Item }\n    return { count($i) as $n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n\n";
+    let slow = "--- query branch: main\nset query_memory_bytes = 4000000000;\nset read_work_limit = 100000000000;\nquery quadruples() {\n    match { $a: Item, count { $b: Item, $b.key != $a.key and count { $c: Item, $c.key != $b.key and $c.key != $a.key } > 0 } > 0 }\n    return { count($a) as $n }\n}\n--- expect unordered\n{\"n\":1000}\n--- expect shape\nn: I64\n";
     fs::write(
         catalog.join("workloads/verify_slow.gqt"),
         format!("{header}{count}{slow}"),
@@ -1093,7 +1093,7 @@ fn a_verification_read_past_the_budget_is_not_held_to_it() {
     let yaml_path = catalog.join("benchmarks.yaml");
     let yaml = fs::read_to_string(&yaml_path).unwrap().replace(
         "suites:\n  verify-slow: [tiny-read]\nrun: [verify-slow]\n",
-        "- id: tiny-verify-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/verify_slow.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as n }\n      }\nsuites:\n  verify-slow: [tiny-verify-slow]\nrun: [verify-slow]\n",
+        "- id: tiny-verify-slow\n  fixture: fixtures/many_items.gqt\n  workload: workloads/verify_slow.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query total() {\n          match { $i: Item }\n          return { count($i) as $n }\n      }\nsuites:\n  verify-slow: [tiny-verify-slow]\nrun: [verify-slow]\n",
     );
     fs::write(&yaml_path, yaml).unwrap();
     let output = run_read_through_json(&catalog, directory.path(), "verify-slow");
@@ -1245,7 +1245,7 @@ fn suite_run_refuses_the_deadline_flag_before_anything_else() {
         "--measured-step",
         "1",
         "--measured-text",
-        "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as key, $i.val as val }\n}\n",
+        "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as $key, $i.val as $val }\n}\n",
     ];
     let with_flag = Command::cargo_bin("omnigraph-bench")
         .unwrap()
@@ -1779,7 +1779,7 @@ fn commit_of(reference: &str) -> String {
 /// `tiny-read` and `tiny-mutate` as the public catalog declares them, under
 /// the suite `pair`.
 #[cfg(not(debug_assertions))]
-const PAIR_YAML: &str = "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_read.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n- id: tiny-mutate\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_mutate.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- mutate\n      query add() { replace Item { key: \"c\", val: 3 } }\nsuites:\n  pair: [tiny-read, tiny-mutate]\nrun: [pair]\n";
+const PAIR_YAML: &str = "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_read.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as $key, $i.val as $val }\n      }\n- id: tiny-mutate\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_mutate.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- mutate\n      query add() { replace Item { key: \"c\", val: 3 } }\nsuites:\n  pair: [tiny-read, tiny-mutate]\nrun: [pair]\n";
 
 /// A catalog beside the public one: its fixture and the two tiny workloads
 /// copied from it, with `yaml` as its `benchmarks.yaml`.
@@ -1941,7 +1941,7 @@ fn clone_route_at_failure_document_keeps_the_refs_completed_runs() {
         &PAIR_YAML
             .replace(
                 "suites:\n  pair: [tiny-read, tiny-mutate]\n",
-                "- id: tiny-wrong\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_wrong.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\nsuites:\n  trio: [tiny-read, tiny-mutate, tiny-wrong]\n",
+                "- id: tiny-wrong\n  fixture: fixtures/tiny_graph.gqt\n  workload: workloads/tiny_wrong.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as $key, $i.val as $val }\n      }\nsuites:\n  trio: [tiny-read, tiny-mutate, tiny-wrong]\n",
             )
             .replace("run: [pair]\n", "run: [trio]\n"),
     );

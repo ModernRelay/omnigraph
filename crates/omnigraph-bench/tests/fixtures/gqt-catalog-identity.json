@@ -1,7 +1,7 @@
 {
   "branch-merge-d50-process-cold": {
-    "planned_sha256": "d371b4a978b69f71394e0928e9007827af5a43cfc4bed38356c5f0afafcd5e65",
-    "recipe_sha256": "5177823f54fbe93357fa29e54bea86685f8fe2a5dada3a3e8c6cf27889dcbe75",
+    "planned_sha256": "c40d26217e83d53d1feddbe1300b7da27c05842f7bf98fa5dbc7d4e970ff542b",
+    "recipe_sha256": "9edf7f41fc1a47ef623ab4b4dc005aa1ee39c10fdff5f19ba690f478faf96443",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -10,7 +10,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "d9f8cde5286c18d6d80df251d670b8192854b56b0aca97428ecbe1eb7f2c9579",
+    "workload_sha256": "163e0a4a78cc61c8d65cc11c21e37ac1cb208b3ad7f4157244cbfe02dbfe8ee4",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nbranch merge \"bench-source\" into \"bench-target\"\n"
@@ -30,11 +30,11 @@
       "timer": "monotonic"
     },
     "repetitions": 5,
-    "bound_point_id": "a669112d645875b16cdc1cf25bc80af509acbebcaecf62dd099f42e7010aa7e8"
+    "bound_point_id": "310cf6f85b762d1bfbe65614ef66fdff3183bd5da1b14244f034b78f7f66bfcb"
   },
   "branch-merge-d50-warm": {
-    "planned_sha256": "62ac33d4512fddaf2f6d99fe0717e59cdda2ab35e2d3c7b0ede7e7650f1d6a71",
-    "recipe_sha256": "5177823f54fbe93357fa29e54bea86685f8fe2a5dada3a3e8c6cf27889dcbe75",
+    "planned_sha256": "e4ba073869a44ee4955d87a1d3561288cf193f8db6131360aa88c7de866398a0",
+    "recipe_sha256": "9edf7f41fc1a47ef623ab4b4dc005aa1ee39c10fdff5f19ba690f478faf96443",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -43,7 +43,7 @@
       "program": "gqt-read-set-v1",
       "iterations": 24
     },
-    "workload_sha256": "205be13402a84f5c85b1da5d7c0450781f530b9c8a4d38771a513da0a81efbd6",
+    "workload_sha256": "8f913342672c654fc45fe87c62d2cb4964db8d57be6b852a212bd9ddbdc8d382",
     "measured_step": {
       "ordinal": 25,
       "text": "--- mutate\nbranch merge \"bench-source\" into \"bench-target\"\n"
@@ -63,11 +63,11 @@
       "timer": "monotonic"
     },
     "repetitions": 5,
-    "bound_point_id": "f009a203a4d34711a61a181f4e1a3735981895d851e317ef2ae3da9e40dac3c8"
+    "bound_point_id": "24b6a136a535d8a0719a29512756d938105cd1e994d0271e1073ae301dc0d6c7"
   },
   "equal-current-narrow-one-batch": {
-    "planned_sha256": "adf4aa3c783a19b82df8cad71bda111058bfeca3501667dc8f1ee75687095165",
-    "recipe_sha256": "d3161a2d6ee25cc8aa13479c8d5dd8511ae440f16674587af28a2ffc4ddce540",
+    "planned_sha256": "8e365c13936ddf16b67d83851eb8710ca010aef6f7fd3fb0cbb107cb91d692b5",
+    "recipe_sha256": "2ab51c1d28450801e697f14929f8a74709fc0ba411b75c7740ec47b1510d54b8",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -76,10 +76,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cd410e611ef5545b7f29e5191833d42aa754b0e2f5ec34415c35effb9c86c46",
+    "workload_sha256": "2bfd5762e747e37c2228fa01774f15eb95c0c5e2bab3ea95b4889c0420caeb24",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -96,11 +96,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "5e07cf0175e638839d22f952a19eba17c76054cfc97f092ccce3ffc031768a94"
+    "bound_point_id": "44162d1ab1a895b1140ffebc6a05755f7bd4404ec6e0cc4e411158876045ebbe"
   },
   "equal-current-wide-four-batches": {
-    "planned_sha256": "9321a13ba772d90a6e2ad89ec68121d67466139083bdfab078b44c49805999c1",
-    "recipe_sha256": "0fb5cdd5794c53b124804b166004b38bfae123a5ca3ef6ac6038d8dfa4f6b6e0",
+    "planned_sha256": "f4f7742f42539a8fd5939a2e3d615ad946ba5ac9ee45b0ad5fa32cd3095d27d5",
+    "recipe_sha256": "a0238dc7d063c753d8de8fba3dfb2582c9b9a51c3e742c3f523d5a7be511b8c9",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -109,10 +109,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cd410e611ef5545b7f29e5191833d42aa754b0e2f5ec34415c35effb9c86c46",
+    "workload_sha256": "2bfd5762e747e37c2228fa01774f15eb95c0c5e2bab3ea95b4889c0420caeb24",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -129,11 +129,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "8762b7a0edc01cce4ea5d2369d1d55a97b1a75633096b6a4ca33291f3f0e20eb"
+    "bound_point_id": "e2d559d17952b41ed641e1ae2b952b62e7671c03a9e68ee29fda6f818e2ffd87"
   },
   "equal-current-wide-one-batch": {
-    "planned_sha256": "a03518d260deffc014a5df608743e69c0123012412a724b5fb853d501618530a",
-    "recipe_sha256": "0d4d54a44785d2ed655e16d89891019c99cda53a4a6ffb76c41f945b22c2ddd5",
+    "planned_sha256": "88f65de9c65824728d3945654e3df181fdcfe1be17e2b058a605db25549be365",
+    "recipe_sha256": "1bc58d2dfb4a57a4a95ae25402359beec1962d4d0d5042aec2f1c080adf28f5a",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -142,10 +142,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cd410e611ef5545b7f29e5191833d42aa754b0e2f5ec34415c35effb9c86c46",
+    "workload_sha256": "2bfd5762e747e37c2228fa01774f15eb95c0c5e2bab3ea95b4889c0420caeb24",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -162,11 +162,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "0e31e2c3d19922dccbec86fdf2aade0fb0d27c3b3fd5f017163d9dcd867fb0b5"
+    "bound_point_id": "1787c08b580d5c4be463865b3d6382465ec7aad217eb51bf6fa76f0f6b84c0c2"
   },
   "finbench-disjoint-merge": {
-    "planned_sha256": "629b54c26226d9b3c1dfc4dea8ac19a2287d7181eaef916305068641b32069a4",
-    "recipe_sha256": "377deaa452af1d33382f31764733fad73c4a76ed79a0b3e0b37318eed9398e88",
+    "planned_sha256": "ac796ddb446bae69191dcb3e74faa8847c9b8d3bc28b4a0bc147c6a860f1fc9d",
+    "recipe_sha256": "27e130c0c638f4b1d5672e4af402bf2e86028d29086b224ae9939e51bc90e538",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -175,7 +175,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "b29e7d05a13f5ec5e66f3272a252bd58f12eb6fb0263724bd6eb38510395f8e5",
+    "workload_sha256": "8fd1dc62457424b1155eba3810075b72467987ef7c6645cc24c582ea222f7c3d",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nbranch merge \"bench-source\" into \"bench-target\"\n"
@@ -195,11 +195,11 @@
       "timer": "monotonic"
     },
     "repetitions": 5,
-    "bound_point_id": "596407d45a7faf77d978b5cdc752430ed6bbf08b152402cf349c3ba574a77de7"
+    "bound_point_id": "231daa641c34161d0985eb7b7583f95889aaf0c16b1d1e770ba2edfd4d74c01f"
   },
   "hot-table-idle-base": {
-    "planned_sha256": "c32e3c3d15c86cd744a1af49ae435540b22b6d0c21d8cc7656a0566afb79cfde",
-    "recipe_sha256": "b4e3ef173926410d1c747f0a859cdcceadbe1d717b41efc50970db3eacba318b",
+    "planned_sha256": "2811138988d3cfdf8d96a5bf803c91a46d26c66f4b54c8ff722399a0a8e71bdd",
+    "recipe_sha256": "439cba9f86b4a77d75ec74e1e5fdedf85d78c08cc4bf83ec6cbde360cbbf2717",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -208,7 +208,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "5ef35c08c76a4e75e51e7b3d1aeab1a7938d7d08db036d27b0c549c646fef3e8",
+    "workload_sha256": "94806a61a67605e7ad9e36f5f89f918bbc22252f64235728d65d739584356247",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery hot_write() { match { $x: Hot, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -228,11 +228,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "2c4d5c5fae352ec856badf1901bb7e013b133ad9854aeec07e6f76b3317e87e7"
+    "bound_point_id": "9f0e68985520ca25b02bee8aa15e7c7513cc90cdfb0db1de752328eeb0778bed"
   },
   "hot-table-idle-branches-4-aged": {
-    "planned_sha256": "fcec5dd284ae5ac947fe6835ef4329d1a62caa150afd12874a21e76e537026a9",
-    "recipe_sha256": "3f552430bf4f8e1e9178e82c1bf22381d60723aa1a1425c7a6b0f4b1370d1af5",
+    "planned_sha256": "f696d26a7ac40cdeef06a8b9a4d15e0575d048d17a754dcccd931108324cee98",
+    "recipe_sha256": "1dda50823b25de0dee9194964e5bc03fdbf6dc1178e1b72633525e798627d4ce",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -241,7 +241,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "97a49a8ece6d9e57ae2b962ce25149dc2c0680476cea81b9da0804d21d02b407",
+    "workload_sha256": "d90af0ed53a86b681ea436876678fbd079db8c6807944c43e07c891eedeeb28c",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery hot_write() { match { $x: Hot, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -261,11 +261,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "883b0d09efd0d0fb2b4140ce184d791250baaf4dea26060005f1441bf9d6fbb7"
+    "bound_point_id": "8fee801346793a70511a9ad9b89ec1da00df11853e5839b44ad00a059edfd909"
   },
   "hot-table-idle-branches-4": {
-    "planned_sha256": "db9281e2465efd7dfa10cde461dc8ae5b3ab1a46f0a9ef95fd0b7f63a7a511c0",
-    "recipe_sha256": "5925ef4f593121c780c599aecde366707ed6f2e0b8826172d6c835f9155e3411",
+    "planned_sha256": "4da07d3bde6dd710ed422f4f6891f2e92d7615ed24bf035acd7cf285d6f6d759",
+    "recipe_sha256": "62211cfa9226df5cac4051746d3064468d2a278e6d83e5620e989f67cccfad67",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -274,7 +274,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "97a49a8ece6d9e57ae2b962ce25149dc2c0680476cea81b9da0804d21d02b407",
+    "workload_sha256": "d90af0ed53a86b681ea436876678fbd079db8c6807944c43e07c891eedeeb28c",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery hot_write() { match { $x: Hot, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -294,11 +294,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "dc7cf171cc041b7b9f0dc46df9d0a28125522f8bd5bd740db16500fa476d3bd9"
+    "bound_point_id": "f35cd0f80c3f8e30de3fd268289873c0f9d81a5c3ac5d2229211acd723298c70"
   },
   "hot-table-idle-tables-4": {
-    "planned_sha256": "7e6efb14ee2f250a5f6b7f08b0829b1e37e225eef23e9e2ada815197a3361ac4",
-    "recipe_sha256": "9788e0e6579a7b00ce11fce0ff8842a9f0ddefb9f84609de6bf38dfb59b9627a",
+    "planned_sha256": "6d432416708084a04b53204061c39351e213e991da8cfbe90343cc36bd626482",
+    "recipe_sha256": "b0441839ca202c6f97124a9df8726c52eb372ac52c658d67a8f3d73d5aff74e0",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -307,7 +307,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "f7d31aa041bbb543a585df66564b0fb51fd4eb41957f9ef5b7cb027f14e74321",
+    "workload_sha256": "937ec7988ecc02ef2f7feded8e75889d275a8270dc82f8b477f40b77d06fec53",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery hot_write() { match { $x: Hot, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -327,11 +327,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "e8dd207b0f8efb91dfbd597e7f43e41794fec93957c4f8eaf66016750805602f"
+    "bound_point_id": "70069b2cbe22bc6368f6dd91ee6dc20a7e3d290ba98f6b2cff847b8cca3329fa"
   },
   "identity-lifecycle": {
-    "planned_sha256": "d207b7f1d6312989b68290a15eb7ab75894db9615af8c81481211974d75483f9",
-    "recipe_sha256": "bbe06c0e7f7c9b34d68553ef0c0f7cfe4fe4428e36be9733127b2ca00ed5aa2b",
+    "planned_sha256": "7adab8e7e33cc7b3b222e9d630ce08f4b8c71113bd40e0cc5860881555b0ee3b",
+    "recipe_sha256": "05c8b48654ff049370de524719897ab42cbfff9b0b17c7a80b7a14ca939ed6d2",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -340,7 +340,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "e42671a9f370dc53cf084d73af35bec78b433cfa4eebd5f423c5177c30c8716f",
+    "workload_sha256": "963fa901166c2fe6262574d8ec03dc4d351679c6deddc96f598d1cedb27d8d87",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate branch: feature\nquery new_lifetime_write() { match { $x: Item, $x.key = \"alice\" }  update $x set { value: 1 } }\n"
@@ -360,7 +360,7 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "bea20d86a6a3e2f4570fe0f2cfb2eaac9065fd66239b508f3dbc78b9bedb29b3"
+    "bound_point_id": "a3d6be42e3d61bfc9f0455231f7e548bf05eec3e412929457513d84f37d5e4c0"
   },
   "nearest-ranks-updated-embedding": {
     "planned_sha256": "94923367b6321982bbb6c80fd22722bb2417580af53ef81d170c1d5860d85d86",
@@ -429,8 +429,8 @@
     "bound_point_id": "7c3a49d0ef87d1ab72457c4a223efa92ae16ebf14c7a3740716c8759ff5e3fd7"
   },
   "parallel-tables-1": {
-    "planned_sha256": "aaf6446a2a91931e5642b266eb400938c0e6b146ad3bd0c4e1a410affe19e307",
-    "recipe_sha256": "a93baf07c040c531b3b7b5b9e17662f6f495bc8ddc74b512e2dcce1e7d0c4fb4",
+    "planned_sha256": "9ead4910f9d63b43872ce9b20537eca77df80a634ebfa680e58ae880f6d474d3",
+    "recipe_sha256": "16d8c7739545285af190b690e40dcce39dc5d32b2a2d3b8f3d8766b4de20a649",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -439,7 +439,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "ddf701cd352adf7f86c9eb2c62f4d1a0854231c7ff5dad8f323fc002eb1c344c",
+    "workload_sha256": "ca2f6f1dcdd7b6d68945e0ef3150879de62eda263d5d4e31cf1aae99ef215828",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery update_tables() {\n    match { $x: T0, $x.key = \"row\" }\n    update $x set { value: 1 }\n}\n"
@@ -459,11 +459,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "82258cb31afd64ca52132a154278118feaf70672016af96c3c01577b3addc310"
+    "bound_point_id": "1ba7549b24e066b7c58379d52e62509e6ddaa68d702f6d8e4ee696830b1ce993"
   },
   "parallel-tables-2": {
-    "planned_sha256": "6262e1b2b824b215e03f58f1602935967a752079dde7f0614bcea4325fb8baf9",
-    "recipe_sha256": "a93baf07c040c531b3b7b5b9e17662f6f495bc8ddc74b512e2dcce1e7d0c4fb4",
+    "planned_sha256": "0f297342a0037d8dd20ac45a00cadc28957a02943e9e1b0602f3fac37c6f723a",
+    "recipe_sha256": "16d8c7739545285af190b690e40dcce39dc5d32b2a2d3b8f3d8766b4de20a649",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -472,7 +472,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "101b460fe514537239439a9e4a7016c07bbd497842d2002de0840f67b56e3725",
+    "workload_sha256": "697008edeabbe4b9fb3f9bd28a5cc9a6e3f4c97cffced12afd70089defaa16e9",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery update_tables() {\n    match { $x: T0, $x.key = \"row\" }\n    update $x set { value: 1 }\n    match { $x: T1, $x.key = \"row\" }\n    update $x set { value: 1 }\n}\n"
@@ -492,11 +492,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "b56b675968783243046de56c5eef05e33e81d657a4aabaa57da8366804a4744b"
+    "bound_point_id": "acf9de2c6052e5560cf988e769cf43274481d9b1b87adb3a190143fa7f210aaf"
   },
   "parallel-tables-4": {
-    "planned_sha256": "10f6dde5efeff93b0e3845ea274448c08aa143cefeb5993c7b324d7fe42af616",
-    "recipe_sha256": "a93baf07c040c531b3b7b5b9e17662f6f495bc8ddc74b512e2dcce1e7d0c4fb4",
+    "planned_sha256": "1ee3e88f0dfe51ef3d9add7b7cdc12d58ba6e02edf30ff02a4b5f283778af275",
+    "recipe_sha256": "16d8c7739545285af190b690e40dcce39dc5d32b2a2d3b8f3d8766b4de20a649",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -505,7 +505,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "e92212c8fbab3c68bbdbd3395889a2e68848c0f144da44cc0e7e02cc713587ac",
+    "workload_sha256": "b11b2305391d8be95baf16ee6cebc01bef9ed23c3dc4e1d78fc0f3f473cc6cb4",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery update_tables() {\n    match { $x: T0, $x.key = \"row\" }\n    update $x set { value: 1 }\n    match { $x: T1, $x.key = \"row\" }\n    update $x set { value: 1 }\n    match { $x: T2, $x.key = \"row\" }\n    update $x set { value: 1 }\n    match { $x: T3, $x.key = \"row\" }\n    update $x set { value: 1 }\n}\n"
@@ -525,11 +525,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "e5436b3a83e53e423a384b04d53fc9acef9609430bab16443dcbbe23b77aa455"
+    "bound_point_id": "cd010c7dac7afb5198c799e0b456263f6fe92fbcdcb2f3547ea725010b04bccd"
   },
   "repeated-deletion-recreation-branches": {
-    "planned_sha256": "c7efbf5c5147fc5884955f8e80dee1f8a63cd115fb9f3fbdd491b4d8e544bbc9",
-    "recipe_sha256": "56da50274b729be1b7601b30959cb29764e6d50d61923ffc412cbc722bc4c24a",
+    "planned_sha256": "e03062131fdeca962e578662803cc9ef1d90da597f2610602d0c462101583f99",
+    "recipe_sha256": "b7e266934ac0ea0c418c81d1173e21399574217eb6e0f582b03f554f7548b16f",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -538,7 +538,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "e8a478f6b239595767a108dd829c5cb313ba4e67ce984f2d72bbcf2d6aa0d0e6",
+    "workload_sha256": "3a3531cde3b2c3285504ec870435c423e3cd81132bbf636861170a75135f1262",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nbranch create \"recycled\" from main\n"
@@ -558,11 +558,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "7bf85e25523ad239aa8aebd2da48a15b2786070b17f218f848b5119eb49ba538"
+    "bound_point_id": "38d0c9b07906ed33b25e5ba9899d659f21e9983a1e6ff12335a44cbb20f67625"
   },
   "repeated-deletion-recreation-rows": {
-    "planned_sha256": "fb6591d8a8f63b9ce42a1d9ad8b426bc67ca442ed5f72fe1e3bd6ee6675363a5",
-    "recipe_sha256": "6e5d8652c6f86843e0033da1690c64393089bc395e34219a597e7ca0c3f71fe4",
+    "planned_sha256": "56098aa723a5d8648a34421eba2345e05fc460d4f6e816029c2818502e53b5fc",
+    "recipe_sha256": "4f905ab95468b3b0f61721f63fae9283baa20eb3a6b86478d708ed421c9cacce",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -571,7 +571,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "c7c83aad1fba5497e2967546b864e7925954ea76179ddfa8cc8757b3d01b55f3",
+    "workload_sha256": "f4a0573ecafb7fa103fe26f659ed0e698ce713016eb77c394d0f12bece092484",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery recreate_row() { insert Item { key: \"temporary\", value: 99 } }\n"
@@ -591,11 +591,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "b92e9478c0fde54df086bc1899923fec519c08001fb488532224a907835155e6"
+    "bound_point_id": "b37b5803466bb12957a736c4ac956a02a84a18c4a52a8b42c66dc44aeb79b934"
   },
   "threshold-crossings-after": {
-    "planned_sha256": "aedbe419626b8e5757fce6214cf73690b52972791f6c7f84634e91d1f47d523d",
-    "recipe_sha256": "011d6cf4d20bd950ea8d6265ae6255f6211f26267bc8588aecf06d397a866e0c",
+    "planned_sha256": "6aeaf88d8de1a17377c046a1c7dc7ee2a3a23f931ef426907d1ca381de5ff08d",
+    "recipe_sha256": "15e0ad8f49d2c49fddfddd9bda5ef183ba6cbc28bc3a7f797451d8fde747281b",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -604,7 +604,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2f264bedac246dbd8c798c31bfeb1d8f273de002118049e7047e0f0c829a185c",
+    "workload_sha256": "7ffbe4e5b5289b89bf38765f47bd78b83bdc0b8a4f0dcfd4cb6e57fb247cd9fc",
     "measured_step": {
       "ordinal": 2,
       "text": "--- mutate branch: b\nquery next_publish() { insert Person { name: \"carol\", age: 1 } }\n"
@@ -624,11 +624,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "6733a7aaa2310ceccd185ac869be9a58cf69aa042c37747d03afb88f9b08c5c6"
+    "bound_point_id": "e8a421117c4f8e371f03780023f62478354821e6fc0800c8c8d10773624a8d71"
   },
   "threshold-crossings-at": {
-    "planned_sha256": "8640a55ea55a96317914d78ff3f980f2ac304717f494a855d6e63a138a40bb59",
-    "recipe_sha256": "1d85c1dcf52d0ba10ee2291b2bb397781eb57fd671fe1b434a1ffd92d161b302",
+    "planned_sha256": "7310b1ed59e721753ca93d5340288a8103e3f4be57bee072f4a0e3bcef83d7a8",
+    "recipe_sha256": "2835e276936897269fbc7a3356e52ba1b34d62ed5656d6224a6fb0bef18b4c4c",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -637,7 +637,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2e71d38c22f1c287b33b5c2dde7becd2cbfd57a6aec8c4e7656c65e62a4d4283",
+    "workload_sha256": "a398034d631d0c9162b665582642344715fe91da64704527dc2b9038f6e4b256",
     "measured_step": {
       "ordinal": 2,
       "text": "--- mutate branch: b\nquery next_publish() { insert Person { name: \"carol\", age: 1 } }\n"
@@ -657,11 +657,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "9175e828b7a453d960531cd67f8f0299ce7d8424643c056f2b7524660d35ac6d"
+    "bound_point_id": "e9819a50ec810f7925848c6e06f4cb1d433cd71575e2743171a0ec42e9341ef3"
   },
   "threshold-crossings-before": {
-    "planned_sha256": "988acb26135e62c45485030d4c5a64db2d9daec33d24989258307090dde5f21b",
-    "recipe_sha256": "14a473c58f15213cf6aca99b0d1ce46480c4f8cc67752f2b1385614d00e35b92",
+    "planned_sha256": "8b59013c9c00a9a24bb11d2b0631a1f5801d898241f18f33810e76a453fad4d3",
+    "recipe_sha256": "6fa7e80321a4eaa4dcd0f2cfa708e99d201fdccea0d6bbb2cee43284b4fa74d3",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -670,7 +670,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "f6b48d1c7ed4d3c15e67bfcf331b92f6846ca1ceb51ad187266943cbb6368f2a",
+    "workload_sha256": "6b5ac57043565b1aee7877eac16df2265467d9db71afa85e77e65d7a18fcf15b",
     "measured_step": {
       "ordinal": 2,
       "text": "--- mutate branch: b\nquery next_publish() { insert Person { name: \"carol\", age: 1 } }\n"
@@ -690,11 +690,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "61e2185dd9f332cdfa9adf52af6bf674847ea45cb0be6db47dfd0802710cd54d"
+    "bound_point_id": "c0ab590b0cbe137ea2a29793f4bfc27af68f8ab2bba6796d469ff162ffc0af74"
   },
   "threshold-crossings-production-control": {
-    "planned_sha256": "6b1ff08543154441cfc7de4a7e117f7d6182bbdc3e8147f0d863d9c26b8bf4f8",
-    "recipe_sha256": "03bfce5e8dcd6898c953cb7e045c8af8d1a1c14f0f3e67c5a7db50366a67e8e4",
+    "planned_sha256": "c04a2179e8681802fc587ed5fc1d92d6a4b40170d18b53a72bde83303bbfc1e9",
+    "recipe_sha256": "31e33739a3ce1b04318ea8ea103cdd39ce7daf6abfe5664003c686b7da72f603",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -703,7 +703,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "afcf0001d2fb5af0dfa38cc2cbc7694b9747612c0bf97958c58b7c5821adc3b8",
+    "workload_sha256": "1025ba7291d547c96bdf11fb5c589e25cde4e4e72a3e1ec1d2b1c93407dad8b8",
     "measured_step": {
       "ordinal": 2,
       "text": "--- mutate branch: b\nquery next_publish() { insert Person { name: \"carol\", age: 1 } }\n"
@@ -723,10 +723,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "4834128eae0be8175e1a33e4ebe8c617c1543240711574bbe360e4103cd1c38a"
+    "bound_point_id": "3ed5ac297384adc776eaee49a3416e4a6550fbb11fc9dd3adad6f16adaff3c3e"
   },
   "tiny-branch": {
-    "planned_sha256": "77a7c836153ff6019d15a4506f48c4847c2baed12f3361414ecd64470fffe74e",
+    "planned_sha256": "efead345d714b9ab349874dffabdbd319df3cd3c79386341534c515577f3c0c8",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -736,7 +736,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "fb3dbc37b64c5adeb40ba4067a075bd133b15d04e1aca62d4379d03aa4a1d6a4",
+    "workload_sha256": "876128703117046f0784d898d61446d5e3a1207e1a1905bf9bbe1991544ea896",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nbranch create \"child\" from main\n"
@@ -756,10 +756,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "3118ab13ec9822231dc39e17b858ab5d89fbd3cbd902ea735f219e134b4b53f3"
+    "bound_point_id": "2a42af28fff3b7c0a36db58bc964529517383e2aba993f4f425d1bae891139d2"
   },
   "tiny-load": {
-    "planned_sha256": "ed080402eec92ee405031d008a538be6bcffbe54200853e76a598729d7611f33",
+    "planned_sha256": "c5621ec2ce5e3a3b1ece65f187f0005ed5f6347ba42af5717442112478b914eb",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -769,7 +769,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "a9459c95b7ee9d80b05521f372a6fe4375a71278a3464e81d89a3ce2b29c9f13",
+    "workload_sha256": "cdc57473ac70a69530de7460c192f2a8c3f6f8b7c4893289c39109b5abc13bb4",
     "measured_step": {
       "ordinal": 1,
       "text": "--- load generate: v1 seed: 0 mode: insert\ntables:\n  - kind: node\n    name: Item\n    rows: 1\n    commits: 1\n    batch_rows: 1\n    columns:\n      key: {kind: key, prefix: c, width: 1}\n      val: {kind: literal, value: 3}\n"
@@ -789,10 +789,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "82d2e6ce5c448c917bd44aca3429b398fc44effd3f0164efbced2a6439bf89ce"
+    "bound_point_id": "0a37117d63ec43bca9c52ec0bede8dd930873ec8fe49c129075155349062a204"
   },
   "tiny-mutate": {
-    "planned_sha256": "3c47bda19276e4cdf12ff7a5e2e2bcda5caf8316975fb35eeb8d38d07e208aa9",
+    "planned_sha256": "1907ec889a989eafaf51f229427fb0f38d64620c3c4d72b8bb9e93b4651ede00",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -802,7 +802,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "da588c79ed2cc82c98438e46a9c4efdc3d33bcc471a0a570195e7e6e3948ea92",
+    "workload_sha256": "c98a2c0cc2cbca05c277fd97ca8b09e9e6839683eef906eec49fc5d82c2254c7",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery add() { insert Item { key: \"c\", val: 3 } }\n"
@@ -822,10 +822,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "868d5843d66171e256ff4000a72b11b47ac2a7241a2a1ca68fd3846454ef65d6"
+    "bound_point_id": "88d4a56c6796d30186b1f36abdcf50da602b8ec0cc5a47acdf16da09ab3b8c16"
   },
   "tiny-post-reopen": {
-    "planned_sha256": "dfa467498649d97b2a6ccfe142862dc2f91c398ee06849db8252ec7c7a4c0eea",
+    "planned_sha256": "92fcf774cc03c245799871f1f390a3403ced7e656dfbfe364447c029e5f6e2b3",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -835,10 +835,10 @@
       "program": "gqt-read-set-v1",
       "iterations": 1
     },
-    "workload_sha256": "0dafe18908eebbd8a00ce11fd76689d3c1a1466a2e14cc66f1ed670bca0e0609",
+    "workload_sha256": "2d563c5069b5a14dc9fbc5c2eb91f1b714e208dd26d00c43e9e8f7dbdb306d34",
     "measured_step": {
       "ordinal": 3,
-      "text": "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as key, $i.val as val }\n}\n"
+      "text": "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as $key, $i.val as $val }\n}\n"
     },
     "environment": {
       "backend": {
@@ -855,10 +855,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "b73b0aeaed8c216dc4d07825849ea548fe4b2d6348404e2b18a6b659304043ba"
+    "bound_point_id": "cfb6ccab66ea0eb1683fbd71fc5404c9f56d0a52b297c2c34bbf22e84b5ced97"
   },
   "tiny-read": {
-    "planned_sha256": "a97bc18c6850e9079c666305808c12b317a3f8b1a2ae3c3d70ed047246682e2a",
+    "planned_sha256": "5c93c3e1471965961807fe6d419e70fc437040a4833f818dcd3e8285e2feb2e4",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -868,10 +868,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "cecbf5383cb61d652ad1e69eb96691441b2cb3eebeb732a0cba077f0a03c972d",
+    "workload_sha256": "35b745ddc925b22c71be32141865f1340a9535a7021c5116c4a3941eba18cdfe",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as key, $i.val as val }\n}\n"
+      "text": "--- query branch: main\nquery items() {\n    match { $i: Item }\n    return { $i.key as $key, $i.val as $val }\n}\n"
     },
     "environment": {
       "backend": {
@@ -888,10 +888,10 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "b54e5a3733005e36640c6a6dd5a660f12288ff89f5ae17b891a47effd0f0d26b"
+    "bound_point_id": "99baf33329c1ef89764a76e8d18d5895c1cd25d0e9abd196eff4d67728800a23"
   },
   "tiny-restart": {
-    "planned_sha256": "f756c4920a0c27d8b2b62135228546a214d4cda2812151e8aeae107d0c1e0b33",
+    "planned_sha256": "a75b4a1f9cc70b4848f272ffc2190baf81ea138a5a329a69289b241c165ba178",
     "recipe_sha256": "1d10330d0bb50c068ec5e433870473b6ddee6e5e2613e31fb6504e40826c0b9f",
     "needs_indices": false,
     "cache_condition": {
@@ -901,7 +901,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "653038c536b9f795bd807ae8d29beaa7a8290eb9ae0b9e28178becde929fdd98",
+    "workload_sha256": "14ead6f2454308b86c62ea64f1b69e0ad1fca6ff9707a3ba4495313924e8466a",
     "measured_step": {
       "ordinal": 1,
       "text": "--- restart\n"
@@ -921,11 +921,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "ffb9dd11648209cfb3535ded60989bf405110816ec25a4c90df4f6cf9f01cbdf"
+    "bound_point_id": "33445ba14e06776398b8ffd8054063fc9c18c165c97139d354ea47cd7d29e02d"
   },
   "very-long-history-1000-read": {
-    "planned_sha256": "bc4d43b60f8279f187020b8a4ac15c1b6ad9ceda9385a9b9fbc37ea5096f8fcf",
-    "recipe_sha256": "197822921fac94d74f866fee11dd8c68f85ac7948575e2a6e1f005746fc6d631",
+    "planned_sha256": "65a693d5fb7b0ada09d99915fd731847ab8382a0af58ae1d6841bdcf45b72203",
+    "recipe_sha256": "ac0a0a82306e74879abda346a3e0f3a09e3ce9766f37fbe7d0bf9fda3f5f97bd",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -934,10 +934,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cacff7b790f1d1758fb365aaff53184cd98591d1cb3a2fc7b0ebe17ba5c70e9",
+    "workload_sha256": "e208cad42e35760375eadb08f2bf79e9b90924fb79c8f256ba0c676a7150090b",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -954,11 +954,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "b94b5bbe3ef12de77f58b9f8e4e61cc88c167cd36d19b2f851ea94eeb1dad786"
+    "bound_point_id": "e9624951bf79e533a4b70ffb98cdc40e41cf8631d1bc5495989d3ab742875f4b"
   },
   "very-long-history-1000-reopen": {
-    "planned_sha256": "95e58640d129ae2f16f6ce67765baee6cceaff8de0565fbe7561b6c70901c13e",
-    "recipe_sha256": "197822921fac94d74f866fee11dd8c68f85ac7948575e2a6e1f005746fc6d631",
+    "planned_sha256": "7fb31b5c1ce710c21388a4d68e9b5dd50f5c6b111ddbb90fd6d6a175fa77efc9",
+    "recipe_sha256": "ac0a0a82306e74879abda346a3e0f3a09e3ce9766f37fbe7d0bf9fda3f5f97bd",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -967,7 +967,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "cf7ca965aaf3f1f21b86f15d404d076e9e32cb8f3f731613a365f9860e750bc0",
+    "workload_sha256": "4908846ffcb3709ed24e6140d6a3c413f226e8b225d553b08f1acaf397f7c747",
     "measured_step": {
       "ordinal": 1,
       "text": "--- restart\n"
@@ -987,11 +987,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "4336684cdf3e70538763ca2bff37e4924faf5e7c2a93cf8ea2efd171e891c943"
+    "bound_point_id": "9b0701147f09ec10d8298190a7d5e81dcbcad4b6c4b36441c0759f56c20fd659"
   },
   "very-long-history-1000-write": {
-    "planned_sha256": "d6afd93591f896f0ef1dd5d0edd00a023641d0b6c4fa2c330bea43a5666650f8",
-    "recipe_sha256": "197822921fac94d74f866fee11dd8c68f85ac7948575e2a6e1f005746fc6d631",
+    "planned_sha256": "11f87a05e2dfe38b70a4e94a3e4f7ddaffda5f82054fe8e5f1b497e27d2a360f",
+    "recipe_sha256": "ac0a0a82306e74879abda346a3e0f3a09e3ce9766f37fbe7d0bf9fda3f5f97bd",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1000,7 +1000,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2bc49b2d1c9102c3490ad71ce5d5c94610a00634e08af4c964349cba244f1792",
+    "workload_sha256": "62d49cd4b1e1eea60388ad4b84d0c1df35ec07c412e1f035f22983f9514a1061",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery next_write() { match { $x: HistoryRow, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -1020,11 +1020,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "f036ca4d6c6cff164626488ff8806073413d713fbea435641c0faef238fae5c1"
+    "bound_point_id": "a94588b3f76a44a223593d5ea1fc77f7fbea78c64252780dec58127379db37dc"
   },
   "very-long-history-10000-read": {
-    "planned_sha256": "7d86f6458757b41655e50dea3fc43870da6aa20c405a911b5ff31d1a8cb8b93a",
-    "recipe_sha256": "5ab51d7598eeef5257797155c66641f22da88a757fde0a6e2bac9b02aa3a6495",
+    "planned_sha256": "8ef606a40a47b4668c071cb7b4d973896fae109cae06cffbf181c338801c8100",
+    "recipe_sha256": "d9f929e31b05eb231116c851a74dcedc9cc87e9fed63fd19b688f0fa365a723d",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1033,10 +1033,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cacff7b790f1d1758fb365aaff53184cd98591d1cb3a2fc7b0ebe17ba5c70e9",
+    "workload_sha256": "e208cad42e35760375eadb08f2bf79e9b90924fb79c8f256ba0c676a7150090b",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -1053,11 +1053,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "ca6ee5bf42602b62f6e2ac85538250ca893f45083f78fca0f19fe691f46873bd"
+    "bound_point_id": "110834cbe574e42e68019181adbb4330dd96bf7177843d99f8623e12ac2fdbc1"
   },
   "very-long-history-10000-reopen": {
-    "planned_sha256": "140cc9dd039411d904e3f802e5d9ec7c08b308e55d66460cff17f74e17bafc75",
-    "recipe_sha256": "5ab51d7598eeef5257797155c66641f22da88a757fde0a6e2bac9b02aa3a6495",
+    "planned_sha256": "5756d526f24cae46e632c40e00853fbaba6cabb182d0c8c35de7a9d983359ab0",
+    "recipe_sha256": "d9f929e31b05eb231116c851a74dcedc9cc87e9fed63fd19b688f0fa365a723d",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1066,7 +1066,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "cf7ca965aaf3f1f21b86f15d404d076e9e32cb8f3f731613a365f9860e750bc0",
+    "workload_sha256": "4908846ffcb3709ed24e6140d6a3c413f226e8b225d553b08f1acaf397f7c747",
     "measured_step": {
       "ordinal": 1,
       "text": "--- restart\n"
@@ -1086,11 +1086,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "00394d3b9f8d597c8a654d54f5bd64dacc97688d4e15736e18af46d5c1f856ed"
+    "bound_point_id": "42ed1a474e07ae0add8dc3828e0510af9fdb4fd9f15213883a441e48a5a0c0c2"
   },
   "very-long-history-10000-write": {
-    "planned_sha256": "0e4707908af3d3fc74ce89055b1367591b341e1864d770a6054a661fba17555b",
-    "recipe_sha256": "5ab51d7598eeef5257797155c66641f22da88a757fde0a6e2bac9b02aa3a6495",
+    "planned_sha256": "a43174290918a58bc27bd38ff71b4957f7909c9eeba701c4f3732bbc659483c9",
+    "recipe_sha256": "d9f929e31b05eb231116c851a74dcedc9cc87e9fed63fd19b688f0fa365a723d",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1099,7 +1099,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2bc49b2d1c9102c3490ad71ce5d5c94610a00634e08af4c964349cba244f1792",
+    "workload_sha256": "62d49cd4b1e1eea60388ad4b84d0c1df35ec07c412e1f035f22983f9514a1061",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery next_write() { match { $x: HistoryRow, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -1119,11 +1119,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "c720890e2dc3c0b30cb01eb946d43c4038ff273e7454c55f6ff3f6c59afc846f"
+    "bound_point_id": "7b25a8be418d71443ca772dbf3e613f517b8bf51e0d8e5921d0e5e9d5a6ffd7d"
   },
   "very-long-history-100000-read": {
-    "planned_sha256": "cc9a67d0db1d2895178e4db1acda5501eb9f940e569ccc102d0e68b2f6dbed87",
-    "recipe_sha256": "b07be2f86fcb8f24d529c98f4414f202ef71be0fc481d1d80c01c050713d9940",
+    "planned_sha256": "845b7ab0b36f00c0b8316b597c5e3c852492da4f799dde9b9e044f466d2b297e",
+    "recipe_sha256": "92bd59e3042d927d2b750b8eb4048769a415c0b1d11869f38030ce2dfb1ee8f0",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1132,10 +1132,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cacff7b790f1d1758fb365aaff53184cd98591d1cb3a2fc7b0ebe17ba5c70e9",
+    "workload_sha256": "e208cad42e35760375eadb08f2bf79e9b90924fb79c8f256ba0c676a7150090b",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -1152,11 +1152,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "c2df567c556e4382ea87cb2d1fa2fa4d337ca2c3642ec6003513c56738ed607e"
+    "bound_point_id": "a081ac1967cd20628b739d279e9919297847e1c8ff31da2031c443fffa427092"
   },
   "very-long-history-100000-reopen": {
-    "planned_sha256": "0902ccdb942c051e9dc033c85d841c74a88cbb74ddfe85181bcc298c9c37d065",
-    "recipe_sha256": "b07be2f86fcb8f24d529c98f4414f202ef71be0fc481d1d80c01c050713d9940",
+    "planned_sha256": "0480e06a84f9651f5436607cf3159639a03c801122e6c06f782d09eb8eab1e9e",
+    "recipe_sha256": "92bd59e3042d927d2b750b8eb4048769a415c0b1d11869f38030ce2dfb1ee8f0",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1165,7 +1165,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "cf7ca965aaf3f1f21b86f15d404d076e9e32cb8f3f731613a365f9860e750bc0",
+    "workload_sha256": "4908846ffcb3709ed24e6140d6a3c413f226e8b225d553b08f1acaf397f7c747",
     "measured_step": {
       "ordinal": 1,
       "text": "--- restart\n"
@@ -1185,11 +1185,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "65b70ab4eaa349d3a3855d1b85cab86e33546c4079f67423c9a5f0c748649103"
+    "bound_point_id": "7dfa74eb8e221ec9c4ef1174b72e48e81ada2c86cb6030df84aaf6a6b3a7f67d"
   },
   "very-long-history-100000-write": {
-    "planned_sha256": "f6a33512af40f1705bed82b6ce68e2682b654a8fcc7256b9f3ef4d6dc80e3756",
-    "recipe_sha256": "b07be2f86fcb8f24d529c98f4414f202ef71be0fc481d1d80c01c050713d9940",
+    "planned_sha256": "6edb6439cfbeba657502f3f115942d5ed713ff1c2ec98b977eb5f48fef68783e",
+    "recipe_sha256": "92bd59e3042d927d2b750b8eb4048769a415c0b1d11869f38030ce2dfb1ee8f0",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1198,7 +1198,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2bc49b2d1c9102c3490ad71ce5d5c94610a00634e08af4c964349cba244f1792",
+    "workload_sha256": "62d49cd4b1e1eea60388ad4b84d0c1df35ec07c412e1f035f22983f9514a1061",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery next_write() { match { $x: HistoryRow, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -1218,11 +1218,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "3d95e956d7bae8fc99d58755765da0e36883390f83e0d01dd8195a250a95ac01"
+    "bound_point_id": "faf0c96dc2e98cb60f2d48c0cb242a1e83248440afadb871205717058c0188d3"
   },
   "very-long-history-32-read": {
-    "planned_sha256": "373368aff411a8cbf1b6ed1f300ec2501d5e43daa3ffb97f067109efd011b9d7",
-    "recipe_sha256": "3057e485f301c6afae647723529b838dee698d769414d458d5932aa6c1f984eb",
+    "planned_sha256": "66982ab337ff9abbebd4f41288a74702a03496eeb584336ab70b188e12684110",
+    "recipe_sha256": "a729f0eaace1efb20cd3932fe70c0341a2dad16895ab643eca96702312cd6b23",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1231,10 +1231,10 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2cacff7b790f1d1758fb365aaff53184cd98591d1cb3a2fc7b0ebe17ba5c70e9",
+    "workload_sha256": "e208cad42e35760375eadb08f2bf79e9b90924fb79c8f256ba0c676a7150090b",
     "measured_step": {
       "ordinal": 1,
-      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }\n"
+      "text": "--- query branch: main\nquery current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }\n"
     },
     "environment": {
       "backend": {
@@ -1251,11 +1251,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "e819ec2d3ae250e03d6d4a47fb20793617a6aec90340a10d5b182118236b7e6b"
+    "bound_point_id": "cc2e5cdde483b07b195156b434b9cc431a19385c7c64dbcc3d1cdbeb3d292537"
   },
   "very-long-history-32-reopen": {
-    "planned_sha256": "905191da8cfb084d03581686b6f21bb3aae33003e6b896effb75410ccb6a3f4d",
-    "recipe_sha256": "3057e485f301c6afae647723529b838dee698d769414d458d5932aa6c1f984eb",
+    "planned_sha256": "f413d5d640c8bcafabaec790f7497bf3385952a8ab422a9ee5431ab2d241eb0e",
+    "recipe_sha256": "a729f0eaace1efb20cd3932fe70c0341a2dad16895ab643eca96702312cd6b23",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1264,7 +1264,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "cf7ca965aaf3f1f21b86f15d404d076e9e32cb8f3f731613a365f9860e750bc0",
+    "workload_sha256": "4908846ffcb3709ed24e6140d6a3c413f226e8b225d553b08f1acaf397f7c747",
     "measured_step": {
       "ordinal": 1,
       "text": "--- restart\n"
@@ -1284,11 +1284,11 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "7acfb4ce97ed97818d028078953c136f80be9026fadbde83941ab8b5191ba8fd"
+    "bound_point_id": "2ae73d08932bd12401a69ff551edc5c37dfdc1f7263b3e4c1caa61b7c765b797"
   },
   "very-long-history-32-write": {
-    "planned_sha256": "425de7a418fefe215fddaed68c775f22d9dcf62bdc7ea88e79200a2efdb10be0",
-    "recipe_sha256": "3057e485f301c6afae647723529b838dee698d769414d458d5932aa6c1f984eb",
+    "planned_sha256": "e501e7296eae8ee496409f14bb05ecc47f2258ddae3e64de39a0f324d0599cbf",
+    "recipe_sha256": "a729f0eaace1efb20cd3932fe70c0341a2dad16895ab643eca96702312cd6b23",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -1297,7 +1297,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "2bc49b2d1c9102c3490ad71ce5d5c94610a00634e08af4c964349cba244f1792",
+    "workload_sha256": "62d49cd4b1e1eea60388ad4b84d0c1df35ec07c412e1f035f22983f9514a1061",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nquery next_write() { match { $x: HistoryRow, $x.key = \"hot\" }  update $x set { value: 1 } }\n"
@@ -1317,6 +1317,6 @@
       "timer": "monotonic"
     },
     "repetitions": 1,
-    "bound_point_id": "d0416713d3dbc6e97e5ce159cfa2b626bd8a4c03160248872faef9704148a60d"
+    "bound_point_id": "c77c6fa93d76730d850b1b90973c7e1bc794567855718a32cf9563b753d3a4de"
   }
 }

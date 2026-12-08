@@ -23,7 +23,7 @@ node Person {
 --- query
 query count_ordered() {
     match { $p: Person }
-    return { count($p) as total }
+    return { count($p) as $total }
     order { count($p) }
 }
 

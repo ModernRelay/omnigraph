@@ -34,7 +34,7 @@ node P {
 --- query
 query null_before_the_domain() {
   match { $p: P }
-  return { $p.k, left($p.s, $p.n) as l, right($p.s, $p.n) as r, substring($p.s, 1, $p.n) as sub, round($p.f, digits: $p.big) as rd }
+  return { $p.k, left($p.s, $p.n) as $l, right($p.s, $p.n) as $r, substring($p.s, 1, $p.n) as $sub, round($p.f, digits: $p.big) as $rd }
 }
 
 --- expect unordered
@@ -51,7 +51,7 @@ rd: F64?
 --- query
 query float_typed_integers() {
   match { $p: P, $p.k = "a" }
-  return { abs(cast(0, F64)) as a, floor(cast(-3, F64)) as f, cast(cast(3, F64), String) as s, round(cast(2, F64), digits: 1) as rd }
+  return { abs(cast(0, F64)) as $a, floor(cast(-3, F64)) as $f, cast(cast(3, F64), String) as $s, round(cast(2, F64), digits: 1) as $rd }
 }
 
 --- expect unordered
@@ -66,7 +66,7 @@ rd: F64
 --- query
 query zero_to_a_negative_power($z: F64) {
   match { $p: P, $p.k = "a" }
-  return { power($z, (-1)) as x }
+  return { power($z, (-1)) as $x }
 }
 
 --- params
@@ -77,7 +77,7 @@ query zero_to_a_negative_power($z: F64) {
 --- query
 query string_to_bool_can_fail() {
   match { $p: P }
-  return distinct { cast($p.s, Bool) as b }
+  return distinct { cast($p.s, Bool) as $b }
   limit 0
 }
 

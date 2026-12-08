@@ -23,7 +23,7 @@ edge Rel0: A -> A
 {"edge":"Rel0","from":"a","to":"a","data":{}}
 
 --- query
-query q() { match { $n1: A, optional { $n2: A, $n1 rel0 $n2, false }, let $l3 = (count { $n4: A, $n1 rel0 $n4, false }) } return { $n1.k as c0 } }
+query q() { match { $n1: A, optional { $n2: A, $n1 rel0 $n2, false }, let $l3 = (count { $n4: A, $n1 rel0 $n4, false }) } return { $n1.k as $c0 } }
 
 --- expect unordered
 {"c0":"a"}
@@ -33,7 +33,7 @@ query q() { match { $n1: A, optional { $n2: A, $n1 rel0 $n2, false }, let $l3 = 
 c0: String
 
 --- query
-query q() { match { $n1: A, optional { $n2: A, $n1 rel0 $n2, false }, $n1 rel0 $n1, let $l3 = (sum($n4.p0) { $n4: A, $n1 rel0 $n4, (10 in [3]) }) } return { $n1.k as c0 } }
+query q() { match { $n1: A, optional { $n2: A, $n1 rel0 $n2, false }, $n1 rel0 $n1, let $l3 = (sum($n4.p0) { $n4: A, $n1 rel0 $n4, (10 in [3]) }) } return { $n1.k as $c0 } }
 
 --- expect unordered
 {"c0":"a"}

@@ -395,7 +395,7 @@ pub(crate) struct CompiledQuery {
     /// The checked core read the shape was taken from: plan acceptance
     /// derives the placement of its conjuncts from it, not from the shape.
     pub(crate) core: Arc<omnigraph_compiler::ir::core::CoreRead>,
-    /// The plan budget the declaration declares, `@budget(plan = n)`,
+    /// The plan budget the declaration declares, `@budget(plan: n)`,
     /// which every session admits against its own `plan_budget_limit`.
     pub(crate) declared_plan: Option<u64>,
 }

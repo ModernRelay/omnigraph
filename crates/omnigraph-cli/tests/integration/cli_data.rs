@@ -3601,7 +3601,7 @@ fn csv_query_output_round_trips_through_load_csv() {
     );
 
     let read = "query q() { match { $x: X } \
-                return { $x.slug as slug, $x.s as s, $x.n as n } order { $x.slug } }";
+                return { $x.slug as $slug, $x.s as $s, $x.n as $n } order { $x.slug } }";
     let csv = stdout_string(&output_success(
         cli()
             .arg("query")
@@ -3750,7 +3750,7 @@ fn ranked_read_reports_its_ranking_in_json_and_jsonl() {
         r#"
 query scored($q: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score }
-    return { $d.slug, $score as relevance }
+    return { $d.slug, $score as $relevance }
     order { $score desc }
     limit 2
 }

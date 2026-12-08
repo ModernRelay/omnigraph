@@ -967,7 +967,7 @@ query edges() {
     match { $a: Doc $a $c:cites $b }
     return { $a.slug, $b.slug, $c.note }
 }
-query terms($term: String) {
+query terms($term: String, mode: all) {
     match { $d: Doc search($d.title, $term) }
     return { $d.slug }
     order { $d.slug }
@@ -1789,7 +1789,7 @@ query title_contains_case() {
 }
 "#;
     let predecessor_added_queries = r#"
-query terms($term: String) {
+query terms($term: String, mode: all) {
     match { $d: Doc search($d.title, $term) }
     return { $d.slug }
     order { $d.slug }
@@ -3574,7 +3574,7 @@ fn genuine_gq_2_storage_upgrade_names_every_one_way_schema_construct() {
     let applied = apply(
         &dir,
         &graph,
-        "node Doc { slug: String @key emb: Vector(2, distance = \"l2\") }\n",
+        "node Doc { slug: String @key emb: Vector(2, distance: l2) }\n",
     );
     assert_eq!(applied["applied"], false, "{applied}");
     assert_eq!(applied["step_count"], 0, "{applied}");

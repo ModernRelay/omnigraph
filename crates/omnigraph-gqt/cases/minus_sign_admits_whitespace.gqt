@@ -48,7 +48,7 @@ edge InCollection: Doc -> Collection
 --- query
 query q($floor: I32 = - 3) {
     match { $p: Person, - $p.age in [- 36, - 1] and - $p.age < $floor }
-    return { $p.name, - $p.age as negated }
+    return { $p.name, - $p.age as $negated }
 }
 
 --- expect unordered

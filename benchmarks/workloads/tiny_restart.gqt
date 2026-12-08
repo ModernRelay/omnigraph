@@ -12,7 +12,7 @@ environments:
 --- query branch: main
 query items() {
     match { $i: Item }
-    return { $i.key as key, $i.val as val }
+    return { $i.key as $key, $i.val as $val }
 }
 --- expect unordered
 {"key":"a","val":1}

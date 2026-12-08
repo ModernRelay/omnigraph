@@ -19,7 +19,7 @@ edge Pays: Person -> Person { amount: I64? }
 --- query
 query edge_total() {
     match { $p: Person, $p $e:pays $q }
-    return { sum($e.amount) as total }
+    return { sum($e.amount) as $total }
 }
 --- expect unordered
 {"total":1.0}

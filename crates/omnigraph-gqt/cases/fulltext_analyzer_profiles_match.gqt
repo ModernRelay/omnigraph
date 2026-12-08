@@ -1,5 +1,5 @@
 # issue: none
-# notes: the three analyzer profiles of `@index(fulltext, analyzer = ...)` (the GQ 3 RFC
+# notes: the three analyzer profiles of `@index(fulltext, analyzer: ...)` (the GQ 3 RFC
 # notes: section 4, Schema: Text) match one corpus differently, and `legacy`, whose index declares no
 # notes: analyzer, is `english_v1`. Every profile lowercases (`RUNNING`); only `english_v1` stems
 # notes: (`run` finds `Runners were RUNNING`); `standard_folded_v1` and `english_v1` fold accents
@@ -15,9 +15,9 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    standard: String @index(fulltext, analyzer = "standard_v1")
-    folded: String @index(fulltext, analyzer = "standard_folded_v1")
-    english: String @index(fulltext, analyzer = "english_v1")
+    standard: String @index(fulltext, analyzer: standard_v1)
+    folded: String @index(fulltext, analyzer: standard_folded_v1)
+    english: String @index(fulltext, analyzer: english_v1)
     legacy: String @index(fulltext)
 }
 

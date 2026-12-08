@@ -110,7 +110,7 @@ p.handle: String
 --- query
 query a_list_returned($t: String) {
     match { $p: Person, $p.handle = "ada" }
-    return { $p.handle, [$t, "x", $t] as listed }
+    return { $p.handle, [$t, "x", $t] as $listed }
 }
 
 --- params

@@ -590,7 +590,7 @@ extra xWORKERS: load generate: v1 seed: 9 mode: insert
 extra: ok
 
 --- query branch: main
-query chunks() { match { $c: Chunk } return { count($c) as n } }
+query chunks() { match { $c: Chunk } return { count($c) as $n } }
 --- expect unordered
 {"n": TOTAL}
 --- expect shape

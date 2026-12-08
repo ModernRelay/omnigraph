@@ -35,7 +35,7 @@ tables:
 set query_memory_bytes = 65536;
 query median_refused() {
     match { $i: Item }
-    return { percentile($i.v, 0.5) as median }
+    return { percentile($i.v, 0.5) as $median }
 }
 
 --- expect error: resource limit exceeded for query_memory_bytes
@@ -44,7 +44,7 @@ query median_refused() {
 set query_memory_bytes = 65536;
 query spread_refused() {
     match { $i: Item }
-    return { stddev($i.v) as sd }
+    return { stddev($i.v) as $sd }
 }
 
 --- expect error: resource limit exceeded for query_memory_bytes
@@ -53,7 +53,7 @@ query spread_refused() {
 set query_memory_bytes = 65536;
 query largest_fits() {
     match { $i: Item, $i.v >= 0 }
-    return { max($i.v) as top, count($i) as items }
+    return { max($i.v) as $top, count($i) as $items }
 }
 
 --- expect unordered

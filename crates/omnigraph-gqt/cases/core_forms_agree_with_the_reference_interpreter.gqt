@@ -99,7 +99,7 @@ query q() {
     match {
         from union(
             { match { $p: Person, $p.city = "London" } return { $p } },
-            { match { $a: Person, $r: Person, $a knows $r } return { $r as p } }),
+            { match { $a: Person, $r: Person, $a knows $r } return { $r as $p } }),
     }
     return { $p.handle }
 }
@@ -120,8 +120,8 @@ p.handle: String
 query q() {
     match {
         from union(
-            { match { $p: Person } return { $p.handle as h, $p.quota as a } order { $p.quota desc } limit 2 },
-            { match { $c: Company } return { $c.slug as h, 0 as a } }),
+            { match { $p: Person } return { $p.handle as $h, $p.quota as $a } order { $p.quota desc } limit 2 },
+            { match { $c: Company } return { $c.slug as $h, 0 as $a } }),
     }
     return { $h, $a }
     order { $h }
@@ -237,7 +237,7 @@ c.slug: String
 query q() {
     match {
         $p: Person,
-        from { match { $q: Person, $p knows $q } return { count($q) as n } },
+        from { match { $q: Person, $p knows $q } return { count($q) as $n } },
     }
     return { $p.handle, $n }
 }
@@ -257,7 +257,7 @@ n: I64
 query q() {
     match {
         $c: Company,
-        from { match { $p: Person, $p $w:worksAt $c } return { $p, $w.since as since } order { $w.since desc } limit 1 },
+        from { match { $p: Person, $p $w:worksAt $c } return { $p, $w.since as $since } order { $w.since desc } limit 1 },
     }
     return { $c.slug, $p.handle, $since }
 }

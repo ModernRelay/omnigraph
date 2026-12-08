@@ -154,7 +154,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "T89",
         shape: "a declared plan budget above the session's ceiling",
-        source: "query q() @budget(plan = 5000) { match { $p: Person } return { $p.name } }",
+        source: "query q() @budget(plan: 5000) { match { $p: Person } return { $p.name } }",
         settings: &[("plan_budget_limit", "1000")],
         csr: false,
         kind: RunKind::Plan,
@@ -162,7 +162,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E1",
         shape: "an integer sum past its type",
-        source: "query q() { match { $p: Person } return { $p.age + $p.age as x } }",
+        source: "query q() { match { $p: Person } return { $p.age + $p.age as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -170,7 +170,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E2",
         shape: "a stored value divided by zero",
-        source: "query q() { match { $p: Person } return { $p.age / ($p.age - $p.age) as x } }",
+        source: "query q() { match { $p: Person } return { $p.age / ($p.age - $p.age) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -178,7 +178,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E3",
         shape: "a float product past the finite range",
-        source: "query q() { match { $p: Person } return { cast($p.age, F64) * 1.0e308 as x } }",
+        source: "query q() { match { $p: Person } return { cast($p.age, F64) * 1.0e308 as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -194,7 +194,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E5",
         shape: "a square root of a negative value",
-        source: "query q() { match { $p: Person } return { sqrt(0.0 - cast($p.age, F64)) as x } }",
+        source: "query q() { match { $p: Person } return { sqrt(0.0 - cast($p.age, F64)) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -202,7 +202,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E6",
         shape: "a cast of a name to an integer",
-        source: "query q() { match { $p: Person } return { cast($p.name, I64) as x } }",
+        source: "query q() { match { $p: Person } return { cast($p.name, I64) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -539,6 +539,103 @@ fn error_steps() -> Vec<ErrorStep> {
 /// fails the test. The table's rows state their own.
 const INTENDED: &[(&str, &str)] = &[
     (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 53",
+        r#"query rename() {
+    match { $p: P, $p.slug = "zed" and $p.age != 99 }
+    update $p set { name: concat(upper($p.name), "!"), age: case when $p.age > 20 then $p.age + 1 else 0 end }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 21",
+        r#"query bars_run() {
+    match { $p: P }
+    return { $p.slug, concat($p.slug, ":", $p.name, "!") as $label }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 26",
+        r#"query angle_not_equal() {
+    match { $p: P, $p.age != 30 }
+    return { $p.slug }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 31",
+        r#"query single_quotes() {
+    match { $p: P, $p.name = "it's \"Eve\"" or $p.name = "Ada" }
+    return { $p.slug, "say \"hi\"" as $said }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 36",
+        r#"query shouted_keywords() {
+    match { $p: P, $p.age is not null and not $p.age < 18 or $p.name = "Cy" }
+    return distinct { lower($p.slug) as $s, coalesce($p.name, "none") as $n, upper($p.case) as $c }
+    order { $s desc }
+    limit 3
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 41",
+        r#"query shouted_count() {
+    match { $p: P, $p.name is null or $p.age = 70 or true = false }
+    return { count($p) as $n, max(if($p.age > 60, null, $p.age)) as $m }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 49",
+        r#"query add() {
+    insert P { slug: "zed", name: "Zed", age: 21, case: "new" }
+}"#,
+    ),
+    (
+        "aliases_are_written_as_the_names_they_bind.gqt step 12",
+        r#"query a_bare_alias() {
+    match { $p: Person }
+    return { $p.name as $n }
+}"#,
+    ),
+    (
+        "aliases_are_written_as_the_names_they_bind.gqt step 14",
+        r#"query a_bare_order_key() {
+    match { $p: Person }
+    return { $p.name as $n }
+    order { $n }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 3",
+        r#"query a_quoted_edge_name() {
+    match { $p: Person, $p knows $f }
+    return { $f.handle }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 5",
+        r#"query an_edge_in_another_letter_case() {
+    match { $p: Person, $p knows $f }
+    return { $f.handle }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 7",
+        r#"query a_named_argument_with_equals() @budget(plan: 100) {
+    match { $p: Person }
+    return { $p.handle }
+}"#,
+    ),
+    (
+        "rrf_refuses_arms_and_options_outside_its_contract.gqt step 7",
+        r#"query constant_named_k() {
+    match {
+      let $all = { match { $d: Doc } return { $d } },
+      from rrf(nearest($all, $d.embedding, [0.0, 0.0], k: 2), nearest($all, $d.embedding, [1.0, 0.0], k: 2), rank_constant: 30) as $s,
+    }
+    return { $d.slug }
+    order { $s desc, $d.slug }
+}"#,
+    ),
+    (
         "boolean_literal_refused_where_a_property_is_named_false.gqt step 3",
         r#"query shadowed_property() {
     match { $x: Flag, false = false }  delete $x
@@ -556,7 +653,7 @@ const INTENDED: &[(&str, &str)] = &[
         "issue_640_search_score_projection.gqt step 23",
         r#"query nearest_projected_without_retrieval($v: Vector(2)) {
     match { let $pop = { match { $p: Person } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
-    return { $p.name, $distance as score }
+    return { $p.name, $distance as $score }
     order { $p.name }
     limit 2
 }"#,
@@ -584,7 +681,7 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "rank_key_asc_direction_refused.gqt step 8",
         r#"query rrf_asc($v: Vector(2), $w: Vector(2)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2), k: 60) as $score,  $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2)) as $score,  $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 2
@@ -594,21 +691,21 @@ const INTENDED: &[(&str, &str)] = &[
         "traversal_from_an_optional_node.gqt step 3",
         r#"query q() {
   match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 $k4:rel0 $n5 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 5",
         r#"query q() {
   match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 rel0{1,2} $n5 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 7",
         r#"query q() {
   match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n5 rel0 $n2 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
@@ -1048,10 +1145,10 @@ fn a_read_with_a_refused_return_item_is_refused_with_its_code() {
             items.insert(at, ("$unbound", None));
             let written: Vec<String> = items
                 .iter()
-                .map(|(e, a)| a.map_or(e.to_string(), |a| format!("{e} as {a}")))
+                .map(|(e, a)| a.map_or(e.to_string(), |a| format!("{e} as ${a}")))
                 .collect();
             let mut keys: Vec<String> = typed.iter().map(|(e, _)| e.to_string()).collect();
-            keys.extend(typed.iter().filter_map(|(_, a)| a.map(str::to_string)));
+            keys.extend(typed.iter().filter_map(|(_, a)| a.map(|a| format!("${a}"))));
             for key in keys {
                 let source = format!(
                     "query q() {{ match {{ $p: Person }} return {{ {} }} order {{ {key} desc }} }}",

@@ -28,7 +28,7 @@ node Person {
 --- query
 query min_max_over_date_and_bool() {
     match { $p: Person }
-    return { min($p.birthdate) as min_birthdate, max($p.birthdate) as max_birthdate, min($p.isStudent) as min_is_student, max($p.isStudent) as max_is_student, min($p.registered) as first_registered, max($p.registered) as last_registered }
+    return { min($p.birthdate) as $min_birthdate, max($p.birthdate) as $max_birthdate, min($p.isStudent) as $min_is_student, max($p.isStudent) as $max_is_student, min($p.registered) as $first_registered, max($p.registered) as $last_registered }
 }
 
 --- expect unordered
@@ -45,7 +45,7 @@ last_registered: DateTime
 --- query
 query zero_rows_one_null_row() {
     match { $p: Person, $p.name = "nobody" }
-    return { count($p) as n, min($p.birthdate) as min_birthdate, max($p.isStudent) as max_is_student, min($p.registered) as first_registered }
+    return { count($p) as $n, min($p.birthdate) as $min_birthdate, max($p.isStudent) as $max_is_student, min($p.registered) as $first_registered }
 }
 
 --- expect unordered
@@ -60,7 +60,7 @@ first_registered: DateTime?
 --- query
 query null_only_group_yields_null() {
     match { $p: Person, $p.name = "carol" }
-    return { count($p) as n, max($p.isStudent) as max_is_student, min($p.birthdate) as min_birthdate }
+    return { count($p) as $n, max($p.isStudent) as $max_is_student, min($p.birthdate) as $min_birthdate }
 }
 
 --- expect unordered
@@ -74,7 +74,7 @@ min_birthdate: Date?
 --- query
 query min_over_list_refused() {
     match { $p: Person }
-    return { min($p.tags) as t }
+    return { min($p.tags) as $t }
 }
 
 --- expect error: T8: min requires an orderable scalar, got [I32]?
@@ -82,7 +82,7 @@ query min_over_list_refused() {
 --- query
 query max_over_vector_refused() {
     match { $p: Person }
-    return { max($p.emb) as e }
+    return { max($p.emb) as $e }
 }
 
 --- expect error: T8: max requires an orderable scalar, got Vector(2)?
@@ -90,7 +90,7 @@ query max_over_vector_refused() {
 --- query
 query sum_over_date_refused() {
     match { $p: Person }
-    return { sum($p.birthdate) as s }
+    return { sum($p.birthdate) as $s }
 }
 
 --- expect error: T8: sum requires numeric type, got Date?
@@ -98,7 +98,7 @@ query sum_over_date_refused() {
 --- query
 query min_over_blob_refused() {
     match { $p: Person }
-    return { min($p.doc) as d }
+    return { min($p.doc) as $d }
 }
 
 --- expect error: T24: Blob property `p.doc` is not a read value

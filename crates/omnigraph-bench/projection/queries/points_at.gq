@@ -7,8 +7,8 @@ query points_at($scenario: String, $factor: String, $value: String) {
         $s.name = $scenario and $l.factor = $factor and $l.value = $value,
     }
     return {
-        $p.point_id as point,
-        $p.point_name as point_name
+        $p.point_id as $point,
+        $p.point_name as $point_name
     }
-    order { point }
+    order { $point }
 }

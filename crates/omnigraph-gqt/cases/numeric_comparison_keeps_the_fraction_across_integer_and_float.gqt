@@ -23,7 +23,7 @@ node Person {
 --- query
 query projected() {
     match { $p: Person }
-    return { 2 = 2.7 as same, $p.age = 2.7 as row_same, 2.7 = $p.age as swapped, $p.age < 2.7 as below, 2.0 = $p.age as whole }
+    return { 2 = 2.7 as $same, $p.age = 2.7 as $row_same, 2.7 = $p.age as $swapped, $p.age < 2.7 as $below, 2.0 = $p.age as $whole }
 }
 
 --- expect unordered

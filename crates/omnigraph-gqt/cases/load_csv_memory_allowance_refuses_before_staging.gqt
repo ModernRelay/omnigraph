@@ -1262,7 +1262,7 @@ load csv "wide.csv" into node:Person mode overwrite header
 --- query
 query replaced() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -1284,7 +1284,7 @@ load csv "omitted.csv" into node:Wide mode overwrite header
 --- query
 query omitted_unchanged() {
     match { $w: Wide }
-    return { count($w) as n }
+    return { count($w) as $n }
 }
 
 --- expect unordered

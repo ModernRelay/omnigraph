@@ -60,7 +60,7 @@ type $e.n: I64
 --- query
 query integer_projection_literal() {
     match { $x: Number }
-    return { $x.key, $x.n > 9007199254740992.0 as above }
+    return { $x.key, $x.n > 9007199254740992.0 as $above }
 }
 --- expect unordered
 {"x.key":"a","above":false}
@@ -186,7 +186,7 @@ cast $bound: I64 -> exact_integer
 --- query
 query signed_list_float_literal() {
     match { $x: Number }
-    return { $x.key, 9007199254740992.0 in $x.ns as member }
+    return { $x.key, 9007199254740992.0 in $x.ns as $member }
 }
 --- expect unordered
 {"x.key":"a","member":true}
@@ -201,7 +201,7 @@ no cast 9007199254740992.0
 --- query
 query literal_list_of_whole_floats() {
     match { $x: Number }
-    return { $x.key, $x.n in [9007199254740992.0] as member }
+    return { $x.key, $x.n in [9007199254740992.0] as $member }
 }
 --- expect unordered
 {"x.key":"a","member":true}
@@ -217,7 +217,7 @@ no cast [9007199254740992.0]
 --- query
 query literal_list_one_common_domain() {
     match { $x: Number }
-    return { $x.key, $x.n in [9007199254740992.0, 1.5] as member }
+    return { $x.key, $x.n in [9007199254740992.0, 1.5] as $member }
 }
 --- expect unordered
 {"x.key":"a","member":true}
@@ -232,7 +232,7 @@ type [9007199254740992.0, 1.5]: [F64]
 --- query
 query unsigned_list_negative_needle($needle: I64) {
     match { $x: Number }
-    return { $x.key, $needle in $x.us as member }
+    return { $x.key, $needle in $x.us as $member }
 }
 --- params
 {"needle":-1}
@@ -261,7 +261,7 @@ type 0.1: F64
 --- query
 query parameter_rounding_before_widening($small: F32, $wide: F64) {
     match { $x: Number }
-    return { $x.key, $small = $wide as rounded }
+    return { $x.key, $small = $wide as $rounded }
 }
 --- params
 {"small":16777217.0,"wide":16777216.0}

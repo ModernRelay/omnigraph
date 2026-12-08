@@ -1087,7 +1087,7 @@ node Item { key: String @key val: I64 }
 --- query branch: main
 query {name}() {{
     match {{ $i: Item }}
-    return {{ $i.key as key, $i.val as val }}
+    return {{ $i.key as $key, $i.val as $val }}
 }}
 --- expect unordered
 {{"key":"a","val":1}}

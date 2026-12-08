@@ -26,7 +26,7 @@ node Doc {
 --- query
 query covered() {
     match { let $pop = { match { $d: Doc, $d.year >= 2020 } return { $d } }, from bm25($pop, $d.text, "graph") as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
 }
 
@@ -52,7 +52,7 @@ query tail() {
 --- query
 query unfiltered() {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, "graph") as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
 }
 
@@ -69,7 +69,7 @@ score: F64
 --- query
 query filtered() {
     match { let $pop = { match { $d: Doc, $d.year >= 2000 } return { $d } }, from bm25($pop, $d.text, "graph") as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
 }
 

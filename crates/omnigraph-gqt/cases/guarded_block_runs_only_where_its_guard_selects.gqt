@@ -49,7 +49,7 @@ p.handle: String
 --- query
 query if_guards_an_aggregate_argument() {
     match { $p: Person }
-    return { $p.handle, if($p.age != 0, sum(100 / $p.age) { $c: Company, $p worksAt $c }, 0) as s }
+    return { $p.handle, if($p.age != 0, sum(100 / $p.age) { $c: Company, $p worksAt $c }, 0) as $s }
 }
 
 --- expect unordered
@@ -63,7 +63,7 @@ s: F64
 --- query
 query coalesce_guards_a_later_argument() {
     match { $p: Person }
-    return { $p.handle, coalesce(max($c.size) { $c: Company, $p worksAt $c, $p.age = 0 }, count { $c: Company, $p worksAt $c, 10 / $p.age > 0 }) as n }
+    return { $p.handle, coalesce(max($c.size) { $c: Company, $p worksAt $c, $p.age = 0 }, count { $c: Company, $p worksAt $c, 10 / $p.age > 0 }) as $n }
 }
 
 --- expect unordered

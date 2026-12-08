@@ -88,7 +88,7 @@ p.handle: String
 query a_failing_from_runs_before_the_where() {
     match {
         $p: Person,
-        from { match { $c: Company, $p worksAt $c } return { sum(10 / $c.size) as s } },
+        from { match { $c: Company, $p worksAt $c } return { sum(10 / $c.size) as $s } },
         $p.handle = "cy"
     }
     return { $p.handle, $s }

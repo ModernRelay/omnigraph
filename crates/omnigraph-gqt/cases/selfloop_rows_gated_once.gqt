@@ -44,7 +44,7 @@ q.name: String
 --- query
 query bound_rows() {
     match { $p: Person, $p $e:knows $q }
-    return { count($q.name) as n }
+    return { count($q.name) as $n }
 }
 
 --- expect unordered

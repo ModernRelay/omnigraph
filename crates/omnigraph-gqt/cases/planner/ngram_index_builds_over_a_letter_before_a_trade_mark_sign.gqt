@@ -17,9 +17,9 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    standard: String @index(fulltext, analyzer = "standard_v1")
-    folded: String @index(fulltext, analyzer = "standard_folded_v1")
-    english: String @index(fulltext, analyzer = "english_v1")
+    standard: String @index(fulltext, analyzer: standard_v1)
+    folded: String @index(fulltext, analyzer: standard_folded_v1)
+    english: String @index(fulltext, analyzer: english_v1)
     plain: String @index
 }
 

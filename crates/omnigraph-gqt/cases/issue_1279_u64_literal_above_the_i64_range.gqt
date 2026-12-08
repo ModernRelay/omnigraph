@@ -157,7 +157,7 @@ query negative_value_into_an_unsigned_property() {
 --- query
 query no_row_was_written() {
     match { $i: Item }
-    return { count($i) as n }
+    return { count($i) as $n }
 }
 
 --- expect unordered

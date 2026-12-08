@@ -75,7 +75,7 @@ load csv "knows_uncached.csv" into edge:Knows mode overwrite delimiter "|" heade
 --- expect ok
 
 --- query
-query replaced_uncached() { match { $a: Person, $a knows $b } return { count($b) as n } }
+query replaced_uncached() { match { $a: Person, $a knows $b } return { count($b) as $n } }
 --- expect unordered
 {"n":2}
 --- expect shape

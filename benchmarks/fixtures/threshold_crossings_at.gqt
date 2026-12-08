@@ -32,7 +32,7 @@ query bump($n: I32) { match { $x: Person, $x.name = "alice" }  update $x set { a
 --- endloop
 
 --- query branch: b
-query current_rows() { match { $r: Person } return { $r.name as name, $r.age as age } }
+query current_rows() { match { $r: Person } return { $r.name as $name, $r.age as $age } }
 --- expect unordered
 {"name":"alice","age":3}
 {"name":"bob","age":0}
@@ -41,7 +41,7 @@ name: String
 age: I32
 
 --- query branch: main
-query current_rows() { match { $r: Person } return { $r.name as name, $r.age as age } }
+query current_rows() { match { $r: Person } return { $r.name as $name, $r.age as $age } }
 --- expect unordered
 {"name":"alice","age":0}
 {"name":"bob","age":0}

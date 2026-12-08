@@ -85,7 +85,7 @@ f.age: I32?
 --- query
 query friends_friend_counts() {
     match { $p: Person, optional { $f: Person, $p knows $f } }
-    return { $p.handle, $f.handle, count { $g: Person, $f knows $g } as n }
+    return { $p.handle, $f.handle, count { $g: Person, $f knows $g } as $n }
 }
 
 --- expect unordered

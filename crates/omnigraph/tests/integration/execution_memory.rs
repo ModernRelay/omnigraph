@@ -182,13 +182,13 @@ node Item {
     }
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
     let averages = (0..8)
-        .map(|i| format!("avg($i.value) as mean_{i}"))
+        .map(|i| format!("avg($i.value) as $mean_{i}"))
         .collect::<Vec<_>>()
         .join(", ");
     let query = format!(
         r#"query totals() {{
         match {{ $i: Item }}
-        return {{ $i.bucket, count($i.value) as n, sum($i.value) as total, {averages} }}
+        return {{ $i.bucket, count($i.value) as $n, sum($i.value) as $total, {averages} }}
         order {{ $i.bucket }}
         limit 32
     }}"#
@@ -468,7 +468,7 @@ async fn result_collection_refuses_its_own_concatenation_and_releases() {
     let v2 = graph_fixture(&dir, 9_000, 0).await;
     let literal = "x".repeat(1024);
     let source = format!(
-        r#"query payloads() {{ match {{ $p: Person }} return {{ "{literal}" as payload }} }}"#
+        r#"query payloads() {{ match {{ $p: Person }} return {{ "{literal}" as $payload }} }}"#
     );
     let limit = 16 * MIB;
     let probes = QueryMemoryProbes::default();
@@ -523,7 +523,7 @@ node Doc {
     db.ensure_indices_as(None).await.unwrap();
     let v2 = db.clone();
     let source = r#"query fused($q: Vector(2)) {
-        match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 5000), nearest($all, $d.embedding, [5000.0, 1.0], k: 5000), k: 60) as $score, $d: Doc }
+        match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 5000), nearest($all, $d.embedding, [5000.0, 1.0], k: 5000), rank_constant: 60) as $score, $d: Doc }
         return { $d.slug }
         order { $score desc }
         limit 5000
@@ -725,7 +725,7 @@ edge Knows: Person -> Person
         let v2 = db.clone();
         let queries = r#"
 query fused($q: Vector(2)) {
-    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $q, k: 3), nearest($all, $p.embedding, [2.0, 1.0], k: 3), k: 60) as $score, $p: Person, $p knows $friend }
+    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $q, k: 3), nearest($all, $p.embedding, [2.0, 1.0], k: 3), rank_constant: 60) as $score, $p: Person, $p knows $friend }
     return { $p.name }
     order { $score desc }
     limit 2
@@ -1044,7 +1044,7 @@ async fn wide_source_fanout_stays_within_the_query_pool() {
     .unwrap();
     let query = r#"query count_payloads() {
         match { $a: Person, $a knows $b, $a.name = "hub" }
-        return { count($a.payload) as n }
+        return { count($a.payload) as $n }
     }"#;
     let probes = QueryMemoryProbes::default();
     let result = with_query_memory_probes(
@@ -1129,7 +1129,7 @@ async fn wide_literal_projection_refuses_at_its_output_reservation() {
     let v2 = graph_fixture(&dir, 128, 0).await;
     let payload = "x".repeat(64 * 1024);
     let source = format!(
-        r#"query wide_literal() {{ match {{ $p: Person }} return {{ "{payload}" as payload }} }}"#,
+        r#"query wide_literal() {{ match {{ $p: Person }} return {{ "{payload}" as $payload }} }}"#,
     );
     let probes = QueryMemoryProbes::default();
     let error = with_query_memory_probes(
@@ -2066,7 +2066,7 @@ query first() {
 }
 query all() {
     match { $p: Person, $p knows{1,2} $f }
-    return { count($f) as n }
+    return { count($f) as $n }
 }"#;
     let pairs = width * (width + 1) + width;
     let emitted = |probes: &QueryMemoryProbes| -> usize {
@@ -2278,7 +2278,7 @@ async fn a_query_that_fits_a_budget_fits_every_larger_budget_issue_1361() {
     let source = r#"
 query pairs() {
     match { $p: Person, $p $e:knows $q, $p.name = "a" }
-    return { max($e.payload) as last }
+    return { max($e.payload) as $last }
 }
 "#;
     let mut outcomes = Vec::new();
@@ -2368,7 +2368,7 @@ async fn bm25_run(
 /// with `filler` 200 the corpus holds several times a 4 MiB pool.
 async fn bm25_corpus(dir: &tempfile::TempDir, documents: usize) -> (omnigraph::Session, usize) {
     const SCHEMA: &str = r#"
-node Doc { slug: String @key  text: String @index(fulltext, analyzer = "standard_v1") }
+node Doc { slug: String @key  text: String @index(fulltext, analyzer: standard_v1) }
 "#;
     let db = session(
         Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)

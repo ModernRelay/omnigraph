@@ -16,7 +16,7 @@ node Person {
 }
 node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "standard_folded_v1")
+    body: String @index(fulltext, analyzer: standard_folded_v1)
     embedding: Vector(2) @index
 }
 edge Knows: Person -> Doc

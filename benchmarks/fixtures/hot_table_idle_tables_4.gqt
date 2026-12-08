@@ -22,7 +22,7 @@ node Idle3 { key: String @key value: I64 }
 {"type":"Idle3","data":{"key":"sentinel","value":0}}
 
 --- query branch: main
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape
@@ -30,7 +30,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Idle0 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Idle0 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"sentinel","value":0}
 --- expect shape
@@ -38,7 +38,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Idle1 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Idle1 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"sentinel","value":0}
 --- expect shape
@@ -46,7 +46,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Idle2 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Idle2 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"sentinel","value":0}
 --- expect shape
@@ -54,7 +54,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: Idle3 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Idle3 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"sentinel","value":0}
 --- expect shape

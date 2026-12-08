@@ -78,7 +78,7 @@ load csv "empty.csv" into edge:Knows mode overwrite header
 --- expect error: the source holds no records
 
 --- query
-query empty_refusal_preserves_edges() { match { $a: Person, $a knows $b } return { count($b) as n } }
+query empty_refusal_preserves_edges() { match { $a: Person, $a knows $b } return { count($b) as $n } }
 --- expect unordered
 {"n": 1}
 --- expect shape

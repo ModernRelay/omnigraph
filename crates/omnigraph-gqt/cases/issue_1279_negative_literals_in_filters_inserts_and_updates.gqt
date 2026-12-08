@@ -54,7 +54,7 @@ type -0.5: F64
 --- query
 query negative_literals_projected() {
     match { $c: Comment, $c.pk < 0 }
-    return { $c.pk, -2 as shift, -0.5 as weight }
+    return { $c.pk, -2 as $shift, -0.5 as $weight }
 }
 
 --- expect unordered

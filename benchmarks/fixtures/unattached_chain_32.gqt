@@ -176,7 +176,7 @@ query restore_zero() as unattached branch on "${c30}" { match { $x: HistoryRow, 
 --- bind commit $c31
 
 --- query snapshot: $c31
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"hot","value":0,"payload":"fixed"}
 --- expect shape
@@ -185,7 +185,7 @@ value: I64
 payload: String
 
 --- query branch: main
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"hot","value":0,"payload":"fixed"}
 --- expect shape

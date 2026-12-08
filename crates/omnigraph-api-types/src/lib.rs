@@ -255,7 +255,7 @@ pub struct SettingsRequest {
     #[schema(schema_with = read_work_limit_schema)]
     pub read_work_limit: Option<i64>,
     /// `plan_budget_limit`: the largest plan budget a declaration may
-    /// declare with `@budget(plan = n)`, at least `1`; an `i64` like
+    /// declare with `@budget(plan: n)`, at least `1`; an `i64` like
     /// `traversal_work_limit`. A served request may lower it, never raise
     /// it past the server's ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]

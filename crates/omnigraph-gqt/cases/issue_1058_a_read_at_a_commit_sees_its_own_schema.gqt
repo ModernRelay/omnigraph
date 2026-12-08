@@ -66,7 +66,7 @@ branch delete work
 node Person {
     name: String @key
     note: String?
-    remark: String? @rename_from("memo")
+    remark: String? @rename_from(memo)
     age: I32?
 }
 

@@ -65,8 +65,8 @@ p: Person
 --- query
 query by_aliased_node() {
     match { $p: Person }
-    return { $p as who }
-    order { who desc }
+    return { $p as $who }
+    order { $who desc }
     limit 1
 }
 
@@ -152,7 +152,7 @@ b.handle: String
 
 --- query
 query inline_read_by_grouped_node() {
-    match { from { match { $a: Person, $b: Person, $a knows $b } return { $a, count($b) as n } order { $a desc } limit 1 } }
+    match { from { match { $a: Person, $b: Person, $a knows $b } return { $a, count($b) as $n } order { $a desc } limit 1 } }
     return { $a.handle, $n }
 }
 

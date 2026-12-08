@@ -60,7 +60,7 @@ edge Cites: Doc -> Doc
 {"edge":"Cites","from":"d1","to":"d2"}
 
 --- query
-query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r } } } return { $p.name, $r.name } }
+query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r } } } return { $p.name, $r.name } }
 
 --- expect unordered
 {"p.name":"Ada","r.name":"Ada"}
@@ -71,7 +71,7 @@ p.name: String
 r.name: String
 
 --- query
-query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r, count($q) as n } } } return { $r.name, $n } }
+query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r, count($q) as $n } } } return { $r.name, $n } }
 
 --- expect unordered
 {"n":1,"r.name":"Ada"}
@@ -82,7 +82,7 @@ r.name: String
 n: I64
 
 --- query
-query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r, $q } } , $r authored $d } return { $r.handle, $q.handle, $d.id } }
+query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r, $q } } , $r authored $d } return { $r.handle, $q.handle, $d.id } }
 
 --- expect unordered
 {"d.id":"d1","q.handle":"b","r.handle":"a"}
@@ -98,7 +98,7 @@ q.handle: String
 d.id: String
 
 --- query
-query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r } }, exists { $d: Doc, $r authored $d } } return { $r.handle } order { $r } }
+query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r } }, exists { $d: Doc, $r authored $d } } return { $r.handle } order { $r } }
 
 --- expect ordered
 {"r.handle":"a"}
@@ -108,7 +108,7 @@ query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return 
 r.handle: String
 
 --- query
-query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r } order { $q.age } limit 1 } } return { $r, $p.handle } }
+query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r } order { $q.age } limit 1 } } return { $r, $p.handle } }
 
 --- expect unordered
 {"p.handle":"a","r":{"@id":"a","age":36,"handle":"a","name":"Ada"}}
@@ -119,7 +119,7 @@ r: Person
 p.handle: String
 
 --- query
-query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p, 1 as d } }, { match { $q: Person } return { $q as p, 2 as d } }) } return { $c.slug, $p.name, $d } }
+query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p, 1 as $d } }, { match { $q: Person } return { $q as $p, 2 as $d } }) } return { $c.slug, $p.name, $d } }
 
 --- expect unordered
 {"c.slug":"acme","d":1,"p.name":"Ada"}
@@ -133,7 +133,7 @@ p.name: String
 d: I64
 
 --- query
-query q() { match { $p: Person, from union({ match { $q: Person, $p knows $q } return { $q, 1 as d } order { $q.age } limit 1 }, { match { $d2: Doc, $p authored $d2, $a: Person, $a authored $d2 } return { $a as q, cast($d2.year, I64) as d } }) } return { $p.handle, $q.handle, $d } }
+query q() { match { $p: Person, from union({ match { $q: Person, $p knows $q } return { $q, 1 as $d } order { $q.age } limit 1 }, { match { $d2: Doc, $p authored $d2, $a: Person, $a authored $d2 } return { $a as $q, cast($d2.year, I64) as $d } }) } return { $p.handle, $q.handle, $d } }
 
 --- expect unordered
 {"d":1,"p.handle":"a","q.handle":"b"}
@@ -167,7 +167,7 @@ p.handle: String
 q.handle: String
 
 --- query
-query q() { match { $p: Person, from union({ match { $q: Person, $p knows $q } return { count($q) as n } }, { match { $d: Doc, $p authored $d } return { count($d) as n } }) } return { $p.handle, $n } }
+query q() { match { $p: Person, from union({ match { $q: Person, $p knows $q } return { count($q) as $n } }, { match { $d: Doc, $p authored $d } return { count($d) as $n } }) } return { $p.handle, $n } }
 
 --- expect unordered
 {"n":0,"p.handle":"p1"}
@@ -182,7 +182,7 @@ p.handle: String
 n: I64
 
 --- query
-query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k } }, { match { $a: Person, $b: Person, $a $e:knows $b } return { $e as k } }) } return { $k.@src, $k.@dst } }
+query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k } }, { match { $a: Person, $b: Person, $a $e:knows $b } return { $e as $k } }) } return { $k.@src, $k.@dst } }
 
 --- expect unordered
 {"k.@dst":"b","k.@src":"a"}
@@ -195,7 +195,7 @@ k.@src: String
 k.@dst: String
 
 --- query
-query q() { match { $c: Person, from union({ match { $q: Person, $c $k:knows $q } return { $k } }, { match { $a: Person, $a $e:knows $c } return { $e as k } }) } return { $c.handle, $k.@src, $k.@dst } }
+query q() { match { $c: Person, from union({ match { $q: Person, $c $k:knows $q } return { $k } }, { match { $a: Person, $a $e:knows $c } return { $e as $k } }) } return { $c.handle, $k.@src, $k.@dst } }
 
 --- expect unordered
 {"c.handle":"a","k.@dst":"b","k.@src":"a"}
@@ -209,7 +209,7 @@ k.@src: String
 k.@dst: String
 
 --- query
-query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k, 1 as w } }, { match { $a: Person, $b: Person, $a $e:knows $b, $a.handle = "a" } return { $e as k, 2 as w } }) } return { $k.@src, $k.@dst, $w } }
+query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k, 1 as $w } }, { match { $a: Person, $b: Person, $a $e:knows $b, $a.handle = "a" } return { $e as $k, 2 as $w } }) } return { $k.@src, $k.@dst, $w } }
 
 --- expect unordered
 {"k.@dst":"b","k.@src":"a","w":1}
@@ -222,7 +222,7 @@ k.@dst: String
 w: I64
 
 --- query
-query q() { match { from union({ match { $k: Knows } return { $k } }, { match { $e: Knows } return { $e as k } }), $s: Person, $s.handle = $k.@src } return { $s.name, $k.@dst } order { $s.name, $k } }
+query q() { match { from union({ match { $k: Knows } return { $k } }, { match { $e: Knows } return { $e as $k } }), $s: Person, $s.handle = $k.@src } return { $s.name, $k.@dst } order { $s.name, $k } }
 
 --- expect ordered
 {"k.@dst":"b","s.name":"Ada"}

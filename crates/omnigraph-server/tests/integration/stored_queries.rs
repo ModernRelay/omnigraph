@@ -581,7 +581,7 @@ async fn a_strict_registry_refuses_boot_on_type_broken_stored_query() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invoke_stored_read_returns_rows() {
-    const RANKED_PEOPLE_GQ: &str = "query ranked_people($q: String) { match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score } return { $p.name, $score as relevance } order { $score desc } limit 2 }";
+    const RANKED_PEOPLE_GQ: &str = "query ranked_people($q: String) { match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score } return { $p.name, $score as $relevance } order { $score desc } limit 2 }";
     let (_temp, app) = app_with_stored_queries(
         &[
             ("find_person", FIND_PERSON_GQ, false),
@@ -1431,7 +1431,7 @@ async fn registry_rewritten_away_from_reserved_words_reloads_without_quarantine(
                 && detail.contains("error[Q005] at line 1, column ")
                 && detail.contains("cannot be a return alias")
                 && detail.contains("edits: bytes ")
-                && detail.matches("\"and_\"").count() == 2
+                && detail.matches("\"$and_\"").count() == 2
         }),
         "{details:?}"
     );
@@ -1509,7 +1509,7 @@ graphs:
     .unwrap();
     std::fs::write(
         rewritten.path().join("reads.gq"),
-        "query by_conj() { match { $p: Person } return { $p.slug, $p.conj as conj } order { conj } }\n",
+        "query by_conj() { match { $p: Person } return { $p.slug, $p.conj as $conj } order { $conj } }\n",
     )
     .unwrap();
     std::fs::write(rewritten.path().join("cluster.yaml"), cluster_yaml).unwrap();

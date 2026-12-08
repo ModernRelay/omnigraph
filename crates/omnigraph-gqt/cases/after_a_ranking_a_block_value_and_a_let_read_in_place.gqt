@@ -31,7 +31,7 @@ query q($qv: Vector(3)) {
     from nearest($pop, $d.v, $qv, k: 3) as $s,
     (exists { $n: A, $d rel0 $n }) = false
   }
-  return { $d.k as k }
+  return { $d.k as $k }
 }
 
 --- params
@@ -53,7 +53,7 @@ query q($qv: Vector(3)) {
     let $x = $d.p0 + 1,
     $c = 0 and $x > 1
   }
-  return { $d.k as k, $c as c, $x as x }
+  return { $d.k as $k, $c as $c, $x as $x }
 }
 
 --- params

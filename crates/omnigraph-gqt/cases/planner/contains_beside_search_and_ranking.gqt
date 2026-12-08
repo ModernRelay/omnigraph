@@ -73,7 +73,7 @@ scan Passage as $p: ranked nearest fetch 10
 query rrf_order() {
     match {
       let $all = { match { $p: Passage } return { $p } },
-      from rrf(nearest($all, $p.embedding, [1.0, 0.0], k: 10), bm25($all, $p.text, "law"), k: 60) as $score,
+      from rrf(nearest($all, $p.embedding, [1.0, 0.0], k: 10), bm25($all, $p.text, "law"), rank_constant: 60) as $score,
       $m: Matter,
       $p: Passage,
       contains($p.text, $m.number) and $m.number != $p.pid,

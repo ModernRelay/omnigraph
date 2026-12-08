@@ -53,8 +53,8 @@ edge InCollection: Doc -> Collection
 query swapped_strings() {
     match {
         from union(
-            { match { $p: Person } return { $p.name as n, $p.handle as h } },
-            { match { $c: Company } return { $c.slug as h, $c.name as n } })
+            { match { $p: Person } return { $p.name as $n, $p.handle as $h } },
+            { match { $c: Company } return { $c.slug as $h, $c.name as $n } })
     }
     return { $n, $h }
 }
@@ -72,8 +72,8 @@ h: String
 query swapped_nodes() {
     match {
         from union(
-            { match { $a: Person, $b: Person, $a knows $b } return { $a as src, $b as dst } },
-            { match { $x: Person, $y: Person, $y knows $x } return { $x as dst, $y as src } })
+            { match { $a: Person, $b: Person, $a knows $b } return { $a as $src, $b as $dst } },
+            { match { $x: Person, $y: Person, $y knows $x } return { $x as $dst, $y as $src } })
     }
     return { $src.handle, $dst.handle }
 }
@@ -90,8 +90,8 @@ dst.handle: String
 query nullable_by_name() {
     match {
         from union(
-            { match { $p: Person } return { $p.city as town, $p.handle as key } },
-            { match { $c: Company } return { $c.slug as key, $c.name as town } })
+            { match { $p: Person } return { $p.city as $town, $p.handle as $key } },
+            { match { $c: Company } return { $c.slug as $key, $c.name as $town } })
     }
     return { $key, $town }
 }
@@ -109,8 +109,8 @@ town: String?
 query missing_name() {
     match {
         from union(
-            { match { $p: Person } return { $p.name as n, $p.handle as h } },
-            { match { $c: Company } return { $c.name as n, $c.slug as s } })
+            { match { $p: Person } return { $p.name as $n, $p.handle as $h } },
+            { match { $c: Company } return { $c.name as $n, $c.slug as $s } })
     }
     return { $n }
 }
@@ -121,8 +121,8 @@ query missing_name() {
 query types_disagree() {
     match {
         from union(
-            { match { $p: Person } return { $p.age as v, $p.name as n } },
-            { match { $c: Company } return { $c.name as n, $c.name as v } })
+            { match { $p: Person } return { $p.age as $v, $p.name as $n } },
+            { match { $c: Company } return { $c.name as $n, $c.name as $v } })
     }
     return { $v }
 }

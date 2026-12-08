@@ -12,7 +12,7 @@ query hot_write() { match { $x: Hot, $x.key = "hot" }  update $x set { value: 1 
 --- expect affected: nodes=1 edges=0
 
 --- query branch: main
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":1}
 --- expect shape
@@ -29,7 +29,7 @@ name: String
 --- restart
 
 --- query branch: main
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":1}
 --- expect shape

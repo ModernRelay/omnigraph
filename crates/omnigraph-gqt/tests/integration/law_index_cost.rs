@@ -127,12 +127,12 @@ impl Shape {
             )
         };
         match self {
-            Shape::Key => read(&format!("$x.slug = \"{}\"", key("i", first)), "count($x) as n"),
-            Shape::Btree => read("$x.n = 7", "count($x) as n"),
-            Shape::Bitmap => read("$x.status = \"blocked\"", "count($x) as n"),
-            Shape::Ngram => read("contains($x.text, \"zq7\")", "count($x) as n"),
-            Shape::LabelList => read("\"rust\" in $x.tags", "count($x) as n"),
-            Shape::IdLookup => "query q() {\n    match { $f: Filing, $h inFiling $f, $f.accession = \"f00000\" and $h.note <> \"\" }\n    return { count($h) as n }\n}\n".to_string(),
+            Shape::Key => read(&format!("$x.slug = \"{}\"", key("i", first)), "count($x) as $n"),
+            Shape::Btree => read("$x.n = 7", "count($x) as $n"),
+            Shape::Bitmap => read("$x.status = \"blocked\"", "count($x) as $n"),
+            Shape::Ngram => read("contains($x.text, \"zq7\")", "count($x) as $n"),
+            Shape::LabelList => read("\"rust\" in $x.tags", "count($x) as $n"),
+            Shape::IdLookup => "query q() {\n    match { $f: Filing, $h inFiling $f, $f.accession = \"f00000\" and $h.note != \"\" }\n    return { count($h) as $n }\n}\n".to_string(),
         }
     }
 

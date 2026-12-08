@@ -26,7 +26,7 @@ query delete_main() { match { $x: Doc, $x.slug = "a" }  delete $x }
 --- expect affected: nodes=1 edges=0
 
 --- query branch: main
-query count_docs() { match { $d: Doc } return { count($d) as n } }
+query count_docs() { match { $d: Doc } return { count($d) as $n } }
 
 --- expect unordered
 {"n":2}
@@ -38,7 +38,7 @@ n: I64
 pass aggregate_pushdown
 
 --- query branch: saved
-query count_docs() { match { $d: Doc } return { count($d) as n } }
+query count_docs() { match { $d: Doc } return { count($d) as $n } }
 
 --- expect unordered
 {"n":3}
@@ -55,7 +55,7 @@ query delete_saved() { match { $x: Doc, $x.slug = "b" }  delete $x }
 --- expect affected: nodes=1 edges=0
 
 --- query branch: saved
-query count_docs() { match { $d: Doc } return { count($d) as n } }
+query count_docs() { match { $d: Doc } return { count($d) as $n } }
 
 --- expect unordered
 {"n":2}
@@ -72,7 +72,7 @@ query delete_remaining() { match { $x: Doc, $x.slug != "a" }  delete $x }
 --- expect affected: nodes=2 edges=0
 
 --- query branch: main
-query count_docs() { match { $d: Doc } return { count($d) as n } }
+query count_docs() { match { $d: Doc } return { count($d) as $n } }
 
 --- expect unordered
 {"n":0}
@@ -84,7 +84,7 @@ n: I64
 pass aggregate_pushdown
 
 --- query branch: saved
-query count_docs() { match { $d: Doc } return { count($d) as n } }
+query count_docs() { match { $d: Doc } return { count($d) as $n } }
 
 --- expect unordered
 {"n":2}

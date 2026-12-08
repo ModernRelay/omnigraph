@@ -26,11 +26,11 @@ node Person {
 query totals() {
     match { $p: Person }
     return {
-        sum($p.age) as total,
-        avg($p.age) as mean,
-        count($p) as n,
-        count(distinct $p) as distinct_n,
-        count(distinct $p.team) as teams
+        sum($p.age) as $total,
+        avg($p.age) as $mean,
+        count($p) as $n,
+        count(distinct $p) as $distinct_n,
+        count(distinct $p.team) as $teams
     }
 }
 
@@ -54,7 +54,7 @@ aggregate teams: count(distinct String) count error -> I64?
 --- query
 query totals_by_team() {
     match { $p: Person }
-    return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+    return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
 }
 
 --- expect unordered
@@ -75,7 +75,7 @@ aggregate n: count(Person) count error -> I64?
 --- query
 query totals_of_nobody() {
     match { $p: Person, $p.name = "nobody" }
-    return { count($p) as n, sum($p.age) as total, avg($p.age) as mean }
+    return { count($p) as $n, sum($p.age) as $total, avg($p.age) as $mean }
 }
 
 --- expect unordered
@@ -94,7 +94,7 @@ aggregate n: count(Person) count error -> I64?
 --- query
 query birthdates_by_team() {
     match { $p: Person }
-    return { $p.team, min($p.birthdate) as first, max($p.birthdate) as last }
+    return { $p.team, min($p.birthdate) as $first, max($p.birthdate) as $last }
 }
 
 --- expect unordered

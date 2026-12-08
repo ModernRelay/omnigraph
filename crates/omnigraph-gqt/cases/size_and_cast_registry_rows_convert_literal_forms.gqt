@@ -43,7 +43,7 @@ node C {
 --- query
 query sizes() {
     match { $x: C }
-    return { $x.k, size($x.tags) as n, size(["a", "b"]) as lit }
+    return { $x.k, size($x.tags) as $n, size(["a", "b"]) as $lit }
 }
 
 --- expect unordered
@@ -63,13 +63,13 @@ query scalars_to_string() {
     match { $x: C }
     return {
         $x.k,
-        cast($x.l, String) as ls,
-        cast($x.f, String) as fs,
-        cast($x.g, String) as gs,
-        cast($x.b, String) as bs,
-        cast($x.d, String) as ds,
-        cast($x.t, String) as ts,
-        cast($x.s, String) as ss
+        cast($x.l, String) as $ls,
+        cast($x.f, String) as $fs,
+        cast($x.g, String) as $gs,
+        cast($x.b, String) as $bs,
+        cast($x.d, String) as $ds,
+        cast($x.t, String) as $ts,
+        cast($x.s, String) as $ss
     }
 }
 
@@ -95,14 +95,14 @@ query between_numbers_bools_and_days() {
     match { $x: C, $x.k in ["a", "b", "e"] }
     return {
         $x.k,
-        cast($x.f, I64) as f_i,
-        cast($x.f, F32) as f_g,
-        cast($x.g, F64) as g_f,
-        cast($x.l, F64) as l_f,
-        cast($x.l, Bool) as l_b,
-        cast($x.b, I32) as b_i,
-        cast($x.d, DateTime) as d_t,
-        cast($x.t, Date) as t_d
+        cast($x.f, I64) as $f_i,
+        cast($x.f, F32) as $f_g,
+        cast($x.g, F64) as $g_f,
+        cast($x.l, F64) as $l_f,
+        cast($x.l, Bool) as $l_b,
+        cast($x.b, I32) as $b_i,
+        cast($x.d, DateTime) as $d_t,
+        cast($x.t, Date) as $t_d
     }
 }
 
@@ -125,7 +125,7 @@ t_d: Date?
 --- query
 query truncation_toward_zero() {
     match { $x: C, $x.k = "d" }
-    return { cast($x.f, I32) as f_i, cast(3.9, U32) as up, cast(-0.9, I64) as small }
+    return { cast($x.f, I32) as $f_i, cast(3.9, U32) as $up, cast(-0.9, I64) as $small }
 }
 
 --- expect unordered
@@ -140,16 +140,16 @@ small: I64
 query strings_read_as_literals() {
     match { $x: C, $x.k = "a" }
     return {
-        cast("+7", I32) as plus,
-        cast("-0", I64) as neg_zero,
-        cast("4294967295", U32) as u32_max,
-        cast(".5", F64) as frac,
-        cast("1e3", F64) as exp,
-        cast("-2.5E-2", F32) as exp_upper,
-        cast("TRUE", Bool) as t,
-        cast("fAlSe", Bool) as f,
-        cast("2024-02-29", Date) as d,
-        cast("2024-02-29T13:45:00Z", DateTime) as dt
+        cast("+7", I32) as $plus,
+        cast("-0", I64) as $neg_zero,
+        cast("4294967295", U32) as $u32_max,
+        cast(".5", F64) as $frac,
+        cast("1e3", F64) as $exp,
+        cast("-2.5E-2", F32) as $exp_upper,
+        cast("TRUE", Bool) as $t,
+        cast("fAlSe", Bool) as $f,
+        cast("2024-02-29", Date) as $d,
+        cast("2024-02-29T13:45:00Z", DateTime) as $dt
     }
 }
 
@@ -171,7 +171,7 @@ dt: DateTime
 --- query
 query string_columns_read_as_integers() {
     match { $x: C, $x.k in ["a", "b", "c", "e"] }
-    return { $x.k, cast($x.s, I64) as n }
+    return { $x.k, cast($x.s, I64) as $n }
 }
 
 --- expect unordered
@@ -187,7 +187,7 @@ n: I64?
 --- query
 query decimal_string_is_not_an_integer() {
     match { $x: C, $x.k = "d" }
-    return { cast($x.s, I64) as n }
+    return { cast($x.s, I64) as $n }
 }
 
 --- expect error: E6
@@ -195,7 +195,7 @@ query decimal_string_is_not_an_integer() {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, I32) as n }
+    return { cast($v, I32) as $n }
 }
 
 --- params
@@ -206,7 +206,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, I32) as n }
+    return { cast($v, I32) as $n }
 }
 
 --- params
@@ -217,7 +217,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, F64) as n }
+    return { cast($v, F64) as $n }
 }
 
 --- params
@@ -228,7 +228,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, F64) as n }
+    return { cast($v, F64) as $n }
 }
 
 --- params
@@ -239,7 +239,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, F64) as n }
+    return { cast($v, F64) as $n }
 }
 
 --- params
@@ -250,7 +250,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, Bool) as n }
+    return { cast($v, Bool) as $n }
 }
 
 --- params
@@ -261,7 +261,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, Bool) as n }
+    return { cast($v, Bool) as $n }
 }
 
 --- params
@@ -272,7 +272,7 @@ query cast_text($v: String) {
 --- query
 query cast_text($v: String) {
     match { $x: C, $x.k = "a" }
-    return { cast($v, Date) as n }
+    return { cast($v, Date) as $n }
 }
 
 --- params
@@ -283,7 +283,7 @@ query cast_text($v: String) {
 --- query
 query integer_out_of_range() {
     match { $x: C, $x.k = "d" }
-    return { cast($x.l, I32) as n }
+    return { cast($x.l, I32) as $n }
 }
 
 --- expect error: E6
@@ -291,7 +291,7 @@ query integer_out_of_range() {
 --- query
 query negative_to_unsigned() {
     match { $x: C, $x.k = "a" }
-    return { cast($x.l, U32) as n }
+    return { cast($x.l, U32) as $n }
 }
 
 --- expect error: E6
@@ -299,7 +299,7 @@ query negative_to_unsigned() {
 --- query
 query float_out_of_integer_range() {
     match { $x: C, $x.k = "b" }
-    return { cast($x.f, I32) as n }
+    return { cast($x.f, I32) as $n }
 }
 
 --- expect error: E6
@@ -307,7 +307,7 @@ query float_out_of_integer_range() {
 --- query
 query float_out_of_f32_range() {
     match { $x: C, $x.k = "a" }
-    return { cast(1.0e300, F32) as n }
+    return { cast(1.0e300, F32) as $n }
 }
 
 --- expect error: E6
@@ -327,49 +327,49 @@ x.k: String
 
 --- query
 query cast_from_a_vector() {
-    match { $x: C } return { cast($x.v, String) as v }
+    match { $x: C } return { cast($x.v, String) as $v }
 }
 
 --- expect error: T7: `cast` does not convert Vector(2) to String
 
 --- query
 query cast_to_a_vector() {
-    match { $x: C } return { cast($x.l, Vector(2)) as v }
+    match { $x: C } return { cast($x.l, Vector(2)) as $v }
 }
 
 --- expect error: T7: `cast` converts to a scalar type, not `Vector(2)`
 
 --- query
 query cast_to_a_node_type() {
-    match { $x: C } return { cast($x.l, C) as v }
+    match { $x: C } return { cast($x.l, C) as $v }
 }
 
 --- expect error: T7: `cast` converts to a scalar type, not `C`
 
 --- query
 query cast_a_date_to_a_number() {
-    match { $x: C } return { cast($x.d, I64) as v }
+    match { $x: C } return { cast($x.d, I64) as $v }
 }
 
 --- expect error: T7: `cast` does not convert Date to I64
 
 --- query
 query cast_a_bool_to_a_float() {
-    match { $x: C } return { cast($x.b, F64) as v }
+    match { $x: C } return { cast($x.b, F64) as $v }
 }
 
 --- expect error: T7: `cast` does not convert Bool to F64
 
 --- query
 query cast_a_list() {
-    match { $x: C } return { cast($x.tags, String) as v }
+    match { $x: C } return { cast($x.tags, String) as $v }
 }
 
 --- expect error: T7: `cast` converts a scalar, got [String]?
 
 --- query
 query size_of_a_string() {
-    match { $x: C } return { size($x.s) as v }
+    match { $x: C } return { size($x.s) as $v }
 }
 
 --- expect error: T7: `size` counts a list's elements, got String?

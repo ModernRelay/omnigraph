@@ -44,7 +44,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: equal-current-wide-four-batches
   fixture: fixtures/equal_current_wide_four_batches.gqt
   workload: workloads/equal_current_different_history.gqt
@@ -52,7 +52,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: equal-current-wide-one-batch
   fixture: fixtures/equal_current_wide_one_batch.gqt
   workload: workloads/equal_current_different_history.gqt
@@ -60,7 +60,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: finbench-disjoint-merge
   fixture:
     kind: registered
@@ -277,7 +277,7 @@ scenarios:
       --- query branch: main
       query items() {
           match { $i: Item }
-          return { $i.key as key, $i.val as val }
+          return { $i.key as $key, $i.val as $val }
       }
 - id: tiny-read
   fixture: fixtures/tiny_graph.gqt
@@ -288,7 +288,7 @@ scenarios:
       --- query branch: main
       query items() {
           match { $i: Item }
-          return { $i.key as key, $i.val as val }
+          return { $i.key as $key, $i.val as $val }
       }
 - id: tiny-restart
   fixture: fixtures/tiny_graph.gqt
@@ -314,7 +314,7 @@ scenarios:
       --- query branch: main
       query items() {
           match { $i: Item }
-          return { $i.key as key, $i.val as val }
+          return { $i.key as $key, $i.val as $val }
       }
 - id: very-long-history-1000-read
   fixture: fixtures/very_long_history_1000.gqt
@@ -323,7 +323,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: very-long-history-1000-reopen
   fixture: fixtures/very_long_history_1000.gqt
   workload: workloads/very_long_history_reopen.gqt
@@ -345,7 +345,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: very-long-history-10000-reopen
   fixture: fixtures/very_long_history_10000.gqt
   workload: workloads/very_long_history_reopen.gqt
@@ -367,7 +367,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: very-long-history-100000-reopen
   fixture: fixtures/very_long_history_100000.gqt
   workload: workloads/very_long_history_reopen.gqt
@@ -389,7 +389,7 @@ scenarios:
     ordinal: 1
     text: |
       --- query branch: main
-      query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+      query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 - id: very-long-history-32-reopen
   fixture: fixtures/very_long_history_32.gqt
   workload: workloads/very_long_history_reopen.gqt
@@ -554,7 +554,7 @@ scenarios:
       query recall_two_terms($q1: String, $q2: String) {
           match {
             let $all = { match { $c: Chunk } return { $c } },
-            from rrf(bm25($all, $c.text, $q1), bm25($all, $c.text, $q2), k: 60) as $score,
+            from rrf(bm25($all, $c.text, $q1), bm25($all, $c.text, $q2), rank_constant: 60) as $score,
             $c: Chunk,
             $a: Artifact,
             $c chunkOfArtifact $a,
@@ -603,7 +603,7 @@ scenarios:
     ordinal: 2
     text: |
       --- query
-      query count_all() { match { $p: Person } return { count($p) as n } }
+      query count_all() { match { $p: Person } return { count($p) as $n } }
 - id: e2e-query-grouped
   fixture: fixtures/e2e_query_shapes.gqt
   workload: workloads/e2e_query_grouped.gqt
@@ -613,7 +613,7 @@ scenarios:
       --- query
       query grouped() {
           match { $p: Person }
-          return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+          return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
       }
 - id: e2e-query-top-people
   fixture: fixtures/e2e_query_shapes.gqt
@@ -662,7 +662,7 @@ scenarios:
     ordinal: 2
     text: |
       --- query
-      query count_bare() { match { $p: Person } return { count($p) as n } }
+      query count_bare() { match { $p: Person } return { count($p) as $n } }
 - id: e2e-query-destination-projection
   fixture: fixtures/e2e_query_issues.gqt
   workload: workloads/e2e_query_destination_projection.gqt
@@ -680,7 +680,7 @@ scenarios:
       --- query
       query grouped_fanout() {
           match { $p: Person, $p knows $q }
-          return { $p.team, count($q) as n }
+          return { $p.team, count($q) as $n }
       }
 - id: e2e-query-destination-search
   fixture: fixtures/e2e_query_issues.gqt
