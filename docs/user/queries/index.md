@@ -173,7 +173,7 @@ identity of any binding, `$e.@src` and `$e.@dst` the endpoints of a bound
 edge. They work in filters, projections, and orderings (`$p.@id = $who`,
 `return { $p.@id }`, `order { $p.@id asc }`) and answer on every graph,
 whatever the stored column is called; a write reads them through its binding
-too (`$x.@src = $who`), and a bare `@id` is `T6`. A bare `id` (`$p.id`, or
+too (`$x.@src = $who`), and a bare `@id` is `T6`. A stored entity's `@id` text never changes, under any later identity scheme. A bare `id` (`$p.id`, or
 `id: ...` in an assignment) always names a user property called `id`; where none is declared
 it is the unknown-property error, which names the meta-field. Edge writes
 assign endpoints as `@src` and `@dst`. `$e.@type` returns the bound edge's

@@ -21,6 +21,16 @@ and `suggestion`, the same fix as byte-range edits of the source.
 |---|---|---|
 | `L201` | warning | a nullable property that no update query in the file sets |
 
+## Findings about queries
+
+| Code | Severity | Finding |
+|---|---|---|
+| `L219` | warning | a read named like a registry row added after GQ 3's first release: in its file every call of the name reads the read, and the row is unreachable there; rename the read to call the row |
+| `L220` | warning | two single-hop triples over one edge type that meet at one node with no `!=` between their other ends or their edges, so both may match one edge (`$a knows $b, $a knows $c` binds `$b` and `$c` to one node too); write `$b != $c` if two edges are meant |
+
+Neither has a fix: whether to rename the read, and which inequality is
+meant, are the author's choice.
+
 ## Canonical forms
 
 GQ has one spelling for each meaning, with a short list of exceptions: forms

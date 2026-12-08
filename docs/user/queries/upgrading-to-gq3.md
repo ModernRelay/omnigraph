@@ -197,7 +197,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   `exists` and `not`. A write's name is not checked. The list is fixed: a
   function a later release adds never refuses a read named after it. In that
   read's file the name stays the read's, and lint warns that it hides the
-  function.
+  function (`L219`).
 - `case … end` is accepted as nested `if`, and an `is null` order key followed
   by the same key as that key with `nulls first` or `nulls last`
   ([Functions and operators](functions.md#other-accepted-spellings)); lint
