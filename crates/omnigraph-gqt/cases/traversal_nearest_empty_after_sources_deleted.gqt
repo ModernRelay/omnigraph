@@ -28,7 +28,7 @@ edge Knows: Doc -> Doc {
 
 --- mutate
 query delete_doc($s: String) {
-    match { $x: Doc } where $x.slug = $s
+    match { $x: Doc, $x.slug = $s }
     delete $x
 }
 

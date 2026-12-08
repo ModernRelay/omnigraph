@@ -366,7 +366,7 @@ async fn legacy_vintage_graph_mutates_diffs_evolves_and_reopens() {
 
     mutate_main(
         &db,
-        "query raise($name: String, $age: I32) {\n    match { $x: Person } where $x.@id = $name\n    update $x set { age: $age }\n}",
+        "query raise($name: String, $age: I32) {\n    match { $x: Person, $x.@id = $name }\n    update $x set { age: $age }\n}",
         "raise",
         &{
             let mut params = ParamMap::new();
@@ -379,7 +379,7 @@ async fn legacy_vintage_graph_mutates_diffs_evolves_and_reopens() {
     .unwrap();
     mutate_main(
         &db,
-        "query fire($name: String) {\n    match { $x: Person } where $x.@id = $name\n    delete $x\n}",
+        "query fire($name: String) {\n    match { $x: Person, $x.@id = $name }\n    delete $x\n}",
         "fire",
         &{
             let mut params = ParamMap::new();

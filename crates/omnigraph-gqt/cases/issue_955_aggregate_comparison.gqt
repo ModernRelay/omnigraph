@@ -46,8 +46,7 @@ edge HasMember: Forum -> Person
 
 --- query
 query has_members() {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f1"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
     return { count($p) > 0 as has_member }
 }
 
@@ -59,8 +58,7 @@ has_member: Bool?
 
 --- query
 query no_members_is_false() {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f3"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f3" }
     return { count($p) > 0 as has_member }
 }
 
@@ -72,8 +70,7 @@ has_member: Bool?
 
 --- query
 query literal_on_the_left() {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f1"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
     return { 1 < count($p) as several }
 }
 
@@ -145,8 +142,7 @@ popular: Bool?
 
 --- query
 query nobody_has_an_age() {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f3"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f3" }
     return { max($p.age) is null as nobody }
 }
 
@@ -158,8 +154,7 @@ nobody: Bool
 
 --- query
 query senior_club() {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f2"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f2" }
     return { count($p) > 0 and max($p.age) > 40 as senior_club }
 }
 
@@ -171,8 +166,7 @@ senior_club: Bool?
 
 --- query
 query enough_members($min: I64) {
-    match { $f: Forum, $f hasMember $p }
-    where $f.slug = "f1"
+    match { $f: Forum, $f hasMember $p, $f.slug = "f1" }
     return { count($p) >= $min as enough }
 }
 
@@ -199,12 +193,11 @@ any_person: Bool?
 
 --- query
 query comparison_in_match() {
-    match { $f: Forum, $f hasMember $p }
-    where count($p) > 0
+    match { $f: Forum, $f hasMember $p, count($p) > 0 }
     return { $f.title }
 }
 
---- expect error: T8: `count($p)` is an aggregate; in a filter it is a block over the elements it counts
+--- expect error: T8: `count($p)` is an aggregate; in a test it is a block over the elements it counts
 
 --- query
 query property_beside_aggregate() {
@@ -233,8 +226,7 @@ query comparison_order_key_not_returned() {
 
 --- query
 query composed_distinct_counts() {
-    match { $f: Forum, $f hasMember $p, let $copies = { match { $copy: Person } return { $copy } }, from $copies }
-    where $f.slug = "f1"
+    match { $f: Forum, $f hasMember $p, let $copies = { match { $copy: Person } return { $copy } }, from $copies, $f.slug = "f1" }
     return {
         count(distinct $p) > 0 as has_member,
         count(distinct $p) = 2 as two_members,

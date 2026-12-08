@@ -45,8 +45,7 @@ edge Hops: Doc -> Doc
 
 --- query
 query destination_search() {
-    match { $s: Source, $s links $d }
-    where match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, match_terms($d.body, terms("needle", mode: any)) }
     return { $d.slug }
     order { $d.slug }
 }
@@ -63,8 +62,7 @@ scan Doc as $d: no filter
 
 --- query
 query destination_match_text() {
-    match { $s: Source, $s links $d }
-    where match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, match_terms($d.body, terms("needle", mode: any)) }
     return { $d.slug }
     order { $d.slug }
 }
@@ -81,10 +79,9 @@ scan Doc as $d: no filter
 
 --- query
 query scalar_and_two_destination_searches() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open"
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open"
       and match_terms($d.body, terms("needle", mode: any))
-      and match_terms($d.summary, terms("beacon", mode: any))
+      and match_terms($d.summary, terms("beacon", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered
@@ -98,8 +95,7 @@ scan Doc as $d: filter reads [d.state]
 
 --- query
 query two_searches_on_one_property() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open" and match_terms($d.body, terms("needle", mode: any)) and match_terms($d.body, terms("zeta", mode: any))
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open" and match_terms($d.body, terms("needle", mode: any)) and match_terms($d.body, terms("zeta", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered
@@ -113,8 +109,7 @@ scan Doc as $d: filter reads [d.state]
 
 --- query
 query multihop_endpoint_membership() {
-    match { $s: Source, $s links $d, $d: Doc, $d hops $e }
-    where $d.state = "open" and match_terms($e.body, terms("endpoint", mode: any))
+    match { $s: Source, $s links $d, $d: Doc, $d hops $e, $d.state = "open" and match_terms($e.body, terms("endpoint", mode: any)) }
     return { $e.slug }
 }
 --- expect unordered
@@ -129,10 +124,9 @@ scan Doc as $e: no filter
 
 --- query
 query limit_counts_surviving_paths() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open"
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open"
       and match_terms($d.body, terms("needle", mode: any))
-      and match_terms($d.summary, terms("beacon", mode: any))
+      and match_terms($d.summary, terms("beacon", mode: any)) }
     return { $d.slug }
     limit 2
 }
@@ -147,8 +141,7 @@ scan Doc as $d: filter reads [d.state]
 
 --- query
 query empty_source_destination_search() {
-    match { $s: Source, $s links $d }
-    where $s.slug = "orphan" and match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, $s.slug = "orphan" and match_terms($d.body, terms("needle", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered
@@ -160,8 +153,7 @@ scan Doc as $d: no filter
 
 --- query
 query destination_search_has_no_matches() {
-    match { $s: Source, $s links $d }
-    where match_terms($d.body, terms("absenttoken", mode: any))
+    match { $s: Source, $s links $d, match_terms($d.body, terms("absenttoken", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered

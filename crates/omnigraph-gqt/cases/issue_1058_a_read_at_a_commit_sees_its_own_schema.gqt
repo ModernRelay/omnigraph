@@ -97,7 +97,7 @@ edge Knows: Person -> Person {
 
 --- mutate
 query renote() {
-    match { $p: Person } where $p.name = "alice"
+    match { $p: Person, $p.name = "alice" }
     update $p set { note: "fresh", age: 40 }
 }
 
@@ -121,7 +121,7 @@ p: Person
 
 --- query snapshot: $c0
 query renamed() {
-    match { $p: Person } where $p.remark = "kept"
+    match { $p: Person, $p.remark = "kept" }
     return { $p.name, $p.remark }
 }
 
@@ -186,7 +186,7 @@ p: Person
 
 --- query snapshot: $w
 query renamed_on_the_branch() {
-    match { $p: Person } where $p.name = "dana"
+    match { $p: Person, $p.name = "dana" }
     return { $p.remark }
 }
 
@@ -207,7 +207,7 @@ query added_since_on_the_branch() {
 
 --- query snapshot: $w
 query added_again_since_on_the_branch() {
-    match { $p: Person } where $p.note = "dn"
+    match { $p: Person, $p.note = "dn" }
     return { $p.name }
 }
 
@@ -235,7 +235,7 @@ branch create fresh
 
 --- mutate branch: fresh
 query renote_dana() {
-    match { $p: Person } where $p.name = "dana"
+    match { $p: Person, $p.name = "dana" }
     update $p set { note: "new" }
 }
 
@@ -245,7 +245,7 @@ query renote_dana() {
 
 --- mutate branch: fresh
 query renote_bob() {
-    match { $p: Person } where $p.name = "bob"
+    match { $p: Person, $p.name = "bob" }
     update $p set { note: "later" }
 }
 
@@ -253,7 +253,7 @@ query renote_bob() {
 
 --- query snapshot: $w3
 query readded_on_the_branch() {
-    match { $p: Person } where $p.note != ""
+    match { $p: Person, $p.note != "" }
     return { $p.name, $p.note }
 }
 

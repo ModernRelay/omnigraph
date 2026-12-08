@@ -43,13 +43,13 @@ writer x2: load generate: v1 seed: 42 mode: insert
       columns:
         slug: {kind: key, prefix: cw-, width: 5}
         n: {kind: ordinal, start: 1000, step: 1}
-reader: query seeded_row() { match { $c: Chunk } where $c.slug = "seed-07" return { $c.n } }
+reader: query seeded_row() { match { $c: Chunk, $c.slug = "seed-07" } return { $c.n } }
 --- expect
 writer: ok
 reader: ok
 
 --- query branch: main
-query seeded_row() { match { $c: Chunk } where $c.slug = "seed-07" return { $c.slug, $c.n } }
+query seeded_row() { match { $c: Chunk, $c.slug = "seed-07" } return { $c.slug, $c.n } }
 --- expect unordered
 {"c.slug":"seed-07","c.n":7}
 --- expect shape
@@ -328,18 +328,18 @@ impl Graph {
     }
 }
 
-/// The rows of `match { $v: Table } [where $v.column = literal] return { ... }`,
+/// The rows of `match { $v: Table[, $v.column = literal] } return { ... }`,
 /// the one shape the provisioning count, the readback and these workloads
 /// ask: `count($v) as n`, or `$v.column` projections named `v.column`.
 fn select(rows: &BTreeMap<String, Vec<Value>>, source: &str) -> Result<Vec<Value>, String> {
     let shape = || format!("the stand-in does not answer `{source}`");
     let (_, rest) = source.split_once("match {").ok_or_else(shape)?;
     let (pattern, returned) = rest.split_once("return {").ok_or_else(shape)?;
-    let (pattern, condition) = match pattern.split_once(" where ") {
+    let pattern = pattern.trim().strip_suffix('}').ok_or_else(shape)?;
+    let (pattern, condition) = match pattern.split_once(',') {
         Some((pattern, condition)) => (pattern, Some(condition.trim())),
         None => (pattern, None),
     };
-    let pattern = pattern.trim().strip_suffix('}').ok_or_else(shape)?;
     let (variable, table) = pattern.split_once(':').ok_or_else(shape)?;
     let variable = variable.trim().trim_start_matches('$');
     let filter = condition
@@ -543,7 +543,7 @@ async fn repetition(script: impl FnOnce(&mut Graph)) -> Repetition {
 
 /// A mutation that leaves the seeded row it names as the fixture wrote it.
 const TOUCH: &str =
-    r#"query touch() { match { $c: Chunk } where $c.slug = "seed-07" update $c set { n: 7 } }"#;
+    r#"query touch() { match { $c: Chunk, $c.slug = "seed-07" } update $c set { n: 7 } }"#;
 
 const FOLD: &str = "branch merge side into main";
 
@@ -2131,8 +2131,8 @@ writer x2: load generate: v1 seed: 42 mode: insert
       columns:
         slug: {kind: key, prefix: cw-, width: 5}
         n: {kind: ordinal, start: 1000, step: 1}
-reader: query seeded_row() { match { $c: Chunk } where $c.slug = "seed-07" return { $c.n } }
-toucher: query touch() { match { $c: Chunk } where $c.slug = "seed-03" update $c set { n: 300 } }
+reader: query seeded_row() { match { $c: Chunk, $c.slug = "seed-07" } return { $c.n } }
+toucher: query touch() { match { $c: Chunk, $c.slug = "seed-03" } update $c set { n: 300 } }
 folder: branch merge side0 into main
 --- expect
 writer: ok
@@ -2141,7 +2141,7 @@ toucher: ok
 folder: ok
 
 --- query branch: main
-query touched() { match { $c: Chunk } where $c.slug = "seed-03" return { $c.slug, $c.n } }
+query touched() { match { $c: Chunk, $c.slug = "seed-03" } return { $c.slug, $c.n } }
 --- expect unordered
 {"c.slug":"seed-03","c.n":300}
 --- expect shape
@@ -2149,7 +2149,7 @@ c.slug: String
 c.n: I64
 
 --- query branch: main
-query folded() { match { $c: Chunk } where $c.slug = "side0-000" return { $c.slug, $c.n } }
+query folded() { match { $c: Chunk, $c.slug = "side0-000" } return { $c.slug, $c.n } }
 --- expect unordered
 {"c.slug":"side0-000","c.n":100}
 --- expect shape

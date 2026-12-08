@@ -27,7 +27,7 @@ async fn warmed_wildcard_rechecks_members_after_schema_apply_issue_659() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let source = r#"query neighbor_since() {
-        match { $p: Person, $f: Person, $p $e:* $f } where $p.name = "Alice"
+        match { $p: Person, $f: Person, $p $e:* $f, $p.name = "Alice" }
         return { $f.name, $e.since }
     }"#;
     assert_eq!(
@@ -2049,12 +2049,12 @@ node Tag {
     .unwrap();
     let writes = r#"
 query set_summary($title: String, $summary: String) {
-    match { $x: Document } where $x.title = $title
+    match { $x: Document, $x.title = $title }
     update $x set { summary: $summary }
 }
 
 query set_strength($name: String, $strength: I32) {
-    match { $x: Tag } where $x.name = $name
+    match { $x: Tag, $x.name = $name }
     update $x set { strength: $strength }
 }
 "#;
@@ -2076,20 +2076,17 @@ query set_strength($name: String, $strength: I32) {
     .unwrap();
     let reads = r#"
 query scored($min: I32) {
-    match { $d: Document }
-    where $d.score >= $min
+    match { $d: Document, $d.score >= $min }
     return { $d.title }
 }
 
 query summarized() {
-    match { $d: Document }
-    where $d.summary != ""
+    match { $d: Document, $d.summary != "" }
     return { $d.title }
 }
 
 query strong($min: I32) {
-    match { $t: Tag }
-    where $t.strength >= $min
+    match { $t: Tag, $t.strength >= $min }
     return { $t.name }
 }
 "#;
@@ -2613,8 +2610,7 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
         .expect("a chunk with only its real source loads under @card(0..1)");
     let qr = query_main(
         &db,
-        "query sources() { match { $c: Chunk, $c chunkFromWebPage $w } \
-         where $c.slug = \"c-web\" return { $c.source_kind, $w.slug } }",
+        "query sources() { match { $c: Chunk, $c chunkFromWebPage $w, $c.slug = \"c-web\" } return { $c.source_kind, $w.slug } }",
         "sources",
         &params(&[]),
     )
@@ -2645,7 +2641,7 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
     assert_eq!(db.list_commits(None).await.unwrap().len(), commits);
     let qr = query_main(
         &db,
-        "query ok() { match { $c: Chunk } where $c.slug = \"c-ok\" return { $c.slug } }",
+        "query ok() { match { $c: Chunk, $c.slug = \"c-ok\" } return { $c.slug } }",
         "ok",
         &params(&[]),
     )
@@ -3432,7 +3428,7 @@ async fn full_text_analyzer_survives_schema_evolution_issue_904() {
         let db = &db;
         async move {
             let source = format!(
-                "query docs($q: String) {{ match {{ $d: Doc }} where match_terms($d.{column}, terms($q, mode: any)) return {{ $d.slug }} }}"
+                "query docs($q: String) {{ match {{ $d: Doc, match_terms($d.{column}, terms($q, mode: any)) }} return {{ $d.slug }} }}"
             );
             first_column_sorted(
                 &query_main(db, &source, "docs", &params(&[("q", "deep")]))
@@ -3538,7 +3534,7 @@ async fn full_text_analyzer_change_is_applied_in_place_with_its_profile() {
         let db = &db;
         async move {
             let source = format!(
-                "query docs($q: String) {{ match {{ $d: Doc }} where match_terms($d.{column}, terms($q, mode: any)) return {{ $d.slug }} }}"
+                "query docs($q: String) {{ match {{ $d: Doc, match_terms($d.{column}, terms($q, mode: any)) }} return {{ $d.slug }} }}"
             );
             first_column_sorted(
                 &query_main(db, &source, "docs", &params(&[("q", term)]))
@@ -4546,7 +4542,7 @@ async fn issue_721_deleted_null_row_is_purged_by_promotion() {
             .unwrap();
         mutate_main(
             &db,
-            "query rm($slug: String) { match { $x: Decision } where $x.slug = $slug  delete $x }",
+            "query rm($slug: String) { match { $x: Decision, $x.slug = $slug }  delete $x }",
             "rm",
             &params(&[("slug", "gone")]),
         )

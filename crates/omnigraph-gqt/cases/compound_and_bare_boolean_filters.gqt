@@ -1,6 +1,6 @@
 # issue: none
 # notes: A compound predicate, a bare Bool property or parameter and a comparison of comparisons each filter rows; one comparison with
-# notes: a leading `nearest` order gives the pinned rows; a type fault inside a compound is the plain type error, and a compound update `where` runs.
+# notes: a leading `nearest` order gives the pinned rows; a type fault inside a compound is the plain type error, and a compound test in an `update` group's selection runs.
 
 --- runner
 timeout_ms: 10000
@@ -24,7 +24,7 @@ node Person {
 
 --- query
 query disjunction() {
-    match { $p: Person } where ($p.age > 30 or $p.name = "bob")
+    match { $p: Person, ($p.age > 30 or $p.name = "bob") }
     return { $p.slug }
 }
 
@@ -37,7 +37,7 @@ p.slug: String
 
 --- query
 query leading_nearest_runs($q: Vector(2)) {
-    match { let $pop = { match { $p: Person } where $p.enabled = true return { $p } }, from nearest($pop, $p.embedding, $q, k: 1) as $distance }
+    match { let $pop = { match { $p: Person, $p.enabled = true } return { $p } }, from nearest($pop, $p.embedding, $q, k: 1) as $distance }
     return { $p.slug }
     order { $distance }
     limit 1
@@ -54,7 +54,7 @@ p.slug: String
 
 --- query
 query bare_boolean_property() {
-    match { $p: Person } where $p.enabled
+    match { $p: Person, $p.enabled }
     return { $p.slug }
 }
 
@@ -67,7 +67,7 @@ p.slug: String
 
 --- query
 query bare_boolean_parameter($flag: Bool) {
-    match { $p: Person } where $flag
+    match { $p: Person, $flag }
     return { $p.slug }
 }
 
@@ -84,8 +84,7 @@ p.slug: String
 
 --- query
 query comparison_of_comparisons() {
-    match { $p: Person, $q: Person }
-    where $q.slug = "b" and ($p.age > 30) = ($q.age > 30)
+    match { $p: Person, $q: Person, $q.slug = "b" and ($p.age > 30) = ($q.age > 30) }
     return { $p.slug }
 }
 
@@ -97,15 +96,15 @@ p.slug: String
 
 --- query
 query type_fault_inside_compound() {
-    match { $p: Person } where $p.enabled and $p.name
+    match { $p: Person, $p.enabled and $p.name }
     return { $p.slug }
 }
 
---- expect error: T41: a filter needs a Bool, got String
+--- expect error: T41: a test needs a Bool, got String
 
 --- mutate
 query compound_where_runs($cut: I64) {
-    match { $x: Person } where ($x.age < $cut or $x.name = "carol")
+    match { $x: Person, ($x.age < $cut or $x.name = "carol") }
     update $x set { enabled: false }
 }
 

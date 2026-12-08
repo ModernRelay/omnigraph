@@ -25,8 +25,7 @@ node Person {
 
 --- query
 query two_clauses() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > $q.age and $p.score > $q.score
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age and $p.score > $q.score }
     return { $p.slug, $q.slug }
 }
 
@@ -48,8 +47,7 @@ not pass predicate_pushdown
 
 --- query
 query joined_with_and() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > $q.age and $p.score > $q.score
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age and $p.score > $q.score }
     return { $p.slug, $q.slug }
 }
 

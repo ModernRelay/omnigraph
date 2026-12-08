@@ -4,8 +4,8 @@
 # notes: `not`, is the core's `Correlate(R, Group(p, [], [agg]))`: one value per
 # notes: outer row whatever `p` matches, so a company with no employees keeps a
 # notes: headcount of 0 and a `sum` over no rows is null. A filter over such
-# notes: values runs over those columns under three-valued logic, in a read's
-# notes: `where`, an inline read's, an `optional`'s and a write group's.
+# notes: values runs over those columns under three-valued logic, as a test of a
+# notes: read's `match`, an inline read's, an `optional`'s and a write group's.
 
 --- runner
 timeout_ms: 10000
@@ -60,8 +60,7 @@ n: I64
 
 --- query
 query headcount_of_one() {
-    match { $c: Company, let $n = count { $p: Person, $p worksAt $c } }
-    where $c.slug = "zed"
+    match { $c: Company, let $n = count { $p: Person, $p worksAt $c }, $c.slug = "zed" }
     return { $c.slug, $n }
 }
 
@@ -106,8 +105,7 @@ total: F64?
 
 --- query
 query at_least_one_friend() {
-    match { $p: Person, let $n = count { $f: Person, $p knows $f } }
-    where $n >= 1
+    match { $p: Person, let $n = count { $f: Person, $p knows $f }, $n >= 1 }
     return { $p.handle, $n }
 }
 
@@ -121,8 +119,7 @@ n: I64
 
 --- query
 query knows_someone_or_old() {
-    match { $p: Person }
-    where exists { $f: Person, $p knows $f } or $p.age > 40
+    match { $p: Person, exists { $f: Person, $p knows $f } or $p.age > 40 }
     return { $p.handle }
 }
 
@@ -136,8 +133,7 @@ p.handle: String
 
 --- query
 query not_both() {
-    match { $p: Person }
-    where not (exists { $f: Person, $p knows $f } and $p.age > 30)
+    match { $p: Person, not (exists { $f: Person, $p knows $f } and $p.age > 30) }
     return { $p.handle }
 }
 
@@ -151,8 +147,7 @@ p.handle: String
 
 --- query
 query more_friends_than_employers() {
-    match { $p: Person }
-    where count { $f: Person, $p knows $f } > count { $c: Company, $p worksAt $c }
+    match { $p: Person, count { $f: Person, $p knows $f } > count { $c: Company, $p worksAt $c } }
     return { $p.handle }
 }
 
@@ -186,7 +181,7 @@ m: I64
 query friends_who_know_someone() {
     match {
         $p: Person,
-        from { match { $q: Person, $p knows $q } where exists { $g: Person, $q knows $g } return { $q } },
+        from { match { $q: Person, $p knows $q, exists { $g: Person, $q knows $g } } return { $q } },
     }
     return { $p.handle, $q.handle }
 }
@@ -202,7 +197,7 @@ q.handle: String
 query optional_friend_who_knows_someone_or_is_old() {
     match {
         $p: Person,
-        optional { $f: Person, $p knows $f where exists { $g: Person, $f knows $g } or $f.age > 40 },
+        optional { $f: Person, $p knows $f, exists { $g: Person, $f knows $g } or $f.age > 40 },
     }
     return { $p.handle, $f.handle }
 }
@@ -244,8 +239,7 @@ n: I64
 
 --- mutate
 query mark_sociable_or_old() {
-    match { $p: Person }
-    where exists { $f: Person, $p knows $f } or $p.age > 40
+    match { $p: Person, exists { $f: Person, $p knows $f } or $p.age > 40 }
     update $p set { city: "x" }
 }
 
@@ -253,8 +247,7 @@ query mark_sociable_or_old() {
 
 --- query
 query marked() {
-    match { $p: Person }
-    where $p.city = "x"
+    match { $p: Person, $p.city = "x" }
     return { $p.handle }
 }
 

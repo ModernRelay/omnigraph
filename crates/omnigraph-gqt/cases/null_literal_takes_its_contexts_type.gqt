@@ -39,7 +39,7 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 
 --- seed
 {"type":"Person","data":{"handle":"ada","name":"Ada","age":36}}
@@ -79,7 +79,7 @@ town: String?
 
 --- mutate
 query clear_young() {
-    match { $p: Person } where $p.age < 30
+    match { $p: Person, $p.age < 30 }
     update $p set { city: if($p.city = "Berlin", null, $p.city) }
 }
 
@@ -108,11 +108,11 @@ query both_null() { match { $p: Person } return { $p.handle, if($p.age > 30, nul
 --- expect error: type error: T7: nothing fixes the type of this `null`
 
 --- query
-query equals_null() { match { $p: Person } where $p.city = null return { $p.handle } }
+query equals_null() { match { $p: Person, $p.city = null } return { $p.handle } }
 
 --- expect error: type error: T7: a comparison with `null` is null on every row
 
 --- query
-query differs_from_null() { match { $p: Person } where $p.city != null return { $p.handle } }
+query differs_from_null() { match { $p: Person, $p.city != null } return { $p.handle } }
 
 --- expect error: type error: T7: a comparison with `null` is null on every row

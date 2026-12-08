@@ -1,6 +1,6 @@
 # issue: none
 # notes: A ranked `from` names its score with `as`, and the score is the column of that name and no other (`T85`
-# notes: refuses the `from` without it). A renamed score is read like any column: in `where`, `return` and `order`,
+# notes: refuses the `from` without it). A renamed score is read like any column: in a test, `return` and `order`,
 # notes: by the ranked scan when the score leads the `order` and the window is the `limit`, and by the ranking step
 # notes: otherwise; `bm25` and `rrf` alike, and through a named relation bound to the ranking.
 
@@ -47,8 +47,7 @@ scan Doc as $d: ranked nearest fetch 2
 
 --- query
 query named_in_the_ranking_step() {
-    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 3) as $dist, $x: Doc, $d cites $x }
-    where $dist > 0.5
+    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 3) as $dist, $x: Doc, $d cites $x, $dist > 0.5 }
     return { $d.slug, $x.slug, $dist }
     order { $d.slug, $x.slug }
 }

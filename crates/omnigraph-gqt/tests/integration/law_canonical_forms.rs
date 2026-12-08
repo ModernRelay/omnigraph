@@ -97,13 +97,13 @@ const SEED: &str = r#"{"type":"Person","data":{"name":"ada","age":36}}
 const LISTED: &[(&str, &str, &str)] = &[
     (
         "L203",
-        "query q() { match { $p: Person } where count { $f: Person, $p knows $f } > 0 return { $p.name } }",
-        "query q() { match { $p: Person } where exists { $f: Person, $p knows $f } return { $p.name } }",
+        "query q() { match { $p: Person, count { $f: Person, $p knows $f } > 0 } return { $p.name } }",
+        "query q() { match { $p: Person, exists { $f: Person, $p knows $f } } return { $p.name } }",
     ),
     (
         "L206",
-        "query q() { match { from union(union({ match { $x: Person } where $x.age > 30 return { $x as u } }, { match { $y: Person } where $y.age < 25 return { $y as u } }), { match { $z: Person } where $z.age is null return { $z as u } }) } return { $u.name } }",
-        "query q() { match { from union({ match { $x: Person } where $x.age > 30 return { $x as u } }, { match { $y: Person } where $y.age < 25 return { $y as u } }, { match { $z: Person } where $z.age is null return { $z as u } }) } return { $u.name } }",
+        "query q() { match { from union(union({ match { $x: Person, $x.age > 30 } return { $x as u } }, { match { $y: Person, $y.age < 25 } return { $y as u } }), { match { $z: Person, $z.age is null } return { $z as u } }) } return { $u.name } }",
+        "query q() { match { from union({ match { $x: Person, $x.age > 30 } return { $x as u } }, { match { $y: Person, $y.age < 25 } return { $y as u } }, { match { $z: Person, $z.age is null } return { $z as u } }) } return { $u.name } }",
     ),
     (
         "L207",
@@ -137,13 +137,13 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L210",
-        "query q($t: String) { match { $d: Doc } where match_terms($d.text, terms($t, max_edits: 1, mode: any)) return { $d.slug } }",
-        "query q($t: String) { match { $d: Doc } where match_terms($d.text, terms($t, mode: any, max_edits: 1)) return { $d.slug } }",
+        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t, max_edits: 1, mode: any)) } return { $d.slug } }",
+        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t, mode: any, max_edits: 1)) } return { $d.slug } }",
     ),
     (
         "L210",
-        "query q($t: String) { match { $d: Doc } where match_terms($d.text, terms($t, mode: all, max_edits: 0)) return { $d.slug } }",
-        "query q($t: String) { match { $d: Doc } where match_terms($d.text, terms($t)) return { $d.slug } }",
+        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t, mode: all, max_edits: 0)) } return { $d.slug } }",
+        "query q($t: String) { match { $d: Doc, match_terms($d.text, terms($t)) } return { $d.slug } }",
     ),
     (
         "L211",
@@ -172,8 +172,8 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L212",
-        "query q() { match { $p: Person } where case when $p.age is null then false else $p.age > 20 end return { $p.name } }",
-        "query q() { match { $p: Person } where if($p.age is null, false, $p.age > 20) return { $p.name } }",
+        "query q() { match { $p: Person, case when $p.age is null then false else $p.age > 20 end } return { $p.name } }",
+        "query q() { match { $p: Person, if($p.age is null, false, $p.age > 20) } return { $p.name } }",
     ),
     (
         "L213",
@@ -187,28 +187,28 @@ const LISTED: &[(&str, &str, &str)] = &[
     ),
     (
         "L214",
-        "query q() { match { $p: Person } where $p.name <> \"ada\" return { $p.name } }",
-        "query q() { match { $p: Person } where $p.name != \"ada\" return { $p.name } }",
+        "query q() { match { $p: Person, $p.name <> \"ada\" } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name != \"ada\" } return { $p.name } }",
     ),
     (
         "L215",
-        "query q() { match { $p: Person } where $p.name = 'ada' return { $p.name } }",
-        "query q() { match { $p: Person } where $p.name = \"ada\" return { $p.name } }",
+        "query q() { match { $p: Person, $p.name = 'ada' } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name = \"ada\" } return { $p.name } }",
     ),
     (
         "L215",
-        "query q() { match { $p: Person } where $p.name != 'it\\'s \"x\"' return { $p.name } }",
-        "query q() { match { $p: Person } where $p.name != \"it's \\\"x\\\"\" return { $p.name } }",
+        "query q() { match { $p: Person, $p.name != 'it\\'s \"x\"' } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name != \"it's \\\"x\\\"\" } return { $p.name } }",
     ),
     (
         "L216",
-        "QUERY q() { MATCH { $p: Person } WHERE $p.age IS NOT NULL AND NOT ($p.name = \"bob\") RETURN { $p.name, $p.age } ORDER { $p.age DESC NULLS LAST } LIMIT 2 }",
-        "query q() { match { $p: Person } where $p.age is not null and not ($p.name = \"bob\") return { $p.name, $p.age } order { $p.age desc nulls last } limit 2 }",
+        "QUERY q() { MATCH { $p: Person, $p.age IS NOT NULL AND NOT ($p.name = \"bob\") } RETURN { $p.name, $p.age } ORDER { $p.age DESC NULLS LAST } LIMIT 2 }",
+        "query q() { match { $p: Person, $p.age is not null and not ($p.name = \"bob\") } return { $p.name, $p.age } order { $p.age desc nulls last } limit 2 }",
     ),
     (
         "L216",
-        "query q() { match { $p: Person, Optional { $f: Person, $p knows $f } } where Exists { $c: Company, $p worksAt $c } or $p.age Is Null return Distinct { Upper($p.name) as n, Coalesce($f.name, \"-\") as f } }",
-        "query q() { match { $p: Person, optional { $f: Person, $p knows $f } } where exists { $c: Company, $p worksAt $c } or $p.age is null return distinct { upper($p.name) as n, coalesce($f.name, \"-\") as f } }",
+        "query q() { match { $p: Person, Optional { $f: Person, $p knows $f }, Exists { $c: Company, $p worksAt $c } or $p.age Is Null } return Distinct { Upper($p.name) as n, Coalesce($f.name, \"-\") as f } }",
+        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, exists { $c: Company, $p worksAt $c } or $p.age is null } return distinct { upper($p.name) as n, coalesce($f.name, \"-\") as f } }",
     ),
     (
         "L216",
@@ -224,28 +224,28 @@ const LISTED: &[(&str, &str, &str)] = &[
 const REFUSED: &[(&str, &str, &str)] = &[
     (
         "==",
-        "query q() { match { $p: Person } where $p.name == \"ada\" return { $p.name } }",
-        "query q() { match { $p: Person } where $p.name = \"ada\" return { $p.name } }",
+        "query q() { match { $p: Person, $p.name == \"ada\" } return { $p.name } }",
+        "query q() { match { $p: Person, $p.name = \"ada\" } return { $p.name } }",
     ),
     (
         "x not in list",
-        "query q() { match { $p: Person } where $p.name not in [\"ada\"] return { $p.name } }",
-        "query q() { match { $p: Person } where not $p.name in [\"ada\"] return { $p.name } }",
+        "query q() { match { $p: Person, $p.name not in [\"ada\"] } return { $p.name } }",
+        "query q() { match { $p: Person, not $p.name in [\"ada\"] } return { $p.name } }",
     ),
     (
         "starts with",
-        "query q() { match { $p: Person } where $p.name starts with \"a\" return { $p.name } }",
-        "query q() { match { $p: Person } where starts_with($p.name, \"a\") return { $p.name } }",
+        "query q() { match { $p: Person, $p.name starts with \"a\" } return { $p.name } }",
+        "query q() { match { $p: Person, starts_with($p.name, \"a\") } return { $p.name } }",
     ),
     (
         "between",
-        "query q() { match { $p: Person } where $p.age between 18 and 40 return { $p.name } }",
-        "query q() { match { $p: Person } where $p.age >= 18 and $p.age <= 40 return { $p.name } }",
+        "query q() { match { $p: Person, $p.age between 18 and 40 } return { $p.name } }",
+        "query q() { match { $p: Person, $p.age >= 18 and $p.age <= 40 } return { $p.name } }",
     ),
     (
         "&&",
-        "query q() { match { $p: Person } where $p.age > 18 && $p.age < 40 return { $p.name } }",
-        "query q() { match { $p: Person } where $p.age > 18 and $p.age < 40 return { $p.name } }",
+        "query q() { match { $p: Person, $p.age > 18 && $p.age < 40 } return { $p.name } }",
+        "query q() { match { $p: Person, $p.age > 18 and $p.age < 40 } return { $p.name } }",
     ),
 ];
 

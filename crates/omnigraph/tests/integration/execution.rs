@@ -173,8 +173,7 @@ edge Knows: Person -> Person
 
 const FAN_OUT_QUERIES: &str = r#"
 query friends_of_hub() {
-    match { $a: Person, $a knows $b }
-    where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name }
 }
 "#;
@@ -466,7 +465,7 @@ async fn explain_resolves_omitted_nullable_parameters_before_planning() {
         .unwrap(),
     );
     let source =
-        "query adults($min: I64?) { match { $p: Person } where $p.age > $min return { $p.name } }";
+        "query adults($min: I64?) { match { $p: Person, $p.age > $min } return { $p.name } }";
     let omitted = omnigraph_compiler::ir::ParamMap::new();
     let explicit = [(
         "min".to_string(),
@@ -507,7 +506,7 @@ async fn explain_follows_the_declarations_its_read_calls() {
         .unwrap(),
     );
     let params = omnigraph_compiler::ir::ParamMap::new();
-    let composed = "query adults($min: I64) { match { $p: Person } where $p.age > $min return { $p } }\n\
+    let composed = "query adults($min: I64) { match { $p: Person, $p.age > $min } return { $p } }\n\
                     explain query names() { match { from adults(30) } return { $p.name } }";
     let rows = db.query("main", composed, "names", &params).await.unwrap();
     assert!(rows.num_rows() > 0, "an explain answers its plan rows");
@@ -853,7 +852,7 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
     );
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
     let db = db.clone();
-    let source = "query fused($t: Vector(2)) {\n    match {\n      let $all = { match { $d: Doc } return { $d } },\n      from rrf(nearest($all, $d.embedding, $t, k: 2), nearest($all, $d.embedding, [0.5, 0.5], k: 2), k: 60) as $score,\n      $d: Doc,\n      $p: Probe,\n    }\n    where $d.n = $p.n\n    return { $d.slug }\n    order { $score desc }\n    limit 1\n}";
+    let source = "query fused($t: Vector(2)) {\n    match {\n      let $all = { match { $d: Doc } return { $d } },\n      from rrf(nearest($all, $d.embedding, $t, k: 2), nearest($all, $d.embedding, [0.5, 0.5], k: 2), k: 60) as $score,\n      $d: Doc,\n      $p: Probe, $d.n = $p.n,\n    }\n    return { $d.slug }\n    order { $score desc }\n    limit 1\n}";
     let result = query_main(
         &db,
         &format!("explain {source}"),
@@ -1037,15 +1036,14 @@ query lookalikes($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude
+    },
     }
     return { $x.slug, count($t) as repos }
 }
@@ -1217,7 +1215,7 @@ node Doc {
 edge Likes: Person -> Doc
 "#;
     const ADULTS: &str = "query adults($min: I64) {
-    match { $p: Person } where $p.age >= $min
+    match { $p: Person, $p.age >= $min }
     return { $p.name }
     order { $p.age desc }
     limit 2
@@ -1368,8 +1366,8 @@ fn deep_expressions_compile_and_run_on_default_thread_stacks() {
     // ceiling. Its stack, not its budget, is what this test holds.
     let queries = format!(
         "set plan_budget_limit = 1000000;\n\
-         query chain() @budget(plan = 1000000) {{ match {{ $p: Person }} where {chain} or $p.name = \"Alice\" return {{ $p.name }} }}\n\
-         query nested() {{ match {{ $p: Person }} where {nested} > 29 return {{ $p.name }} order {{ $p.name }} }}"
+         query chain() @budget(plan = 1000000) {{ match {{ $p: Person, {chain} or $p.name = \"Alice\" }} return {{ $p.name }} }}\n\
+         query nested() {{ match {{ $p: Person, {nested} > 29 }} return {{ $p.name }} order {{ $p.name }} }}"
     );
     let run = std::thread::Builder::new()
         .stack_size(DEFAULT_STACK)

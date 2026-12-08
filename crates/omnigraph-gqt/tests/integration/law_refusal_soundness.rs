@@ -108,9 +108,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
             out.push(Probe {
                 claim: Claim::NullComparison,
                 shape: "null in where",
-                source: format!(
-                    "query q() {{ match {{ $x: {tn} }} where {cmp} return {{ $x.k }} }}"
-                ),
+                source: format!("query q() {{ match {{ $x: {tn}, {cmp} }} return {{ $x.k }} }}"),
                 expect: Expect::NoRows,
             });
         }
@@ -140,7 +138,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
         out.push(Probe {
             claim: Claim::LiteralOutsideDomain,
             shape,
-            source: format!("query q() {{ match {{ $x: {tn} }} where {cmp} return {{ $x.k }} }}"),
+            source: format!("query q() {{ match {{ $x: {tn}, {cmp} }} return {{ $x.k }} }}"),
             expect: Expect::NoRows,
         });
     }
@@ -173,7 +171,7 @@ fn probes(schema: &GenSchema, c: &mut Choices) -> Vec<Probe> {
             claim: Claim::ReferencesOfTwoTypes,
             shape: "references of two types under =",
             source: format!(
-                "query q() {{ match {{ $a: {from}, $a {name} $b }} where $a = $b return {{ $a.k as a }} }}"
+                "query q() {{ match {{ $a: {from}, $a {name} $b, $a = $b }} return {{ $a.k as a }} }}"
             ),
             expect: Expect::NoRows,
         });

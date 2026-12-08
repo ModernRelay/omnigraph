@@ -54,7 +54,7 @@ branch merge feature into main;
 
 --- mutate
 query source_deletes_bob() {
-    match { $x: Person } where $x.name = "bob"
+    match { $x: Person, $x.name = "bob" }
     delete $x
 }
 
@@ -62,7 +62,7 @@ query source_deletes_bob() {
 
 --- mutate
 query source_changes_alice() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 32 }
 }
 
@@ -70,7 +70,7 @@ query source_changes_alice() {
 
 --- mutate branch: feature
 query target_changes_alice() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 31 }
 }
 

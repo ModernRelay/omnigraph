@@ -39,7 +39,7 @@ edge Mentors: Person -> Person {
 
 --- mutate
 query knows_since() {
-    match { $a: Person, $b: Person, $a $k:knows $b } where $b.name = "b"
+    match { $a: Person, $b: Person, $a $k:knows $b, $b.name = "b" }
     update $k set { since: 2020 }
 }
 
@@ -47,7 +47,7 @@ query knows_since() {
 
 --- mutate
 query clear_note() {
-    match { $a: Person, $b: Person, $a $k:knows $b } where $b.name = "c"
+    match { $a: Person, $b: Person, $a $k:knows $b, $b.name = "c" }
     update $k set { note: null }
 }
 
@@ -55,7 +55,7 @@ query clear_note() {
 
 --- mutate
 query heavier_mentoring() {
-    match { $a: Person, $b: Person, $a $m:mentors $b } where $a.name = "b"
+    match { $a: Person, $b: Person, $a $m:mentors $b, $a.name = "b" }
     update $m set { weight: 5 }
 }
 

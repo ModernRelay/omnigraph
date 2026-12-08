@@ -134,7 +134,7 @@ async fn traversal_selection_publishes_once_or_not_at_all() {
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
     let query = "query age_friends($name: String) { \
-                 match { $p: Person, $p knows $f } where $p.name = $name \
+                 match { $p: Person, $p knows $f, $p.name = $name } \
                  update $f set { age: 1 } }";
     let head = head_commit_id(uri).await;
 
@@ -191,15 +191,15 @@ edge Cites: Doc -> Doc { w: I64? }
 "#;
     const WRITES: &str = r#"
 query same_scalars() {
-    match { $d: Doc } where $d.slug = "d1"
+    match { $d: Doc, $d.slug = "d1" }
     update $d set { n: 1, x: 0.0, tags: ["a"], emb: [1.0, 2.0, 3.0], note: null }
 }
 query copy_n() {
-    match { $d: Doc } where $d.slug = "d1"
+    match { $d: Doc, $d.slug = "d1" }
     update $d set { n: $d.n }
 }
 query two_statements() {
-    match { $d: Doc } where $d.slug = "d1"
+    match { $d: Doc, $d.slug = "d1" }
     update $d set { n: 1 }
     update $d set { note: null }
 }
@@ -208,7 +208,7 @@ query same_weight() {
     update $k set { w: 5 }
 }
 query negative_zero() {
-    match { $d: Doc } where $d.slug = "d1"
+    match { $d: Doc, $d.slug = "d1" }
     update $d set { x: -0.0 }
 }
 query every_n_one() {
@@ -1403,7 +1403,7 @@ query person_with_two_friends($name: String, $age: I32, $a: String, $b: String) 
 }
 
 query mixed_insert_and_delete($name: String, $age: I32, $victim: String) {
-    match { $x: Person } where $x.name = $victim
+    match { $x: Person, $x.name = $victim }
     replace Person { name: $name, age: $age }
     delete $x
 }
@@ -1412,35 +1412,35 @@ query update_then_filter_by_old_value(
     $first_name: String, $first_new_age: I32,
     $second_threshold: I32, $second_new_age: I32, $third_new_age: I32
 ) {
-    match { $x: Person } where $x.name = $first_name
+    match { $x: Person, $x.name = $first_name }
     update $x set { age: $first_new_age }
-    match { $x: Person } where $x.age > $second_threshold
+    match { $x: Person, $x.age > $second_threshold }
     update $x set { age: $second_new_age }
-    match { $x: Person } where $x.age > $second_threshold
+    match { $x: Person, $x.age > $second_threshold }
     update $x set { age: $third_new_age }
 }
 
 query update_three_times_in_one_group(
     $name: String, $first_age: I32, $second_age: I32, $third_age: I32
 ) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $first_age }
     update $x set { age: $second_age }
     update $x set { age: $third_age }
 }
 
 query delete_two_persons($first: String, $second: String) {
-    match { $x: Person } where $x.name = $first or $x.name = $second
+    match { $x: Person, $x.name = $first or $x.name = $second }
     delete $x
 }
 
 query delete_overlapping_persons($name: String, $threshold: I32) {
-    match { $x: Person } where $x.name = $name or $x.age > $threshold
+    match { $x: Person, $x.name = $name or $x.age > $threshold }
     delete $x
 }
 
 query update_age_by_name($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 "#;
@@ -2523,7 +2523,7 @@ async fn mutation_update_row_cap_accepts_limit_and_rejects_one_over_pre_effect()
     const SCHEMA: &str = "node Thing { key: String @key marked: Bool? }\n";
     const UPDATE_ALL: &str = r#"
 query update_all() {
-    match { $x: Thing } where $x.key != ""
+    match { $x: Thing, $x.key != "" }
     update $x set { marked: true }
 }
 "#;
@@ -2624,14 +2624,14 @@ node Marker {
 "#;
     const UPDATE: &str = r#"
 query update_note($note: String) {
-    match { $x: Document } where $x.title = "wide"
+    match { $x: Document, $x.title = "wide" }
     update $x set { note: $note }
-    match { $m: Marker } where $m.name = "nobody"
+    match { $m: Marker, $m.name = "nobody" }
     replace Document { title: "never" }
 }
 
 query patch_note($note: String) {
-    match { $x: Document } where $x.title = "wide"
+    match { $x: Document, $x.title = "wide" }
     update $x set { note: $note }
 }
 "#;
@@ -2764,7 +2764,7 @@ query patch_note($note: String) {
 
     const REPLACE: &str = r#"
 query replace_content($c: Blob) {
-    match { $x: Document } where $x.title = "wide"
+    match { $x: Document, $x.title = "wide" }
     update $x set { content: $c }
 }
 "#;
@@ -2821,14 +2821,14 @@ node Marker {
 "#;
     const UPDATE: &str = r#"
 query update_shelf($note: String) {
-    match { $x: Document } where $x.shelf = "a"
+    match { $x: Document, $x.shelf = "a" }
     update $x set { note: $note }
-    match { $m: Marker } where $m.name = "nobody"
+    match { $m: Marker, $m.name = "nobody" }
     replace Document { title: "never", shelf: "never" }
 }
 
 query patch_shelf($note: String) {
-    match { $x: Document } where $x.shelf = "a"
+    match { $x: Document, $x.shelf = "a" }
     update $x set { note: $note }
 }
 "#;
@@ -3278,9 +3278,7 @@ edge Feeds: Document -> Document {
     let cell = |title: &str| node_blob_cell("Document", title, "content");
     let version = || async { snapshot_main(&db).await.unwrap().graph_manifest_version() };
     let copy = |source: &str, statement: &str| {
-        format!(
-            "query copy() {{ match {{ $s: Document }} where $s.title = \"{source}\" {statement} }}"
-        )
+        format!("query copy() {{ match {{ $s: Document, $s.title = \"{source}\" }} {statement} }}")
     };
 
     // Several rows: one batched read of the source column, one payload per
@@ -3312,7 +3310,7 @@ edge Feeds: Document -> Document {
     // A managed cell, in each statement.
     for (statement, title) in [
         (
-            "match { $t: Document } where $t.title = \"target\" update $t set { content: $s.content }",
+            "match { $t: Document, $t.title = \"target\" } update $t set { content: $s.content }",
             "target",
         ),
         (
@@ -3329,7 +3327,7 @@ edge Feeds: Document -> Document {
         ),
     ] {
         let source = if statement.starts_with("match") {
-            "query copy() { match { $s: Document, $t: Document } where $s.title = \"managed\" and $t.title = \"target\" update $t set { content: $s.content } }".to_string()
+            "query copy() { match { $s: Document, $t: Document, $s.title = \"managed\" and $t.title = \"target\" } update $t set { content: $s.content } }".to_string()
         } else {
             copy("managed", statement)
         };
@@ -3367,7 +3365,7 @@ edge Feeds: Document -> Document {
         probes.clone(),
         mutate_main(
             &db,
-            "query copy() { match { $e: Document, $m: Document, $t: Document } where $e.title = \"empty\" and $m.title = \"managed\" and $t.title = \"t1\" update $t set { content: coalesce($e.content, $m.content) } }",
+            "query copy() { match { $e: Document, $m: Document, $t: Document, $e.title = \"empty\" and $m.title = \"managed\" and $t.title = \"t1\" } update $t set { content: coalesce($e.content, $m.content) } }",
             "copy",
             &params(&[]),
         ),
@@ -3381,7 +3379,7 @@ edge Feeds: Document -> Document {
     );
     mutate_main(
         &db,
-        "query copy() { match { $s: Document, $t: Document } where $s.title = \"empty\" and $t.title = \"t1\" update $t set { content: $s.content } }",
+        "query copy() { match { $s: Document, $t: Document, $s.title = \"empty\" and $t.title = \"t1\" } update $t set { content: $s.content } }",
         "copy",
         &params(&[]),
     )
@@ -3427,7 +3425,7 @@ edge Feeds: Document -> Document {
     // Two different Blobs for one entity are `E4`, and nothing publishes.
     let two = mutate_main(
         &db,
-        "query two() { match { $s: Document, $t: Document } where $t.title = \"target\" and ($s.title = \"s1\" or $s.title = \"s2\") update $t set { content: $s.content } }",
+        "query two() { match { $s: Document, $t: Document, $t.title = \"target\" and ($s.title = \"s1\" or $s.title = \"s2\") } update $t set { content: $s.content } }",
         "two",
         &params(&[]),
     )
@@ -3449,9 +3447,7 @@ edge Feeds: Document -> Document {
 #[cfg(feature = "failpoints")]
 async fn blob_read_from_a_row_refuses_a_ranged_external_source() {
     let copy = |source: &str, statement: &str| {
-        format!(
-            "query copy() {{ match {{ $s: Document }} where $s.title = \"{source}\" {statement} }}"
-        )
+        format!("query copy() {{ match {{ $s: Document, $s.title = \"{source}\" }} {statement} }}")
     };
     let ranged_dir = tempfile::tempdir().unwrap();
     let ranged_uri = ranged_dir.path().to_str().unwrap();
@@ -3518,7 +3514,7 @@ edge Attachment: Document -> Document {
 "#;
     const CLEAR_BOTH: &str = r#"
 query clear_both($content: Blob?, $preview: Blob?) {
-    match { $x: Document } where $x.title = "by-update"
+    match { $x: Document, $x.title = "by-update" }
     update $x set { content: $content, preview: $preview }
 }
 "#;
@@ -3656,19 +3652,19 @@ node Marker {
 "#;
     const MUTATIONS: &str = r#"
 query update_note($note: String) {
-    match { $x: Document } where $x.title = "doc"
+    match { $x: Document, $x.title = "doc" }
     update $x set { note: $note }
 }
 
 query update_note_beside_another($note: String) {
-    match { $x: Document } where $x.title = "doc"
+    match { $x: Document, $x.title = "doc" }
     update $x set { note: $note }
-    match { $m: Marker } where $m.name = "nobody"
+    match { $m: Marker, $m.name = "nobody" }
     replace Document { title: "never" }
 }
 
 query set_content($c: Blob?) {
-    match { $x: Document } where $x.title = "doc"
+    match { $x: Document, $x.title = "doc" }
     update $x set { content: $c }
 }
 "#;
@@ -3946,9 +3942,9 @@ async fn removed_ids_summed_across_types_refuse_delete_and_overwrite_before_stag
     const SCHEMA: &str = "node Person { name: String @key }\nnode Company { name: String @key }\nedge WorksAt: Person -> Company\n";
     const TABLES: [&str; 2] = ["node:Person", "node:Company"];
     const CLEAR: &str = r#"query clear() {
-        match { $x: Person } where $x.name != ""
+        match { $x: Person, $x.name != "" }
         delete $x
-        match { $x: Company } where $x.name != ""
+        match { $x: Company, $x.name != "" }
         delete $x
     }"#;
 
@@ -4040,7 +4036,7 @@ async fn removed_ids_summed_across_types_refuse_delete_and_overwrite_before_stag
     let removed = db
         .mutate(
             "main",
-            r#"query one() { match { $x: Person } where $x.name = "small"  delete $x }"#,
+            r#"query one() { match { $x: Person, $x.name = "small" }  delete $x }"#,
             "one",
             &params(&[]),
         )
@@ -4087,7 +4083,7 @@ edge Right: Hub -> Leaf
     let error = db
         .mutate(
             "main",
-            r#"query drop_hub() { match { $x: Hub } where $x.name = "hub"  delete $x }"#,
+            r#"query drop_hub() { match { $x: Hub, $x.name = "hub" }  delete $x }"#,
             "drop_hub",
             &params(&[]),
         )
@@ -4155,7 +4151,7 @@ edge Knows: Person -> Person
 
     let q = r#"
 query del_age_then_name($threshold: I32, $name: String) {
-    match { $x: Person } where $x.age > $threshold or $x.name = $name
+    match { $x: Person, $x.age > $threshold or $x.name = $name }
     delete $x
 }
 "#;
@@ -4702,9 +4698,8 @@ node Doc {
     //    copies and the fifteenth passed `keyed entities for node:Item`
     //    (16,384 > 8,192). One version stays pending, and each statement
     //    updates the row once.
-    let mut updates = String::from(
-        "query sixteen_updates() {\n    match { $i: Item } where $i.label = \"solo\"\n",
-    );
+    let mut updates =
+        String::from("query sixteen_updates() {\n    match { $i: Item, $i.label = \"solo\" }\n");
     for step in 1..=16 {
         updates.push_str(&format!("    update $i set {{ step: {step} }}\n"));
     }
@@ -4862,9 +4857,9 @@ async fn multi_statement_delete_on_same_node_table() {
 async fn cascade_delete_node_then_explicit_delete_edge_on_same_table() {
     const QUERY: &str = r#"
 query cascade_then_explicit($name: String, $other: String) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     delete $x
-    match { $x: Knows } where $x.@src = $other
+    match { $x: Knows, $x.@src = $other }
     delete $x
 }
 "#;
@@ -4912,7 +4907,7 @@ edge Link: Doc -> Doc
 ";
     const QUERY: &str = r#"
 query drop_docs() {
-    match { $d: Doc } where $d.slug != "keep"
+    match { $d: Doc, $d.slug != "keep" }
     delete $d
 }
 "#;
@@ -5148,7 +5143,7 @@ node Document {
 query assign_blob_then_update_note(
     $title: String, $blob: String, $note: String
 ) {
-    match { $x: Document } where $x.title = $title
+    match { $x: Document, $x.title = $title }
     update $x set { content: $blob }
     update $x set { note: $note }
 }
@@ -5227,7 +5222,7 @@ query upsert_then_replace_blob(
         .query(
             ReadTarget::branch("main"),
             r#"query get_doc($title: String) {
-                match { $d: Document } where $d.title = $title
+                match { $d: Document, $d.title = $title }
                 return { $d.title, $d.note }
             }"#,
             "get_doc",
@@ -5294,13 +5289,13 @@ node Doc {
 "#;
     const MUTATIONS: &str = r#"
 query set_first_twice($a: Blob, $first: Blob) {
-    match { $x: Doc } where $x.rank > 0
+    match { $x: Doc, $x.rank > 0 }
     update $x set { first: $a }
     update $x set { first: $first }
 }
 
 query clear_second($second: Blob?) {
-    match { $x: Doc } where $x.rank > 0
+    match { $x: Doc, $x.rank > 0 }
     update $x set { second: $second }
 }
 "#;
@@ -5599,8 +5594,8 @@ async fn camelcase_mutation_predicate_updates_and_deletes() {
     db.load_jsonl(CC_DATA, LoadMode::Overwrite).await.unwrap();
 
     let m = r#"
-query set_status($repo: String, $st: String) { match { $x: Doc } where $x.repoName = $repo  update $x set { status: $st } }
-query del($repo: String) { match { $x: Doc } where $x.repoName = $repo  delete $x }
+query set_status($repo: String, $st: String) { match { $x: Doc, $x.repoName = $repo }  update $x set { status: $st } }
+query del($repo: String) { match { $x: Doc, $x.repoName = $repo }  delete $x }
 "#;
 
     let upd = db
@@ -5645,7 +5640,7 @@ async fn camelcase_chained_mutation_reads_pending_by_camelcase() {
     // camelCase column, so it must match op-1's pending row.
     let m = r#"
 query chain($repo: String) {
-    match { $x: Doc } where $x.repoName = $repo
+    match { $x: Doc, $x.repoName = $repo }
     update $x set { status: "stage1" }
     update $x set { status: "stage2" }
 }
@@ -5784,7 +5779,7 @@ async fn post_publish_fold_matches_fresh_reopen() {
 
 const FIND_PERSON_QUERY: &str = r#"
 query find_person($name: String) {
-    match { $p: Person } where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name }
 }
 "#;
@@ -6328,13 +6323,13 @@ query seed_knows() {
 }
 
 query replace_knows() {
-    match { $x: Knows } where $x.@src = "Alice"
+    match { $x: Knows, $x.@src = "Alice" }
     delete $x
     insert Knows { @src: "Alice", @dst: "Bob", since: "2021" }
 }
 
 query drop_knows() {
-    match { $x: Knows } where $x.@src = "Alice"
+    match { $x: Knows, $x.@src = "Alice" }
     delete $x
 }
 "#;
@@ -6372,7 +6367,7 @@ async fn update_refuses_an_edge_endpoint_pinning_key_immutability() {
 
     const MUTATIONS: &str = r#"
 query move_edge() {
-    match { $x: Knows } where $x.@src = "Alice"
+    match { $x: Knows, $x.@src = "Alice" }
     update $x set { @dst: "Bob" }
 }
 "#;
@@ -6413,11 +6408,11 @@ node Doc {
 "#;
     const UPDATE: &str = r#"
 query bump($slug: String) {
-    match { $x: Doc } where $x.slug = $slug
+    match { $x: Doc, $x.slug = $slug }
     update $x set { score: 1 }
 }
 query bump_all() {
-    match { $x: Doc } where $x.age >= 0
+    match { $x: Doc, $x.age >= 0 }
     update $x set { score: 2 }
 }
 "#;
@@ -7137,7 +7132,7 @@ async fn keyed_writes_keep_their_meaning_through_the_indexed_merge_route() {
         let db = db.clone();
         async move {
             let source = format!(
-                "query q() {{ match {{ $p: Person }} where $p.name = \"{name}\" return {{ $p.age, $p.city }} }}"
+                "query q() {{ match {{ $p: Person, $p.name = \"{name}\" }} return {{ $p.age, $p.city }} }}"
             );
             query_main(&db, &source, "q", &params(&[]))
                 .await
@@ -7178,7 +7173,7 @@ async fn keyed_writes_keep_their_meaning_through_the_indexed_merge_route() {
         probes.clone(),
         mutate_main(
             &db,
-            "query same() { match { $p: Person } where $p.name = \"p00002\" or $p.name = \"p00003\" upsert Person { name: \"p00004\", city: \"same\" } upsert Person { name: \"fresh\", age: 9 } }",
+            "query same() { match { $p: Person, $p.name = \"p00002\" or $p.name = \"p00003\" } upsert Person { name: \"p00004\", city: \"same\" } upsert Person { name: \"fresh\", age: 9 } }",
             "same",
             &params(&[]),
         ),
@@ -7193,7 +7188,7 @@ async fn keyed_writes_keep_their_meaning_through_the_indexed_merge_route() {
     let before = version_main(&db).await.unwrap();
     let two = mutate_main(
         &db,
-        "query two() { match { $p: Person } where $p.name = \"p00002\" or $p.name = \"p00003\" upsert Person { name: \"p00004\", age: $p.age } upsert Person { name: \"other\", age: 9 } }",
+        "query two() { match { $p: Person, $p.name = \"p00002\" or $p.name = \"p00003\" } upsert Person { name: \"p00004\", age: $p.age } upsert Person { name: \"other\", age: 9 } }",
         "two",
         &params(&[]),
     )

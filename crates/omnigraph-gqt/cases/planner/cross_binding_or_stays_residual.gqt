@@ -23,8 +23,7 @@ node Person {
 
 --- query
 query cross_binding_or() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where ($p.x = 1 or $q.y = 2)
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, ($p.x = 1 or $q.y = 2) }
     return { $p.slug, $q.slug }
 }
 
@@ -47,8 +46,7 @@ not pass predicate_pushdown
 
 --- query
 query single_binding_or() {
-    match { $p: Person }
-    where ($p.x = 1 or $p.y = 3)
+    match { $p: Person, ($p.x = 1 or $p.y = 3) }
     return { $p.slug }
 }
 

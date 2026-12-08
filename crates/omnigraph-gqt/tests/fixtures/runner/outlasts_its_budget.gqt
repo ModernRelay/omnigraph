@@ -16,7 +16,7 @@ node Person {
 --- loop $i 1 5000
 --- mutate
 query bump_alice($n: I32) {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: $n }
 }
 --- params

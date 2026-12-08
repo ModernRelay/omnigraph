@@ -36,8 +36,7 @@ node Doc {
 
 --- query
 query zero_edits() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta"))
+    match { $d: Doc, match_terms($d.title, terms("beta")) }
     return { $d.slug }
 }
 
@@ -49,8 +48,7 @@ d.slug: String
 
 --- query
 query one_edit() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("beta", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -64,8 +62,7 @@ d.slug: String
 
 --- query
 query two_edits() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", max_edits: 2))
+    match { $d: Doc, match_terms($d.title, terms("beta", max_edits: 2)) }
     return { $d.slug }
 }
 
@@ -80,8 +77,7 @@ d.slug: String
 
 --- query
 query budget_from_a_parameter($q: String, $n: I64) {
-    match { $d: Doc }
-    where match_terms($d.title, terms($q, max_edits: $n))
+    match { $d: Doc, match_terms($d.title, terms($q, max_edits: $n)) }
     return { $d.slug }
 }
 
@@ -98,8 +94,7 @@ d.slug: String
 
 --- query
 query transposition_is_two_edits_one() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("abcd", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("abcd", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -111,8 +106,7 @@ d.slug: String
 
 --- query
 query transposition_is_two_edits_two() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("abcd", max_edits: 2))
+    match { $d: Doc, match_terms($d.title, terms("abcd", max_edits: 2)) }
     return { $d.slug }
 }
 
@@ -125,8 +119,7 @@ d.slug: String
 
 --- query
 query unicode_scalar_zero() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("cafe"))
+    match { $d: Doc, match_terms($d.title, terms("cafe")) }
     return { $d.slug }
 }
 
@@ -137,8 +130,7 @@ d.slug: String
 
 --- query
 query unicode_scalar_one() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("cafe", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("cafe", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -150,8 +142,7 @@ d.slug: String
 
 --- query
 query every_term_repeated_and_reordered() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("gamma beta beta gamma", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("gamma beta beta gamma", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -164,8 +155,7 @@ d.slug: String
 
 --- query
 query any_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("abcd beta", mode: any, max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("abcd beta", mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -180,8 +170,7 @@ d.slug: String
 
 --- query
 query null_and_token_empty_never_match() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("beta gamma abcd cafe", mode: any, max_edits: 2))
+    match { $d: Doc, not match_terms($d.title, terms("beta gamma abcd cafe", mode: any, max_edits: 2)) }
     return { $d.slug }
 }
 
@@ -195,8 +184,7 @@ d.slug: String
 
 --- query
 query fuzzy_means_two_edits() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", mode: any, max_edits: 2))
+    match { $d: Doc, match_terms($d.title, terms("beta", mode: any, max_edits: 2)) }
     return { $d.slug }
 }
 
@@ -211,8 +199,7 @@ d.slug: String
 
 --- query
 query fuzzy_with_its_budget() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", mode: any, max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("beta", mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -226,8 +213,7 @@ d.slug: String
 
 --- query
 query search_means_any_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("abcd beta", mode: any)) or match_terms($d.title, terms("crème", mode: any))
+    match { $d: Doc, match_terms($d.title, terms("abcd beta", mode: any)) or match_terms($d.title, terms("crème", mode: any)) }
     return { $d.slug }
 }
 
@@ -241,8 +227,7 @@ d.slug: String
 
 --- query
 query budget_out_of_range() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", max_edits: 3))
+    match { $d: Doc, match_terms($d.title, terms("beta", max_edits: 3)) }
     return { $d.slug }
 }
 
@@ -250,8 +235,7 @@ query budget_out_of_range() {
 
 --- query
 query bound_budget_out_of_range($n: I64) {
-    match { $d: Doc }
-    where match_terms($d.title, terms("beta", max_edits: $n))
+    match { $d: Doc, match_terms($d.title, terms("beta", max_edits: $n)) }
     return { $d.slug }
 }
 
@@ -262,8 +246,7 @@ query bound_budget_out_of_range($n: I64) {
 
 --- query
 query no_searchable_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("!!!"))
+    match { $d: Doc, match_terms($d.title, terms("!!!")) }
     return { $d.slug }
 }
 
@@ -271,8 +254,7 @@ query no_searchable_term() {
 
 --- query
 query bound_text_with_no_searchable_term($q: String) {
-    match { $d: Doc }
-    where match_terms($d.title, terms($q, max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms($q, max_edits: 1)) }
     return { $d.slug }
 }
 

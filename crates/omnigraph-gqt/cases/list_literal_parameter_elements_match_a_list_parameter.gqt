@@ -29,8 +29,7 @@ node Person {
 
 --- query
 query parameter_elements($a: I32, $b: I32) {
-    match { $p: Person }
-    where $p.age in [$a, $b]
+    match { $p: Person, $p.age in [$a, $b] }
     return { $p.handle }
 }
 
@@ -46,8 +45,7 @@ p.handle: String
 
 --- query
 query list_parameter($ages: [I32]) {
-    match { $p: Person }
-    where $p.age in $ages
+    match { $p: Person, $p.age in $ages }
     return { $p.handle }
 }
 
@@ -63,8 +61,7 @@ p.handle: String
 
 --- query
 query literals_beside_a_parameter($a: I32) {
-    match { $p: Person }
-    where $p.age in [51, $a, 99]
+    match { $p: Person, $p.age in [51, $a, 99] }
     return { $p.handle }
 }
 
@@ -80,8 +77,7 @@ p.handle: String
 
 --- query
 query a_negative_literal_element($a: I32) {
-    match { $p: Person }
-    where $p.age in [$a, -4]
+    match { $p: Person, $p.age in [$a, -4] }
     return { $p.handle }
 }
 
@@ -97,8 +93,7 @@ p.handle: String
 
 --- query
 query string_elements_not_in($t: String) {
-    match { $p: Person }
-    where not $p.handle in [$t, "di"]
+    match { $p: Person, not $p.handle in [$t, "di"] }
     return { $p.handle }
 }
 
@@ -114,8 +109,7 @@ p.handle: String
 
 --- query
 query a_list_returned($t: String) {
-    match { $p: Person }
-    where $p.handle = "ada"
+    match { $p: Person, $p.handle = "ada" }
     return { $p.handle, [$t, "x", $t] as listed }
 }
 
@@ -131,7 +125,7 @@ listed: [String]
 
 --- mutate
 query tag($h: String, $t: String) {
-    match { $p: Person } where $p.handle = $h
+    match { $p: Person, $p.handle = $h }
     update $p set { tags: [$t, "new"] }
 }
 
@@ -142,8 +136,7 @@ query tag($h: String, $t: String) {
 
 --- query
 query tags_after_the_update() {
-    match { $p: Person }
-    where $p.handle = "di"
+    match { $p: Person, $p.handle = "di" }
     return { $p.tags }
 }
 

@@ -34,18 +34,15 @@ const KEYS: &[&str] = &["a", "b", "c", "d", "e"];
 
 const QUERIES: &str = r#"
 query friends($name: String) {
-    match { $p: Person, $p knows{1,3} $f }
-    where $p.name = $name
+    match { $p: Person, $p knows{1,3} $f, $p.name = $name }
     return { $f.name }
 }
 query related($name: String) {
-    match { $p: Person, $p <knows>{1,3} $f }
-    where $p.name = $name
+    match { $p: Person, $p <knows>{1,3} $f, $p.name = $name }
     return { $f.name }
 }
 query employers($name: String) {
-    match { $p: Person, $p worksAt $c }
-    where $p.name = $name
+    match { $p: Person, $p worksAt $c, $p.name = $name }
     return { $c.name }
 }
 query all_persons() {
@@ -57,8 +54,7 @@ query employed() {
     return { $p.name }
 }
 query unemployed() {
-    match { $p: Person }
-    where not exists { $p worksAt $_ }
+    match { $p: Person, not exists { $p worksAt $_ } }
     return { $p.name }
 }
 "#;
@@ -288,31 +284,31 @@ fn prop_antijoin_partitions_persons() {
 const KEY_SET_SHAPES: &[(&str, &str)] = &[
     (
         "$p: Person",
-        "not exists { $p knows{1,3} $x, $x: Person where $x.name = $nameFORCE }",
+        "not exists { $p knows{1,3} $x, $x: Person, $x.name = $nameFORCE }",
     ),
     (
         "$p: Person",
-        "not exists { $x knows{1,2} $p, $x: Person where $x.name = $nameFORCE }",
+        "not exists { $x knows{1,2} $p, $x: Person, $x.name = $nameFORCE }",
     ),
     (
         "$p: Person",
-        "count { $p <knows>{1,2} $x, $x: Person where $x.name = $nameFORCE } = 1",
+        "count { $p <knows>{1,2} $x, $x: Person, $x.name = $nameFORCE } = 1",
     ),
     (
         "$p: Person",
-        "not exists { $p knows{2,2} $x, $x: Person where $x.name = $nameFORCE }",
+        "not exists { $p knows{2,2} $x, $x: Person, $x.name = $nameFORCE }",
     ),
     (
         "$p: Person",
-        "count { $p $k:knows $x, $x: Person where $x.name = $nameFORCE } = 1",
+        "count { $p $k:knows $x, $x: Person, $x.name = $nameFORCE } = 1",
     ),
     (
         "$p: Person",
-        "not exists { $m: Person, $p knows $m, $p worksAt $c, $c: Company where $c.name = $nameFORCE }",
+        "not exists { $m: Person, $p knows $m, $p worksAt $c, $c: Company, $c.name = $nameFORCE }",
     ),
     (
         "$p: Person, $p knows $q",
-        "not exists { $p worksAt $c, $c: Company where $c.name = $nameFORCE }",
+        "not exists { $p worksAt $c, $c: Company, $c.name = $nameFORCE }",
     ),
 ];
 
@@ -326,7 +322,7 @@ async fn block_run(
     params: &ParamMap,
 ) -> (Vec<String>, omnigraph_planner::AntiJoinStrategy) {
     let query = format!(
-        "query q($name: String) {{ match {{ {outer} }} where {} return {{ $p.name }} }}",
+        "query q($name: String) {{ match {{ {outer}, {} }} return {{ $p.name }} }}",
         block.replace("FORCE", force)
     );
     let executed = db

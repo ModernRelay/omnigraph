@@ -1,6 +1,6 @@
 # issue: none
-# notes: The elements and `where` after a ranking read a block's value and a `let` in
-# notes: place: a `where` comparing an `exists` block's value, and a `let` read after a
+# notes: The elements after a ranking, tests included, read a block's value and a `let` in
+# notes: place: a test comparing an `exists` block's value, and a `let` read after a
 # notes: ranking. Found by the generated engine-equals-reference law
 # notes: (law_engine_reference.rs).
 
@@ -28,9 +28,9 @@ edge Rel0: A -> A
 query q($qv: Vector(3)) {
   match {
     let $pop = { match { $d: A } return { $d } },
-    from nearest($pop, $d.v, $qv, k: 3) as $s
+    from nearest($pop, $d.v, $qv, k: 3) as $s,
+    (exists { $n: A, $d rel0 $n }) = false
   }
-  where (exists { $n: A, $d rel0 $n }) = false
   return { $d.k as k }
 }
 
@@ -50,9 +50,9 @@ query q($qv: Vector(3)) {
     let $pop = { match { $d: A } return { $d } },
     from nearest($pop, $d.v, $qv, k: 3) as $s,
     let $c = count { $n: A, $d rel0 $n },
-    let $x = $d.p0 + 1
+    let $x = $d.p0 + 1,
+    $c = 0 and $x > 1
   }
-  where $c = 0 and $x > 1
   return { $d.k as k, $c as c, $x as x }
 }
 

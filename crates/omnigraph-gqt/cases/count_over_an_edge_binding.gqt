@@ -29,8 +29,7 @@ edge Likes: Person -> Person
 
 --- query
 query edges_of_a() {
-    match { $p: Person, $q: Person, $p $k:knows $q }
-    where $p.handle = "a"
+    match { $p: Person, $q: Person, $p $k:knows $q, $p.handle = "a" }
     return { count($k) as n }
 }
 
@@ -81,8 +80,7 @@ d: I64
 
 --- query
 query knows_two() {
-    match { $p: Person }
-    where count($k) { $q: Person, $p $k:knows $q } > 1
+    match { $p: Person, count($k) { $q: Person, $p $k:knows $q } > 1 }
     return { $p.handle }
 }
 

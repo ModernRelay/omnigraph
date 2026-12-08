@@ -1,5 +1,5 @@
 # issue: none
-# notes: A write group whose `match … where` is more than a filtered scan of its target runs its selection as a read
+# notes: A write group whose `match` is more than a filtered scan of its target runs its selection as a read
 # notes: against the write's snapshot: a traversal deleting an edge binding, an update over a traversal, a `not exists`
 # notes: and a `count {…} > n` block, a `let` and a `from`, assignments that read the row, an insert per selected row
 # notes: with bound endpoint references, and a selection that matches nothing. Two values one statement's rows give one
@@ -49,7 +49,7 @@ edge Mentors: Person -> Person
 
 --- mutate
 query relocate_staff($slug: String) {
-  match { $c: Company, $p worksAt $c } where $c.slug = $slug
+  match { $c: Company, $p worksAt $c, $c.slug = $slug }
   update $p set { city: $c.city }
 }
 
@@ -74,7 +74,7 @@ p.age: I32?
 
 --- mutate
 query unemployed_age() {
-  match { $p: Person } where not exists { $c: Company, $p worksAt $c }
+  match { $p: Person, not exists { $c: Company, $p worksAt $c } }
   update $p set { age: $p.age + 1 }
 }
 
@@ -82,7 +82,7 @@ query unemployed_age() {
 
 --- mutate
 query mentors_move() {
-  match { $p: Person } where count { $m: Person, $p mentors $m } > 1
+  match { $p: Person, count { $m: Person, $p mentors $m } > 1 }
   update $p set { city: null }
 }
 
@@ -90,7 +90,7 @@ query mentors_move() {
 
 --- mutate
 query note_from_let() {
-  match { $p: Person, let $town = concat($p.name, "-town") } where $p.age >= 50
+  match { $p: Person, let $town = concat($p.name, "-town"), $p.age >= 50 }
   update $p set { city: $town }
 }
 
@@ -112,7 +112,7 @@ p.age: I32?
 
 --- mutate
 query mentor_from_a_read() {
-  match { from { match { $p: Person, $c: Company, $p worksAt $c } where $c.slug = "acme" return { $p } }, $x: Person } where $x.name = "di"
+  match { from { match { $p: Person, $c: Company, $p worksAt $c, $c.slug = "acme" } return { $p } }, $x: Person, $x.name = "di" }
   insert Mentors { @src: $x, @dst: $p }
 }
 
@@ -120,7 +120,7 @@ query mentor_from_a_read() {
 
 --- mutate
 query badge_per_row() {
-  match { $p: Person, $p worksAt $c } where $c.slug = "acme"
+  match { $p: Person, $p worksAt $c, $c.slug = "acme" }
   replace Badge { owner: $p.name, label: concat($p.name, "@", $c.slug) }
   replace Badge { owner: $c.slug, label: $c.city }
 }
@@ -154,7 +154,7 @@ p.name: String
 
 --- mutate
 query badge_per_company() {
-  match { $p: Person, $p worksAt $c } where $c.slug = "acme"
+  match { $p: Person, $p worksAt $c, $c.slug = "acme" }
   replace Badge { owner: $c.slug, label: $p.name }
 }
 
@@ -170,7 +170,7 @@ query company_city_from_staff() {
 
 --- mutate
 query second_group_reads_the_first() {
-  match { $p: Person } where $p.name = "ada"
+  match { $p: Person, $p.name = "ada" }
   update $p set { city: "x" }
   match { $q: Person, $q worksAt $c }
   update $c set { city: $q.name }
@@ -180,7 +180,7 @@ query second_group_reads_the_first() {
 
 --- mutate
 query close_nothing() {
-  match { $c: Company, $p $k:worksAt $c } where $c.slug = "none"
+  match { $c: Company, $p $k:worksAt $c, $c.slug = "none" }
   delete $k
 }
 
@@ -188,7 +188,7 @@ query close_nothing() {
 
 --- mutate
 query close_company($slug: String) {
-  match { $c: Company, $p $k:worksAt $c } where $c.slug = $slug
+  match { $c: Company, $p $k:worksAt $c, $c.slug = $slug }
   delete $k
 }
 
@@ -215,7 +215,7 @@ query add_eve() { replace Person { name: "eve", age: 1 } }
 
 --- mutate
 query age_then_move() {
-  match { $p: Person } where $p.age = 1
+  match { $p: Person, $p.age = 1 }
   update $p set { age: 2 }
   update $p set { city: "lima" }
 }
@@ -224,7 +224,7 @@ query age_then_move() {
 
 --- mutate
 query age_insert_then_move() {
-  match { $p: Person } where $p.city = "lima"
+  match { $p: Person, $p.city = "lima" }
   update $p set { age: 3 }
   replace Person { name: "fay", city: "lima" }
   update $p set { city: "quito" }
@@ -233,7 +233,7 @@ query age_insert_then_move() {
 --- expect affected: nodes=3 edges=0
 
 --- query
-query moved() { match { $p: Person } where $p.name = "eve" or $p.name = "fay" return { $p.name, $p.age, $p.city } }
+query moved() { match { $p: Person, $p.name = "eve" or $p.name = "fay" } return { $p.name, $p.age, $p.city } }
 
 --- expect unordered
 {"p.age":3,"p.city":"quito","p.name":"eve"}

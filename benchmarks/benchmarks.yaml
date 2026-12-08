@@ -80,7 +80,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query hot_write() { match { $x: Hot } where $x.key = "hot"  update $x set { value: 1 } }
+      query hot_write() { match { $x: Hot, $x.key = "hot" }  update $x set { value: 1 } }
 - id: hot-table-idle-branches-4-aged
   fixture: fixtures/hot_table_idle_branches_4_aged.gqt
   workload: workloads/hot_table_idle_branches_4_aged.gqt
@@ -88,7 +88,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query hot_write() { match { $x: Hot } where $x.key = "hot"  update $x set { value: 1 } }
+      query hot_write() { match { $x: Hot, $x.key = "hot" }  update $x set { value: 1 } }
 - id: hot-table-idle-branches-4
   fixture: fixtures/hot_table_idle_branches_4.gqt
   workload: workloads/hot_table_idle_branches_4.gqt
@@ -96,7 +96,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query hot_write() { match { $x: Hot } where $x.key = "hot"  update $x set { value: 1 } }
+      query hot_write() { match { $x: Hot, $x.key = "hot" }  update $x set { value: 1 } }
 - id: hot-table-idle-tables-4
   fixture: fixtures/hot_table_idle_tables_4.gqt
   workload: workloads/hot_table_idle_tables_4.gqt
@@ -104,7 +104,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query hot_write() { match { $x: Hot } where $x.key = "hot"  update $x set { value: 1 } }
+      query hot_write() { match { $x: Hot, $x.key = "hot" }  update $x set { value: 1 } }
 - id: identity-lifecycle
   fixture: fixtures/identity_lifecycle.gqt
   workload: workloads/identity_lifecycle.gqt
@@ -112,7 +112,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate branch: feature
-      query new_lifetime_write() { match { $x: Item } where $x.key = "alice"  update $x set { value: 1 } }
+      query new_lifetime_write() { match { $x: Item, $x.key = "alice" }  update $x set { value: 1 } }
 - id: nearest-ranks-updated-embedding
   fixture: fixtures/nearest_ranks_updated_embedding.gqt
   workload: workloads/nearest_ranks_updated_embedding.gqt
@@ -147,7 +147,7 @@ scenarios:
     text: |
       --- mutate
       query update_tables() {
-          match { $x: T0 } where $x.key = "row"
+          match { $x: T0, $x.key = "row" }
           update $x set { value: 1 }
       }
 - id: parallel-tables-2
@@ -158,9 +158,9 @@ scenarios:
     text: |
       --- mutate
       query update_tables() {
-          match { $x: T0 } where $x.key = "row"
+          match { $x: T0, $x.key = "row" }
           update $x set { value: 1 }
-          match { $x: T1 } where $x.key = "row"
+          match { $x: T1, $x.key = "row" }
           update $x set { value: 1 }
       }
 - id: parallel-tables-4
@@ -171,13 +171,13 @@ scenarios:
     text: |
       --- mutate
       query update_tables() {
-          match { $x: T0 } where $x.key = "row"
+          match { $x: T0, $x.key = "row" }
           update $x set { value: 1 }
-          match { $x: T1 } where $x.key = "row"
+          match { $x: T1, $x.key = "row" }
           update $x set { value: 1 }
-          match { $x: T2 } where $x.key = "row"
+          match { $x: T2, $x.key = "row" }
           update $x set { value: 1 }
-          match { $x: T3 } where $x.key = "row"
+          match { $x: T3, $x.key = "row" }
           update $x set { value: 1 }
       }
 - id: repeated-deletion-recreation-branches
@@ -337,7 +337,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: very-long-history-10000-read
   fixture: fixtures/very_long_history_10000.gqt
   workload: workloads/very_long_history_read.gqt
@@ -359,7 +359,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: very-long-history-100000-read
   fixture: fixtures/very_long_history_100000.gqt
   workload: workloads/very_long_history_read.gqt
@@ -381,7 +381,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: very-long-history-32-read
   fixture: fixtures/very_long_history_32.gqt
   workload: workloads/very_long_history_read.gqt
@@ -403,7 +403,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: very-long-history-32-write-unattached
   fixture: fixtures/very_long_history_32.gqt
   workload: workloads/very_long_history_write_unattached.gqt
@@ -411,7 +411,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() as unattached branch { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() as unattached branch { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: unattached-chain-32-write
   fixture: fixtures/unattached_chain_32.gqt
   workload: workloads/very_long_history_write_unattached.gqt
@@ -419,7 +419,7 @@ scenarios:
     ordinal: 1
     text: |
       --- mutate
-      query next_write() as unattached branch { match { $x: HistoryRow } where $x.key = "hot"  update $x set { value: 1 } }
+      query next_write() as unattached branch { match { $x: HistoryRow, $x.key = "hot" }  update $x set { value: 1 } }
 - id: e2e-merge-all-changed
   fixture: fixtures/e2e_merge_all_changed.gqt
   workload: workloads/e2e_merge_all_changed.gqt
@@ -525,7 +525,7 @@ scenarios:
     text: |
       --- query
       query filtered_nearest($q: Vector(4)) {
-          match { let $pop = { match { $d: Doc } where $d.status = "hit" return { $d } }, from nearest($pop, $d.embedding, $q, k: 3) as $distance }
+          match { let $pop = { match { $d: Doc, $d.status = "hit" } return { $d } }, from nearest($pop, $d.embedding, $q, k: 3) as $distance }
           return { $d.slug }
           order { $distance }
           limit 3
@@ -539,7 +539,7 @@ scenarios:
       --- query
       set ann_nprobes = 1;
       query nearest_matching_rows($q: Vector(4)) {
-          match { let $pop = { match { $d: Doc } where $d.n > 3 return { $d } }, from nearest($pop, $d.embedding, $q, k: 3) as $distance }
+          match { let $pop = { match { $d: Doc, $d.n > 3 } return { $d } }, from nearest($pop, $d.embedding, $q, k: 3) as $distance }
           return { $d.slug }
           order { $distance }
           limit 3
@@ -558,8 +558,8 @@ scenarios:
             $c: Chunk,
             $a: Artifact,
             $c chunkOfArtifact $a,
+            match_terms($c.text, terms($q1, mode: any)),
           }
-          where match_terms($c.text, terms($q1, mode: any))
           return { $c.slug }
           order { $score desc }
           limit 1
@@ -587,7 +587,7 @@ scenarios:
     ordinal: 2
     text: |
       --- query
-      query filter() { match { $p: Person } where $p.age >= 90 return { $p.name, $p.age } }
+      query filter() { match { $p: Person, $p.age >= 90 } return { $p.name, $p.age } }
 - id: e2e-query-lookup
   fixture: fixtures/e2e_query_shapes.gqt
   workload: workloads/e2e_query_lookup.gqt
@@ -595,7 +595,7 @@ scenarios:
     ordinal: 2
     text: |
       --- query
-      query lookup() { match { $p: Person } where $p.name = "p000500" return { $p.name, $p.age } }
+      query lookup() { match { $p: Person, $p.name = "p000500" } return { $p.name, $p.age } }
 - id: e2e-query-count
   fixture: fixtures/e2e_query_shapes.gqt
   workload: workloads/e2e_query_count.gqt
@@ -644,7 +644,7 @@ scenarios:
     text: |
       --- query
       query filtered_friends() {
-          match { $p: Person, $p knows $q } where $p.age >= 90
+          match { $p: Person, $p knows $q, $p.age >= 90 }
           return { $p.name, $q.name }
       }
 - id: e2e-query-no-friends
@@ -654,7 +654,7 @@ scenarios:
     ordinal: 2
     text: |
       --- query
-      query no_friends() { match { $p: Person } where not exists { $q: Person, $p knows $q } return { $p.name } }
+      query no_friends() { match { $p: Person, not exists { $q: Person, $p knows $q } } return { $p.name } }
 - id: e2e-query-count-bare
   fixture: fixtures/e2e_query_issues.gqt
   workload: workloads/e2e_query_count_bare.gqt
@@ -690,7 +690,7 @@ scenarios:
     text: |
       --- query
       query destination_search() {
-          match { $p: Person, $p knows $q } where match_terms($q.body, terms("needle", mode: any))
+          match { $p: Person, $p knows $q, match_terms($q.body, terms("needle", mode: any)) }
           return { $q.name }
       }
 - id: e2e-traversal-hop1
@@ -742,8 +742,7 @@ scenarios:
     text: |
       --- query
       query sel($name: String) {
-          match { $a: Person, $a knows{1,2} $b }
-          where $a.name = $name
+          match { $a: Person, $a knows{1,2} $b, $a.name = $name }
           return { $b.name }
       }
 - id: e2e-traversal-selective-indexed
@@ -754,8 +753,7 @@ scenarios:
     text: |
       --- query
       query sel($name: String) {
-          match { $a: Person, $a knows{1,2} $b }
-          where $a.name = $name
+          match { $a: Person, $a knows{1,2} $b, $a.name = $name }
           return { $b.name }
       }
 - id: branch-merge-d50-as-commit

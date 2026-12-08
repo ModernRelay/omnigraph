@@ -138,7 +138,7 @@ scan Doc as $d: sent <= 4
 --- query
 query a_negated_hop($q: Vector(2)) {
     match {
-      let $pop = { match { $d: Doc } where not exists { $t: Doc, $d knows $t } return { $d } },
+      let $pop = { match { $d: Doc, not exists { $t: Doc, $d knows $t } } return { $d } },
       from nearest($pop, $d.embedding, $q, k: 3) as $distance,
     }
     return { $d.slug }

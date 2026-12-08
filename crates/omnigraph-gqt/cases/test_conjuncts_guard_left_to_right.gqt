@@ -1,5 +1,5 @@
 # issue: none
-# notes: `and` and `or` are guards, left to right, and a `where`'s conjuncts
+# notes: `and` and `or` are guards, left to right, and a test's conjuncts
 # notes: filter in written order, each on the rows the ones before it keep. A
 # notes: conjunct that can fail runs on every row the conjuncts before it
 # notes: keep, whatever a later conjunct removes, so `bob` (age `-2147483648`)
@@ -33,8 +33,7 @@ edge Knows: Person -> Person
 
 --- query
 query a_failing_conjunct_written_first_fails() {
-    match { $p: Person }
-    where ($p.age - 4) < 35 and $p.age > 0
+    match { $p: Person, ($p.age - 4) < 35 and $p.age > 0 }
     return { $p.handle }
 }
 
@@ -42,8 +41,7 @@ query a_failing_conjunct_written_first_fails() {
 
 --- query
 query a_guard_written_first_keeps_the_row_out() {
-    match { $p: Person }
-    where $p.age > 0 and ($p.age - 4) < 35
+    match { $p: Person, $p.age > 0 and ($p.age - 4) < 35 }
     return { $p.handle }
 }
 
@@ -56,8 +54,7 @@ p.handle: String
 
 --- query
 query or_evaluates_its_right_side_where_the_left_is_not_true() {
-    match { $p: Person }
-    where $p.handle = "ada" or ($p.age - 4) < 35
+    match { $p: Person, $p.handle = "ada" or ($p.age - 4) < 35 }
     return { $p.handle }
 }
 
@@ -65,8 +62,7 @@ query or_evaluates_its_right_side_where_the_left_is_not_true() {
 
 --- query
 query or_guards_where_the_left_is_true() {
-    match { $p: Person }
-    where $p.handle = "bob" or ($p.age - 4) < 35
+    match { $p: Person, $p.handle = "bob" or ($p.age - 4) < 35 }
     return { $p.handle }
 }
 
@@ -80,8 +76,7 @@ p.handle: String
 
 --- query
 query an_exists_written_first_keeps_the_row_out() {
-    match { $p: Person }
-    where exists { $q: Person, $p knows $q } and ($p.age - 4) < 35
+    match { $p: Person, exists { $q: Person, $p knows $q } and ($p.age - 4) < 35 }
     return { $p.handle }
 }
 
@@ -94,8 +89,7 @@ p.handle: String
 
 --- query
 query a_count_block_written_first_keeps_the_row_out() {
-    match { $p: Person }
-    where count { $q: Person, $p knows $q } >= 1 and ($p.age - 4) < 35 and ($p.age * 2) > 0
+    match { $p: Person, count { $q: Person, $p knows $q } >= 1 and ($p.age - 4) < 35 and ($p.age * 2) > 0 }
     return { $p.handle }
 }
 
@@ -108,8 +102,7 @@ p.handle: String
 
 --- query
 query a_failing_conjunct_before_an_exists_fails() {
-    match { $p: Person }
-    where ($p.age - 4) < 35 and exists { $q: Person, $p knows $q }
+    match { $p: Person, ($p.age - 4) < 35 and exists { $q: Person, $p knows $q } }
     return { $p.handle }
 }
 
@@ -117,8 +110,7 @@ query a_failing_conjunct_before_an_exists_fails() {
 
 --- query
 query a_failing_conjunct_between_two_blocks_runs_after_the_first() {
-    match { $p: Person }
-    where exists { $q: Person, $p knows $q } and ($p.age - 4) < 35 and not exists { $r: Person, $r knows $p where $r.age > 100 }
+    match { $p: Person, exists { $q: Person, $p knows $q } and ($p.age - 4) < 35 and not exists { $r: Person, $r knows $p, $r.age > 100 } }
     return { $p.handle }
 }
 

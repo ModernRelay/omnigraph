@@ -50,7 +50,7 @@ edge RelevantMarket: Deal -> Market {}
 
 --- query
 query per_market($slug: String) {
-    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m } where $p.slug = $slug
+    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m, $p.slug = $slug }
     return { $m.name, count($d) as deals }
     order { count($d) desc }
     limit 25
@@ -69,7 +69,7 @@ deals: I64
 
 --- query
 query top_market($slug: String) {
-    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m } where $p.slug = $slug
+    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m, $p.slug = $slug }
     return { $m.name, count($d) as deals }
     order { count($d) desc }
     limit 1
@@ -87,7 +87,7 @@ deals: I64
 
 --- query
 query smallest_market_unaliased($slug: String) {
-    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m } where $p.slug = $slug
+    match { $p: Person, $d: Deal, $d ledByPerson $p, $d relevantMarket $m, $p.slug = $slug }
     return { $m.name, count($d) }
     order { count($d) }
     limit 1

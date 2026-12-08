@@ -86,15 +86,14 @@ query lookalikes($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude
+    },
     }
     return { $x.slug, count($t) as repos }
 }
@@ -124,16 +123,15 @@ query twice_on_excluded($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and count {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude
-    } >= 2
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude
+    } >= 2,
+    }
     return { $x.slug, count($t) as repos }
 }
 
@@ -160,16 +158,15 @@ query heavy_on_excluded($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and sum($t0.weight) {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude
-    } > 3
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude
+    } > 3,
+    }
     return { $x.slug, count($t) as repos }
 }
 
@@ -197,15 +194,14 @@ query not_through_the_web($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 $e:touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude and $e.via = "web"
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude and $e.via = "web"
+    },
     }
     return { $x.slug, count($t) as repos }
 }
@@ -235,13 +231,12 @@ query never_forked($channel: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $t0: Touchpoint,
-        $t0 touchpointByIdentity $x
-        where $t0.action = "fork"
+        $t0 touchpointByIdentity $x, $t0.action = "fork"
+    },
     }
     return { $x.slug, count($t) as repos }
 }
@@ -271,15 +266,14 @@ query no_heavier_on_excluded($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude and $t0.weight > $t.weight
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude and $t0.weight > $t.weight
+    },
     }
     return { $x.slug, count($t) as repos }
 }
@@ -310,15 +304,14 @@ query lookalikes_by_weight($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude and 10 / $t0.weight > 0
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude and 10 / $t0.weight > 0
+    },
     }
     return { $x.slug, count($t) as repos }
 }

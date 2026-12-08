@@ -28,8 +28,7 @@ node Person {
 
 --- query
 query a_user_alias_shaped_like_an_internal_name_keeps_its_predicate() {
-    match { from { match { $p: Person } return { $p.handle as h, $p.age as __temp_b0 } } }
-    where $__temp_b0 > 30
+    match { from { match { $p: Person } return { $p.handle as h, $p.age as __temp_b0 } }, $__temp_b0 > 30 }
     return { $h }
 }
 
@@ -41,8 +40,7 @@ h: String
 
 --- query
 query a_user_alias_shaped_like_an_anonymous_end_keeps_its_rows() {
-    match { from { match { $p: Person } return { $p.handle as h, $p.age as __anon_1 } } }
-    where $__anon_1 > 30
+    match { from { match { $p: Person } return { $p.handle as h, $p.age as __anon_1 } }, $__anon_1 > 30 }
     return { $h }
     order { $h }
 }

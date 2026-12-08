@@ -26,8 +26,7 @@ node Person {
 
 --- query
 query negative_integers_in_a_list() {
-    match { $p: Person }
-    where $p.age in [-2, 36]
+    match { $p: Person, $p.age in [-2, 36] }
     return { $p.handle }
 }
 
@@ -40,8 +39,7 @@ p.handle: String
 
 --- query
 query negative_floats_in_a_list() {
-    match { $p: Person }
-    where $p.score in [-0.5, 2.0]
+    match { $p: Person, $p.score in [-0.5, 2.0] }
     return { $p.handle }
 }
 
@@ -54,8 +52,7 @@ p.handle: String
 
 --- query
 query a_negative_number_beside_a_bound_one() {
-    match { $p: Person }
-    where $p.age in [-3, -2, -1]
+    match { $p: Person, $p.age in [-3, -2, -1] }
     return { $p.handle, $p.age }
 }
 

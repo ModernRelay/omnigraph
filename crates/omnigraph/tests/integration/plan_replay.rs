@@ -47,7 +47,7 @@ async fn a_fusion_ranks_targets_and_the_selected_edges_after_it_replay_issue_659
     let destinations = query_main(
         &db,
         r#"query destinations() {
-            match { $p: Person } where $p.name != "hub"
+            match { $p: Person, $p.name != "hub" }
             return { $p.name as name, $p.@id as id }
         }"#,
         "destinations",
@@ -438,8 +438,7 @@ const PEOPLE_SEED: &[&str] = &[
 
 const PEOPLE_QUERIES: &str = r#"
 query halved_age() {
-    match { $p: Person, let $part = 100 / ($p.age - 20) }
-    where $p.name = "bob"
+    match { $p: Person, let $part = 100 / ($p.age - 20), $p.name = "bob" }
     return { $p.name, $part }
 }
 query liked() {
@@ -453,7 +452,7 @@ query first_liked() {
     limit 1
 }
 query likes_nothing() {
-    match { $p: Person } where not exists { $d: Doc, $p likes $d }
+    match { $p: Person, not exists { $d: Doc, $p likes $d } }
     return { $p.name }
 }
 query none_ordered() {
@@ -486,7 +485,7 @@ query spread_ages($f: F64) {
 query old_or_liking() {
     match {
         from union(
-            { match { $p: Person } where $p.age > 40 return { $p } },
+            { match { $p: Person, $p.age > 40 } return { $p } },
             { match { $q: Person, $d: Doc, $q likes $d } return { $q as p } }),
     }
     return { $p.name }
@@ -498,7 +497,7 @@ query oldest($k: I64) {
     limit $k
 }
 query liked_d0_or_not() {
-    match { $p: Person, optional { $d: Doc, $p likes $d where $d.title = "d0" } }
+    match { $p: Person, optional { $d: Doc, $p likes $d, $d.title = "d0" } }
     return { $p.name, $d.title }
 }
 query likes_per_person() {
@@ -540,8 +539,8 @@ query window_then_where($q: Vector(4)) {
     match {
       let $pop = { match { $d: Doc, $t: Doc, $d knows $t } return { $d, $t } },
       from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+      $t.slug != "d01",
     }
-    where $t.slug != "d01"
     return { $d.slug }
     order { $d.slug }
 }
@@ -560,8 +559,8 @@ query within($q: Vector(4)) {
     match {
       let $pop = { match { $d: Doc } return { $d } },
       from distance($pop, $d.embedding, $q) as $distance,
+      $distance < 10.0,
     }
-    where $distance < 10.0
     return { $d.slug, $distance }
     order { $distance }
     limit 3
@@ -608,8 +607,7 @@ const CITATION_SEED: &[&str] = &[
 
 const CITATION_QUERIES: &str = r#"
 query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number) and $m.mid != $p.pid
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) and $m.mid != $p.pid }
     return { $m.mid, $p.pid }
     order { $m.mid, $p.pid }
 }
@@ -805,7 +803,7 @@ async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
     let dir = tempfile::tempdir().unwrap();
     let db = docs(&dir).await;
     let query = r#"query two_hops() {
-        match { $a: Doc, $a knows{1,2} $b } where $a.slug = "d00"
+        match { $a: Doc, $a knows{1,2} $b, $a.slug = "d00" }
         return { $b.slug }
     }"#;
     let run = db
@@ -2402,8 +2400,7 @@ async fn a_defaulted_parameter_replays_from_the_value_table() {
     let db = people(&dir).await;
     let source = r#"
 query older($min: I64 = 35) {
-    match { $p: Person }
-    where $p.age > $min
+    match { $p: Person, $p.age > $min }
     return { $p.name }
     order { $p.name }
 }
@@ -2638,7 +2635,7 @@ async fn sibling_detached_edge_pins_refuse_traversal_plan_replay() {
 #[tokio::test]
 async fn an_exact_subset_member_replays_only_with_its_derivation() {
     const SOURCE: &str = r#"query elders($min: I64) {
-    match { $p: Person } where $p.age >= $min
+    match { $p: Person, $p.age >= $min }
     return { $p.name, $p.age as age }
     order { $p.age desc }
     limit 2
@@ -2733,7 +2730,7 @@ async fn an_envelope_of_another_version_asks_for_the_query_again() {
 #[tokio::test]
 async fn an_exact_bm25_replays_over_a_partially_indexed_property() {
     const SOURCE: &str = r#"query recent($t: String) {
-    match { let $pop = { match { $d: Doc } where $d.year >= 2000 return { $d } }, from bm25($pop, $d.text, $t) as $score }
+    match { let $pop = { match { $d: Doc, $d.year >= 2000 } return { $d } }, from bm25($pop, $d.text, $t) as $score }
     return { $d.slug, $score as score }
     order { $score desc }
 }"#;
@@ -2922,15 +2919,15 @@ async fn saved_property_leaf_types_refuse_drift_before_pushdown_or_empty_input()
     let db = people(&dir).await;
     let queries = r#"
 query pushed() {
-    match { $p: Person } where $p.age > 35
+    match { $p: Person, $p.age > 35 }
     return { $p.name }
 }
 query no_matches() {
-    match { $p: Person } where $p.age > 100
+    match { $p: Person, $p.age > 100 }
     return { $p.name }
 }
 query skipped() {
-    match { $p: Person } where $p.age > 35
+    match { $p: Person, $p.age > 35 }
     return { $p.name }
     limit 0
 }
@@ -3036,7 +3033,7 @@ async fn saved_count_variable_types_refuse_drift_with_metadata_or_empty_aggregat
     let dir = tempfile::tempdir().unwrap();
     let db = people(&dir).await;
     let empty = r#"query empty_count() {
-        match { $p: Person } where $p.age > 100
+        match { $p: Person, $p.age > 100 }
         return { count($p) as n }
     }"#;
     for (source, name, kind) in [
@@ -3163,7 +3160,7 @@ async fn saved_temporal_params_keep_fresh_shape_refusals_on_empty_input() {
     ] {
         for predicate in ["$p.age > 0", "$p.age > 100"] {
             let source = format!(
-                "query temporal($values: {type_name}) {{ match {{ $p: Person }} where {predicate} return {{ $values as values }} }}"
+                "query temporal($values: {type_name}) {{ match {{ $p: Person, {predicate} }} return {{ $values as values }} }}"
             );
             let params = ParamMap::from([("values".into(), Literal::List(vec![valid.clone()]))]);
             let run = db

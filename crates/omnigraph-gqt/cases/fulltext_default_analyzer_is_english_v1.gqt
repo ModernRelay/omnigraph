@@ -31,8 +31,7 @@ node Doc {
 
 --- query
 query hits($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
 }
 
@@ -46,8 +45,7 @@ d.slug: String
 
 --- query
 query hits($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
 }
 
@@ -62,8 +60,7 @@ d.slug: String
 
 --- query
 query hits($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
 }
 
@@ -78,8 +75,7 @@ d.slug: String
 
 --- query
 query edits($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any, max_edits: 1))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -95,8 +91,7 @@ d.slug: String
 
 --- query
 query same_as_declared($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any)) != match_terms($d.english, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) != match_terms($d.english, terms($q, mode: any)) }
     return { $d.slug }
 }
 

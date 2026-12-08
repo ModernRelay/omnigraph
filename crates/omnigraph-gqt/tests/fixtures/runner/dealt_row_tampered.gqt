@@ -21,7 +21,7 @@ writer x1: load generate: v1 seed: 42 mode: insert
       columns:
         slug: {kind: key, prefix: cw-, width: 3}
         n: {kind: ordinal, start: 100, step: 1}
-tamper: query drop_dealt() { match { $x: Chunk } where $x.slug = "cw-000" delete $x }
+tamper: query drop_dealt() { match { $x: Chunk, $x.slug = "cw-000" } delete $x }
 --- expect
 writer: ok
 tamper: ok

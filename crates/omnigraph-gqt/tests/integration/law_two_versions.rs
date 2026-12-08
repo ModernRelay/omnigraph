@@ -417,8 +417,8 @@ fn gq_2(schema: &GenSchema, read: &Read) -> String {
     )
 }
 
-/// GQ 3: the pattern in `match`, the filters and the negated pattern
-/// in `where`, joined by `and` in written order.
+/// GQ 3: the pattern in `match`, then the filters and the negated pattern
+/// as tests in the same list, in written order.
 fn gq_3(schema: &GenSchema, read: &Read) -> String {
     let mut elements: Vec<String> = read
         .bindings
@@ -437,10 +437,9 @@ fn gq_3(schema: &GenSchema, read: &Read) -> String {
             n.fresh
         ));
     }
+    // The filters are tests, the last elements of the list.
+    elements.extend(conjuncts);
     let mut s = format!("query q() {{\n  match {{ {} }}\n", elements.join(", "));
-    if !conjuncts.is_empty() {
-        let _ = writeln!(s, "  where {}", conjuncts.join(" and "));
-    }
     s.push_str(&tail(read, true));
     s.push_str("}\n");
     s

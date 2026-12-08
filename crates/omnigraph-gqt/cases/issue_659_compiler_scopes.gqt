@@ -1,7 +1,7 @@
 # issue: 659
 # red_on: 7f1233bb
 # notes: Endpoint declarations belong to their lexical block; checked nested directions and anonymous endpoints survive lowering.
-# notes: A block in `where` correlates on every element's names (section 3), so a block whose variable must stay its own names a variable no element binds.
+# notes: A block written as a test correlates on the names bound before it (section 3), so a block whose variable must stay its own names a variable no element before it binds.
 # notes: A `let` sees only the elements before it (section 3, "Scope and correlation"): a name an element binds after it is not
 # notes: correlated, and the `let`'s block binds its own (`future_outer_*`, GQ 2's blocks written before that element).
 
@@ -31,7 +31,7 @@ edge Likes: Person -> Person
 
 --- query
 query later_endpoint_declaration() {
-    match { $c $e:(worksAt | employs) $p, $c: Company } where $c.name = "acme"
+    match { $c $e:(worksAt | employs) $p, $c: Company, $c.name = "acme" }
     return { $p.name as person, $e.@type as kind }
 }
 --- expect unordered
@@ -44,7 +44,7 @@ kind: String
 
 --- query
 query permuted_members() {
-    match { $c $e:(employs | worksAt) $p, $c: Company } where $c.name = "acme"
+    match { $c $e:(employs | worksAt) $p, $c: Company, $c.name = "acme" }
     return { $p.name as person, $e.@type as kind }
 }
 --- expect unordered
@@ -57,7 +57,7 @@ kind: String
 
 --- query
 query later_wildcard_declarations() {
-    match { $c $e:* $p, $c: Company, $p: Person } where $c.name = "acme"
+    match { $c $e:* $p, $c: Company, $p: Person, $c.name = "acme" }
     return { $p.name as person, $e.@type as kind }
 }
 --- expect unordered
@@ -70,7 +70,7 @@ kind: String
 
 --- query
 query later_inner_declaration() {
-    match { $c: Company } where exists { $c * $p, $p: Person }
+    match { $c: Company, exists { $c * $p, $p: Person } }
     return { $c.name as company }
 }
 --- expect unordered
@@ -81,7 +81,7 @@ company: String
 
 --- query
 query anonymous_destination_is_independent() {
-    match { $_: Company, $p: Person, $p knows $_ } where $_.name = "idle" and $p.name = "p"
+    match { $_: Company, $p: Person, $p knows $_, $_.name = "idle" and $p.name = "p" }
     return { $p.name as person }
 }
 --- expect unordered
@@ -92,7 +92,7 @@ person: String
 
 --- query
 query anonymous_source_is_independent() {
-    match { $_: Company, $p: Person, $_ knows $p } where $_.name = "idle" and $p.name = "x"
+    match { $_: Company, $p: Person, $_ knows $p, $_.name = "idle" and $p.name = "x" }
     return { $p.name as person }
 }
 --- expect unordered
@@ -103,7 +103,7 @@ person: String
 
 --- query
 query named_reverse_not() {
-    match { $c: Company } where not exists { $p: Person, $p worksAt $c }
+    match { $c: Company, not exists { $p: Person, $p worksAt $c } }
     return { $c.name as company }
 }
 --- expect unordered
@@ -114,7 +114,7 @@ company: String
 
 --- query
 query named_reverse_exists() {
-    match { $c: Company } where exists { $p: Person, $p worksAt $c }
+    match { $c: Company, exists { $p: Person, $p worksAt $c } }
     return { $c.name as company }
 }
 --- expect unordered
@@ -125,7 +125,7 @@ company: String
 
 --- query
 query named_reverse_count() {
-    match { $c: Company } where count { $p: Person, $p worksAt $c } > 0
+    match { $c: Company, count { $p: Person, $p worksAt $c } > 0 }
     return { $c.name as company }
 }
 --- expect unordered
@@ -136,7 +136,7 @@ company: String
 
 --- query
 query named_child_string_argument() {
-    match { $p: Person } where count(contains($f.name, "x")) { $f: Person, $p knows $f } > 0
+    match { $p: Person, count(contains($f.name, "x")) { $f: Person, $p knows $f } > 0 }
     return { $p.name as person }
 }
 --- expect unordered
@@ -171,7 +171,7 @@ p.name: String
 
 --- query
 query nested_unanchored() {
-    match { $p: Person } where not exists { $x: Person, $y: Person, $x knows $y where $p.name = "p" }
+    match { $p: Person, not exists { $x: Person, $y: Person, $x knows $y, $p.name = "p" } }
     return { $p.name }
 }
 --- expect unordered
@@ -182,14 +182,14 @@ p.name: String
 
 --- query
 query child_declaration_does_not_escape() {
-    match { $c: Company, $c * $p } where exists { $c worksAt $p, $p: Person }
+    match { $c: Company, $c * $p, exists { $c worksAt $p, $p: Person } }
     return { $c.name }
 }
 --- expect error: requires explicitly declared source and destination node bindings
 
 --- query
 query reverse_expand_selection() {
-    match { $c: Company, $p: Person, $p $e:(worksAt | employs) $c } where $c.name = "acme"
+    match { $c: Company, $p: Person, $p $e:(worksAt | employs) $c, $c.name = "acme" }
     return { $p.name as person, $e.@type as kind }
 }
 --- expect unordered
@@ -202,7 +202,7 @@ kind: String
 
 --- query
 query cycle_closing_selection() {
-    match { $p: Person, $p (knows | likes) $f, $f (knows | likes) $p } where $p.name = "p"
+    match { $p: Person, $p (knows | likes) $f, $f (knows | likes) $p, $p.name = "p" }
     return { $f.name as person }
 }
 --- expect unordered
@@ -212,7 +212,7 @@ person: String
 
 --- query
 query named_type_values() {
-    match { $p: Person, $p $e:knows $f } where $e.@type = "Knows"
+    match { $p: Person, $p $e:knows $f, $e.@type = "Knows" }
     return { $e.@type as kind, $f.name as person }
     order { $e.@type }
 }
@@ -239,8 +239,7 @@ query cross_type_same_variable() {
 
 --- query
 query future_outer_name_is_not_correlated() {
-    match { $p: Person, let $knows = exists { $x: Person, $p knows $x }, $x: Company }
-    where $p.name = "p" and $knows and $x.name = "idle"
+    match { $p: Person, let $knows = exists { $x: Person, $p knows $x }, $x: Company, $p.name = "p" and $knows and $x.name = "idle" }
     return { $p.name as person, $x.name as company }
 }
 --- expect unordered
@@ -252,8 +251,7 @@ company: String
 
 --- query
 query future_outer_name_not_block() {
-    match { $p: Person, let $knows = exists { $x: Person, $p knows $x }, $x: Company }
-    where not $knows and $x.name = "idle"
+    match { $p: Person, let $knows = exists { $x: Person, $p knows $x }, $x: Company, not $knows and $x.name = "idle" }
     return { $p.name as person, $x.name as company }
 }
 --- expect unordered
@@ -286,8 +284,7 @@ query undeclared_mixed_orientation_reverse_member_first() {
 
 --- query
 query block_local_selected_edge_does_not_capture_the_outer_edge() {
-    match { $p: Person, $p $e:(knows | likes) $f }
-    where exists { $x: Person, $p $k:(knows | likes) $x where $k.@type = "Knows" }
+    match { $p: Person, $p $e:(knows | likes) $f, exists { $x: Person, $p $k:(knows | likes) $x, $k.@type = "Knows" } }
     return { $p.name as person, $e.@type as kind, $e.@id as id }
 }
 --- expect unordered
@@ -300,8 +297,7 @@ id: String
 
 --- query
 query block_local_named_edge_does_not_capture_the_outer_edge() {
-    match { $p: Person, $p $e:knows $f }
-    where exists { $x: Person, $p $k:knows $x }
+    match { $p: Person, $p $e:knows $f, exists { $x: Person, $p $k:knows $x } }
     return { $p.name as person, $e.@id as id }
 }
 --- expect unordered
@@ -312,9 +308,8 @@ id: String
 
 --- query
 query block_local_node_does_not_capture_the_outer_node() {
-    match { $p: Person, $x: Company }
-    where ($p.name = "p" and exists { $k: Person, $p knows $k })
-      and $x.name = "idle"
+    match { $p: Person, $x: Company, ($p.name = "p" and exists { $k: Person, $p knows $k })
+      and $x.name = "idle" }
     return { $p.name as person, $x.name as company }
 }
 --- expect unordered
@@ -325,15 +320,13 @@ company: String
 
 --- query
 query nested_local_names_remain_independent() {
-    match { $p: Person, $x: Company }
-    where count($c.name) {
-        $c: Company
-        where $p.name = "p"
-          and exists { $k: Person, $p knows $k where $k.name = "x" }
+    match { $p: Person, $x: Company, count($c.name) {
+        $c: Company, $p.name = "p"
+          and exists { $k: Person, $p knows $k, $k.name = "x" }
           and $c.name = "acme"
-          and exists { $q: Person, $q worksAt $c where $q.name = "p" }
+          and exists { $q: Person, $q worksAt $c, $q.name = "p" }
     } = 1
-      and $x.name = "idle"
+      and $x.name = "idle" }
     return { $p.name as person, $x.name as company }
 }
 --- expect unordered
@@ -344,10 +337,9 @@ company: String
 
 --- query
 query sibling_inner_names_keep_distinct_types() {
-    match { $p: Person }
-    where $p.name = "p"
-      and exists { $x: Person, $p knows $x where $x.value is null }
-      and exists { $x: Company, $p worksAt $x where $x.value is null }
+    match { $p: Person, $p.name = "p"
+      and exists { $x: Person, $p knows $x, $x.value is null }
+      and exists { $x: Company, $p worksAt $x, $x.value is null } }
     return { $p.name as person }
 }
 --- expect unordered

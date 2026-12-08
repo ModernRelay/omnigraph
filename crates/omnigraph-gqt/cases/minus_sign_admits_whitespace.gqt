@@ -38,7 +38,7 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 
 --- seed
 {"type":"Person","data":{"handle":"ada","name":"Ada","age":36}}
@@ -47,8 +47,7 @@ edge In: Doc -> Collection
 
 --- query
 query q($floor: I32 = - 3) {
-    match { $p: Person }
-    where - $p.age in [- 36, - 1] and - $p.age < $floor
+    match { $p: Person, - $p.age in [- 36, - 1] and - $p.age < $floor }
     return { $p.name, - $p.age as negated }
 }
 

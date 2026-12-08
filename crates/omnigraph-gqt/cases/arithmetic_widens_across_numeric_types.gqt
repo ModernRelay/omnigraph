@@ -42,8 +42,7 @@ node Doc {
 
 --- query
 query mixed_widths() {
-    match { $p: Person }
-    where $p.handle != "p2"
+    match { $p: Person, $p.handle != "p2" }
     return {
         $p.handle,
         $p.age + $p.karma as int_wide,
@@ -69,8 +68,7 @@ truncated: I64?
 
 --- query
 query overflow_at_the_widened_type() {
-    match { $p: Person }
-    where $p.handle = "p2"
+    match { $p: Person, $p.handle = "p2" }
     return { $p.age + $p.karma as x }
 }
 
@@ -78,8 +76,7 @@ query overflow_at_the_widened_type() {
 
 --- query
 query negative_literals() {
-    match { $p: Person }
-    where $p.handle = "p1"
+    match { $p: Person, $p.handle = "p1" }
     return {
         $p.age - -3 as minus_negative,
         $p.age + (-3) as plus_negative,
@@ -105,8 +102,7 @@ computed: I64?
 
 --- query
 query a_negative_literal_overflows_at_i32() {
-    match { $p: Person }
-    where $p.handle = "p1"
+    match { $p: Person, $p.handle = "p1" }
     return { $p.age * -100000000 as x }
 }
 
@@ -114,8 +110,7 @@ query a_negative_literal_overflows_at_i32() {
 
 --- query
 query float32_with_a_float_literal() {
-    match { $d: Doc }
-    where $d.rating * 1.5 <= 4.0
+    match { $d: Doc, $d.rating * 1.5 <= 4.0 }
     return { $d.slug, $d.rating * 1.5 as scaled }
 }
 
@@ -128,8 +123,7 @@ scaled: F64?
 
 --- query
 query conditional_rows_widen_their_arguments() {
-    match { $p: Person }
-    where $p.handle != "p2"
+    match { $p: Person, $p.handle != "p2" }
     return {
         $p.handle,
         coalesce($p.age, -1) as age_or_negative,
@@ -153,8 +147,7 @@ chosen: I64?
 
 --- query
 query coalesce_widens_a_division_it_never_evaluates() {
-    match { $p: Person }
-    where $p.handle = "p1"
+    match { $p: Person, $p.handle = "p1" }
     return { coalesce($p.age, 1 / 0) as x }
 }
 
@@ -166,8 +159,7 @@ x: I64
 
 --- query
 query coalesce_evaluates_the_division_where_the_value_is_null() {
-    match { $p: Person }
-    where $p.handle = "p3"
+    match { $p: Person, $p.handle = "p3" }
     return { coalesce($p.age, 1 / 0) as x }
 }
 
@@ -175,8 +167,7 @@ query coalesce_evaluates_the_division_where_the_value_is_null() {
 
 --- query
 query a_null_dividend_over_a_zero_divisor_is_null($z: I32) {
-    match { $p: Person }
-    where $p.handle = "p3"
+    match { $p: Person, $p.handle = "p3" }
     return { $p.handle, $p.age / $z as quotient, $p.age % $z as remainder }
 }
 

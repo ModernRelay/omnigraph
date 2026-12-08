@@ -169,7 +169,7 @@ tables:
 --- mutate
 set write_max_bytes = 2048;
 query retitle_apart() {
-    match { $x: Apart } where $x.slug = "row000"
+    match { $x: Apart, $x.slug = "row000" }
     update $x set { title: "new" }
 }
 
@@ -178,7 +178,7 @@ query retitle_apart() {
 --- mutate
 set write_max_bytes = 2048;
 query retitle_shared() {
-    match { $x: Shared } where $x.slug = "row000"
+    match { $x: Shared, $x.slug = "row000" }
     update $x set { title: "new" }
 }
 
@@ -187,7 +187,7 @@ query retitle_shared() {
 --- mutate
 set write_max_bytes = 2048;
 query retitle_apart_doc_carrying_its_blob() {
-    match { $x: ApartDoc } where $x.slug = "row000"
+    match { $x: ApartDoc, $x.slug = "row000" }
     update $x set { title: "new" }
 }
 
@@ -196,7 +196,7 @@ query retitle_apart_doc_carrying_its_blob() {
 --- mutate
 set write_max_bytes = 2048;
 query retitle_shared_doc_carrying_its_blob() {
-    match { $x: SharedDoc } where $x.slug = "row000"
+    match { $x: SharedDoc, $x.slug = "row000" }
     update $x set { title: "new" }
 }
 
@@ -205,7 +205,7 @@ query retitle_shared_doc_carrying_its_blob() {
 --- mutate
 set write_max_bytes = 2048;
 query clear_apart_doc($c: Blob?) {
-    match { $x: ApartDocCleared } where $x.slug = "row000"
+    match { $x: ApartDocCleared, $x.slug = "row000" }
     update $x set { content: $c, title: "cleared" }
 }
 
@@ -217,7 +217,7 @@ query clear_apart_doc($c: Blob?) {
 --- mutate
 set write_max_bytes = 2048;
 query clear_shared_doc($c: Blob?) {
-    match { $x: SharedDocCleared } where $x.slug = "row000"
+    match { $x: SharedDocCleared, $x.slug = "row000" }
     update $x set { content: $c, title: "cleared" }
 }
 
@@ -229,9 +229,9 @@ query clear_shared_doc($c: Blob?) {
 --- mutate
 set write_max_bytes = 2048;
 query retitle_apart_doc_in_two_statements() {
-    match { $x: ApartDocTwice } where $x.slug = "row000"
+    match { $x: ApartDocTwice, $x.slug = "row000" }
     update $x set { title: "twice" }
-    match { $n: Shared } where $n.slug = "nobody"
+    match { $n: Shared, $n.slug = "nobody" }
     replace ApartDocTwice { slug: "never", title: "never" }
 }
 
@@ -240,9 +240,9 @@ query retitle_apart_doc_in_two_statements() {
 --- mutate
 set write_max_bytes = 2048;
 query retitle_shared_doc_in_two_statements() {
-    match { $x: SharedDocTwice } where $x.slug = "row000"
+    match { $x: SharedDocTwice, $x.slug = "row000" }
     update $x set { title: "twice" }
-    match { $n: Shared } where $n.slug = "nobody"
+    match { $n: Shared, $n.slug = "nobody" }
     replace SharedDocTwice { slug: "never", title: "never" }
 }
 
@@ -250,8 +250,7 @@ query retitle_shared_doc_in_two_statements() {
 
 --- query
 query titles_after_updates() {
-    match { $s: Shared, $a: Apart }
-    where $s.slug = "row000" and $a.slug = "row000"
+    match { $s: Shared, $a: Apart, $s.slug = "row000" and $a.slug = "row000" }
     return { $s.title, $a.title }
 }
 
@@ -271,13 +270,13 @@ query doc_titles_after_updates() {
         $ac: ApartDocCleared,
         $st: SharedDocTwice,
         $at: ApartDocTwice,
-    }
-    where $s.slug = "row000"
+        $s.slug = "row000"
       and $a.slug = "row000"
       and $sc.slug = "row000"
       and $ac.slug = "row000"
       and $st.slug = "row000"
-      and $at.slug = "row000"
+      and $at.slug = "row000",
+    }
     return { $s.title, $a.title, $sc.title, $ac.title, $st.title, $at.title }
 }
 

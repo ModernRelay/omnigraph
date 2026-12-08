@@ -22,7 +22,7 @@ node Job {
 
 --- query
 query jobs_with_a_real_operator() {
-    match { $j: Job, let $os = { match { $o: @Operator } return { $o } }, from $os } where $j.uses = $o.name
+    match { $j: Job, let $os = { match { $o: @Operator } return { $o } }, from $os, $j.uses = $o.name }
     return { $j.name, $o.inputs }
     order { $j.name }
 }
@@ -39,8 +39,7 @@ o.inputs: [I64]
 
 --- query
 query jobs_naming_no_operator() {
-    match { $j: Job }
-    where not exists { $o: @Operator where $o.name = $j.uses }
+    match { $j: Job, not exists { $o: @Operator, $o.name = $j.uses } }
     return { $j.name }
 }
 
@@ -54,7 +53,7 @@ j.name: String
 
 --- mutate
 query rename_scan() {
-    match { $x: @Operator } where $x.name = "Scan"
+    match { $x: @Operator, $x.name = "Scan" }
     update $x set { name: "Read" }
 }
 
@@ -69,7 +68,7 @@ query add_operator() {
 
 --- query
 query search_operators($q: String) {
-    match { $o: @Operator } where match_terms($o.name, terms($q, mode: any))
+    match { $o: @Operator, match_terms($o.name, terms($q, mode: any)) }
     return { $o.name }
 }
 

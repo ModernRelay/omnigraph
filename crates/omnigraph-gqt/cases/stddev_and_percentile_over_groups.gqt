@@ -96,8 +96,7 @@ amount_p30: F64?
 
 --- query
 query no_rows_no_keys() {
-    match { $s: Sale }
-    where $s.id = "none"
+    match { $s: Sale, $s.id = "none" }
     return { stddev($s.small) as sd, percentile($s.amount, 0.5) as median, count($s) as n }
 }
 
@@ -111,8 +110,7 @@ n: I64
 
 --- query
 query no_rows_with_keys() {
-    match { $s: Sale }
-    where $s.id = "none"
+    match { $s: Sale, $s.id = "none" }
     return { $s.region as region, stddev($s.small) as sd, percentile($s.amount, 0.5) as median }
 }
 

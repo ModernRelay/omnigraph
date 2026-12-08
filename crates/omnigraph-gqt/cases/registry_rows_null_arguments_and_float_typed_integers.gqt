@@ -50,7 +50,7 @@ rd: F64?
 
 --- query
 query float_typed_integers() {
-  match { $p: P } where $p.k = "a"
+  match { $p: P, $p.k = "a" }
   return { abs(cast(0, F64)) as a, floor(cast(-3, F64)) as f, cast(cast(3, F64), String) as s, round(cast(2, F64), digits: 1) as rd }
 }
 
@@ -65,7 +65,7 @@ rd: F64
 
 --- query
 query zero_to_a_negative_power($z: F64) {
-  match { $p: P } where $p.k = "a"
+  match { $p: P, $p.k = "a" }
   return { power($z, (-1)) as x }
 }
 

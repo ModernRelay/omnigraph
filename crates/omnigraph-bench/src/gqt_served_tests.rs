@@ -212,7 +212,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     );
     for (suffix, refusal) in [
         (
-            "\n--- mutate\nquery write() { match { $x: Person } where $x.name = \"added\"  delete $x }\n--- expect affected: nodes=0 edges=0\n".to_string(),
+            "\n--- mutate\nquery write() { match { $x: Person, $x.name = \"added\" }  delete $x }\n--- expect affected: nodes=0 edges=0\n".to_string(),
             "step 5 (mutate) advances a branch head; reset:none admits a served write only as an unpublished commit",
         ),
         (
@@ -1507,7 +1507,7 @@ val: I64
 #[test]
 fn served_admission_rejects_loop_writes_and_wrong_environment() {
     let p = served_plan("e2e-query-count");
-    let suffix = "\n--- loop $i 0 2\n--- mutate\nquery write() { match { $x: Person } where $x.name = \"added\"  delete $x }\n--- expect affected: nodes=0 edges=0\n--- endloop\n";
+    let suffix = "\n--- loop $i 0 2\n--- mutate\nquery write() { match { $x: Person, $x.name = \"added\" }  delete $x }\n--- expect affected: nodes=0 edges=0\n--- endloop\n";
     let text = format!("{}{suffix}", p.queries.text);
     let parsed = omnigraph_gqt_core::parse_case("served_loop_write", &text).unwrap();
     let error = admit_target_queries(

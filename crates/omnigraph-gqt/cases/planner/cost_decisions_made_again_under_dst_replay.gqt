@@ -67,8 +67,7 @@ edge Cites: Doc -> Doc
 
 --- query
 query hop_once() {
-    match { $a: Doc, $a cites $b, $b: Doc }
-    where $a.rank > 19
+    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
     return { $a.slug, $b.slug }
 }
 

@@ -4,8 +4,8 @@ query suite_series($suite: String) {
         $u groups $s,
         $r ran $s,
         $r built $c,
+        $u.name = $suite,
     }
-    where $u.name = $suite
     return {
         $s.name as scenario,
         $c.sha as commit,

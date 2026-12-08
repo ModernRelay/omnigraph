@@ -30,8 +30,7 @@ node Passage {
 
 --- query
 query found_numbers() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) }
     return { $m.mid, $p, $p.embedding }
 }
 

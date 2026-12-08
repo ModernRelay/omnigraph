@@ -93,8 +93,7 @@ hash join $b
 
 --- query
 query first_citation() {
-    match { $a: Doc, $a cites $b }
-    where $a.slug = "d02"
+    match { $a: Doc, $a cites $b, $a.slug = "d02" }
     return { $b.body }
     limit 1
 }
@@ -151,7 +150,7 @@ not pass late_materialization
 
 --- query
 query one_body() {
-    match { $d: Doc } where $d.slug = "d03"
+    match { $d: Doc, $d.slug = "d03" }
     return { $d.body }
     limit 1
 }

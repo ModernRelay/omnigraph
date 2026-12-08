@@ -36,7 +36,7 @@ branch create s from b
 
 --- mutate branch: s
 query set_bob_on_s_once() {
-    match { $x: Person } where $x.name = "bob"
+    match { $x: Person, $x.name = "bob" }
     update $x set { age: 1 }
 }
 
@@ -44,7 +44,7 @@ query set_bob_on_s_once() {
 
 --- mutate branch: b
 query diverge_target() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 1 }
 }
 
@@ -58,7 +58,7 @@ branch merge s into b
 --- loop $i 1 5
 --- mutate branch: b
 query bump_alice($n: I32) {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: $n }
 }
 --- params
@@ -70,7 +70,7 @@ query bump_alice($n: I32) {
 
 --- mutate branch: s
 query set_bob_on_s_twice() {
-    match { $x: Person } where $x.name = "bob"
+    match { $x: Person, $x.name = "bob" }
     update $x set { age: 2 }
 }
 

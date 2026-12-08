@@ -88,8 +88,7 @@ edge Links: Source -> Doc
 
 --- query
 query one_destination_search() {
-    match { $s: Source, $s links $d }
-    where match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, match_terms($d.body, terms("needle", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered
@@ -103,8 +102,7 @@ scan Doc as $d: no filter
 
 --- query
 query two_destination_searches() {
-    match { $s: Source, $s links $d }
-    where match_terms($d.body, terms("needle", mode: any)) and match_terms($d.summary, terms("beacon", mode: any))
+    match { $s: Source, $s links $d, match_terms($d.body, terms("needle", mode: any)) and match_terms($d.summary, terms("beacon", mode: any)) }
     return { $d.slug }
 }
 --- expect unordered

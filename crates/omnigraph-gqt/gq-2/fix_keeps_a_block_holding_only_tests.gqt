@@ -1,8 +1,9 @@
 # issue: none
 # notes: GQ 2 text whose blocks hold only filters, or only re-mention the outer binding: each block tests the
-# notes: row it is written on. `lint --fix` writes the scalar the block folds to (`exists` to `coalesce(φ, false)`,
-# notes: `count` to `if(…, 1, 0)`, `sum` to the value as `F64`), and its rewrite answers as GQ 2 did. The hand
-# notes: rewrite is crates/omnigraph-gqt/cases/fix_folds_a_block_holding_only_filters.gqt.
+# notes: row it is written on. A block of tests alone is a GQ 3 element list, kept as written with its commas;
+# notes: a block that re-mentions the outer binding is refused (`T68`), and `lint --fix` writes the scalar it folds
+# notes: to (`count` to `if(…, 1, 0)`). Each rewrite answers as GQ 2 did. The hand
+# notes: rewrite is crates/omnigraph-gqt/cases/fix_keeps_a_block_holding_only_tests.gqt.
 
 --- runner
 timeout_ms: 10000

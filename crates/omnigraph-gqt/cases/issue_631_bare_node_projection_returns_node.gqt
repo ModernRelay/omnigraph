@@ -38,8 +38,7 @@ result columns [p: Person]
 
 --- query
 query friend_of_alice() {
-    match { $p: Person, $p knows $f }
-    where $p.name = "alice"
+    match { $p: Person, $p knows $f, $p.name = "alice" }
     return { $p.name, $f }
 }
 

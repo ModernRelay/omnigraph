@@ -32,9 +32,8 @@ edge Knows: Person -> Person
 
 --- query
 query known_in_one_block_employed_in_another() {
-    match { $p: Person }
-    where exists { $q: Person, $p $e:knows $q where $e.@type = "Knows" }
-      and exists { $c: Company, $p $e:worksAt $c where $e.@type = "WorksAt" }
+    match { $p: Person, exists { $q: Person, $p $e:knows $q, $e.@type = "Knows" }
+      and exists { $c: Company, $p $e:worksAt $c, $e.@type = "WorksAt" } }
     return { $p.handle }
 }
 
@@ -61,9 +60,9 @@ kind: String?
 
 --- mutate
 query drop_both() {
-    match { $p: Person, $q: Person, $p $e:knows $q } where $e.@type = "Knows"
+    match { $p: Person, $q: Person, $p $e:knows $q, $e.@type = "Knows" }
     delete $e
-    match { $p: Person, $c: Company, $p $e:worksAt $c } where $e.@type = "WorksAt"
+    match { $p: Person, $c: Company, $p $e:worksAt $c, $e.@type = "WorksAt" }
     delete $e
 }
 

@@ -263,8 +263,8 @@ query series_for_scenario($scenario: String) {
         $r ran $s,
         $r measures $p,
         $r built $c,
+        $s.name = $scenario,
     }
-    where $s.name = $scenario
     return {
         $s.name as scenario,
         $p.point_name as point,
@@ -301,8 +301,8 @@ query suite_series($suite: String) {
         $u groups $s,
         $r ran $s,
         $r built $c,
+        $u.name = $suite,
     }
-    where $u.name = $suite
     return {
         $s.name as scenario,
         $c.sha as commit,
@@ -331,8 +331,8 @@ query runs_for_commit($sha: String) {
         $r built $c,
         $r measures $p,
         $r ran $s,
+        $c.sha = $sha,
     }
-    where $c.sha = $sha
     return {
         $s.name as scenario,
         $p.point_name as point,
@@ -365,8 +365,8 @@ query scenarios_in_suite($suite: String) {
         $u groups $s,
         $s executes $w,
         $s uses $f,
+        $u.name = $suite,
     }
-    where $u.name = $suite
     return {
         $s.name as scenario,
         $s.measured_step as measured_step,
@@ -506,8 +506,8 @@ query point_levels($point: String) {
     match {
         $p: BenchmarkPoint,
         $p has $l,
+        $p.point_id = $point,
     }
-    where $p.point_id = $point
     return {
         $l.factor as factor,
         $l.value as value
@@ -531,8 +531,8 @@ query points_at($scenario: String, $factor: String, $value: String) {
         $s defines $p,
         $l: Level,
         $p has $l,
+        $s.name = $scenario and $l.factor = $factor and $l.value = $value,
     }
-    where $s.name = $scenario and $l.factor = $factor and $l.value = $value
     return {
         $p.point_id as point,
         $p.point_name as point_name

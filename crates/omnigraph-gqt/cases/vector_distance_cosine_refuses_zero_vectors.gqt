@@ -55,7 +55,7 @@ query add($s: String, $e: Vector(2)) { replace Doc { slug: $s, embedding: $e } }
 
 --- mutate
 query zero($s: String, $e: Vector(2)) {
-    match { $x: Doc } where $x.slug = $s
+    match { $x: Doc, $x.slug = $s }
     update $x set { embedding: $e }
 }
 

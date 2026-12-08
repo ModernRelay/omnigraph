@@ -24,7 +24,7 @@ node Person {
 
 --- query
 query parameter_elements($a: I32, $b: I32) {
-    match { $p: Person } where $p.age in [$a, $b]
+    match { $p: Person, $p.age in [$a, $b] }
     return { $p.slug }
 }
 --- params
@@ -40,7 +40,7 @@ scan Person as $p: access index_probe age
 
 --- query
 query list_parameter($ages: [I32]) {
-    match { $p: Person } where $p.age in $ages
+    match { $p: Person, $p.age in $ages }
     return { $p.slug }
 }
 --- params
@@ -56,7 +56,7 @@ scan Person as $p: access index_probe age
 
 --- query
 query a_literal_beside_a_parameter($a: I32) {
-    match { $p: Person } where $p.age in [$a, 22]
+    match { $p: Person, $p.age in [$a, 22] }
     return { $p.slug }
 }
 --- params

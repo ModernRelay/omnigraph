@@ -22,8 +22,7 @@ edge Knows: Person -> Person
 
 --- query
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b }
-    where $a.name = "start"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "start" }
     return { $b.name }
 }
 

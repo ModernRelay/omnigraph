@@ -137,7 +137,7 @@ f: F64
 fuse $d: arms [bm25, ordered] per outer row
 
 --- query
-query fused_then_limited($s: String, $v: Vector(3)) { match { $p: Person, let $pop = { match { $d: Doc, $p authored $d } return { $d } }, from rrf(bm25($pop, $d.body, $s), nearest($pop, $d.embedding, $v, k: 2)) as $f } where $p.handle = "b" return { $d.id, $f } order { $f desc } limit 1 }
+query fused_then_limited($s: String, $v: Vector(3)) { match { $p: Person, let $pop = { match { $d: Doc, $p authored $d } return { $d } }, from rrf(bm25($pop, $d.body, $s), nearest($pop, $d.embedding, $v, k: 2)) as $f, $p.handle = "b" } return { $d.id, $f } order { $f desc } limit 1 }
 
 --- params
 {"s": "graph", "v": [1.0, 0.0, 0.0]}

@@ -39,8 +39,7 @@ tables:
 --- query
 set query_memory_bytes = 1048576;
 query one_mib() {
-    match { $p: Person, $p $e:knows $q }
-    where $p.name = "a0"
+    match { $p: Person, $p $e:knows $q, $p.name = "a0" }
     return { $q.name, count($e.payload) as n }
 }
 
@@ -54,8 +53,7 @@ n: I64
 --- query
 set query_memory_bytes = 2097152;
 query two_mib() {
-    match { $p: Person, $p $e:knows $q }
-    where $p.name = "a0"
+    match { $p: Person, $p $e:knows $q, $p.name = "a0" }
     return { $q.name, count($e.payload) as n }
 }
 

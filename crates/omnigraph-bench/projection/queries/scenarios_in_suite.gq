@@ -4,8 +4,8 @@ query scenarios_in_suite($suite: String) {
         $u groups $s,
         $s executes $w,
         $s uses $f,
+        $u.name = $suite,
     }
-    where $u.name = $suite
     return {
         $s.name as scenario,
         $s.measured_step as measured_step,

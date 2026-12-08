@@ -34,8 +34,7 @@ edge Knows: Person -> Person
 
 --- query
 query chain() {
-    match { $p0: Person, $p0 knows $p1, $p1 knows $p2, $p2 knows $p3, $p3 knows $p4 }
-    where $p0.handle = "a"
+    match { $p0: Person, $p0 knows $p1, $p1 knows $p2, $p2 knows $p3, $p3 knows $p4, $p0.handle = "a" }
     return { count($p4) as n }
 }
 
@@ -48,8 +47,7 @@ n: I64
 --- query
 set read_work_limit = 10;
 query chain_over_its_budget() {
-    match { $p0: Person, $p0 knows $p1, $p1 knows $p2, $p2 knows $p3, $p3 knows $p4 }
-    where $p0.handle = "a"
+    match { $p0: Person, $p0 knows $p1, $p1 knows $p2, $p2 knows $p3, $p3 knows $p4, $p0.handle = "a" }
     return { count($p4) as n }
 }
 
@@ -57,8 +55,7 @@ query chain_over_its_budget() {
 
 --- query
 query hop_range() {
-    match { $p0: Person, $p0 knows{1,4} $p1 }
-    where $p0.handle = "a"
+    match { $p0: Person, $p0 knows{1,4} $p1, $p0.handle = "a" }
     return { count($p1) as n }
 }
 
@@ -71,8 +68,7 @@ n: I64
 --- query
 set read_work_limit = 5;
 query hop_range_over_its_budget() {
-    match { $p0: Person, $p0 knows{1,4} $p1 }
-    where $p0.handle = "a"
+    match { $p0: Person, $p0 knows{1,4} $p1, $p0.handle = "a" }
     return { count($p1) as n }
 }
 
@@ -80,8 +76,7 @@ query hop_range_over_its_budget() {
 
 --- query
 query product() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.handle < $q.handle
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.handle < $q.handle }
     return { count($q) as n }
 }
 
@@ -94,8 +89,7 @@ n: I64
 --- query
 set read_work_limit = 8;
 query product_over_its_budget() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.handle < $q.handle
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.handle < $q.handle }
     return { count($q) as n }
 }
 

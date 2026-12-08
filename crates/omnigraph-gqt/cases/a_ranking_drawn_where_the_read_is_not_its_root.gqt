@@ -6,7 +6,7 @@
 # notes: `limit`, and under an inline read's own aggregate, `order` and `limit`. The population is
 # notes: the ranking's relation and the window its own: a correlated `nearest` keeps the `k`
 # notes: nearest distinct targets of each outer row (ties to the smaller identity), every row
-# notes: of each target (d3 has two authors), and an outer `where` or `limit` never sizes it.
+# notes: of each target (d3 has two authors), and an outer test or `limit` never sizes it.
 
 --- runner
 timeout_ms: 10000
@@ -117,7 +117,7 @@ d.id: String
 x: F64
 
 --- query
-query q($s: String) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score } where $p.handle = "p1" return { $p.name, $d.title, $score } }
+query q($s: String) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score, $p.handle = "p1" } return { $p.name, $d.title, $score } }
 
 --- params
 {"s": "graph"}
@@ -204,7 +204,7 @@ d.title: String?
 s: F32?
 
 --- query
-query q($v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from union(nearest($all, $d.embedding, $v, k: 2), { match { $d: Doc } where $d.year = 2023 return { $d } }) } return { $d.title } }
+query q($v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from union(nearest($all, $d.embedding, $v, k: 2), { match { $d: Doc, $d.year = 2023 } return { $d } }) } return { $d.title } }
 
 --- params
 {"v": [1.0, 0.0, 0.0]}
@@ -300,7 +300,7 @@ p.handle: String
 s: F32
 
 --- query
-query q($s: String, $v: Vector(3)) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from rrf(bm25($pop, $d.body, $s), nearest($pop, $d.embedding, $v, k: 3), k: 60) as $f } where $p.handle = "a" return { $p.name, $d.id, $f } }
+query q($s: String, $v: Vector(3)) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from rrf(bm25($pop, $d.body, $s), nearest($pop, $d.embedding, $v, k: 3), k: 60) as $f, $p.handle = "a" } return { $p.name, $d.id, $f } }
 
 --- params
 {"s": "graph", "v": [1.0, 0.0, 0.0]}
@@ -317,7 +317,7 @@ d.id: String
 f: F64
 
 --- query
-query q($v: Vector(3)) { match { $p: Person, from distance({ match { $d: Doc, $p authored $d } return { $d, $d.year * 2 as y } }, $d.embedding, $v) as $s } where $y > 4042 return { $p.name, $d.id, $y, $s } }
+query q($v: Vector(3)) { match { $p: Person, from distance({ match { $d: Doc, $p authored $d } return { $d, $d.year * 2 as y } }, $d.embedding, $v) as $s, $y > 4042 } return { $p.name, $d.id, $y, $s } }
 
 --- params
 {"v": [1.0, 0.0, 0.0]}
@@ -335,7 +335,7 @@ y: I32
 s: F32
 
 --- query
-query q($v: Vector(3)) { match { $p: Person } where count { from nearest({ match { $d: Doc, $p authored $d } return { $d } }, $d.embedding, $v, k: 1) as $s where $s < 0.1 } > 0 return { $p.name } }
+query q($v: Vector(3)) { match { $p: Person, count { from nearest({ match { $d: Doc, $p authored $d } return { $d } }, $d.embedding, $v, k: 1) as $s, $s < 0.1 } > 0 } return { $p.name } }
 
 --- params
 {"v": [1.0, 0.0, 0.0]}

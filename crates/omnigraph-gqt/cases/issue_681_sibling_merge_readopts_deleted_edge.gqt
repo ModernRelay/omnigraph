@@ -42,7 +42,7 @@ query readd() {
 
 --- mutate branch: b1
 query delete() {
-    match { $x: Knows } where $x.@src = "alice"
+    match { $x: Knows, $x.@src = "alice" }
     delete $x
 }
 

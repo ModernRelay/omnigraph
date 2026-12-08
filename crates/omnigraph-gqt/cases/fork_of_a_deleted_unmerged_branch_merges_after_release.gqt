@@ -43,7 +43,7 @@ branch create s from b
 
 --- mutate branch: s
 query set_bob_on_s() {
-    match { $x: Person } where $x.name = "bob"
+    match { $x: Person, $x.name = "bob" }
     update $x set { age: 3 }
 }
 
@@ -56,7 +56,7 @@ branch create t from s
 
 --- mutate branch: t
 query set_carol_on_t() {
-    match { $x: Person } where $x.name = "carol"
+    match { $x: Person, $x.name = "carol" }
     update $x set { age: 5 }
 }
 
@@ -65,7 +65,7 @@ query set_carol_on_t() {
 --- loop $i 1 5
 --- mutate branch: b
 query bump_alice($n: I32) {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: $n }
 }
 --- params

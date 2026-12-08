@@ -77,8 +77,7 @@ oks: [Bool]
 
 --- query
 query no_rows_no_keys() {
-    match { $i: Item }
-    where $i.id = "none"
+    match { $i: Item, $i.id = "none" }
     return { collect($i.tag) as tags, count($i) as items }
 }
 
@@ -91,8 +90,7 @@ items: I64
 
 --- query
 query no_rows_with_keys() {
-    match { $i: Item }
-    where $i.id = "none"
+    match { $i: Item, $i.id = "none" }
     return { $i.grp as grp, collect($i.tag) as tags }
 }
 
@@ -104,8 +102,7 @@ tags: [String]
 
 --- query
 query only_nulls() {
-    match { $i: Item }
-    where $i.grp = "y"
+    match { $i: Item, $i.grp = "y" }
     return { collect($i.score) as scores }
 }
 

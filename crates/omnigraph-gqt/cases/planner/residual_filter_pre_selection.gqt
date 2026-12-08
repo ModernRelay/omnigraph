@@ -35,8 +35,7 @@ node Person {
 
 --- query
 query none_survive() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.rank > $q.age and $p.score > $q.score
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.rank > $q.age and $p.score > $q.score }
     return { $p.slug, $q.slug }
 }
 
@@ -48,10 +47,9 @@ q.slug: String
 
 --- query
 query few_survive() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age
       and $p.level > $q.level
-      and ($p.score < $q.score or $p.level = $q.level)
+      and ($p.score < $q.score or $p.level = $q.level) }
     return { $p.slug, $q.slug }
 }
 
@@ -67,8 +65,7 @@ q.slug: String
 
 --- query
 query nulls_reach_or() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where ($p.score = $q.score or ($p.level < $q.level and $p.age > $q.age))
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, ($p.score = $q.score or ($p.level < $q.level and $p.age > $q.age)) }
     return { $p.slug, $q.slug }
 }
 

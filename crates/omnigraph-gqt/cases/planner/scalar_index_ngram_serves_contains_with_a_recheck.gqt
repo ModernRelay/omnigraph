@@ -41,8 +41,7 @@ node PlainNote {
 
 --- query
 query contains_exact_case_indexed() {
-    match { $n: Note }
-    where contains($n.text, "World")
+    match { $n: Note, contains($n.text, "World") }
     return { $n.slug }
 }
 
@@ -57,8 +56,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_exact_case_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "World")
+    match { $n: PlainNote, contains($n.text, "World") }
     return { $n.slug }
 }
 
@@ -73,8 +71,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_other_case_indexed() {
-    match { $n: Note }
-    where contains($n.text, "world")
+    match { $n: Note, contains($n.text, "world") }
     return { $n.slug }
 }
 
@@ -88,8 +85,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_other_case_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "world")
+    match { $n: PlainNote, contains($n.text, "world") }
     return { $n.slug }
 }
 
@@ -103,8 +99,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_lower_indexed() {
-    match { $n: Note }
-    where contains($n.text, "hello")
+    match { $n: Note, contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -119,8 +114,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_lower_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "hello")
+    match { $n: PlainNote, contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -135,8 +129,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_accented_indexed() {
-    match { $n: Note }
-    where contains($n.text, "café")
+    match { $n: Note, contains($n.text, "café") }
     return { $n.slug }
 }
 
@@ -151,8 +144,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_accented_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "café")
+    match { $n: PlainNote, contains($n.text, "café") }
     return { $n.slug }
 }
 
@@ -167,8 +159,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_folded_accent_indexed() {
-    match { $n: Note }
-    where contains($n.text, "cafe")
+    match { $n: Note, contains($n.text, "cafe") }
     return { $n.slug }
 }
 
@@ -182,8 +173,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_folded_accent_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "cafe")
+    match { $n: PlainNote, contains($n.text, "cafe") }
     return { $n.slug }
 }
 
@@ -197,8 +187,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_short_indexed() {
-    match { $n: Note }
-    where contains($n.text, "lo")
+    match { $n: Note, contains($n.text, "lo") }
     return { $n.slug }
 }
 
@@ -214,8 +203,7 @@ scan Note as $n: access sequential
 
 --- query
 query contains_short_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "lo")
+    match { $n: PlainNote, contains($n.text, "lo") }
     return { $n.slug }
 }
 
@@ -231,8 +219,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query contains_no_trigram_indexed() {
-    match { $n: Note }
-    where contains($n.text, "a-b")
+    match { $n: Note, contains($n.text, "a-b") }
     return { $n.slug }
 }
 
@@ -247,8 +234,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query contains_no_trigram_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "a-b")
+    match { $n: PlainNote, contains($n.text, "a-b") }
     return { $n.slug }
 }
 
@@ -263,8 +249,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query not_contains_indexed() {
-    match { $n: Note }
-    where not contains($n.text, "hello")
+    match { $n: Note, not contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -282,8 +267,7 @@ scan Note as $n: access sequential
 
 --- query
 query not_contains_unindexed() {
-    match { $n: PlainNote }
-    where not contains($n.text, "hello")
+    match { $n: PlainNote, not contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -309,8 +293,7 @@ query append_notes() {
 
 --- query
 query appended_contains_lower_indexed() {
-    match { $n: Note }
-    where contains($n.text, "hello")
+    match { $n: Note, contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -326,8 +309,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query appended_contains_lower_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "hello")
+    match { $n: PlainNote, contains($n.text, "hello") }
     return { $n.slug }
 }
 
@@ -343,8 +325,7 @@ scan PlainNote as $n: access sequential
 
 --- query
 query appended_contains_no_trigram_indexed() {
-    match { $n: Note }
-    where contains($n.text, "a-b")
+    match { $n: Note, contains($n.text, "a-b") }
     return { $n.slug }
 }
 
@@ -359,8 +340,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query appended_contains_no_trigram_unindexed() {
-    match { $n: PlainNote }
-    where contains($n.text, "a-b")
+    match { $n: PlainNote, contains($n.text, "a-b") }
     return { $n.slug }
 }
 
@@ -375,7 +355,7 @@ scan PlainNote as $n: access sequential
 
 --- mutate
 query delete_no_trigram() {
-    match { $n: Note } where contains($n.text, "a-b")
+    match { $n: Note, contains($n.text, "a-b") }
     delete $n
 }
 
@@ -383,8 +363,7 @@ query delete_no_trigram() {
 
 --- query
 query deleted_no_trigram_indexed() {
-    match { $n: Note }
-    where contains($n.text, "a-b")
+    match { $n: Note, contains($n.text, "a-b") }
     return { $n.slug }
 }
 
@@ -398,8 +377,7 @@ scan Note as $n: access index_probe text ngram
 
 --- query
 query deleted_no_trigram_lower() {
-    match { $n: Note }
-    where contains($n.text, "hello")
+    match { $n: Note, contains($n.text, "hello") }
     return { $n.slug }
 }
 

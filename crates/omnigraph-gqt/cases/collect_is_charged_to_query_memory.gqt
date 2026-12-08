@@ -43,8 +43,7 @@ query collected_keys_refused() {
 --- query
 set query_memory_bytes = 262144;
 query largest_key_fits() {
-    match { $i: Item }
-    where $i.v >= 0
+    match { $i: Item, $i.v >= 0 }
     return { max($i.v) as top, count($i) as items }
 }
 
@@ -58,8 +57,7 @@ items: I64
 --- query
 set query_memory_bytes = 262144;
 query collected_values_fit() {
-    match { $i: Item }
-    where $i.v < 3
+    match { $i: Item, $i.v < 3 }
     return { collect($i.v) as vs }
 }
 

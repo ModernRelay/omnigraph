@@ -46,8 +46,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query at_acme() {
-    match { $p: Person, $p worksAt $c, $c: Company }
-    where $c.name = "Acme"
+    match { $p: Person, $p worksAt $c, $c: Company, $c.name = "Acme" }
     return { $p.name }
 }
 
@@ -73,8 +72,7 @@ c.name: String
 
 --- query
 query fof_chain($name: String) {
-    match { $p: Person, $p knows $mid, $mid knows $fof }
-    where $p.name = $name
+    match { $p: Person, $p knows $mid, $mid knows $fof, $p.name = $name }
     return { $p.name, $mid.name, $fof.name }
 }
 
@@ -91,8 +89,7 @@ fof.name: String
 
 --- query
 query fof_via($name: String, $mid_name: String) {
-    match { $p: Person, $p knows $mid, $mid: Person, $mid knows $fof }
-    where $p.name = $name and $mid.name = $mid_name
+    match { $p: Person, $p knows $mid, $mid: Person, $mid knows $fof, $p.name = $name and $mid.name = $mid_name }
     return { $fof.name }
 }
 
@@ -107,8 +104,7 @@ fof.name: String
 
 --- query
 query at_acme_named() {
-    match { $p: Person, $p worksAt $c, $c: Company }
-    where $c.name = "Acme"
+    match { $p: Person, $p worksAt $c, $c: Company, $c.name = "Acme" }
     return { $p.name, $c.name }
 }
 
@@ -121,8 +117,7 @@ c.name: String
 
 --- query
 query at_company($company: String) {
-    match { $p: Person, $p worksAt $c, $c: Company }
-    where $c.name = $company
+    match { $p: Person, $p worksAt $c, $c: Company, $c.name = $company }
     return { $p.name, $c.name }
 }
 
@@ -138,8 +133,7 @@ c.name: String
 
 --- query
 query fan_out($name: String) {
-    match { $p: Person, $p knows $f, $p worksAt $c }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p worksAt $c, $p.name = $name }
     return { $f.name, $c.name }
 }
 
@@ -156,8 +150,7 @@ c.name: String
 
 --- query
 query at_phantom() {
-    match { $p: Person, $p worksAt $c, $c: Company }
-    where $c.name = "NonExistent"
+    match { $p: Person, $p worksAt $c, $c: Company, $c.name = "NonExistent" }
     return { $p.name }
 }
 

@@ -22,7 +22,7 @@ node Doc {
 
 --- query
 query compared_with_false() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) = false
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) = false }
     return { $d.slug }
 }
 
@@ -34,7 +34,7 @@ d.slug: String
 
 --- query
 query not_equal_to_true() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) != true
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) != true }
     return { $d.slug }
 }
 
@@ -46,7 +46,7 @@ d.slug: String
 
 --- query
 query less_than_true() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) < true
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) < true }
     return { $d.slug }
 }
 
@@ -58,7 +58,7 @@ d.slug: String
 
 --- query
 query compared_with_a_parameter($enabled: Bool) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) = $enabled
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) = $enabled }
     return { $d.slug }
 }
 
@@ -73,7 +73,7 @@ d.slug: String
 
 --- query
 query true_compared_with_it() {
-    match { $d: Doc } where true = match_terms($d.text, terms("needle", mode: any))
+    match { $d: Doc, true = match_terms($d.text, terms("needle", mode: any)) }
     return { $d.slug }
 }
 
@@ -85,7 +85,7 @@ d.slug: String
 
 --- query
 query match_text_compared_with_false() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) = false
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) = false }
     return { $d.slug }
 }
 
@@ -97,7 +97,7 @@ d.slug: String
 
 --- query
 query fuzzy_compared_with_false() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: 2)) = false
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: 2)) = false }
     return { $d.slug }
 }
 
@@ -109,7 +109,7 @@ d.slug: String
 
 --- query
 query accepted_joined_by_and() {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any)) and $d.slug = "d"
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any)) and $d.slug = "d" }
     return { $d.slug }
 }
 

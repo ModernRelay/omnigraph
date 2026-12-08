@@ -13,7 +13,7 @@ node Person { name: String @key }
 node Doc { name: String @key }
 edge Owns: Person -> Doc { label: String weight: I64 }
 edge OwnedBy: Doc -> Person { label: String weight: I32 }
-edge In: Person -> Person { label: String }
+edge InGroup: Person -> Person { label: String }
 
 --- seed
 {"type":"Person","data":{"name":"p"}}
@@ -21,11 +21,11 @@ edge In: Person -> Person { label: String }
 {"type":"Doc","data":{"name":"d"}}
 {"edge":"Owns","id":"forward","from":"p","to":"d","data":{"label":"owns","weight":1}}
 {"edge":"OwnedBy","id":"reverse","from":"d","to":"p","data":{"label":"reverse","weight":2}}
-{"edge":"In","id":"reserved","from":"p","to":"q","data":{"label":"inside"}}
+{"edge":"InGroup","id":"reserved","from":"p","to":"q","data":{"label":"inside"}}
 
 --- query
 query concrete_orientations() {
-    match { $p: Person, $p $e:(owns | ownedBy) $d } where $p.name = "p"
+    match { $p: Person, $p $e:(owns | ownedBy) $d, $p.name = "p" }
     return { $d.name as destination, $e.@type as edge_type, $e.@id as edge_id, $e.@src as source, $e.@dst as target, $e.label as label }
 }
 
@@ -46,7 +46,7 @@ expand $p $d: selection alternation [OwnedBy in, Owns out]
 
 --- query
 query cross_type_wildcard() {
-    match { $p: Person, $d: Doc, $p $e:* $d } where $p.name = "p"
+    match { $p: Person, $d: Doc, $p $e:* $d, $p.name = "p" }
     return { $d.name as destination, $e.@type as edge_type }
 }
 
@@ -60,7 +60,7 @@ edge_type: String
 
 --- query
 query cross_type_wildcard_from_the_other_end() {
-    match { $p: Person, $d: Doc, $d $e:* $p } where $p.name = "p"
+    match { $p: Person, $d: Doc, $d $e:* $p, $p.name = "p" }
     return { $d.name as source_doc, $e.@type as edge_type, $e.@src as source }
 }
 
@@ -75,7 +75,7 @@ source: String
 
 --- query
 query distinct_cross_type_destination() {
-    match { $p: Person, $p (owns | ownedBy) $d } where $p.name = "p"
+    match { $p: Person, $p (owns | ownedBy) $d, $p.name = "p" }
     return { $d.name as destination }
 }
 
@@ -102,13 +102,13 @@ query asymmetric_recursion() {
 --- expect error: recursive edge selection requires the same node type at both endpoints
 
 --- query
-query quoted_repeated_member() {
-    match { $p: Person, $p $e:(in | in) $q } where $p.name = "p"
+query repeated_member() {
+    match { $p: Person, $p $e:(inGroup | inGroup) $q, $p.name = "p" }
     return { $q.name as destination, $e.@type as edge_type, $e.@id as edge_id }
 }
 
 --- expect unordered
-{"destination":"q","edge_type":"In","edge_id":"reserved"}
+{"destination":"q","edge_type":"InGroup","edge_id":"reserved"}
 
 --- expect shape
 destination: String
@@ -117,7 +117,7 @@ edge_id: String
 
 --- query
 query correlated_common_string_argument() {
-    match { $p: Person } where count(contains($e.label, "own")) { $d: Doc, $p $e:(owns | ownedBy) $d } = 2
+    match { $p: Person, count(contains($e.label, "own")) { $d: Doc, $p $e:(owns | ownedBy) $d } = 2 }
     return { $p.name as name }
 }
 

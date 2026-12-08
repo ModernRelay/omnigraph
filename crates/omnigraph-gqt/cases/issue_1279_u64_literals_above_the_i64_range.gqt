@@ -35,14 +35,14 @@ query insert_max() {
 
 --- mutate
 query update_above_i64() {
-    match { $a: Account } where $a.slug = "a"
+    match { $a: Account, $a.slug = "a" }
     update $a set { size: 9223372036854775808, balance: -5 }
 }
 --- expect affected: nodes=1 edges=0
 
 --- query
 query equals_max() {
-    match { $a: Account } where $a.size = 18446744073709551615
+    match { $a: Account, $a.size = 18446744073709551615 }
     return { $a.slug, $a.size, $a.balance, $a.sizes }
 }
 --- expect unordered
@@ -55,7 +55,7 @@ a.sizes: [U64]?
 
 --- query
 query below_max() {
-    match { $a: Account } where $a.size < 18446744073709551615
+    match { $a: Account, $a.size < 18446744073709551615 }
     return { $a.slug, $a.size }
 }
 --- expect unordered
@@ -66,7 +66,7 @@ a.size: U64?
 
 --- query
 query negative_assigned() {
-    match { $a: Account } where $a.balance < -1
+    match { $a: Account, $a.balance < -1 }
     return { $a.slug, $a.balance }
 }
 --- expect unordered
@@ -78,7 +78,7 @@ a.balance: I64?
 
 --- query
 query in_list() {
-    match { $a: Account } where $a.size in [9223372036854775808, 18446744073709551615]
+    match { $a: Account, $a.size in [9223372036854775808, 18446744073709551615] }
     return { $a.slug }
 }
 --- expect unordered
@@ -89,7 +89,7 @@ a.slug: String
 
 --- query
 query member_of_list_property() {
-    match { $a: Account } where 18446744073709551615 in $a.sizes
+    match { $a: Account, 18446744073709551615 in $a.sizes }
     return { $a.slug }
 }
 --- expect unordered
@@ -99,7 +99,7 @@ a.slug: String
 
 --- query
 query i64_minimum() {
-    match { $a: Account } where $a.balance = -9223372036854775808
+    match { $a: Account, $a.balance = -9223372036854775808 }
     return { $a.slug }
 }
 --- expect unordered
@@ -109,28 +109,28 @@ a.slug: String
 
 --- query
 query mixed_signs() {
-    match { $a: Account } where $a.size in [-1, 18446744073709551615]
+    match { $a: Account, $a.size in [-1, 18446744073709551615] }
     return { $a.slug }
 }
 --- expect error: T3: list literal mixes a negative member with one above 9223372036854775807; no integer type holds both
 
 --- query
 query above_u64() {
-    match { $a: Account } where $a.size = 18446744073709551616
+    match { $a: Account, $a.size = 18446744073709551616 }
     return { $a.slug }
 }
 --- expect error: T3: integer literal is outside the I64 and U64 range
 
 --- query
 query above_i64_against_i64() {
-    match { $a: Account } where $a.balance = 9223372036854775808
+    match { $a: Account, $a.balance = 9223372036854775808 }
     return { $a.slug }
 }
 --- expect error: T3
 
 --- query
 query unsigned_beside_a_float() {
-    match { $a: Account } where $a.ratio in [18446744073709551615, 0.5]
+    match { $a: Account, $a.ratio in [18446744073709551615, 0.5] }
     return { $a.slug }
 }
 --- expect unordered
@@ -140,7 +140,7 @@ a.slug: String
 
 --- query
 query negative_beside_a_float() {
-    match { $a: Account } where $a.ratio in [-1, 0.5]
+    match { $a: Account, $a.ratio in [-1, 0.5] }
     return { $a.slug }
 }
 --- expect unordered

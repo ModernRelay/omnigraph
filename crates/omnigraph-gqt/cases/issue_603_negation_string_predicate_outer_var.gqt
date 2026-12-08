@@ -22,8 +22,7 @@ node Person {
 
 --- query
 query not_prefixed() {
-    match { $p: Person }
-    where not (starts_with($p.name, "a"))
+    match { $p: Person, not (starts_with($p.name, "a")) }
     return { $p.name }
 }
 

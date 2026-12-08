@@ -31,7 +31,7 @@ node Note {
 
 --- mutate
 query three_updates_same_keyed_row() {
-    match { $p: Person } where $p.email = "a@x"
+    match { $p: Person, $p.email = "a@x" }
     update $p set { score: 1.0 }
     update $p set { score: 2.0 }
     update $p set { score: 3.0 }
@@ -50,11 +50,11 @@ query insert_then_two_updates() {
 
 --- mutate
 query stale_pending_version_must_not_match_later_where() {
-    match { $x: Person } where $x.email = "a@x"
+    match { $x: Person, $x.email = "a@x" }
     update $x set { age: 35 }
-    match { $x2: Person } where $x2.email = "a@x"
+    match { $x2: Person, $x2.email = "a@x" }
     update $x2 set { age: 20 }
-    match { $x3: Person } where $x3.age > 30
+    match { $x3: Person, $x3.age > 30 }
     update $x3 set { flag: true }
 }
 
@@ -62,7 +62,7 @@ query stale_pending_version_must_not_match_later_where() {
 
 --- mutate
 query age_twice() {
-    match { $p: Person } where $p.email = "a@x"
+    match { $p: Person, $p.email = "a@x" }
     update $p set { age: 35 }
     update $p set { age: 20 }
 }
@@ -71,7 +71,7 @@ query age_twice() {
 
 --- mutate
 query partial_batch_eviction_preserves_untouched_sibling() {
-    match { $p: Person, $a: Person } where $p.age <= 20 and $a.email = "a@x"
+    match { $p: Person, $a: Person, $p.age <= 20 and $a.email = "a@x" }
     update $p set { score: 10.0 }
     update $a set { score: 11.0 }
     update $p set { flag: false }
@@ -99,7 +99,7 @@ p.score: F64?
 
 --- mutate
 query unkeyed_four_updates_count_accurately() {
-    match { $n: Note } where $n.label = "n1"
+    match { $n: Note, $n.label = "n1" }
     update $n set { step: 1 }
     update $n set { step: 2 }
     update $n set { step: 3 }
@@ -123,7 +123,7 @@ n.step: I64
 
 --- mutate
 query real_unique_collision_across_distinct_rows_still_refuses() {
-    match { $a: Person, $b: Person } where $a.email = "a@x" and $b.email = "b@x"
+    match { $a: Person, $b: Person, $a.email = "a@x" and $b.email = "b@x" }
     update $a set { handle: "taken" }
     update $b set { handle: "taken" }
 }

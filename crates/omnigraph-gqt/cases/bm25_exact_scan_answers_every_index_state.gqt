@@ -59,7 +59,7 @@ pipeline 0: Scan -> Score -> Projection => Sort
 
 --- query
 query ranked_after_2000() {
-    match { let $pop = { match { $d: Doc } where $d.year > 2000 return { $d } }, from bm25($pop, $d.title, "engine search") as $score }
+    match { let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } }, from bm25($pop, $d.title, "engine search") as $score }
     return { $d.slug, $score }
     order { $score desc, $d.slug }
 }
@@ -74,8 +74,7 @@ score: F64
 
 --- query
 query stemmed_every_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("running engines"))
+    match { $d: Doc, match_terms($d.title, terms("running engines")) }
     return { $d.slug }
 }
 
@@ -87,8 +86,7 @@ d.slug: String
 
 --- query
 query stemmed_within_one_edit() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("grapf", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("grapf", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -130,8 +128,7 @@ score: F64
 
 --- query
 query stemmed_within_one_edit_partially_indexed() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("grapf", max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("grapf", max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -145,8 +142,7 @@ d.slug: String
 
 --- query
 query unbuilt_matches() {
-    match { $m: Memo }
-    where match_terms($m.body, terms("cafe", max_edits: 1))
+    match { $m: Memo, match_terms($m.body, terms("cafe", max_edits: 1)) }
     return { $m.slug }
 }
 

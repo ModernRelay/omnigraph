@@ -95,7 +95,7 @@ async fn selected_traversal_owned_state_refuses_a_realistic_pool_and_releases_is
     let dir = tempfile::tempdir().unwrap();
     let db = graph_fixture(&dir, 16_384, 0).await;
     let query = r#"query friends() {
-        match { $a: Person, $a (knows | knows){1,3} $b } where $a.name = "hub"
+        match { $a: Person, $a (knows | knows){1,3} $b, $a.name = "hub" }
         return { $b.@id }
     }"#;
     let limit = MIB;
@@ -311,7 +311,7 @@ node Person {
 edge Knows: Person -> Person
 "#;
 const EXPAND: &str = r#"query friends() {
-    match { $a: Person, $a knows $b } where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name, $b.payload }
 }"#;
 
@@ -353,7 +353,7 @@ async fn cancellation_during_charged_expand_releases_pool_and_worker() {
     for source in [
         EXPAND.to_string(),
         EXPAND.replace("knows", "(knows | knows){1,3}"),
-        r#"query friends() { match { $a: Person, $b: Person, $a $e:* $b } where $a.name = "hub" return { $e.@id } }"#.to_string(),
+        r#"query friends() { match { $a: Person, $b: Person, $a $e:* $b, $a.name = "hub" } return { $e.@id } }"#.to_string(),
     ] {
         let v2 = v2.clone();
     let probes = QueryMemoryProbes::default();
@@ -731,8 +731,7 @@ query fused($q: Vector(2)) {
     limit 2
 }
 query without_matching_friend() {
-    match { $p: Person }
-    where not exists { $friend: Person, $p knows $friend where $friend.text = "needle" }
+    match { $p: Person, not exists { $friend: Person, $p knows $friend, $friend.text = "needle" } }
     return { $p.name }
 }
 "#;
@@ -1044,7 +1043,7 @@ async fn wide_source_fanout_stays_within_the_query_pool() {
     .await
     .unwrap();
     let query = r#"query count_payloads() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         return { count($a.payload) as n }
     }"#;
     let probes = QueryMemoryProbes::default();
@@ -1100,11 +1099,11 @@ async fn csr_single_hop_materializes_only_emitted_destination_ids() {
     let v2 = with_traversal(&db, Traversal::Csr);
     let queries = r#"
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "hub"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "hub" }
     return { $b.name }
 }
 query one_hop() {
-    match { $a: Person, $a knows $b } where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name }
 }"#;
     let expected: Vec<_> = (0..3).map(name).collect();
@@ -1163,15 +1162,13 @@ node Passage {
 "#;
 
 const CITED: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
 /// The same pairs through a conjunct the join derives no needles from.
 const CITED_WITHOUT_NEEDLES: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where (contains($p.text, $m.number) or $p.text = $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, (contains($p.text, $m.number) or $p.text = $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
@@ -1859,7 +1856,7 @@ fn cited_by(conjunct: &str, extra: &str) -> String {
         format!("({conjunct}) and {extra}")
     };
     format!(
-        "query cited() {{\n    match {{ $m: Matter, let $ps = {{ match {{ $p: Passage }} return {{ $p }} }}, from $ps }}\n    where {filter}\n    return {{ $m.mid, $p.pid }}\n}}"
+        "query cited() {{\n    match {{ $m: Matter, let $ps = {{ match {{ $p: Passage }} return {{ $p }} }}, from $ps, {filter} }}\n    return {{ $m.mid, $p.pid }}\n}}"
     )
 }
 
@@ -2142,7 +2139,7 @@ async fn bound_expand_returns_list_edge_properties_under_a_fixed_pool_issue_1251
         .unwrap();
     let v2 = db.clone();
     let query = r#"query tagged() {
-        match { $a: Person, $a $t:knows $b } where $a.name = "hub"
+        match { $a: Person, $a $t:knows $b, $a.name = "hub" }
         return { $b.name, $t.labels }
     }"#;
     let limit = 8 * MIB;
@@ -2198,9 +2195,8 @@ async fn correlated_block_folds_inner_batches_as_they_stream_issue_1338() {
     let dir = tempfile::tempdir().unwrap();
     let v2 = graph_fixture(&dir, 16_384, 1024).await;
     let query = r#"query hubs() {
-        match { $a: Person }
-        where $a.name = "hub"
-            and max($b.payload) { $b: Person, $a knows $b where $a.name = $a.name } > ""
+        match { $a: Person, $a.name = "hub"
+            and max($b.payload) { $b: Person, $a knows $b, $a.name = $a.name } > "" }
         return { $a.name }
     }"#;
     let limit = 12 * MIB;
@@ -2281,8 +2277,7 @@ async fn a_query_that_fits_a_budget_fits_every_larger_budget_issue_1361() {
     let db = db.clone();
     let source = r#"
 query pairs() {
-    match { $p: Person, $p $e:knows $q }
-    where $p.name = "a"
+    match { $p: Person, $p $e:knows $q, $p.name = "a" }
     return { max($e.payload) as last }
 }
 "#;
@@ -2496,15 +2491,15 @@ async fn write_selection_maps_are_charged_to_the_read_pool_and_work() {
     .await
     .unwrap();
     let read = r#"query picked() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         return { $b.@id, $b.name }
     }"#;
     let writes = r#"query badge($note: String) {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         replace Badge { owner: $b.name, note: $note }
     }
     query stamp() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         update $b set { payload: $b.name }
     }"#;
     let note = "n".repeat(1024);
@@ -2590,8 +2585,7 @@ async fn hub_traversal_fits_one_pool_before_and_after_indexing_issue_1459() {
         .unwrap();
     let query = r#"set traversal_work_limit = 1000000000000;
 query impact() {
-    match { $t: Person, $c (knows | knows){1,16} $t }
-    where $t.name = "n0"
+    match { $t: Person, $c (knows | knows){1,16} $t, $t.name = "n0" }
     return distinct { $c.name }
     order { $c.name }
     limit 5000

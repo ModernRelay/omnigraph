@@ -34,8 +34,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query friends_of($name: String) {
-    match { $p: Person, $p knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p.name = $name }
     return { $f.name, $f.age }
 }
 
@@ -50,8 +49,7 @@ f.age: I32?
 
 --- query
 query unemployed() {
-    match { $p: Person }
-    where not exists { $p worksAt $_ }
+    match { $p: Person, not exists { $p worksAt $_ } }
     return { $p.name }
 }
 

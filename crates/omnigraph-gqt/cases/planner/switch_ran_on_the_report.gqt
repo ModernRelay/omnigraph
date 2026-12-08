@@ -46,8 +46,7 @@ edge Links: Source -> Doc
 
 --- query
 query open_links() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open"
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open" }
     return { $s.slug, $d.slug }
     order { $s.slug, $d.slug }
 }

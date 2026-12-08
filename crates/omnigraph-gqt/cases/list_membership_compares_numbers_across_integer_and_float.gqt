@@ -22,7 +22,7 @@ node Person {
 
 --- mutate
 query assign($xs: [I64]) {
-    match { $x: Person } where $x.slug = "a"
+    match { $x: Person, $x.slug = "a" }
     update $x set { adult: 1.0 in $xs }
 }
 
@@ -51,7 +51,7 @@ folded: Bool
 
 --- mutate
 query assign_null_needle($xs: [I64], $needle: F64?) {
-    match { $x: Person } where $x.slug = "a"
+    match { $x: Person, $x.slug = "a" }
     update $x set { maybe: $needle in $xs }
 }
 

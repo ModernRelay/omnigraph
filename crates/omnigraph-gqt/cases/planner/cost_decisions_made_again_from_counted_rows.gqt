@@ -55,8 +55,7 @@ edge Cites: Doc -> Doc
 
 --- query
 query cited_by_the_top_doc() {
-    match { $a: Doc, $a cites $b, $b: Doc }
-    where $a.rank > 19
+    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
     return { $a.slug, $b.slug }
 }
 
@@ -74,8 +73,7 @@ decision expand_mode $a $b: indexed_scan, from 1 rows indexed_scan
 
 --- query
 query within_two_citations() {
-    match { $a: Doc, $a cites{1,2} $b, $b: Doc }
-    where $a.rank > 19
+    match { $a: Doc, $a cites{1,2} $b, $b: Doc, $a.rank > 19 }
     return { $b.slug }
 }
 
@@ -92,8 +90,7 @@ decision expand_mode $a $b: csr, from 1 rows indexed_scan
 
 --- query
 query top_two_titles() {
-    match { $d: Doc }
-    where $d.rank > 18
+    match { $d: Doc, $d.rank > 18 }
     return { $d.slug, $d.title }
     order { $d.rank desc }
     limit 2
@@ -113,12 +110,10 @@ decision late_materialization $d: late, from 2 rows early
 
 --- query
 query low_docs_the_top_doc_does_not_cite() {
-    match { $d: Doc }
-    where $d.rank < 3
+    match { $d: Doc, $d.rank < 3
       and not exists {
-        $c: Doc, $c cites $d
-        where $c.slug = "d20"
-      }
+        $c: Doc, $c cites $d, $c.slug = "d20"
+      } }
     return { $d.slug }
 }
 

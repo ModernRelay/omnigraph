@@ -74,7 +74,7 @@ score: F64
 
 --- query
 query q() {
-    match { $d: Doc } where match_terms($d.text, terms("grapj engine", mode: all, max_edits: 1))
+    match { $d: Doc, match_terms($d.text, terms("grapj engine", mode: all, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -86,7 +86,7 @@ d.slug: String
 
 --- query
 query q() {
-    match { $d: Doc } where match_terms($d.text, terms("graph search", mode: all)) or match_terms($d.text, terms("VECTORS documents", mode: any))
+    match { $d: Doc, match_terms($d.text, terms("graph search", mode: all)) or match_terms($d.text, terms("VECTORS documents", mode: any)) }
     return { $d.slug }
 }
 
@@ -100,7 +100,7 @@ d.slug: String
 
 --- query
 query q() {
-    match { $d: Doc } where not match_terms($d.text, terms("graph vectors", mode: any))
+    match { $d: Doc, not match_terms($d.text, terms("graph vectors", mode: any)) }
     return { $d.slug }
 }
 
@@ -201,7 +201,7 @@ d.slug: String
 --- query
 query q() {
     match {
-        let $pop = { match { $p: Person, $d: Doc, $p wrote $d } where $p.handle = "ada" return { $d } },
+        let $pop = { match { $p: Person, $d: Doc, $p wrote $d, $p.handle = "ada" } return { $d } },
         from nearest($pop, $d.embedding, [1.0, 0.0], k: 2) as $distance,
     }
     return { $d.slug, $distance }

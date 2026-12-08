@@ -998,7 +998,7 @@ query edges() {
     return { $a.slug, $b.slug, $c.note }
 }
 query title_search($term: String) {
-    match { $d: Doc } where match_terms($d.title, terms($term, mode: any))
+    match { $d: Doc, match_terms($d.title, terms($term, mode: any)) }
     return { $d.slug }
     order { $d.slug }
 }
@@ -1014,8 +1014,8 @@ query vectors($q: Vector(4)) {
     order { $distance }
     limit 1
 }
-query retitle($title: String) { match { $x: Doc } where $x.slug = "ml-intro"  update $x set { title: $title } }
-query revise($body: String) { match { $x: Doc } where $x.slug = "dl-basics"  update $x set { body: $body } }
+query retitle($title: String) { match { $x: Doc, $x.slug = "ml-intro" }  update $x set { title: $title } }
+query revise($body: String) { match { $x: Doc, $x.slug = "dl-basics" }  update $x set { body: $body } }
 "#;
     fs::write(&predecessor_queries, predecessor_query_source).unwrap();
     fs::write(
@@ -1533,9 +1533,9 @@ query edges() {
     match { $a: Doc, $a $c:cites $b }
     return { $a.slug, $b.slug, $c.note }
 }
-query retitle($title: String) { match { $x: Doc } where $x.slug = "ml-intro"  update $x set { title: $title } }
-query remove() { match { $x: Doc } where $x.slug = "rl-intro"  delete $x }
-query revise() { match { $x: Doc } where $x.slug = "dl-basics"  update $x set { body: "written after storage upgrade" } }
+query retitle($title: String) { match { $x: Doc, $x.slug = "ml-intro" }  update $x set { title: $title } }
+query remove() { match { $x: Doc, $x.slug = "rl-intro" }  delete $x }
+query revise() { match { $x: Doc, $x.slug = "dl-basics" }  update $x set { body: "written after storage upgrade" } }
 query vectors($q: Vector(4)) {
     match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $q, k: 1) as $distance }
     return { $d.slug }
@@ -1624,7 +1624,7 @@ query rated() {
     return { $d.slug, $d.rating }
     order { $d.slug }
 }
-query rate() { match { $x: Doc } where $x.slug = "ml-intro"  update $x set { rating: 5 } }
+query rate() { match { $x: Doc, $x.slug = "ml-intro" }  update $x set { rating: 5 } }
 "#;
 
 /// [`RATED_QUERY_SOURCE`] in the predecessor syntax.
@@ -1763,7 +1763,7 @@ fn genuine_lance11_storage_upgrade_round_trip() {
     // `terms`, so its file names that query `title_search`.
     let added_queries = r#"
 query title_search($term: String) {
-    match { $d: Doc } where match_terms($d.title, terms($term, mode: any))
+    match { $d: Doc, match_terms($d.title, terms($term, mode: any)) }
     return { $d.slug }
     order { $d.slug }
 }
@@ -1773,17 +1773,17 @@ query nullable_vectors() {
     order { $v.name }
 }
 query slug_lookup() {
-    match { $d: Doc } where $d.slug = "ml-intro"
+    match { $d: Doc, $d.slug = "ml-intro" }
     return { $d.slug, $d.title }
     order { $d.slug }
 }
 query title_contains() {
-    match { $d: Doc } where contains($d.title, "organism")
+    match { $d: Doc, contains($d.title, "organism") }
     return { $d.slug }
     order { $d.slug }
 }
 query title_contains_case() {
-    match { $d: Doc } where contains($d.title, "ORGANISM")
+    match { $d: Doc, contains($d.title, "ORGANISM") }
     return { $d.slug }
     order { $d.slug }
 }

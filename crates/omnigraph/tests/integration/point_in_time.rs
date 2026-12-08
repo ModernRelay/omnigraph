@@ -14,7 +14,7 @@ async fn wildcard_reads_refuse_historical_targets_issue_659() {
     let version = version_main(&db).await.unwrap();
     let snapshot = snapshot_id(&db, "main").await.unwrap();
     let source = r#"query neighbors() {
-        match { $p: Person, $f: Person, $p * $f } where $p.name = "Alice"
+        match { $p: Person, $f: Person, $p * $f, $p.name = "Alice" }
         return { $f.name }
     }"#;
     assert_eq!(
@@ -88,7 +88,7 @@ async fn historical_explicit_unions_pin_all_members_and_refuse_a_member_absent_a
     .unwrap();
     let captured = version_main(&db).await.unwrap();
     let selected = r#"query neighbors() {
-        match { $p: Person, $p $e:(knows | likes) $f } where $p.name = "Alice"
+        match { $p: Person, $p $e:(knows | likes) $f, $p.name = "Alice" }
         return { $e.@type as edge_type, $f.name }
     }"#;
     assert_eq!(
@@ -137,7 +137,7 @@ async fn historical_explicit_unions_pin_all_members_and_refuse_a_member_absent_a
         for route in routes {
             let db = with_traversal(&db, route);
             let query = format!(
-                "query missing() {{ match {{ $p: Person, $p {pattern} $f }} where $p.name = \"Alice\" return {{ $f.@id }} }}"
+                "query missing() {{ match {{ $p: Person, $p {pattern} $f, $p.name = \"Alice\" }} return {{ $f.@id }} }}"
             );
             let error = db
                 .run_query_at(before, &query, "missing", &ParamMap::new())
@@ -174,8 +174,7 @@ query all_persons() {
 
 const FRIENDS_QUERY: &str = r#"
 query friends_of($name: String) {
-    match { $p: Person, $p knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p.name = $name }
     return { $f.name }
     order { $f.name asc }
 }
@@ -183,8 +182,7 @@ query friends_of($name: String) {
 
 const UNEMPLOYED_QUERY: &str = r#"
 query unemployed() {
-    match { $p: Person }
-    where not exists { $p worksAt $_ }
+    match { $p: Person, not exists { $p worksAt $_ } }
     return { $p.name }
     order { $p.name asc }
 }
@@ -192,8 +190,7 @@ query unemployed() {
 
 const FILTERED_QUERY: &str = r#"
 query older_than($min_age: I32) {
-    match { $p: Person }
-    where $p.age > $min_age
+    match { $p: Person, $p.age > $min_age }
     return { $p.name, $p.age }
     order { $p.name asc }
 }
@@ -201,8 +198,7 @@ query older_than($min_age: I32) {
 
 const GET_PERSON_QUERY: &str = r#"
 query get_person($name: String) {
-    match { $p: Person }
-    where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name, $p.age }
 }
 "#;
@@ -446,7 +442,7 @@ async fn historical_query_binds_properties_by_identity_issue_1058() {
     .await
     .unwrap();
 
-    let note = "query q() { match { $p: Person } where $p.name = \"Alice\" return { $p.note } }";
+    let note = "query q() { match { $p: Person, $p.name = \"Alice\" } return { $p.note } }";
     let live = query_main(&db, note, "q", &ParamMap::new()).await.unwrap();
     assert!(
         collect_column_strings(live.batches(), "p.note").is_empty(),
@@ -464,7 +460,7 @@ async fn historical_query_binds_properties_by_identity_issue_1058() {
     for (source, expected) in [
         (note.to_string(), absent("Person", "note", &again("note"))),
         (
-            "query q() { match { $p: Person } where $p.note = \"secret\" return { $p.name } }"
+            "query q() { match { $p: Person, $p.note = \"secret\" } return { $p.name } }"
                 .to_string(),
             absent("Person", "note", &again("note")),
         ),
@@ -510,7 +506,8 @@ async fn historical_query_binds_properties_by_identity_issue_1058() {
         }
     }
 
-    let renamed = "query q() { match { $p: Person } where $p.remark = \"kept\" return { $p.name, $p.remark } }";
+    let renamed =
+        "query q() { match { $p: Person, $p.remark = \"kept\" } return { $p.name, $p.remark } }";
     let whole = "query q() { match { $p: Person } return { $p } order { $p.name asc } }";
     for result in [
         db.run_query_at(before, renamed, "q", &ParamMap::new())
@@ -671,7 +668,7 @@ async fn historical_exists_never_sees_an_edge_from_a_warm_live_artifact() {
         .await
         .unwrap();
     let both = r#"query both() {
-        match { $p: Person } where exists { $p knows $_ } and exists { $p likes $_ }
+        match { $p: Person, exists { $p knows $_ } and exists { $p likes $_ } }
         return { $p.name }
     }"#;
     let error = csr
@@ -956,7 +953,7 @@ async fn negation_delete_edge_grows_antijoin_result() {
         &db,
         r#"
 query fire($from: String) {
-    match { $x: WorksAt } where $x.@src = $from
+    match { $x: WorksAt, $x.@src = $from }
     delete $x
 }
 "#,
@@ -1064,8 +1061,7 @@ async fn multi_hop_traversal_historical_version() {
 
     let fof_query = r#"
 query fof($name: String) {
-    match { $p: Person, $p knows $mid, $mid knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $mid, $mid knows $f, $p.name = $name }
     return { $f.name }
     order { $f.name asc }
 }

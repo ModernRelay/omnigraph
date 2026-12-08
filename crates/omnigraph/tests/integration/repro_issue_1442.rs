@@ -96,7 +96,7 @@ async fn delete_and_measure(db: &Session, removed: usize, fragments: usize) {
     let result = db
         .mutate(
             "main",
-            r#"query drop_docs() { match { $d: Doc } where $d.slug != "keep"  delete $d }"#,
+            r#"query drop_docs() { match { $d: Doc, $d.slug != "keep" }  delete $d }"#,
             "drop_docs",
             &helpers::params(&[]),
         )

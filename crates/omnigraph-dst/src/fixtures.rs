@@ -73,12 +73,12 @@ query insert_person($name: String, $age: I32) {
 }
 
 query set_age($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 
 query remove_person($name: String) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     delete $x
 }
 
@@ -92,12 +92,12 @@ query insert_person_v($name: String, $age: I32, $ver: I64) {
 }
 
 query set_age_v($name: String, $age: I32, $ver: I64) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age, ver: $ver }
 }
 
 query get_person($name: String) {
-    match { $p: Person } where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name, $p.age, $p.ver }
 }
 
@@ -106,7 +106,7 @@ query add_friend($from: String, $to: String) {
 }
 
 query remove_friendships_from($from: String) {
-    match { $x: Knows } where $x.@src = $from
+    match { $x: Knows, $x.@src = $from }
     delete $x
 }
 
@@ -116,7 +116,7 @@ query all_knows() {
 }
 
 query transfer($a: String, $b: String, $age_a: I32, $age_b: I32, $ver_a: I64, $ver_b: I64) {
-    match { $x: Person } where $x.name = $a or $x.name = $b
+    match { $x: Person, $x.name = $a or $x.name = $b }
     update $x set { age: if($x.name = $a, $age_a, $age_b), ver: if($x.name = $a, $ver_a, $ver_b) }
 }
 

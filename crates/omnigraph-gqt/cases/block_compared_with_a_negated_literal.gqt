@@ -27,8 +27,7 @@ edge Rel0: A -> A
 
 --- query
 query q() {
-  match { $n1: A }
-  where (sum($n2.p0) { $n2: A, $n1 rel0 $n2 }) = (-0)
+  match { $n1: A, (sum($n2.p0) { $n2: A, $n1 rel0 $n2 }) = (-0) }
   return { $n1.k as k }
 }
 
@@ -40,8 +39,7 @@ k: String
 
 --- query
 query q() {
-  match { $n1: A }
-  where (sum($n2.p0) { $n2: A, $n1 rel0 $n2 }) <= (1 - 3)
+  match { $n1: A, (sum($n2.p0) { $n2: A, $n1 rel0 $n2 }) <= (1 - 3) }
   return { $n1.k as k }
 }
 
@@ -54,8 +52,7 @@ k: String
 
 --- query
 query q() {
-  match { $n1: A }
-  where (count { $n2: A, $n1 rel0 $n2 }) > (-1)
+  match { $n1: A, (count { $n2: A, $n1 rel0 $n2 }) > (-1) }
   return { $n1.k as k }
 }
 

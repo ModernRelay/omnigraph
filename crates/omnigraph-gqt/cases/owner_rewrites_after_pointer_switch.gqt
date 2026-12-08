@@ -24,7 +24,7 @@ branch create feature
 
 --- mutate branch: feature
 query feature_write() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 31 }
 }
 
@@ -37,7 +37,7 @@ branch merge feature
 
 --- mutate
 query main_write() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 32 }
 }
 
@@ -57,7 +57,7 @@ branch merge main into feature
 
 --- mutate branch: feature
 query feature_rewrites() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 33 }
 }
 

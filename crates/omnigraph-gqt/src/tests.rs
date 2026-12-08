@@ -21,7 +21,7 @@ async fn reference_comparison_answers_named_type_access_in_every_read_position()
             "kind: String",
         ),
         (
-            "match { $a: Person, $a $e:knows $b } where $e.@type = \"Knows\"",
+            "match { $a: Person, $a $e:knows $b, $e.@type = \"Knows\" }",
             "$b.name as name",
             "",
             "{\"name\":\"bob\"}",
@@ -42,7 +42,7 @@ async fn reference_comparison_answers_named_type_access_in_every_read_position()
             "name: String",
         ),
         (
-            "match { $a: Person } where exists { $b: Person, $a $e:knows $b where $e.@type = \"Knows\" }",
+            "match { $a: Person, exists { $b: Person, $a $e:knows $b, $e.@type = \"Knows\" } }",
             "$a.name as name",
             "",
             "{\"name\":\"alice\"}",

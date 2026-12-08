@@ -1,11 +1,13 @@
 # issue: none
-# notes: A3's evaluation order holds across binders and scopes. A `where`'s conjuncts filter in
-# notes: written order, so a conjunct over a later binder guards a failing one over an earlier
-# notes: binder; a correlated block under `or` or `if` is evaluated only where its guard lets it;
-# notes: an outer `where` is not evaluated below an inner scope that can fail, which then fails
-# notes: on every row; and a block run from a bound key (`key_set`) never evaluates a failing
-# notes: conjunct on a row the correlated form would not reach. Each is a row-or-refusal
-# notes: difference, checked against the reference interpreter.
+# notes: A3's evaluation order holds across binders and scopes. The elements of a `match` run in
+# notes: written order, and a term that can fail sees only the rows the tests written before it keep:
+# notes: a test before a `let` or a test that can fail guards it, and the same text in the other order
+# notes: fails; a test's conjuncts filter in written order, so a conjunct over a later binder guards a
+# notes: failing one over an earlier binder; a correlated block under `or` or `if` is evaluated only
+# notes: where its guard lets it; a test written after an inner scope that can fail is not evaluated
+# notes: below it, which then fails on every row; and a block run from a bound key (`key_set`) never
+# notes: evaluates a failing conjunct on a row the correlated form would not reach. Each is a
+# notes: row-or-refusal difference, checked against the reference interpreter.
 
 --- runner
 timeout_ms: 10000
@@ -35,9 +37,86 @@ edge WorksAt: Person -> Company
 {"edge":"WorksAt","from":"cy","to":"bolt"}
 
 --- query
+query a_test_guards_a_later_let() {
+    match { $p: Person, $p.age > 0, let $r = 100 / $p.age }
+    return { $p.handle, $r }
+}
+
+--- expect unordered
+{"p.handle":"bob","r":20}
+{"p.handle":"cy","r":2}
+
+--- expect shape
+p.handle: String
+r: I32
+
+--- query
+query a_let_before_its_guard_fails() {
+    match { $p: Person, let $r = 100 / $p.age, $p.age > 0 }
+    return { $p.handle, $r }
+}
+
+--- expect error: E2
+
+--- query
+query a_test_guards_a_later_test_that_can_fail() {
+    match { $p: Person, $p.age > 0, 100 / $p.age > 1 }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"bob"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+
+--- query
+query a_test_that_can_fail_before_its_guard_fails() {
+    match { $p: Person, 100 / $p.age > 1, $p.age > 0 }
+    return { $p.handle }
+}
+
+--- expect error: E2
+
+--- query
+query a_test_that_can_fail_before_a_later_traversal_sees_the_rows_before_it() {
+    match { $p: Person, 100 / $p.age > 1, $p worksAt $c, $c.slug = "bolt" }
+    return { $p.handle, $c.slug }
+}
+
+--- expect error: E2
+
+--- query
+query the_same_test_after_the_traversal_sees_its_rows() {
+    match { $p: Person, $p worksAt $c, $c.slug = "bolt", 100 / $p.age > 1 }
+    return { $p.handle, $c.slug }
+}
+
+--- expect unordered
+{"p.handle":"cy","c.slug":"bolt"}
+
+--- expect shape
+p.handle: String
+c.slug: String
+
+--- query
+query a_test_guards_a_later_optional_that_can_fail() {
+    match { $p: Person, $p.age > 0, optional { $c: Company, $p worksAt $c, 10 / $p.age > 1 } }
+    return { $p.handle, $c.slug }
+}
+
+--- expect unordered
+{"p.handle":"bob","c.slug":"acme"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+c.slug: String?
+
+--- query
 query later_binder_guards() {
-    match { $a: Person, $b: Company, $a worksAt $b }
-    where $b.size > 1000 and 100 / $a.age > 1
+    match { $a: Person, $b: Company, $a worksAt $b, $b.size > 1000 and 100 / $a.age > 1 }
     return { $a.handle }
 }
 
@@ -48,8 +127,7 @@ a.handle: String
 
 --- query
 query block_under_or() {
-    match { $p: Person }
-    where $p.age = 0 or count { $c: Company, $p worksAt $c where 10 / $p.age > 1 } > 0
+    match { $p: Person, $p.age = 0 or count { $c: Company, $p worksAt $c, 10 / $p.age > 1 } > 0 }
     return { $p.handle }
 }
 
@@ -62,8 +140,7 @@ p.handle: String
 
 --- query
 query block_under_if() {
-    match { $p: Person }
-    where if($p.age = 0, true, count { $c: Company, $p worksAt $c where 10 / $p.age > 1 } > 0)
+    match { $p: Person, if($p.age = 0, true, count { $c: Company, $p worksAt $c, 10 / $p.age > 1 } > 0) }
     return { $p.handle }
 }
 
@@ -75,9 +152,8 @@ query block_under_if() {
 p.handle: String
 
 --- query
-query failing_optional_runs_before_where() {
-    match { $p: Person, optional { $c: Company, $p worksAt $c where 10 / $p.age > 1 } }
-    where $p.age > 0
+query failing_optional_runs_before_a_later_test() {
+    match { $p: Person, optional { $c: Company, $p worksAt $c, 10 / $p.age > 1 }, $p.age > 0 }
     return { $p.handle, $c.slug }
 }
 
@@ -85,8 +161,7 @@ query failing_optional_runs_before_where() {
 
 --- query
 query key_set_block_reaches_no_other_row() {
-    match { $p: Person }
-    where $p.handle = "cy" and not exists { $c: Company, $p worksAt $c where $c.slug = "acme" and 10 / $c.size > 1 }
+    match { $p: Person, $p.handle = "cy" and not exists { $c: Company, $p worksAt $c, $c.slug = "acme" and 10 / $c.size > 1 } }
     return { $p.handle }
 }
 

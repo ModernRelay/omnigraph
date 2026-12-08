@@ -74,8 +74,7 @@ query at_fraction($p: F64) {
 
 --- query
 query at_fraction($p: F64) {
-    match { $s: Sale }
-    where $s.id = "none"
+    match { $s: Sale, $s.id = "none" }
     return { $s.region as region, percentile($s.small, $p) as value }
 }
 

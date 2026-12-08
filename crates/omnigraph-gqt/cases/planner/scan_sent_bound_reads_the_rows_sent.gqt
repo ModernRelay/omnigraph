@@ -59,7 +59,7 @@ scan Doc as $d: sent <= 10
 
 --- query
 query own_filter() {
-    match { $d: Doc } where $d.state = "open"
+    match { $d: Doc, $d.state = "open" }
     return { count($d) as n }
 }
 --- expect unordered
@@ -71,7 +71,7 @@ scan Doc as $d: sent <= 8
 
 --- query
 query ranked_own_filter($t: String) {
-    match { let $pop = { match { $d: Doc } where $d.state = "open" return { $d } }, from bm25($pop, $d.text, $t) as $score }
+    match { let $pop = { match { $d: Doc, $d.state = "open" } return { $d } }, from bm25($pop, $d.text, $t) as $score }
     return { $d.slug }
     order { $score desc }
     limit 2
@@ -88,7 +88,7 @@ scan Doc as $d: sent <= 8
 
 --- query
 query no_source() {
-    match { $s: Source, $s links $d, $d: Doc } where $s.slug = "absent" and $d.state = "open"
+    match { $s: Source, $s links $d, $d: Doc, $s.slug = "absent" and $d.state = "open" }
     return { $s.slug, $d.slug }
     order { $s.slug, $d.slug }
 }

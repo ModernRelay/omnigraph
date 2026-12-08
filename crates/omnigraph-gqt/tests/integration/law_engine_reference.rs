@@ -249,41 +249,60 @@ fn refused_in_two_ways(source: &str, judgment: &omnigraph_gqt::ReferenceJudgment
     engine != reference && raises(engine) && raises(reference)
 }
 
-/// The read with `extra` conjoined to its `where` (one is added when it
-/// has none) and, when `reverse`, its top-level conjuncts reversed.
-fn rewritten(source: &str, extra: &str, reverse: bool) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut out = Vec::new();
-    let mut seen_where = false;
-    for line in &lines {
-        if let Some(pred) = line.strip_prefix("  where ") {
-            seen_where = true;
-            let mut conjuncts = split_conjuncts(pred);
-            // Conjuncts filter in written order, and a conjunct that can
-            // fail keeps its place (A3): only conjuncts that cannot fail
-            // are independent.
-            if reverse && conjuncts.iter().any(|c| can_fail(c)) {
-                return None;
-            }
-            if reverse {
-                conjuncts.reverse();
-            }
-            if !extra.is_empty() {
-                conjuncts.push(extra.to_string());
-            }
-            out.push(format!("  where {}", conjuncts.join(" and ")));
-        } else if line.starts_with("  return") && !seen_where {
-            seen_where = true;
-            if extra.is_empty() {
-                return None;
-            }
-            out.push(format!("  where {extra}"));
-            out.push(line.to_string());
-        } else {
-            out.push(line.to_string());
+/// The top-level `match` line of a generated read and, when its list ends
+/// in a test, the test: the generator writes that test on the line after
+/// the `match` line, which ends with the comma before it.
+fn final_test<'s>(lines: &[&'s str]) -> Option<(usize, Option<&'s str>)> {
+    let at = lines.iter().position(|l| l.starts_with("  match {"))?;
+    let test = lines
+        .get(at + 1)
+        .filter(|_| lines[at].ends_with(','))
+        .and_then(|l| l.strip_prefix("    "))
+        .and_then(|l| l.strip_suffix(" }"));
+    Some((at, test))
+}
+
+/// `lines` with the test after the `match` elements replaced by
+/// `conjuncts` joined with `and`, or opened with them.
+fn with_final_test(lines: &[&str], conjuncts: &[String]) -> Option<String> {
+    let (at, test) = final_test(lines)?;
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    let joined = conjuncts.join(" and ");
+    match test {
+        Some(_) => out[at + 1] = format!("    {joined} }}"),
+        None => {
+            let open = out[at].strip_suffix(" }")?.to_string();
+            out[at] = format!("{open},");
+            out.insert(at + 1, format!("    {joined} }}"));
         }
     }
     Some(out.join("\n"))
+}
+
+/// The read with `extra` conjoined to the test after its elements (one is
+/// added when it has none) and, when `reverse`, that test's top-level
+/// conjuncts reversed.
+fn rewritten(source: &str, extra: &str, reverse: bool) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let (_, test) = final_test(&lines)?;
+    let mut conjuncts = match test {
+        Some(pred) => split_conjuncts(pred),
+        None if extra.is_empty() => return None,
+        None => Vec::new(),
+    };
+    // Conjuncts filter in written order, and a conjunct that can fail
+    // keeps its place (A3): only conjuncts that cannot fail are
+    // independent.
+    if reverse && conjuncts.iter().any(|c| can_fail(c)) {
+        return None;
+    }
+    if reverse {
+        conjuncts.reverse();
+    }
+    if !extra.is_empty() {
+        conjuncts.push(extra.to_string());
+    }
+    with_final_test(&lines, &conjuncts)
 }
 
 /// The read with its `rrf`'s two arms swapped, their weights with them.
@@ -492,26 +511,20 @@ const PLACEMENT_NIGHTLY: u32 = 2_000;
 /// choose and the answer does not change. `None` when fewer than two
 /// precede it.
 fn pure_prefix_reversed(source: &str) -> Option<String> {
-    let mut out = Vec::new();
-    let mut changed = false;
-    for line in source.lines() {
-        match line.strip_prefix("  where ") {
-            Some(pred) => {
-                let mut conjuncts = top_level_and(pred);
-                let k = conjuncts
-                    .iter()
-                    .position(|c| can_fail(c))
-                    .unwrap_or(conjuncts.len());
-                if k >= 2 {
-                    conjuncts[..k].reverse();
-                    changed = true;
-                }
-                out.push(format!("  where {}", conjuncts.join(" and ")));
-            }
-            None => out.push(line.to_string()),
-        }
+    let lines: Vec<&str> = source.lines().collect();
+    let (_, Some(pred)) = final_test(&lines)? else {
+        return None;
+    };
+    let mut conjuncts = top_level_and(pred);
+    let k = conjuncts
+        .iter()
+        .position(|c| can_fail(c))
+        .unwrap_or(conjuncts.len());
+    if k < 2 {
+        return None;
     }
-    changed.then(|| out.join("\n"))
+    conjuncts[..k].reverse();
+    with_final_test(&lines, &conjuncts)
 }
 
 /// The top-level `and` operands of an unparenthesized chain, each kept as
@@ -641,14 +654,14 @@ fn min_and_max_over_both_zeros_follow_the_fixed_value_order() {
             vec![zeros.clone()],
         ),
         (
-            "query q() { match { $p: P } where $p.k = \"a\" or $p.k = \"c\" return { $p.k, min($o.s) { $o: P where $o.g = $p.g } as mn, max($o.s) { $o: P where $o.g = $p.g } as mx, min($o.t) { $o: P where $o.g = $p.g } as tn, max($o.t) { $o: P where $o.g = $p.g } as tx } }",
+            "query q() { match { $p: P, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, min($o.s) { $o: P, $o.g = $p.g } as mn, max($o.s) { $o: P, $o.g = $p.g } as mx, min($o.t) { $o: P, $o.g = $p.g } as tn, max($o.t) { $o: P, $o.g = $p.g } as tx } }",
             vec![
                 with(serde_json::json!({"p.k": "a"})),
                 with(serde_json::json!({"p.k": "c"})),
             ],
         ),
         (
-            "query q() { match { $p: P, let $m = min($o.s) { $o: P where $o.g = $p.g }, let $n = max($o.t) { $o: P where $o.g = $p.g } } where $p.k = \"a\" or $p.k = \"c\" return { $p.k, $m as mn, $n as tx } }",
+            "query q() { match { $p: P, let $m = min($o.s) { $o: P, $o.g = $p.g }, let $n = max($o.t) { $o: P, $o.g = $p.g }, $p.k = \"a\" or $p.k = \"c\" } return { $p.k, $m as mn, $n as tx } }",
             vec![
                 serde_json::json!({"p.k": "a", "mn": -0.0, "tx": 0.0}),
                 serde_json::json!({"p.k": "c", "mn": -0.0, "tx": 0.0}),
@@ -783,8 +796,7 @@ edge Rel2: B -> A
 {"edge":"Rel2","from":"e","to":"d","data":{}}
 {"edge":"Rel2","from":"c","to":"b","data":{}}"#;
     let source = r#"query q() {
-  match { $n1: A, from union({ match { $n3: B, $n3 $k2:rel2 $n1 } where ($n3.p0 >= $n1.p0) return { $n3 as u4 } }, { match { $n5: B } where if(false, true, true) return { $n5 as u4 } }), $u4 rel2 $n6, optional { $n7: C, $n7 rel1 $n6 where ((1 % $n7.p1) = 0) } }
-  where if(($n7.p1 != 0), (((-1) / $n7.p1) > 2), false) and (($n7.p1 * 2147483647) > 10) and ($u4.p0 >= (-7)) and ($n7.p1 < 10)
+  match { $n1: A, from union({ match { $n3: B, $n3 $k2:rel2 $n1, ($n3.p0 >= $n1.p0) } return { $n3 as u4 } }, { match { $n5: B, if(false, true, true) } return { $n5 as u4 } }), $u4 rel2 $n6, optional { $n7: C, $n7 rel1 $n6, ((1 % $n7.p1) = 0) }, if(($n7.p1 != 0), (((-1) / $n7.p1) > 2), false) and (($n7.p1 * 2147483647) > 10) and ($u4.p0 >= (-7)) and ($n7.p1 < 10) }
   return { (coalesce(datetime("2023-12-31T23:59:59Z"), datetime("2024-01-01T00:00:00Z")) >= datetime("2023-12-31T23:59:59Z")) as c0 }
   order { c0 desc }
   limit 3
@@ -837,8 +849,7 @@ edge Rel0: A -> A
 {"type":"A","data":{"k":"b","p0":0}}
 {"edge":"Rel0","from":"a","to":"b","data":{}}"#;
     let source = r#"query q() {
-  match { $n1: A, from { match { $m: A, $n1 rel0 $m } return { $m } order { $m.k } limit 5 }, $m rel0 $x, from { match { $y: A, $n1 rel0{1,2} $y } return { sum((10 / $y.p0)) as s } } }
-  where $n1.k = "a"
+  match { $n1: A, from { match { $m: A, $n1 rel0 $m } return { $m } order { $m.k } limit 5 }, $m rel0 $x, from { match { $y: A, $n1 rel0{1,2} $y } return { sum((10 / $y.p0)) as s } }, $n1.k = "a" }
   return { $n1.k as c0 }
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -882,7 +893,7 @@ fn a_zero_cosine_query_vector_is_refused_over_an_empty_population() {
 }
 "#;
     let source = r#"query q($qv: Vector(3)) {
-  match { let $pop = { match { $d: A } where false return { $d } }, from rrf(nearest($pop, $d.v, $qv, k: 1), bm25($pop, $d.t, "graph"), k: 1) as $s }
+  match { let $pop = { match { $d: A, false } return { $d } }, from rrf(nearest($pop, $d.v, $qv, k: 1), bm25($pop, $d.t, "graph"), k: 1) as $s }
   return { 0 as c0 }
 }"#;
     let params: ParamMap = [(
@@ -927,7 +938,7 @@ fn an_uncorrelated_from_that_can_fail_runs_beside_an_empty_triple() {
     let schema = "node A {\n    k: String @key\n    t: String?\n}\nedge Rel0: A -> A\n";
     let seed = r#"{"type":"A","data":{"k":"a"}}"#;
     let source = r#"query q($z: I64) {
-  match { from { match { $g: A } where ((1 / $z) > 0) return { $g.t as t, count($g) as n } }, $a: A, $a rel0 $b }
+  match { from { match { $g: A, ((1 / $z) > 0) } return { $g.t as t, count($g) as n } }, $a: A, $a rel0 $b }
   return { $a.k as c0 }
 }"#;
     let params: ParamMap = [(
@@ -1013,9 +1024,8 @@ fn a_return_block_that_can_fail_runs_on_the_rows_the_where_keeps() {
     let seed = r#"{"type":"A","data":{"k":"a","z":0}}
 {"edge":"Rel0","from":"a","to":"a","data":{}}"#;
     let source = r#"query q() {
-  match { $a: A }
-  where ($a.k = "b")
-  return { (count { $b: A, $a rel0 $b where ((1 / $a.z) > 0) }) as c0 }
+  match { $a: A, ($a.k = "b") }
+  return { (count { $b: A, $a rel0 $b, ((1 / $a.z) > 0) }) as c0 }
 }"#;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1056,7 +1066,7 @@ fn an_argument_of_another_kind_is_refused_by_every_reader() {
     let schema = "node A { k: String @key p: I64? }";
     let seed = "{\"type\":\"A\",\"data\":{\"k\":\"a\",\"p\":1}}\n\
                 {\"type\":\"A\",\"data\":{\"k\":\"b\",\"p\":2}}";
-    let source = "query q($n: I64) { match { $x: A } where $x.p = $n return { $x.k as k } }";
+    let source = "query q($n: I64) { match { $x: A, $x.p = $n } return { $x.k as k } }";
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let db = Omnigraph::init(dir.path().to_str().unwrap(), schema)

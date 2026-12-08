@@ -42,8 +42,7 @@ edge Wrote: Person -> Doc
 
 --- query
 query every_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph engines", mode: all))
+    match { $d: Doc, match_terms($d.title, terms("graph engines", mode: all)) }
     return { $d.slug }
 }
 
@@ -55,8 +54,7 @@ d.slug: String
 
 --- query
 query every_term_by_default_repeated_and_reordered() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("engines graph graph", max_edits: 0))
+    match { $d: Doc, match_terms($d.title, terms("engines graph graph", max_edits: 0)) }
     return { $d.slug }
 }
 
@@ -68,8 +66,7 @@ d.slug: String
 
 --- query
 query any_term() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph engines", mode: any))
+    match { $d: Doc, match_terms($d.title, terms("graph engines", mode: any)) }
     return { $d.slug }
 }
 
@@ -83,8 +80,7 @@ d.slug: String
 
 --- query
 query every_term_from_a_parameter($q: String) {
-    match { $d: Doc }
-    where match_terms($d.title, terms($q))
+    match { $d: Doc, match_terms($d.title, terms($q)) }
     return { $d.slug }
 }
 
@@ -99,8 +95,7 @@ d.slug: String
 
 --- query
 query not_every_term() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("graph engines"))
+    match { $d: Doc, not match_terms($d.title, terms("graph engines")) }
     return { $d.slug }
 }
 
@@ -115,8 +110,7 @@ d.slug: String
 
 --- query
 query every_term_or_old() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("search engines")) or $d.year < 2000
+    match { $d: Doc, match_terms($d.title, terms("search engines")) or $d.year < 2000 }
     return { $d.slug }
 }
 
@@ -129,8 +123,7 @@ d.slug: String
 
 --- query
 query compared_with_false() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph")) = false
+    match { $d: Doc, match_terms($d.title, terms("graph")) = false }
     return { $d.slug }
 }
 
@@ -144,8 +137,7 @@ d.slug: String
 
 --- query
 query matched_in_a_let() {
-    match { $d: Doc, let $hit = match_terms($d.title, terms("engines", mode: any)) }
-    where $hit and $d.year > 2020
+    match { $d: Doc, let $hit = match_terms($d.title, terms("engines", mode: any)), $hit and $d.year > 2020 }
     return { $d.slug }
 }
 
@@ -157,8 +149,7 @@ d.slug: String
 
 --- query
 query wrote_about_engines() {
-    match { $p: Person }
-    where count { $d: Doc, $p wrote $d where match_terms($d.title, terms("engines")) } > 0
+    match { $p: Person, count { $d: Doc, $p wrote $d, match_terms($d.title, terms("engines")) } > 0 }
     return { $p.name }
 }
 
@@ -171,8 +162,7 @@ p.name: String
 
 --- query
 query wrote_nothing_but_engines() {
-    match { $p: Person }
-    where not exists { $d: Doc, $p wrote $d where not match_terms($d.title, terms("engines")) }
+    match { $p: Person, not exists { $d: Doc, $p wrote $d, not match_terms($d.title, terms("engines")) } }
     return { $p.name }
 }
 
@@ -186,8 +176,7 @@ p.name: String
 
 --- query
 query counted() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph search", mode: any))
+    match { $d: Doc, match_terms($d.title, terms("graph search", mode: any)) }
     return { count($d) as n }
 }
 
@@ -207,8 +196,7 @@ query twins() {
 
 --- query
 query every_term_after_insert() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph engines"))
+    match { $d: Doc, match_terms($d.title, terms("graph engines")) }
     return { $d.slug }
 }
 
@@ -221,8 +209,7 @@ d.slug: String
 
 --- query
 query not_any_term_after_insert() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("graph engines", mode: any))
+    match { $d: Doc, not match_terms($d.title, terms("graph engines", mode: any)) }
     return { $d.slug }
 }
 
@@ -235,7 +222,7 @@ d.slug: String
 
 --- mutate
 query backdate_search_engines() {
-    match { $d: Doc } where match_terms($d.title, terms("engines search"))
+    match { $d: Doc, match_terms($d.title, terms("engines search")) }
     update $d set { year: 1990 }
 }
 
@@ -243,8 +230,7 @@ query backdate_search_engines() {
 
 --- query
 query backdated() {
-    match { $d: Doc }
-    where $d.year = 1990
+    match { $d: Doc, $d.year = 1990 }
     return { $d.slug }
 }
 

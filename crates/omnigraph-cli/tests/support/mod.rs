@@ -1114,7 +1114,7 @@ node Person {
         root.join("people.gq"),
         r#"
 query find_person($name: String) {
-  match { $p: Person } where $p.name = $name
+  match { $p: Person, $p.name = $name }
   return { $p.name, $p.age }
 }
 "#,
@@ -1243,7 +1243,7 @@ node Service {
         root.join("services.gq"),
         r#"
 query find_service($name: String) {
-  match { $s: Service } where $s.name = $name
+  match { $s: Service, $s.name = $name }
   return { $s.name }
 }
 "#,

@@ -20,7 +20,7 @@ node Person {
 
 --- query
 query by_block($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -36,7 +36,7 @@ pass scan_access
 
 --- query
 query by_block($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -50,7 +50,7 @@ pass key_to_id
 
 --- query
 query by_block($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -65,7 +65,7 @@ pass key_to_id
 
 --- query
 query nullable_typed($s: String?) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params

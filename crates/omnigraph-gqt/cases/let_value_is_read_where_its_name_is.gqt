@@ -1,12 +1,12 @@
 # issue: none
 # notes: `let $v = e` adds a value column to every row of the pattern before it
-# notes: (`Project`); `where`, the `return` items, the `order` keys, later
-# notes: elements and the blocks of `where` read it by name. A value that
+# notes: (`Project`); later elements, tests and their blocks included, the
+# notes: `return` items and the `order` keys read it by name. A value that
 # notes: cannot fail is the same column wherever it is read, so the planner
 # notes: reads the value in place. A value that can fail (arithmetic) runs on
-# notes: every row the elements before it produce, the rows `where` then removes
-# notes: among them, so it fails there (`E1` overflow, `E2` zero divisor) even on
-# notes: a row `where` drops or a later element finds no match for; `if` guards
+# notes: exactly the rows the tests written before it keep, so it fails (`E1`
+# notes: overflow, `E2` zero divisor) even on a row a later test drops or a
+# notes: later element finds no match for; a test written first or `if` guards
 # notes: it, since the branch not taken is never evaluated.
 
 --- runner
@@ -48,8 +48,7 @@ edge Knows: Person -> Person
 
 --- query
 query let_in_where_and_return() {
-    match { $p: Person, let $town = $p.city }
-    where $town = "London"
+    match { $p: Person, let $town = $p.city, $town = "London" }
     return { $p.handle, $town }
     order { $p.handle }
 }
@@ -85,8 +84,8 @@ query let_after_a_traversal() {
         $p: Person,
         $p worksAt $c,
         let $label = concat($c.name, "/", $p.handle),
+        $c.slug = "acme",
     }
-    where $c.slug = "acme"
     return { $label }
     order { $label }
 }
@@ -100,8 +99,7 @@ label: String
 
 --- query
 query let_read_inside_a_block() {
-    match { $p: Person, let $home = $p.city }
-    where exists { $q: Person, $p knows $q where $q.city = $home }
+    match { $p: Person, let $home = $p.city, exists { $q: Person, $p knows $q, $q.city = $home } }
     return { $p.handle }
 }
 
@@ -128,8 +126,7 @@ n: I64
 
 --- query
 query let_whose_value_can_fail() {
-    match { $p: Person, let $next = $p.age + 1 }
-    where $next > 30
+    match { $p: Person, let $next = $p.age + 1, $next > 30 }
     return { $p.handle, $next }
     order { $p.handle }
 }
@@ -144,8 +141,7 @@ next: I32?
 
 --- query
 query an_overflow_fails_on_a_row_where_drops() {
-    match { $p: Person, let $big = $p.age * 100000000 }
-    where $p.handle = "di"
+    match { $p: Person, let $big = $p.age * 100000000, $p.handle = "di" }
     return { $p.handle, $big }
 }
 
@@ -153,8 +149,7 @@ query an_overflow_fails_on_a_row_where_drops() {
 
 --- query
 query a_zero_divisor_fails_on_a_row_where_drops() {
-    match { $p: Person, let $r = 100 / ($p.age - 25) }
-    where $p.handle = "ada"
+    match { $p: Person, let $r = 100 / ($p.age - 25), $p.handle = "ada" }
     return { $p.handle, $r }
 }
 
@@ -170,8 +165,7 @@ query a_zero_divisor_fails_before_a_later_element_drops_its_row() {
 
 --- query
 query a_guarded_value_fails_on_no_row() {
-    match { $p: Person, let $r = if($p.age != 25, 100 / ($p.age - 25), 0) }
-    where $p.handle = "ada" or $p.handle = "bob"
+    match { $p: Person, let $r = if($p.age != 25, 100 / ($p.age - 25), 0), $p.handle = "ada" or $p.handle = "bob" }
     return { $p.handle, $r }
     order { $p.handle }
 }
@@ -186,8 +180,7 @@ r: I32?
 
 --- query
 query the_value_in_return_runs_after_where() {
-    match { $p: Person }
-    where $p.handle = "ada"
+    match { $p: Person, $p.handle = "ada" }
     return { $p.handle, 100 / ($p.age - 25) as r }
 }
 

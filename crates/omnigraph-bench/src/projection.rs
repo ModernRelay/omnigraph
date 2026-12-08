@@ -117,8 +117,7 @@ pub(crate) const PROJECTION_SCHEMA: &str = include_str!("../projection/schema.pg
 
 const PROJECTION_QUERIES: &str = r#"
 query list_points_page($after_key: String) {
-    match { $point: BenchmarkPoint }
-    where $point.point_id > $after_key
+    match { $point: BenchmarkPoint, $point.point_id > $after_key }
     return {
         $point.point_id as point_id,
         $point.point_name as point_name,
@@ -131,8 +130,7 @@ query list_points_page($after_key: String) {
 }
 
 query list_runs_for_point_page($point_id: String, $after_key: String) {
-    match { $run: BenchmarkRun, $point: BenchmarkPoint, $run measures $point }
-    where $point.point_id = $point_id and $run.invocation_id > $after_key
+    match { $run: BenchmarkRun, $point: BenchmarkPoint, $run measures $point, $point.point_id = $point_id and $run.invocation_id > $after_key }
     return {
         $run.invocation_id as invocation_id,
         $run.record_sha256 as record_sha256,
@@ -209,8 +207,7 @@ query list_runs_for_point_page($point_id: String, $after_key: String) {
 }
 
 query projection_inventory_page($after_key: String) {
-    match { $run: BenchmarkRun, $point: BenchmarkPoint, $run measures $point }
-    where $run.invocation_id > $after_key
+    match { $run: BenchmarkRun, $point: BenchmarkPoint, $run measures $point, $run.invocation_id > $after_key }
     return {
         $run.invocation_id as invocation_id,
         $run.record_sha256 as record_sha256,
@@ -221,8 +218,7 @@ query projection_inventory_page($after_key: String) {
 }
 
 query projection_point_rows_page($after_key: String) {
-    match { $point: BenchmarkPoint }
-    where $point.point_id > $after_key
+    match { $point: BenchmarkPoint, $point.point_id > $after_key }
     return {
         $point.point_id as point_id,
         $point.point_name as point_name,
@@ -235,8 +231,7 @@ query projection_point_rows_page($after_key: String) {
 }
 
 query projection_run_rows_page($after_key: String) {
-    match { $run: BenchmarkRun }
-    where $run.invocation_id > $after_key
+    match { $run: BenchmarkRun, $run.invocation_id > $after_key }
     return {
         $run.invocation_id as invocation_id,
         $run.record_sha256 as record_sha256,

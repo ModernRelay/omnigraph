@@ -40,12 +40,12 @@ edge Rel0: A -> A
 
 
 --- query
-query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, $n6 rel0 $n5 } where ($n5.p1 is null) return { (avg($n6.p0) { $n7: A, $n7 rel0 $n4 }) as c0 } }
+query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, $n6 rel0 $n5, ($n5.p1 is null) } return { (avg($n6.p0) { $n7: A, $n7 rel0 $n4 }) as c0 } }
 
 --- expect error: type error: T90: `$n6 rel0 $n5` reads `$n5` outside the `optional` that introduces it
 
 --- query
-query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, optional { $n6 $k:rel0 $n5 } } where ($n5.p1 is null) return { (avg($n6.p0) { $n7: A, $n7 rel0 $n4 }) as c0 } }
+query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, optional { $n6 $k:rel0 $n5 }, ($n5.p1 is null) } return { (avg($n6.p0) { $n7: A, $n7 rel0 $n4 }) as c0 } }
 
 --- expect unordered
 {}
@@ -58,7 +58,7 @@ query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, optional 
 c0: F64?
 
 --- query
-query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, optional { $n6 $k:rel0 $n5 } } where ($n5.p1 is null) return { $n4.k as c0, $n6.k as c1, $k.@src as c2 } }
+query q() { match { $n4: A, optional { $n5: A, $n5 rel0 $n4 }, $n6: A, optional { $n6 $k:rel0 $n5 }, ($n5.p1 is null) } return { $n4.k as c0, $n6.k as c1, $k.@src as c2 } }
 
 --- expect unordered
 {"c0":"c","c1":"b"}

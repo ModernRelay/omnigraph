@@ -2928,17 +2928,17 @@ fn update_patch_cost_rows(replay: &str) -> String {
     const MARKED_SCHEMA: &str = "node Doc {\n    slug: String @key\n    age: I32\n    score: I32?\n    content: Blob?\n    emb: Vector(8)?\n}\nnode Marker {\n    name: String @key\n}\n";
     const UPDATES: &str = r#"
 query patch() {
-    match { $x: Doc } where $x.slug = "d1"
+    match { $x: Doc, $x.slug = "d1" }
     update $x set { score: 1 }
 }
 query rewrite() {
-    match { $x: Doc } where $x.slug = "d1"
+    match { $x: Doc, $x.slug = "d1" }
     update $x set { score: 2 }
-    match { $m: Marker } where $m.name = "nobody"
+    match { $m: Marker, $m.name = "nobody" }
     replace Doc { slug: "never", age: 0 }
 }
 query widen($title: String) {
-    match { $x: Doc } where $x.slug = "d1"
+    match { $x: Doc, $x.slug = "d1" }
     update $x set { title: $title }
 }
 query insert_new() {
@@ -2957,7 +2957,7 @@ query replace_existing() {
     replace Doc { slug: "d1", age: 7 }
 }
 query copy_one() {
-    match { $s: Doc, $t: Doc } where $s.slug = "d2" and $t.slug = "d1"
+    match { $s: Doc, $t: Doc, $s.slug = "d2" and $t.slug = "d1" }
     update $t set { content: $s.content }
 }
 query copy_all() {
@@ -3199,7 +3199,7 @@ query insert_one() {
     replace Person { slug: "new-0", age: 1 }
 }
 query update_one() {
-    match { $x: Person } where $x.slug = "p0003"
+    match { $x: Person, $x.slug = "p0003" }
     update $x set { age: 2 }
 }
 "#;
@@ -3319,15 +3319,15 @@ fn scalar_index_kind_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node Item {\n    slug: String @key\n    status: enum(open, closed) @index\n    done: Bool @index\n    tags: [String] @index\n    note: String @index\n}\n";
     const READS: &str = r#"
 query by_status() {
-    match { $i: Item } where $i.status = "open"
+    match { $i: Item, $i.status = "open" }
     return { $i.slug }
 }
 query by_tag() {
-    match { $i: Item } where "rust" in $i.tags
+    match { $i: Item, "rust" in $i.tags }
     return { $i.slug }
 }
 query by_substring() {
-    match { $i: Item } where contains($i.note, "graph")
+    match { $i: Item, contains($i.note, "graph") }
     return { $i.slug }
 }
 "#;
@@ -3408,13 +3408,12 @@ query by_substring() {
 /// graph carries `commits` small update commits on main before the reopen.
 const WARM_READ_QUERIES: &str = r#"
 query get_person($name: String) {
-    match { $p: Person } where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name, $p.age }
 }
 
 query friends_of($name: String) {
-    match { $p: Person, $p knows $q }
-    where $p.name = $name
+    match { $p: Person, $p knows $q, $p.name = $name }
     return { $q.name }
 }
 "#;
@@ -3693,11 +3692,10 @@ fn boolean_text_filter_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index(fulltext)\n summary: String @index(fulltext)\n open: Bool\n}";
     const QUERY: &str = r#"
 query matching() {
-    match { $d: Doc }
-    where $d.open = true
+    match { $d: Doc, $d.open = true
         and $d.@id in ["hit", "closed", "body", "summary"]
         and match_terms($d.body, terms("needle", mode: any))
-        and match_terms($d.summary, terms("beacon", mode: any))
+        and match_terms($d.summary, terms("beacon", mode: any)) }
     return { $d.slug }
 }
 "#;
@@ -3765,13 +3763,11 @@ fn exists_block_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node Person {\n slug: String @key\n}\nnode Post {\n slug: String @key\n}\nnode Tag {\n slug: String @key\n}\nedge Authored: Person -> Post\nedge Tagged: Post -> Tag\n";
     const QUERIES: &str = r#"
 query few() {
-    match { $p: Person }
-    where exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = "rare" }
+    match { $p: Person, exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = "rare" } }
     return { $p.slug }
 }
 query many() {
-    match { $p: Person }
-    where exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = "common" }
+    match { $p: Person, exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = "common" } }
     return { $p.slug }
 }
 "#;
@@ -4348,7 +4344,7 @@ fn vector_index_recovery_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node D {\n    slug: String @key\n    n: I64?\n    s: String?\n    b: Blob?\n    v: Vector(4)? @index\n}\n";
     const PATCH: &str = r#"
 query patch($v: Vector(4)) {
-    match { $x: D } where $x.slug in ["k2", "k5"]
+    match { $x: D, $x.slug in ["k2", "k5"] }
     update $x set { v: $v }
 }
 "#;
@@ -5590,7 +5586,7 @@ fn removal_edge_read_cost_rows(replay: &str) -> String {
                 let result = db
                     .mutate(
                         "main",
-                        r#"query drop_docs() { match { $d: Doc } where $d.slug != "keep"  delete $d }"#,
+                        r#"query drop_docs() { match { $d: Doc, $d.slug != "keep" }  delete $d }"#,
                         "drop_docs",
                         &mixed_params(&[], &[]),
                     )

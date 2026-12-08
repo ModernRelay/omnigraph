@@ -38,8 +38,7 @@ edge Wrote: Person -> Doc
 
 --- query
 query not_searched() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("graph", mode: any))
+    match { $d: Doc, not match_terms($d.title, terms("graph", mode: any)) }
     return { $d.slug }
 }
 
@@ -52,8 +51,7 @@ d.slug: String
 
 --- query
 query searched_or_old() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph", mode: any)) or $d.year < 2000
+    match { $d: Doc, match_terms($d.title, terms("graph", mode: any)) or $d.year < 2000 }
     return { $d.slug }
 }
 
@@ -67,8 +65,7 @@ d.slug: String
 
 --- query
 query searched_compared_with_false() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph", mode: any)) = false
+    match { $d: Doc, match_terms($d.title, terms("graph", mode: any)) = false }
     return { $d.slug }
 }
 
@@ -81,8 +78,7 @@ d.slug: String
 
 --- query
 query not_matched_text() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("engines", mode: any))
+    match { $d: Doc, not match_terms($d.title, terms("engines", mode: any)) }
     return { $d.slug }
 }
 
@@ -96,8 +92,7 @@ d.slug: String
 
 --- query
 query fuzzed() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("grph", mode: any, max_edits: 1))
+    match { $d: Doc, match_terms($d.title, terms("grph", mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -110,8 +105,7 @@ d.slug: String
 
 --- query
 query not_fuzzed() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("grph", mode: any, max_edits: 1))
+    match { $d: Doc, not match_terms($d.title, terms("grph", mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -124,8 +118,7 @@ d.slug: String
 
 --- query
 query not_coalesced() {
-    match { $d: Doc }
-    where not coalesce(match_terms($d.title, terms("graph", mode: any)), false)
+    match { $d: Doc, not coalesce(match_terms($d.title, terms("graph", mode: any)), false) }
     return { $d.slug }
 }
 
@@ -138,8 +131,7 @@ d.slug: String
 
 --- query
 query searched_or_another_binding() {
-    match { $p: Person, $d: Doc, $p wrote $d }
-    where match_terms($d.title, terms("graph", mode: any)) or $p.name = "bob"
+    match { $p: Person, $d: Doc, $p wrote $d, match_terms($d.title, terms("graph", mode: any)) or $p.name = "bob" }
     return { $p.name, $d.slug }
 }
 
@@ -153,8 +145,7 @@ d.slug: String
 
 --- query
 query wrote_nothing_else() {
-    match { $p: Person }
-    where not exists { $d: Doc, $p wrote $d where not match_terms($d.title, terms("graph", mode: any)) }
+    match { $p: Person, not exists { $d: Doc, $p wrote $d, not match_terms($d.title, terms("graph", mode: any)) } }
     return { $p.name }
 }
 
@@ -176,8 +167,7 @@ query twins() {
 
 --- query
 query not_searched_after_insert() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("graph", mode: any))
+    match { $d: Doc, not match_terms($d.title, terms("graph", mode: any)) }
     return { $d.slug }
 }
 
@@ -192,8 +182,7 @@ d.slug: String
 
 --- query
 query searched_or_old_after_insert() {
-    match { $d: Doc }
-    where match_terms($d.title, terms("graph", mode: any)) or $d.year < 2000
+    match { $d: Doc, match_terms($d.title, terms("graph", mode: any)) or $d.year < 2000 }
     return { $d.slug }
 }
 
@@ -209,8 +198,7 @@ d.slug: String
 
 --- query
 query not_matched_text_after_insert() {
-    match { $d: Doc }
-    where not match_terms($d.title, terms("engines", mode: any))
+    match { $d: Doc, not match_terms($d.title, terms("engines", mode: any)) }
     return { $d.slug }
 }
 
@@ -226,7 +214,7 @@ d.slug: String
 
 --- mutate
 query backdate_unsearched() {
-    match { $d: Doc } where not match_terms($d.title, terms("graph", mode: any)) and $d.year < 2000
+    match { $d: Doc, not match_terms($d.title, terms("graph", mode: any)) and $d.year < 2000 }
     update $d set { year: 1990 }
 }
 
@@ -234,8 +222,7 @@ query backdate_unsearched() {
 
 --- query
 query backdated() {
-    match { $d: Doc }
-    where $d.year = 1990
+    match { $d: Doc, $d.year = 1990 }
     return { $d.slug }
 }
 

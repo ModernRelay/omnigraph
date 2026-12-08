@@ -85,8 +85,8 @@ query radius($q: Vector(3)) {
     match {
         let $pop = { match { $x: Doc } return { $x } },
         from distance($pop, $x.embedding, $q) as $distance,
+        $distance < 5.0,
     }
-    where $distance < 5.0
     return { $x.slug }
 }
 
@@ -130,8 +130,8 @@ query cited_by_the_nearest($q: Vector(3)) {
         let $pop = { match { $x: Doc } return { $x } },
         from distance($pop, $x.embedding, $q) as $distance,
         $x cites $y,
+        $distance < 2.0,
     }
-    where $distance < 2.0
     return { $x.slug, $y.slug }
 }
 

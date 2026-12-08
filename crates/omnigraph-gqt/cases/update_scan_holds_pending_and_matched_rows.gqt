@@ -28,7 +28,7 @@ tables:
 
 --- mutate
 query update_every_row_three_times() {
-    match { $i: Item } where $i.n >= 0
+    match { $i: Item, $i.n >= 0 }
     update $i set { n: 1 }
     update $i set { n: 2 }
     update $i set { n: 3 }
@@ -63,7 +63,7 @@ tables:
 
 --- mutate
 query update_every_row_twice() {
-    match { $i: Item } where $i.n >= 0
+    match { $i: Item, $i.n >= 0 }
     update $i set { n: 4 }
     update $i set { n: 5 }
 }

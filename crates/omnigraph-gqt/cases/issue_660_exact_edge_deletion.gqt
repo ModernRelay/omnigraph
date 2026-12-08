@@ -1,6 +1,6 @@
 # issue: 660
 # red_on: 545176bd; admission refuses the case, the first `--- mutate` section does not parse at `and` (`mutation_predicate` admits one comparison), so no step runs.
-# notes: A compound mutation `where` selects the intersection: on four `Knows` edges (`ab1`, `ab2` from `a` to `b`, `ac`, `db`), `delete … where @src = "a" and @dst = "b"`
+# notes: A compound test in a write's selection selects the intersection: on four `Knows` edges (`ab1`, `ab2` from `a` to `b`, `ac`, `db`), a `delete` selecting `$x.@src = "a" and $x.@dst = "b"`
 # notes: removes exactly the two parallel edges (`edges=2`) and `ac`, `db` remain, across branch create, merge and restart; a compound `update` sets one property on exactly the intersected node rows.
 
 --- runner
@@ -32,7 +32,7 @@ edge Knows: Person -> Person {}
 
 --- mutate
 query group_the_middle_ranks() {
-    match { $x: Person } where $x.rank > 1 and $x.rank < 4
+    match { $x: Person, $x.rank > 1 and $x.rank < 4 }
     update $x set { group: "middle" }
 }
 
@@ -61,7 +61,7 @@ branch create exact
 
 --- mutate branch: exact
 query delete_the_pair() {
-    match { $x: Knows } where $x.@src = "a" and $x.@dst = "b"
+    match { $x: Knows, $x.@src = "a" and $x.@dst = "b" }
     delete $x
 }
 
@@ -117,7 +117,7 @@ id: String
 
 --- mutate branch: main
 query delete_by_parameters($src: String, $dst: String) {
-    match { $x: Knows } where $x.@src = $src and $x.@dst = $dst
+    match { $x: Knows, $x.@src = $src and $x.@dst = $dst }
     delete $x
 }
 

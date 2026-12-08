@@ -43,8 +43,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query adults() {
-    match { $p: Person }
-    where $p.age > 30
+    match { $p: Person, $p.age > 30 }
     return { $p }
 }
 query adult_names() {
@@ -61,8 +60,7 @@ p.name: String
 
 --- query
 query colleagues($h: String) {
-    match { $p: Person, $p worksAt $c, $q worksAt $c }
-    where $p.handle = $h
+    match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h }
     return { $q }
 }
 query colleagues_of($of: String) {
@@ -82,8 +80,7 @@ q.handle: String
 
 --- query
 query colleagues($h: String) {
-    match { $p: Person, $p worksAt $c, $q worksAt $c }
-    where $p.handle = $h
+    match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h }
     return { $q }
 }
 query everyones_colleagues() {
@@ -107,8 +104,7 @@ q.handle: String
 
 --- query
 query colleagues($h: String) {
-    match { $p: Person, $p worksAt $c, $q worksAt $c }
-    where $p.handle = $h
+    match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h }
     return { $q }
 }
 query colleagues_of_colleagues($of: String) {
@@ -134,13 +130,11 @@ q.handle: String
 
 --- query
 query aged($min: I32) {
-    match { $p: Person }
-    where $p.age >= $min
+    match { $p: Person, $p.age >= $min }
     return { $p, $p.age as years }
 }
 query thirty_and_over() {
-    match { from aged(30) }
-    where $years < 40
+    match { from aged(30), $years < 40 }
     return { $p.handle, $years }
 }
 
@@ -153,8 +147,7 @@ years: I32?
 
 --- query
 query aged_between($lo: I32 = 30, $hi: I32) {
-    match { $p: Person }
-    where $p.age >= $lo and $p.age < $hi
+    match { $p: Person, $p.age >= $lo and $p.age < $hi }
     return { $p }
 }
 query under_forty() {
@@ -166,8 +159,7 @@ query under_forty() {
 
 --- query
 query aged_between($lo: I32, $hi: I32 = 120) {
-    match { $p: Person }
-    where $p.age >= $lo and $p.age < $hi
+    match { $p: Person, $p.age >= $lo and $p.age < $hi }
     return { $p }
 }
 query under_forty() {
@@ -179,8 +171,7 @@ query under_forty() {
 
 --- query
 query aged($min: I32) {
-    match { $p: Person }
-    where $p.age >= $min
+    match { $p: Person, $p.age >= $min }
     return { $p }
 }
 query maybe_aged($m: I32?) {

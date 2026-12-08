@@ -63,8 +63,7 @@ pipeline 2: Expand -> HashJoin(probe) -> Projection => consumer after 0, 1
 
 --- query
 query knows_nobody() {
-    match { $p: Person }
-    where not exists { $q: Person, $p knows $q }
+    match { $p: Person, not exists { $q: Person, $p knows $q } }
     return { $p.name }
 }
 --- expect unordered

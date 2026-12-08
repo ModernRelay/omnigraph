@@ -32,7 +32,7 @@ edge Link: Number -> Number {
 
 --- query
 query integer_node_literal() {
-    match { $x: Number } where $x.n > 9007199254740992.0
+    match { $x: Number, $x.n > 9007199254740992.0 }
     return { $x.key }
 }
 --- expect unordered
@@ -46,7 +46,7 @@ type $x.n: I64
 
 --- query
 query integer_edge_literal() {
-    match { $x: Number, $x $e:link $y } where $e.n > 9007199254740992.0
+    match { $x: Number, $x $e:link $y, $e.n > 9007199254740992.0 }
     return { $x.key }
 }
 --- expect unordered
@@ -74,7 +74,7 @@ no cast 9007199254740992.0
 
 --- query
 query f32_node_nonrepresentable_literal() {
-    match { $x: Number } where $x.f = 0.1
+    match { $x: Number, $x.f = 0.1 }
     return { $x.key }
 }
 --- expect unordered
@@ -86,7 +86,7 @@ type 0.1: F64
 
 --- query
 query f32_edge_nonrepresentable_literal() {
-    match { $x: Number, $x $e:link $y } where $e.f = 0.1
+    match { $x: Number, $x $e:link $y, $e.f = 0.1 }
     return { $x.key }
 }
 --- expect unordered
@@ -98,7 +98,7 @@ type 0.1: F64
 
 --- query
 query f32_exact_literal() {
-    match { $x: Number } where $x.f = 0.10000000149011612
+    match { $x: Number, $x.f = 0.10000000149011612 }
     return { $x.key }
 }
 --- expect unordered
@@ -111,7 +111,7 @@ no cast $x.f
 
 --- query
 query declared_f64_parameter($bound: F64) {
-    match { $x: Number } where $x.f = $bound
+    match { $x: Number, $x.f = $bound }
     return { $x.key }
 }
 --- params
@@ -125,7 +125,7 @@ type $bound: F64
 
 --- query
 query declared_f64_parameter($bound: F64) {
-    match { $x: Number } where $x.f = $bound
+    match { $x: Number, $x.f = $bound }
     return { $x.key }
 }
 --- params
@@ -140,7 +140,7 @@ type $bound: F64
 
 --- query
 query declared_f32_parameter($bound: F32) {
-    match { $x: Number } where $x.f = $bound
+    match { $x: Number, $x.f = $bound }
     return { $x.key }
 }
 --- params
@@ -156,7 +156,7 @@ type $bound: F32
 
 --- query
 query integer_fractional_literal() {
-    match { $x: Number } where $x.small > 2.5
+    match { $x: Number, $x.small > 2.5 }
     return { $x.key }
 }
 --- expect unordered
@@ -169,7 +169,7 @@ type 2.5: F64
 
 --- query
 query unsigned_negative_parameter($bound: I64) {
-    match { $x: Number } where $x.u > $bound
+    match { $x: Number, $x.u > $bound }
     return { $x.key }
 }
 --- params
@@ -248,7 +248,7 @@ cast $needle: I64 -> exact_integer
 
 --- query
 query f32_list_nonrepresentable_needle() {
-    match { $x: Number } where 0.1 in $x.fs
+    match { $x: Number, 0.1 in $x.fs }
     return { $x.key }
 }
 --- expect unordered

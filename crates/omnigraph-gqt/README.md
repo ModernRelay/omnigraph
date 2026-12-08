@@ -720,7 +720,7 @@ writer x${W}: load generate: v1 seed: 42 mode: insert
       columns:
         slug: {kind: key, prefix: cw-, width: 7}
         n: {kind: ordinal, start: 100000, step: 1}
-reader x4: query seeded_row() { match { $c: Chunk } where $c.slug = "seed-0017" return { $c.n } }
+reader x4: query seeded_row() { match { $c: Chunk, $c.slug = "seed-0017" } return { $c.n } }
 --- expect
 writer: ok
 reader: ok

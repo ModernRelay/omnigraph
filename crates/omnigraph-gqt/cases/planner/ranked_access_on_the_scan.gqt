@@ -58,7 +58,7 @@ scan Doc as $d: ranked nearest fetch 2 diagnostics present
 
 --- query
 query by_vector_among_members($q: Vector(4), $members: [String]) {
-    match { let $pop = { match { $d: Doc } where $d.slug in $members return { $d } }, from nearest($pop, $d.embedding, $q, k: 1) as $distance }
+    match { let $pop = { match { $d: Doc, $d.slug in $members } return { $d } }, from nearest($pop, $d.embedding, $q, k: 1) as $distance }
     return { $d.slug }
     order { $distance }
     limit 1

@@ -117,7 +117,7 @@ p.handle: String
 k: edge Knows
 
 --- query
-query undirected() { match { $p: Person, $p $k:<knows> $q } where $p.handle = "bob" return { $q.handle, $k } }
+query undirected() { match { $p: Person, $p $k:<knows> $q, $p.handle = "bob" } return { $q.handle, $k } }
 
 --- expect unordered
 {"q.handle":"ada","k":{"@id":"ada->bob","@src":"ada","@dst":"bob","since":2001,"note":"met"}}
@@ -131,7 +131,7 @@ k: edge Knows
 result columns [q.handle: String, k: edge Knows]
 
 --- query
-query from_a_union() { match { from union({ match { $a: Person, $b: Person, $a $k:knows $b } where $a.handle = "ada" return { $k } }, { match { $a: Person, $b: Person, $a $k:knows $b } where $b.handle = "cy" return { $k } }) } return { $k } }
+query from_a_union() { match { from union({ match { $a: Person, $b: Person, $a $k:knows $b, $a.handle = "ada" } return { $k } }, { match { $a: Person, $b: Person, $a $k:knows $b, $b.handle = "cy" } return { $k } }) } return { $k } }
 
 --- expect unordered
 {"k":{"@id":"ada->bob","@src":"ada","@dst":"bob","since":2001,"note":"met"}}

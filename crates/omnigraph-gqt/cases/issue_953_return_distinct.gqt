@@ -48,8 +48,7 @@ edge HasMember: Forum -> Person
 
 --- query
 query members_plain() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return { $p.name }
 }
 
@@ -66,8 +65,7 @@ p.name: String
 
 --- query
 query members_distinct() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p.name }
 }
 
@@ -94,8 +92,7 @@ p.city: String?
 
 --- query
 query first_two_names() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p.name }
     order { $p.name asc }
     limit 2
@@ -127,8 +124,7 @@ name: String
 
 --- query
 query members_as_nodes() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p }
     order { $p }
 }

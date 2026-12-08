@@ -65,7 +65,7 @@ tables:
 
 --- query
 query own_property($q: String, $m: I64) {
-    match { let $pop = { match { $p: Passage } where $p.matter_number = $m return { $p } }, from bm25($pop, $p.text, $q) as $score }
+    match { let $pop = { match { $p: Passage, $p.matter_number = $m } return { $p } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug }
     order { $score desc }
     limit 10
@@ -89,7 +89,7 @@ scan Passage as $p: sent <= 8
 
 --- query
 query scoped($q: String, $m: I64) {
-    match { let $pop = { match { $p: Passage, $p passageOfRevision $r, $r: SourceRevision } where $r.matter_number = $m return { $p, $r } }, from bm25($pop, $p.text, $q) as $score }
+    match { let $pop = { match { $p: Passage, $p passageOfRevision $r, $r: SourceRevision, $r.matter_number = $m } return { $p, $r } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug }
     order { $score desc }
     limit 10

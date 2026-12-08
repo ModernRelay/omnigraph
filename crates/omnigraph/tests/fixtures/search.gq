@@ -1,18 +1,15 @@
 query text_search($q: String) {
-    match { $d: Doc }
-    where match_terms($d.title, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.title, terms($q, mode: any)) }
     return { $d.slug, $d.title }
 }
 
 query fuzzy_search($q: String) {
-    match { $d: Doc }
-    where match_terms($d.title, terms($q, mode: any, max_edits: 2))
+    match { $d: Doc, match_terms($d.title, terms($q, mode: any, max_edits: 2)) }
     return { $d.slug, $d.title }
 }
 
 query phrase_search($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug, $d.title }
 }
 

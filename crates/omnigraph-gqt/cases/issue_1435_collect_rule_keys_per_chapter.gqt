@@ -80,8 +80,7 @@ rules: [String]
 
 --- query
 query rules_per_chapter_of_a_book($b: String) {
-    match { $c: Chapter, $c inBook $k, $k: Book }
-    where $k.slug = $b
+    match { $c: Chapter, $c inBook $k, $k: Book, $k.slug = $b }
     return { $c.slug as chapter, collect($r.key) { $r: Rule, $c hasRule $r } as rules }
     order { chapter }
 }

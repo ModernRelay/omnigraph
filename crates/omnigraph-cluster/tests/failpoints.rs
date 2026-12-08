@@ -36,7 +36,7 @@ node Person {
 
 const QUERY: &str = r#"
 query find_person($name: String) {
-  match { $p: Person } where $p.name = $name
+  match { $p: Person, $p.name = $name }
   return { $p.name, $p.age }
 }
 "#;

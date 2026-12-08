@@ -43,7 +43,7 @@ query above_the_default_ceiling() @budget(plan = 65537) { match { $p: Person } r
 
 --- mutate
 set plan_budget_limit = 10;
-query rename() @budget(plan = 11) { match { $p: Person } where $p.handle = "ada" update $p set { name: "Ada L" } }
+query rename() @budget(plan = 11) { match { $p: Person, $p.handle = "ada" } update $p set { name: "Ada L" } }
 
 --- expect error: type error: T89: `rename` declares `@budget(plan = 11)`, above this session's ceiling `plan_budget_limit` = 10
 

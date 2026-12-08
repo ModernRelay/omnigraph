@@ -25,8 +25,7 @@ edge Knows: Person -> Person
 
 --- query
 query empty_build() {
-    match { $p: Person, $p knows $q }
-    where $q.name = "nobody"
+    match { $p: Person, $p knows $q, $q.name = "nobody" }
     return { $p.name, $q.name }
 }
 --- expect unordered
@@ -36,8 +35,7 @@ q.name: String
 
 --- query
 query empty_probe() {
-    match { $p: Person, $p knows $q }
-    where $p.name = "nobody"
+    match { $p: Person, $p knows $q, $p.name = "nobody" }
     return { $q.name }
 }
 --- expect unordered
@@ -46,8 +44,7 @@ q.name: String
 
 --- query
 query partial_build() {
-    match { $p: Person, $p knows $q }
-    where $q.name = "bob"
+    match { $p: Person, $p knows $q, $q.name = "bob" }
     return { $p.name, $q.name }
 }
 --- expect unordered

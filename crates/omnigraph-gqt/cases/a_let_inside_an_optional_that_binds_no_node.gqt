@@ -56,7 +56,7 @@ edge Cites: Doc -> Doc
 {"edge":"Cites","from":"d1","to":"d2"}
 
 --- query
-query q() { match { $p: Person, $q: Person, optional { $p knows $q, let $x = 1 } } where $p.handle = "a" return { $q.handle, $x } }
+query q() { match { $p: Person, $q: Person, optional { $p knows $q, let $x = 1 }, $p.handle = "a" } return { $q.handle, $x } }
 
 --- expect unordered
 {"q.handle":"a"}
@@ -88,7 +88,7 @@ x: I32?
 y: String?
 
 --- query
-query q($t: String) { match { $p: Person, $q: Person, optional { $p knows $q, let $x = $t } } where $x is null and $p.handle = "a" return { $q.handle } }
+query q($t: String) { match { $p: Person, $q: Person, optional { $p knows $q, let $x = $t }, $x is null and $p.handle = "a" } return { $q.handle } }
 
 --- params
 {"t": "hi"}

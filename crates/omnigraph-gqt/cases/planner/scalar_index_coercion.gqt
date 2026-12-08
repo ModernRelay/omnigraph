@@ -20,7 +20,7 @@ node Person {
 
 --- query
 query reversed() {
-    match { $p: Person } where 11 = $p.age
+    match { $p: Person, 11 = $p.age }
     return { $p.slug }
 }
 --- expect unordered
@@ -40,7 +40,7 @@ query append_person() {
 
 --- query
 query partial() {
-    match { $p: Person } where $p.age = 11
+    match { $p: Person, $p.age = 11 }
     return { $p.slug }
 }
 --- expect unordered
@@ -53,7 +53,7 @@ scan Person as $p: access index_probe age
 
 --- query
 query appended_key() {
-    match { $p: Person } where $p.slug = "gamma"
+    match { $p: Person, $p.slug = "gamma" }
     return { $p.slug }
 }
 --- expect unordered

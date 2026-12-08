@@ -49,8 +49,7 @@ k.since: I32?
 
 --- query
 query recent() {
-    match { $k: Knows }
-    where $k.since > 2020
+    match { $k: Knows, $k.since > 2020 }
     return { $k.@src, $k.@dst }
 }
 

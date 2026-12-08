@@ -54,7 +54,7 @@ d.slug: String
 --- query
 query filtered_population($v: Vector(3)) {
     match {
-      let $pop = { match { $d: Doc } where $d.slug != "x" return { $d } },
+      let $pop = { match { $d: Doc, $d.slug != "x" } return { $d } },
       from rrf(nearest($pop, $d.embedding, $v, k: 3), bm25($pop, $d.body, "needle")) as $score,
     }
     return { $d.slug }

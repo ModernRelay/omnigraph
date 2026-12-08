@@ -98,7 +98,7 @@ q.handle: String?
 query q() {
     match {
         from union(
-            { match { $p: Person } where $p.city = "London" return { $p } },
+            { match { $p: Person, $p.city = "London" } return { $p } },
             { match { $a: Person, $r: Person, $a knows $r } return { $r as p } }),
     }
     return { $p.handle }
@@ -169,8 +169,7 @@ p.handle: String
 
 --- query
 query colleagues($h: String) {
-    match { $me: Person, $c: Company, $q: Person, $me worksAt $c, $q worksAt $c }
-    where $me.handle = $h and $q.handle != $h
+    match { $me: Person, $c: Company, $q: Person, $me worksAt $c, $q worksAt $c, $me.handle = $h and $q.handle != $h }
     return { $q }
 }
 query q() {
@@ -198,8 +197,8 @@ query q() {
         $p: Person,
         let $years = coalesce($p.age, 0),
         let $ratio = if($p.quota is null or $p.quota = 0, 0, 100 / $p.quota),
+        $years < 40,
     }
-    where $years < 40
     return { $p.handle, $years, $ratio }
 }
 
@@ -274,8 +273,7 @@ since: I64?
 
 --- query
 query q() {
-    match { $p: Person }
-    where count { $q: Person, $p knows $q } >= $p.quota
+    match { $p: Person, count { $q: Person, $p knows $q } >= $p.quota }
     return { $p.handle }
 }
 

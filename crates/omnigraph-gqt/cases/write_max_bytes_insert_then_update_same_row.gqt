@@ -25,7 +25,7 @@ node Doc {
 --- mutate
 set write_max_bytes = 4093;
 query assign_then_retitle($payload: Blob) {
-    match { $x: Doc } where $x.slug = "twice"
+    match { $x: Doc, $x.slug = "twice" }
     update $x set { content: $payload }
     update $x set { note: "u" }
 }
@@ -51,7 +51,7 @@ d.note: String
 --- mutate
 set write_max_bytes = 4230;
 query assign_then_retitle_twice($payload: Blob) {
-    match { $x: Doc } where $x.slug = "twice"
+    match { $x: Doc, $x.slug = "twice" }
     update $x set { content: $payload }
     update $x set { note: "u" }
     update $x set { note: "v" }

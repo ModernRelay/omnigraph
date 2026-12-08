@@ -170,7 +170,7 @@ label: String?
 
 --- query
 query angle_not_equal() {
-    match { $p: P } where $p.age <> 30
+    match { $p: P, $p.age <> 30 }
     return { $p.slug }
 }
 
@@ -184,7 +184,7 @@ p.slug: String
 
 --- query
 query angle_not_equal_canonical() {
-    match { $p: P } where $p.age != 30
+    match { $p: P, $p.age != 30 }
     return { $p.slug }
 }
 
@@ -198,7 +198,7 @@ p.slug: String
 
 --- query
 query single_quotes() {
-    match { $p: P } where $p.name = 'it\'s "Eve"' or $p.name = 'Ada'
+    match { $p: P, $p.name = 'it\'s "Eve"' or $p.name = 'Ada' }
     return { $p.slug, 'say "hi"' as said }
 }
 
@@ -212,7 +212,7 @@ said: String
 
 --- query
 query single_quotes_canonical() {
-    match { $p: P } where $p.name = "it's \"Eve\"" or $p.name = "Ada"
+    match { $p: P, $p.name = "it's \"Eve\"" or $p.name = "Ada" }
     return { $p.slug, "say \"hi\"" as said }
 }
 
@@ -226,7 +226,7 @@ said: String
 
 --- query
 QUERY shouted_keywords() {
-    MATCH { $p: P } WHERE $p.age IS NOT NULL AND NOT $p.age < 18 Or $p.name = "Cy"
+    MATCH { $p: P, $p.age IS NOT NULL AND NOT $p.age < 18 Or $p.name = "Cy" }
     RETURN DISTINCT { LOWER($p.slug) AS s, COALESCE($p.name, 'none') AS n, Upper($p.case) AS c }
     ORDER { s DESC }
     LIMIT 3
@@ -244,7 +244,7 @@ c: String?
 
 --- query
 query shouted_keywords_canonical() {
-    match { $p: P } where $p.age is not null and not $p.age < 18 or $p.name = "Cy"
+    match { $p: P, $p.age is not null and not $p.age < 18 or $p.name = "Cy" }
     return distinct { lower($p.slug) as s, coalesce($p.name, "none") as n, upper($p.case) as c }
     order { s desc }
     limit 3
@@ -262,7 +262,7 @@ c: String?
 
 --- query
 query shouted_count() {
-    MATCH { $p: P } WHERE $p.name IS NULL OR $p.age = 70 OR TRUE = False
+    MATCH { $p: P, $p.name IS NULL OR $p.age = 70 OR TRUE = False }
     RETURN { COUNT($p) AS n, MAX(IF($p.age > 60, NULL, $p.age)) AS m }
 }
 
@@ -275,7 +275,7 @@ m: I32
 
 --- query
 query shouted_count_canonical() {
-    match { $p: P } where $p.name is null or $p.age = 70 or true = false
+    match { $p: P, $p.name is null or $p.age = 70 or true = false }
     return { count($p) as n, max(if($p.age > 60, null, $p.age)) as m }
 }
 
@@ -288,7 +288,7 @@ m: I32
 
 --- query
 query contextual_words_are_names() {
-    match { $case: P } where $case.case is not null
+    match { $case: P, $case.case is not null }
     return { $case.slug as end, $case.case as when, case when $case.case = "open" then 'yes' else 'no' end as then }
 }
 
@@ -310,7 +310,7 @@ QUERY add() {
 
 --- mutate
 Query rename() {
-    Match { $p: P } Where $p.slug = 'zed' And $p.age <> 99
+    Match { $p: P, $p.slug = 'zed' And $p.age <> 99 }
     Update $p Set { name: Upper($p.name) || '!', age: CASE WHEN $p.age > 20 THEN $p.age + 1 ELSE 0 END }
 }
 
@@ -318,7 +318,7 @@ Query rename() {
 
 --- query
 query after_writes() {
-    match { $p: P } where $p.slug = "zed"
+    match { $p: P, $p.slug = "zed" }
     return { $p.name, $p.age, $p.case }
 }
 

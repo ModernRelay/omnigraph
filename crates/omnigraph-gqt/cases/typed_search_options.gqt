@@ -23,7 +23,7 @@ node Doc {
 
 --- query
 query omitted_nullable_fuzzy_option($edits: I64?) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -32,7 +32,7 @@ query omitted_nullable_fuzzy_option($edits: I64?) {
 
 --- query
 query negative_fuzzy_option($edits: I64) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -41,7 +41,7 @@ query negative_fuzzy_option($edits: I64) {
 
 --- query
 query oversized_fuzzy_option($edits: U64) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -122,7 +122,7 @@ d.key: String
 
 --- query
 query null_search_query($q: String?) {
-    match { $d: Doc } where match_terms($d.text, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.text, terms($q, mode: any)) }
     return { $d.key }
 }
 --- params

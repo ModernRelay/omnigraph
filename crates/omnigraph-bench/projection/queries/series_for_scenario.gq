@@ -4,8 +4,8 @@ query series_for_scenario($scenario: String) {
         $r ran $s,
         $r measures $p,
         $r built $c,
+        $s.name = $scenario,
     }
-    where $s.name = $scenario
     return {
         $s.name as scenario,
         $p.point_name as point,

@@ -1,5 +1,5 @@
 # issue: none
-# notes: An `update … where a and b` and a `delete … where a and b` touch the rows matching both comparisons and count only them,
+# notes: An `update` and a `delete` whose selection tests `a and b` touch the rows matching both comparisons and count only them,
 # notes: `starts_with` on a String and `contains` on a list property joined in one predicate; the rows matching one side survive.
 
 --- runner
@@ -25,7 +25,7 @@ node Person {
 
 --- mutate
 query note_a_names_tagged_y() {
-    match { $x: Person } where starts_with($x.name, "a") and "y" in $x.tags
+    match { $x: Person, starts_with($x.name, "a") and "y" in $x.tags }
     update $x set { note: "seen" }
 }
 
@@ -33,7 +33,7 @@ query note_a_names_tagged_y() {
 
 --- mutate
 query delete_a_names_tagged_x() {
-    match { $x: Person } where starts_with($x.name, "a") and "x" in $x.tags
+    match { $x: Person, starts_with($x.name, "a") and "x" in $x.tags }
     delete $x
 }
 

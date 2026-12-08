@@ -42,7 +42,7 @@ edge Cites: Doc -> Doc
 --- query
 query bm25_on_an_undeclared_destination() {
     match {
-      let $pop = { match { $p: Person, $d: Doc, $p knows $d } where $p.name = "p1" return { $p, $d } },
+      let $pop = { match { $p: Person, $d: Doc, $p knows $d, $p.name = "p1" } return { $p, $d } },
       from bm25($pop, $d.body, "needle") as $score,
     }
     return { $d.slug }
@@ -59,7 +59,7 @@ pipeline 1: Scan -> Expand -> HashJoin(probe) -> Score -> Projection => Sort aft
 --- query
 query bm25_two_hops_from_the_source() {
     match {
-      let $pop = { match { $p: Person, $x: Doc, $p knows $x, $d: Doc, $x cites $d } where $p.name = "p1" return { $p, $x, $d } },
+      let $pop = { match { $p: Person, $x: Doc, $p knows $x, $d: Doc, $x cites $d, $p.name = "p1" } return { $p, $x, $d } },
       from bm25($pop, $d.body, "needle") as $score,
     }
     return { $x.slug, $d.slug }
@@ -78,7 +78,7 @@ pipeline 2: Scan -> Expand -> HashJoin(probe) -> Expand -> HashJoin(probe) -> Sc
 --- query
 query bm25_on_a_traversal_source() {
     match {
-      let $pop = { match { $t: Doc, $d: Doc, $d cites $t } where $t.slug = "d3" return { $t, $d } },
+      let $pop = { match { $t: Doc, $d: Doc, $d cites $t, $t.slug = "d3" } return { $t, $d } },
       from bm25($pop, $d.body, "needle") as $score,
     }
     return { $d.slug }
@@ -95,7 +95,7 @@ pipeline 1: Scan -> Expand -> HashJoin(probe) -> Score -> Projection => Sort aft
 --- query
 query bm25_over_an_undirected_traversal() {
     match {
-      let $pop = { match { $a: Doc, $d: Doc, $a <cites> $d } where $a.slug = "d3" return { $a, $d } },
+      let $pop = { match { $a: Doc, $d: Doc, $a <cites> $d, $a.slug = "d3" } return { $a, $d } },
       from bm25($pop, $d.body, "needle") as $score,
     }
     return { $d.slug }

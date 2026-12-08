@@ -264,8 +264,7 @@ async fn inline_multi_hop_aggregate() {
     // Friends of friends count per person
     let queries = r#"
 query fof_counts($name: String) {
-    match { $p: Person, $p knows $mid, $mid knows $fof }
-    where $p.name = $name
+    match { $p: Person, $p knows $mid, $mid knows $fof, $p.name = $name }
     return { $p.name, count($fof) as fof_count }
 }
 "#;

@@ -69,7 +69,7 @@ sent: F64?
 
 --- query
 query filtered_transfers() {
-    match { $src: Account, $src $t:accountTransferAccount $dst } where $t.amount > 10
+    match { $src: Account, $src $t:accountTransferAccount $dst, $t.amount > 10 }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -83,7 +83,7 @@ not pass aggregate_pushdown
 
 --- query
 query empty_frontier() {
-    match { $src: Account, $src $t:accountTransferAccount $dst } where $src.accountId = "absent"
+    match { $src: Account, $src $t:accountTransferAccount $dst, $src.accountId = "absent" }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -94,7 +94,7 @@ sent: F64?
 
 --- query
 query empty_expansion() {
-    match { $src: Account, $src $t:accountTransferAccount $dst } where $src.accountId = "orphan"
+    match { $src: Account, $src $t:accountTransferAccount $dst, $src.accountId = "orphan" }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -105,7 +105,7 @@ sent: F64?
 
 --- query
 query no_qualifying_edges() {
-    match { $src: Account, $src $t:accountTransferAccount $dst } where $t.amount > 100
+    match { $src: Account, $src $t:accountTransferAccount $dst, $t.amount > 100 }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -123,8 +123,7 @@ query add_direction_boundaries() {
 
 --- query
 query reverse_transfers() {
-    match { $dst: Account, $src $t:accountTransferAccount $dst }
-    where $dst.accountId = "a"
+    match { $dst: Account, $src $t:accountTransferAccount $dst, $dst.accountId = "a" }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -137,8 +136,7 @@ sent: F64?
 
 --- query
 query either_direction_once_per_edge() {
-    match { $src: Account, $src $t:<accountTransferAccount> $dst }
-    where $src.accountId = "a"
+    match { $src: Account, $src $t:<accountTransferAccount> $dst, $src.accountId = "a" }
     return { count($dst) as edges, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -150,8 +148,7 @@ sent: F64?
 
 --- query
 query repeated_source_rows() {
-    match { $copy: Account, let $srcs = { match { $src: Account, $dst: Account, $src $t:accountTransferAccount $dst } return { $src, $dst, $t } }, from $srcs }
-    where $src.accountId = "a"
+    match { $copy: Account, let $srcs = { match { $src: Account, $dst: Account, $src $t:accountTransferAccount $dst } return { $src, $dst, $t } }, from $srcs, $src.accountId = "a" }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered
@@ -163,8 +160,7 @@ sent: F64?
 
 --- query
 query filtered_destination() {
-    match { $src: Account, $src $t:accountTransferAccount $dst, $dst: Account }
-    where $src.accountId = "a" and $dst.accountId = "sink"
+    match { $src: Account, $src $t:accountTransferAccount $dst, $dst: Account, $src.accountId = "a" and $dst.accountId = "sink" }
     return { $src.accountId, count($t.amount) as transfers, sum($t.amount) as sent }
 }
 --- expect unordered

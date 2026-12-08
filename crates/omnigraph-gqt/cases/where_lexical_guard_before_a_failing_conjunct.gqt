@@ -28,8 +28,7 @@ node Doc {
 
 --- query
 query a_lexical_guard_keeps_the_division_off_the_row_it_removes() {
-    match { $u: User, $d: Doc }
-    where $u.handle = "u1" and match_terms($d.title, terms("graph")) and $u.total / $d.n > 1
+    match { $u: User, $d: Doc, $u.handle = "u1" and match_terms($d.title, terms("graph")) and $u.total / $d.n > 1 }
     return { $d.slug }
 }
 

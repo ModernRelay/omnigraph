@@ -22,7 +22,7 @@ node Person {
 
 --- query
 query plain($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -38,7 +38,7 @@ pass scan_access
 
 --- query
 query escaped($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -54,7 +54,7 @@ pass scan_access
 
 --- query
 query empty($s: String) {
-    match { $p: Person } where $s = $p.slug
+    match { $p: Person, $s = $p.slug }
     return { $p.age }
 }
 --- params

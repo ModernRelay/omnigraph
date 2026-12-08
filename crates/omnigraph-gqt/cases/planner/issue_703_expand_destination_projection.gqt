@@ -70,8 +70,7 @@ no scan Artifact as $t
 
 --- query
 query hidden_dependencies() {
-    match { $s: Segment, $s segmentOf $t, $t: Artifact }
-    where $t.state = "open"
+    match { $s: Segment, $s segmentOf $t, $t: Artifact, $t.state = "open" }
     return { $t.slug }
     order { $t.rank, $t.slug }
 }
@@ -86,7 +85,7 @@ scan Artifact as $t: columns [__id, slug, state, rank]
 
 --- query
 query bare_destination() {
-    match { $s: Segment, $s segmentOf $t } where $s.slug = "s1"
+    match { $s: Segment, $s segmentOf $t, $s.slug = "s1" }
     return { $t }
     order { $t.slug }
 }
@@ -100,7 +99,7 @@ scan Artifact as $t: columns [__id, slug, content, state, rank]
 
 --- query
 query empty_expansion() {
-    match { $s: Segment, $s segmentOf $t } where $s.slug = "orphan"
+    match { $s: Segment, $s segmentOf $t, $s.slug = "orphan" }
     return { $t.slug }
 }
 --- expect unordered
@@ -111,8 +110,7 @@ scan Artifact as $t: columns [__id, slug]
 
 --- query
 query filtered_destinations_are_empty() {
-    match { $s: Segment, $s segmentOf $t, $t: Artifact }
-    where $t.state = "absent"
+    match { $s: Segment, $s segmentOf $t, $t: Artifact, $t.state = "absent" }
     return { $t.slug }
 }
 --- expect unordered
@@ -123,7 +121,7 @@ scan Artifact as $t: columns [__id, slug, state]
 
 --- query
 query empty_source() {
-    match { $s: Segment, $s segmentOf $t } where $s.slug = "absent"
+    match { $s: Segment, $s segmentOf $t, $s.slug = "absent" }
     return { $t.slug }
 }
 --- expect unordered

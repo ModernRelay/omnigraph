@@ -4,8 +4,8 @@ query runs_for_commit($sha: String) {
         $r built $c,
         $r measures $p,
         $r ran $s,
+        $c.sha = $sha,
     }
-    where $c.sha = $sha
     return {
         $s.name as scenario,
         $p.point_name as point,

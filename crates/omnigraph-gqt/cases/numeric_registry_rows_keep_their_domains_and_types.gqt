@@ -44,7 +44,7 @@ node N {
 
 --- query
 query absolute_floor_ceil() {
-    match { $x: N } where $x.k != "min" and $x.k != "huge"
+    match { $x: N, $x.k != "min" and $x.k != "huge" }
     return {
         $x.k,
         abs($x.i) as ai, abs($x.l) as al, abs($x.f) as af, abs($x.g) as ag,
@@ -77,7 +77,7 @@ cl: I64?
 
 --- query
 query signed_zero_survives() {
-    match { $x: N } where $x.k = "negzero"
+    match { $x: N, $x.k = "negzero" }
     return {
         cast($x.f, String) as raw,
         cast(abs($x.f), String) as a,
@@ -105,7 +105,7 @@ sq: String
 
 --- query
 query round_half_away_from_zero() {
-    match { $x: N } where $x.k in ["pos", "neg", "half", "negzero", "frac", "nulls"]
+    match { $x: N, $x.k in ["pos", "neg", "half", "negzero", "frac", "nulls"] }
     return {
         $x.k,
         round($x.f) as r0,
@@ -140,7 +140,7 @@ r_by_i: F64?
 
 --- query
 query roots_logs_and_powers() {
-    match { $x: N } where $x.k in ["pos", "half", "frac", "nulls"]
+    match { $x: N, $x.k in ["pos", "half", "frac", "nulls"] }
     return {
         $x.k,
         sqrt($x.f) as sf,
@@ -175,7 +175,7 @@ pfi: F64?
 
 --- query
 query exact_values() {
-    match { $x: N } where $x.k = "pos"
+    match { $x: N, $x.k = "pos" }
     return { sqrt(16) as s, exp(0) as e, ln(1) as l, log10(1000) as t, power(2, 10) as p, power(4, -1) as q, power(-8, 3) as c }
 }
 
@@ -193,7 +193,7 @@ c: F64
 
 --- query
 query abs_of_the_smallest_i32() {
-    match { $x: N } where $x.k = "min"
+    match { $x: N, $x.k = "min" }
     return { abs($x.i) as a }
 }
 
@@ -201,7 +201,7 @@ query abs_of_the_smallest_i32() {
 
 --- query
 query abs_of_the_smallest_i64() {
-    match { $x: N } where $x.k = "min"
+    match { $x: N, $x.k = "min" }
     return { abs($x.l) as a }
 }
 
@@ -209,7 +209,7 @@ query abs_of_the_smallest_i64() {
 
 --- query
 query abs_of_a_float_never_overflows() {
-    match { $x: N } where $x.k = "min"
+    match { $x: N, $x.k = "min" }
     return { abs($x.f) as a, abs($x.g) as b }
 }
 
@@ -222,7 +222,7 @@ b: F32
 
 --- query
 query integer_round_leaves_its_type() {
-    match { $x: N } where $x.k = "big"
+    match { $x: N, $x.k = "big" }
     return { round($x.i, digits: -1) as r }
 }
 
@@ -230,7 +230,7 @@ query integer_round_leaves_its_type() {
 
 --- query
 query float_round_overflows() {
-    match { $x: N } where $x.k = "huge"
+    match { $x: N, $x.k = "huge" }
     return { round($x.f, digits: 1) as r }
 }
 
@@ -238,7 +238,7 @@ query float_round_overflows() {
 
 --- query
 query round_digits_outside_i32() {
-    match { $x: N } where $x.k = "pos"
+    match { $x: N, $x.k = "pos" }
     return { round($x.f, digits: 3000000000) as r }
 }
 
@@ -253,7 +253,7 @@ query sqrt_of_a_negative() {
 
 --- query
 query ln_of_zero() {
-    match { $x: N } where $x.k = "negzero"
+    match { $x: N, $x.k = "negzero" }
     return { ln($x.l) as r }
 }
 
@@ -261,7 +261,7 @@ query ln_of_zero() {
 
 --- query
 query ln_of_negative_zero() {
-    match { $x: N } where $x.k = "negzero"
+    match { $x: N, $x.k = "negzero" }
     return { ln($x.f) as r }
 }
 
@@ -269,7 +269,7 @@ query ln_of_negative_zero() {
 
 --- query
 query log10_of_a_negative() {
-    match { $x: N } where $x.k = "neg"
+    match { $x: N, $x.k = "neg" }
     return { log10($x.i) as r }
 }
 
@@ -277,7 +277,7 @@ query log10_of_a_negative() {
 
 --- query
 query exp_overflows() {
-    match { $x: N } where $x.k = "pos"
+    match { $x: N, $x.k = "pos" }
     return { exp($x.l) as r }
 }
 
@@ -285,7 +285,7 @@ query exp_overflows() {
 
 --- query
 query power_overflows() {
-    match { $x: N } where $x.k = "huge"
+    match { $x: N, $x.k = "huge" }
     return { power($x.f, 2) as r }
 }
 
@@ -293,7 +293,7 @@ query power_overflows() {
 
 --- query
 query negative_base_to_a_fractional_power() {
-    match { $x: N } where $x.k = "neg"
+    match { $x: N, $x.k = "neg" }
     return { power($x.f, 0.5) as r }
 }
 
@@ -301,7 +301,7 @@ query negative_base_to_a_fractional_power() {
 
 --- query
 query unguarded_root_in_where() {
-    match { $x: N } where sqrt($x.f) > 1.0
+    match { $x: N, sqrt($x.f) > 1.0 }
     return { $x.k }
 }
 
@@ -309,7 +309,7 @@ query unguarded_root_in_where() {
 
 --- query
 query guarded_root_in_where() {
-    match { $x: N } where $x.f > 0 and sqrt($x.f) > 1.0
+    match { $x: N, $x.f > 0 and sqrt($x.f) > 1.0 }
     return { $x.k }
 }
 
@@ -324,7 +324,7 @@ x.k: String
 
 --- query
 query guarded_root_inside_if() {
-    match { $x: N } where $x.k != "huge"
+    match { $x: N, $x.k != "huge" }
     return { $x.k, if($x.f >= 0, sqrt($x.f), 0.0) as r }
 }
 

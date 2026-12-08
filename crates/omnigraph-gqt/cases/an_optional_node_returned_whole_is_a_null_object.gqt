@@ -94,7 +94,7 @@ query distinct_employers() { match { $p: Person, optional { $c: Company, $p work
 c: Company?
 
 --- query
-query drawn_from_an_inline_read() { match { from { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $p, $c } } } where $p.handle != "cy" return { $p.handle, $c } }
+query drawn_from_an_inline_read() { match { from { match { $p: Person, optional { $c: Company, $p worksAt $c } } return { $p, $c } }, $p.handle != "cy" } return { $p.handle, $c } }
 
 --- expect unordered
 {"p.handle":"ada","c":{"@id":"acme","slug":"acme","name":"Acme","founded":1990}}
@@ -105,7 +105,7 @@ p.handle: String
 c: Company?
 
 --- query
-query no_match_anywhere() { match { $p: Person, optional { $c: Company, $p worksAt $c } } where $c is null return { $p.handle, $c } }
+query no_match_anywhere() { match { $p: Person, optional { $c: Company, $p worksAt $c }, $c is null } return { $p.handle, $c } }
 
 --- expect unordered
 {"p.handle":"bob"}

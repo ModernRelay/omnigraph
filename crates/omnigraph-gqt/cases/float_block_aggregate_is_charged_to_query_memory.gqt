@@ -43,8 +43,7 @@ tables:
 --- query
 set query_memory_bytes = 2097152;
 query summed_x() {
-    match { $i: Item }
-    where sum($o.x) { $o: Item where $o.g = $i.g } >= 0
+    match { $i: Item, sum($o.x) { $o: Item, $o.g = $i.g } >= 0 }
     return { count($i) as n }
 }
 --- expect unordered
@@ -57,8 +56,7 @@ n: I64
 --- query
 set query_memory_bytes = 2097152;
 query summed_y() {
-    match { $i: Item }
-    where sum($o.y) { $o: Item where $o.g = $i.g } >= 0
+    match { $i: Item, sum($o.y) { $o: Item, $o.g = $i.g } >= 0 }
     return { count($i) as n }
 }
 --- expect error: resource limit exceeded for query_memory_bytes

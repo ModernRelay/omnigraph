@@ -27,7 +27,7 @@ node Item {
 
 --- query
 query item_at_the_unsigned_maximum() {
-    match { $i: Item } where $i.size = 18446744073709551615
+    match { $i: Item, $i.size = 18446744073709551615 }
     return { $i.key }
 }
 
@@ -39,7 +39,7 @@ i.key: String
 
 --- query
 query unsigned_maximum_literal_typed_u64() {
-    match { $i: Item } where $i.size = 18446744073709551615
+    match { $i: Item, $i.size = 18446744073709551615 }
     return { $i.key }
 }
 
@@ -54,7 +54,7 @@ type 18446744073709551615: U64
 
 --- query
 query signed_member_beside_the_unsigned_maximum() {
-    match { $i: Item } where $i.n in [-1, 18446744073709551615]
+    match { $i: Item, $i.n in [-1, 18446744073709551615] }
     return { $i.key }
 }
 
@@ -62,7 +62,7 @@ query signed_member_beside_the_unsigned_maximum() {
 
 --- query
 query small_member_beside_the_unsigned_maximum() {
-    match { $i: Item } where $i.size in [3, 18446744073709551615]
+    match { $i: Item, $i.size in [3, 18446744073709551615] }
     return { $i.key }
 }
 
@@ -81,7 +81,7 @@ query insert_a_list_straddling_the_signed_maximum() {
 
 --- query
 query inserted_list_read_back() {
-    match { $i: Item } where $i.key = "d"
+    match { $i: Item, $i.key = "d" }
     return { $i.sizes }
 }
 
@@ -93,7 +93,7 @@ i.sizes: [U64]?
 
 --- query
 query items_above_the_signed_maximum() {
-    match { $i: Item } where $i.size > 9223372036854775807
+    match { $i: Item, $i.size > 9223372036854775807 }
     return { $i.key }
 }
 
@@ -105,7 +105,7 @@ i.key: String
 
 --- query
 query unsigned_values_against_a_negative_literal() {
-    match { $i: Item } where $i.size > -1
+    match { $i: Item, $i.size > -1 }
     return { $i.key }
 }
 
@@ -120,7 +120,7 @@ query insert_item_at_the_unsigned_maximum() {
 
 --- query
 query inserted_item_keeps_the_whole_value() {
-    match { $i: Item } where $i.size = 18446744073709551615
+    match { $i: Item, $i.size = 18446744073709551615 }
     return { $i.key }
 }
 
@@ -133,7 +133,7 @@ i.key: String
 
 --- query
 query literal_above_the_unsigned_range() {
-    match { $i: Item } where $i.size = 18446744073709551616
+    match { $i: Item, $i.size = 18446744073709551616 }
     return { $i.key }
 }
 
@@ -141,7 +141,7 @@ query literal_above_the_unsigned_range() {
 
 --- query
 query literal_below_the_signed_range() {
-    match { $i: Item } where $i.size > -9223372036854775809
+    match { $i: Item, $i.size > -9223372036854775809 }
     return { $i.key }
 }
 

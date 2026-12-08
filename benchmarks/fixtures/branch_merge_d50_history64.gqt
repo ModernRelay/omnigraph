@@ -114,11 +114,11 @@ tables:
 
 --- loop $cycle 0 32
 --- mutate
-query age_set_one() { match { $x: BenchN000 } where $x.name = "n000_r0000000"  update $x set { val: 1 } }
+query age_set_one() { match { $x: BenchN000, $x.name = "n000_r0000000" }  update $x set { val: 1 } }
 --- expect affected: nodes=1 edges=0
 
 --- mutate
-query age_restore_zero() { match { $x: BenchN000 } where $x.name = "n000_r0000000"  update $x set { val: 0 } }
+query age_restore_zero() { match { $x: BenchN000, $x.name = "n000_r0000000" }  update $x set { val: 0 } }
 --- expect affected: nodes=1 edges=0
 
 --- endloop
@@ -149,7 +149,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_0($c: String) { match { $x: BenchE000 } where $x.cohort = $c  delete $x }
+query delete_src_0($c: String) { match { $x: BenchE000, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -172,7 +172,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_1($c: String) { match { $x: BenchE001 } where $x.cohort = $c  delete $x }
+query delete_src_1($c: String) { match { $x: BenchE001, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -195,7 +195,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_2($c: String) { match { $x: BenchE002 } where $x.cohort = $c  delete $x }
+query delete_src_2($c: String) { match { $x: BenchE002, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -218,7 +218,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_3($c: String) { match { $x: BenchE003 } where $x.cohort = $c  delete $x }
+query delete_src_3($c: String) { match { $x: BenchE003, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -309,7 +309,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_0($c: String) { match { $x: BenchE000 } where $x.cohort = $c  delete $x }
+query delete_tgt_0($c: String) { match { $x: BenchE000, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -332,7 +332,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_1($c: String) { match { $x: BenchE001 } where $x.cohort = $c  delete $x }
+query delete_tgt_1($c: String) { match { $x: BenchE001, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -355,7 +355,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_2($c: String) { match { $x: BenchE002 } where $x.cohort = $c  delete $x }
+query delete_tgt_2($c: String) { match { $x: BenchE002, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -378,7 +378,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_3($c: String) { match { $x: BenchE003 } where $x.cohort = $c  delete $x }
+query delete_tgt_3($c: String) { match { $x: BenchE003, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok

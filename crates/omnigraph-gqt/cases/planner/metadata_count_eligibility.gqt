@@ -103,7 +103,7 @@ not pass aggregate_pushdown
 
 --- query
 query count_filtered() {
-    match { $d: Doc } where $d.score > 0 return { count($d) as n }
+    match { $d: Doc, $d.score > 0 } return { count($d) as n }
 }
 
 --- expect unordered

@@ -22,8 +22,7 @@ node Pair {
 
 --- query
 query exact() {
-    match { $p: Pair }
-    where $p.first = "ada" and $p.last = "lovelace"
+    match { $p: Pair, $p.first = "ada" and $p.last = "lovelace" }
     return { $p.last }
 }
 --- expect unordered
@@ -36,8 +35,7 @@ not pass key_to_id
 
 --- query
 query first_only() {
-    match { $p: Pair }
-    where $p.first = "ada"
+    match { $p: Pair, $p.first = "ada" }
     return { $p.last }
 }
 --- expect unordered

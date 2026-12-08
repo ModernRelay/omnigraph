@@ -25,8 +25,7 @@ node Doc {
 
 --- query
 query any_literal() {
-    match { $d: Doc }
-    where match_terms($d.body, terms("the and of", mode: any))
+    match { $d: Doc, match_terms($d.body, terms("the and of", mode: any)) }
     return { $d.slug }
 }
 
@@ -37,8 +36,7 @@ d.slug: String
 
 --- query
 query all_literal() {
-    match { $d: Doc }
-    where match_terms($d.body, terms("only very", mode: all, max_edits: 2))
+    match { $d: Doc, match_terms($d.body, terms("only very", mode: all, max_edits: 2)) }
     return { $d.slug }
 }
 
@@ -49,8 +47,7 @@ d.slug: String
 
 --- query
 query negated() {
-    match { $d: Doc }
-    where not match_terms($d.body, terms("the", mode: all, max_edits: 1))
+    match { $d: Doc, not match_terms($d.body, terms("the", mode: all, max_edits: 1)) }
     return { $d.slug }
 }
 
@@ -64,8 +61,7 @@ d.slug: String
 
 --- query
 query bound($q: String, $n: I64) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: all, max_edits: $n))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: all, max_edits: $n)) }
     return { $d.slug }
 }
 
@@ -79,8 +75,7 @@ d.slug: String
 
 --- query
 query bound_any($q: String) {
-    match { $d: Doc }
-    where match_terms($d.body, terms($q, mode: any, max_edits: 2)) or $d.slug = "d2"
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any, max_edits: 2)) or $d.slug = "d2" }
     return { $d.slug }
 }
 

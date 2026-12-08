@@ -85,7 +85,7 @@ _score: F64
 
 --- query
 query nearest_projected_no_match($v: Vector(2)) {
-    match { let $pop = { match { $p: Person } where $p.name = "absent" return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
+    match { let $pop = { match { $p: Person, $p.name = "absent" } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
     return { $p.name, $distance as score }
     order { $distance }
     limit 2
@@ -102,7 +102,7 @@ score: F32
 
 --- query
 query bm25_projected_no_match($q: String) {
-    match { let $pop = { match { $p: Person } where $p.name = "absent" return { $p } }, from bm25($pop, $p.bio, $q) as $score }
+    match { let $pop = { match { $p: Person, $p.name = "absent" } return { $p } }, from bm25($pop, $p.bio, $q) as $score }
     return { $p.name, $score as score }
     order { $score desc }
     limit 3

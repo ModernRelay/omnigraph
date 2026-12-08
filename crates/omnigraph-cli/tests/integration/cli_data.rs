@@ -1646,7 +1646,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     let by_rank = temp.path().join("by_rank.gq");
     fs::write(
         &by_rank,
-        "explain query by_rank() {\n  match { $t: Tag }\n  where $t.rank > 1\n  return { $t.slug }\n}\n",
+        "explain query by_rank() {\n  match { $t: Tag, $t.rank > 1 }\n  return { $t.slug }\n}\n",
     )
     .unwrap();
     assert_eq!(scan_access(&graph, &by_rank, "feature").0, "sequential");
@@ -2016,7 +2016,7 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { name: $name }
 }
 
@@ -2096,7 +2096,7 @@ node Person {
         &query_path,
         r#"
 query broken($slug: String) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { missing: "nope" }
 }
 "#,
@@ -2332,7 +2332,7 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { name: $name }
 }
 "#,
@@ -2375,7 +2375,7 @@ node Policy {
         &query_path,
         r#"
 query bad_update($slug: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { priority_level: "high" }
 }
 "#,
@@ -2490,9 +2490,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(dry.status.code(), Some(1));
     let stdout = stdout_string(&dry);
     assert!(
-        stdout.contains(
-            "respelled.gq: 2 passes; L208 ×1, Q009 ×1, Q016 ×1, Q017 ×1 [dry run, not written]"
-        ),
+        stdout.contains("respelled.gq: 2 passes; L208 ×1, Q009 ×1, Q016 ×2 [dry run, not written]"),
         "{stdout}"
     );
     assert_eq!(fs::read_to_string(&respelled).unwrap(), gq_2);
@@ -2533,7 +2531,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(fixed["fix"]["passes"], 2);
     assert_eq!(
         fixed["fix"]["applied"],
-        serde_json::json!({"L208": 1, "Q009": 1, "Q016": 1, "Q017": 1})
+        serde_json::json!({"L208": 1, "Q009": 1, "Q016": 2})
     );
     // The lint report is of the text written: it compiles.
     assert_eq!(fixed["status"], "ok");
@@ -2541,7 +2539,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(
         fs::read_to_string(&respelled).unwrap(),
         "query add($n: String) { insert Person { name: $n } }\n\
-         query older() { match { $p: Person } where $p.age > 30 return { $p.name,  $p.age } order { $p.age } }\n"
+         query older() { match { $p: Person, $p.age > 30 } return { $p.name,  $p.age } order { $p.age } }\n"
     );
     assert_eq!(file("current.gq")["fix"]["status"], "unchanged");
     let stuck = file("unknown.gq");
@@ -2634,7 +2632,7 @@ fn lint_fix_over_one_file_adds_the_fix_to_the_lint_report() {
     assert_eq!(report["fix"]["applied"], serde_json::json!({"Q010": 1}));
     assert_eq!(
         fs::read_to_string(&query_path).unwrap(),
-        "query named($n: String) { match { $p: Person } where $p.name = $n return { $p.name } }\n"
+        "query named($n: String) { match { $p: Person, $p.name = $n } return { $p.name } }\n"
     );
 
     // A second run finds nothing to fix.
@@ -2826,7 +2824,7 @@ fn load_modes_are_the_write_statements_issue_1278() {
                 .arg(&graph)
                 .arg("-e")
                 .arg(format!(
-                    "query q() {{ match {{ $p: Person }} where $p.name = \"{name}\" return {{ $p.age }} }}"
+                    "query q() {{ match {{ $p: Person, $p.name = \"{name}\" }} return {{ $p.age }} }}"
                 ))
                 .arg("--json"),
         ));
@@ -3850,7 +3848,7 @@ query insert_person($name: String, $age: I32) {
             .arg("--target")
             .arg(&graph)
             .arg("-e")
-            .arg("query no_match() { match { $x: Person } where $x.name = \"Nobody\"  update $x set { age: 99 } }")
+            .arg("query no_match() { match { $x: Person, $x.name = \"Nobody\" }  update $x set { age: 99 } }")
             .arg("--json"),
     ));
     assert_eq!(no_op["affected_nodes"], 0);
@@ -3867,7 +3865,7 @@ query insert_person($name: String, $age: I32) {
 /// door's refusal.
 #[test]
 fn explain_statement_answers_the_plan_as_rows() {
-    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person }\n    where $p.age > 30\n    return { $p.name }\n}\n";
+    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person, $p.age > 30 }\n    return { $p.name }\n}\n";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -4125,8 +4123,9 @@ fn load_statement_refused_before_its_first_effect_reports_no_effects() {
 /// older work, so this cannot claim whole-command no effects or exit 4.
 #[test]
 fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
-    const FIND_PERSON: &str = "query find($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }";
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person } where $x.name = $name  update $x set { age: $age } }";
+    const FIND_PERSON: &str =
+        "query find($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -4209,7 +4208,7 @@ fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
 /// stop even a conditional mutation before its data request is dispatched.
 #[test]
 fn remote_if_commit_fails_closed_against_an_older_server() {
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person } where $x.name = $name  update $x set { age: $age } }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
     for (status, headers) in [
@@ -5238,7 +5237,7 @@ fn read_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person } where $p.name = $name return { $p.name, $p.age } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.age } }")
             .arg("--params")
             .arg(r#"{"name":"Alice"}"#)
             .arg("--json"),
@@ -5786,7 +5785,7 @@ fn change_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person } where $p.name = $name return { $p.name } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }")
             .arg("--params")
             .arg(r#"{"name":"Inline"}"#)
             .arg("--json"),
@@ -8759,7 +8758,7 @@ fn a_full_text_index_that_no_longer_qualifies_refuses_nothing_issue_1607() {
     let query = temp.path().join("search.gq");
     fs::write(
         &query,
-        "query q() { match { $d: Doc } where match_terms($d.body, terms(\"hello\", mode: any)) return { $d.slug } }\n",
+        "query q() { match { $d: Doc, match_terms($d.body, terms(\"hello\", mode: any)) } return { $d.slug } }\n",
     )
     .unwrap();
     let search = || {

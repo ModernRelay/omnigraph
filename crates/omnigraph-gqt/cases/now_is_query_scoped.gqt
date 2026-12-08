@@ -22,8 +22,7 @@ node Item {
 
 --- query
 query repeated_now_over_rows() {
-    match { $i: Item }
-    where now() = now()
+    match { $i: Item, now() = now() }
     return { count(now()) as first, count(now()) as second }
 }
 

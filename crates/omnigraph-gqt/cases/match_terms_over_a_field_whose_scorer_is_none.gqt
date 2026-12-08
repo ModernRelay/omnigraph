@@ -19,7 +19,7 @@ node Doc {
 {"type":"Doc","data":{"slug":"d2","body":"walking boots"}}
 
 --- query
-query matched($q: String) { match { $d: Doc } where match_terms($d.body, terms($q, mode: any)) return { $d.slug } }
+query matched($q: String) { match { $d: Doc, match_terms($d.body, terms($q, mode: any)) } return { $d.slug } }
 
 --- params
 {"q": "run"}

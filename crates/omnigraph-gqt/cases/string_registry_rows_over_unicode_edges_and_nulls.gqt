@@ -141,7 +141,7 @@ s30: String?
 
 --- query
 query null_in_every_position() {
-    match { $x: S } where $x.k in ["nulls", "nulln", "ascii"]
+    match { $x: S, $x.k in ["nulls", "nulln", "ascii"] }
     return {
         $x.k,
         left($x.s, $x.n) as l,
@@ -194,7 +194,7 @@ query substring_negative_length() {
 
 --- query
 query negative_count_in_where() {
-    match { $x: S } where left($x.s, $x.n) = "Ga"
+    match { $x: S, left($x.s, $x.n) = "Ga" }
     return { $x.k }
 }
 
@@ -202,7 +202,7 @@ query negative_count_in_where() {
 
 --- query
 query guard_before_the_row() {
-    match { $x: S } where $x.n >= 0 and left($x.s, $x.n) = "Gar"
+    match { $x: S, $x.n >= 0 and left($x.s, $x.n) = "Gar" }
     return { $x.k }
 }
 

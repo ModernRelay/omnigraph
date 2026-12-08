@@ -33,7 +33,7 @@ edge Rel0: A -> A
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n2 $k4:rel0 $n5 }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n2 $k4:rel0 $n5 }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 
@@ -41,7 +41,7 @@ query q() {
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n2 rel0{1,2} $n5 }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n2 rel0{1,2} $n5 }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 
@@ -49,7 +49,7 @@ query q() {
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n5 rel0 $n2 }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n5 rel0 $n2 }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 
@@ -57,7 +57,7 @@ query q() {
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n2 $k4:rel0 $n5 } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n2 $k4:rel0 $n5 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 
@@ -75,7 +75,7 @@ c: String?
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n2 rel0{1,2} $n5 } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n2 rel0{1,2} $n5 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 
@@ -93,7 +93,7 @@ c: String?
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n5 rel0 $n2 } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n5 rel0 $n2 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }
 

@@ -30,8 +30,7 @@ node Doc {
 
 --- query
 query standard_terms($q: String) {
-    match { $d: Doc }
-    where match_terms($d.standard, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.standard, terms($q, mode: any)) }
     return { $d.slug }
 }
 
@@ -46,8 +45,7 @@ d.slug: String
 
 --- query
 query folded_terms($q: String) {
-    match { $d: Doc }
-    where match_terms($d.folded, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.folded, terms($q, mode: any)) }
     return { $d.slug }
 }
 
@@ -62,8 +60,7 @@ d.slug: String
 
 --- query
 query english_terms($q: String) {
-    match { $d: Doc }
-    where match_terms($d.english, terms($q, mode: all))
+    match { $d: Doc, match_terms($d.english, terms($q, mode: all)) }
     return { $d.slug }
 }
 
@@ -78,8 +75,7 @@ d.slug: String
 
 --- query
 query contains_letter_and_sign() {
-    match { $d: Doc }
-    where contains($d.plain, "x™ vit")
+    match { $d: Doc, contains($d.plain, "x™ vit") }
     return { $d.slug }
 }
 
@@ -94,8 +90,7 @@ scan Doc as $d: access index_probe plain ngram
 
 --- query
 query contains_sign_between_letters() {
-    match { $d: Doc }
-    where contains($d.plain, "d™n")
+    match { $d: Doc, contains($d.plain, "d™n") }
     return { $d.slug }
 }
 

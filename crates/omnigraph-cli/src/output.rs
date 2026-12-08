@@ -2187,7 +2187,7 @@ mod tests {
         .unwrap();
         let refusals = omnigraph_compiler::query::check::check_source_all(
             &catalog,
-            r#"query q() { match { $c: Company } where $c.names = "x" and $c.slug = 3 return { $c } }"#,
+            r#"query q() { match { $c: Company, $c.names = "x" and $c.slug = 3 } return { $c } }"#,
         );
         let first = omnigraph_compiler::QueryDiagnostic::first_of(refusals).unwrap();
         let output = omnigraph_api_types::DiagnosticOutput::from(&first);
@@ -2197,9 +2197,9 @@ mod tests {
                 .chain(super::further_diagnostic_lines(&output))
                 .collect::<Vec<_>>(),
             [
-                "  --> line 1, column 41",
+                "  --> line 1, column 34",
                 "error[T3]: property `slug` has type String, which is not numeric, but got the number 3",
-                "  --> line 1, column 60",
+                "  --> line 1, column 53",
                 "  fix: \"3\"",
             ]
         );

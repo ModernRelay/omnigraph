@@ -104,9 +104,9 @@ edge Tagged: Post -> Tag
 
 --- query
 query one_author_before_the_index($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug }
 }
 --- params
@@ -122,9 +122,9 @@ anti join $p: key_set
 
 --- query
 query one_author($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug }
 }
 --- params
@@ -139,9 +139,9 @@ pass anti_join_strategy
 
 --- query
 query two_authors($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug }
 }
 --- params
@@ -156,9 +156,9 @@ anti join $p: key_set ran id_lookup
 
 --- query
 query three_authors($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug }
 }
 --- params
@@ -174,9 +174,9 @@ anti join $p: key_set ran sequential
 
 --- query
 query no_author($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { count($p) as authors }
 }
 --- params
@@ -190,9 +190,9 @@ anti join $p: key_set ran id_lookup
 
 --- query
 query blue_pair_author($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        } and $p.team != "red"
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } and $p.team != "red" }
     return { $p.slug }
 }
 --- params
@@ -206,9 +206,9 @@ anti join $p: key_set ran id_lookup
 
 --- query
 query blue_common_authors($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        } and $p.team != "red"
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } and $p.team != "red" }
     return { $p.slug }
 }
 --- params
@@ -223,8 +223,7 @@ anti join $p: key_set ran sequential
 
 --- query
 query count_block_as_exists($tag: String) {
-    match { $p: Person }
-    where count { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag } > 0
+    match { $p: Person, count { $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag } > 0 }
     return { $p.slug }
 }
 --- params
@@ -238,7 +237,7 @@ anti join $p: key_set ran id_lookup
 
 --- query
 query not_an_author($tag: String) {
-    match { $p: Person } where not exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag }
+    match { $p: Person, not exists { $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag } }
     return { count($p) as others }
 }
 --- params
@@ -252,9 +251,9 @@ anti join $p: key_set
 
 --- query
 query one_author_under_a_limit($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug, $p.team }
     limit 1
 }
@@ -272,9 +271,9 @@ anti join $p: key_set ran id_lookup
 
 --- query
 query three_authors_under_a_limit($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug, $p.team }
     limit 3
 }
@@ -318,9 +317,9 @@ query link_tag() {
 
 --- query
 query one_author_after_an_insert($tag: String) {
-    match { $p: Person } where exists {
-            $post: Post, $t: Tag, $post tagged $t, $p authored $post where $t.slug = $tag
-        }
+    match { $p: Person, exists {
+            $post: Post, $t: Tag, $post tagged $t, $p authored $post, $t.slug = $tag
+        } }
     return { $p.slug }
 }
 --- params

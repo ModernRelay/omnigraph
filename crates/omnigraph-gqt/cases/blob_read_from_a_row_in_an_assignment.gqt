@@ -49,7 +49,7 @@ query copy_across_edges() {
 
 --- mutate
 query copy_each_statement() {
-    match { $s: Doc } where $s.slug = "a"
+    match { $s: Doc, $s.slug = "a" }
     insert Doc { slug: "a-inserted", content: $s.content, note: $s.note }
     upsert Doc { slug: "a-upserted", content: $s.content, note: $s.note }
     replace Doc { slug: "a-replaced", content: $s.content, note: $s.note }
@@ -59,8 +59,7 @@ query copy_each_statement() {
 
 --- mutate
 query copy_through_optional_and_coalesce() {
-    match { $t: Doc, optional { $s: Doc, $s feeds $t } }
-    where $t.slug = "a" or $t.slug = "c"
+    match { $t: Doc, optional { $s: Doc, $s feeds $t }, $t.slug = "a" or $t.slug = "c" }
     update $t set { content: coalesce($s.content, $t.content), note: concat($t.slug, "-kept") }
 }
 
@@ -68,7 +67,7 @@ query copy_through_optional_and_coalesce() {
 
 --- mutate
 query copy_under_if() {
-    match { $s: Doc, $t: Doc } where $s.slug = "d" and $t.slug = "c"
+    match { $s: Doc, $t: Doc, $s.slug = "d" and $t.slug = "c" }
     upsert Doc { slug: "d-copy", content: if($s.note is null, $s.content, $t.content), note: "copied" }
 }
 
@@ -97,7 +96,7 @@ d.note: String?
 
 --- mutate
 query two_blobs_for_one_doc() {
-    match { $s: Doc, $t: Doc } where $t.slug = "c" and ($s.slug = "a" or $s.slug = "b")
+    match { $s: Doc, $t: Doc, $t.slug = "c" and ($s.slug = "a" or $s.slug = "b") }
     update $t set { content: $s.content }
 }
 
@@ -105,7 +104,7 @@ query two_blobs_for_one_doc() {
 
 --- mutate
 query string_row_value_is_a_blob_uri() {
-    match { $x: Doc } where $x.slug = "b"
+    match { $x: Doc, $x.slug = "b" }
     update $x set { content: $x.note }
 }
 

@@ -160,7 +160,7 @@ edge ChunkOfArtifact: Chunk -> Artifact {
 const UNDERFILL_AGG_QUERY: &str = r#"
 query recall_count($q: String) {
     match {
-      let $pop = { match { $c: Chunk } where match_terms($c.text, terms($q, mode: any)) return { $c } },
+      let $pop = { match { $c: Chunk, match_terms($c.text, terms($q, mode: any)) } return { $c } },
       from bm25($pop, $c.text, $q) as $score,
     }
     return { count($c) as total }
@@ -175,8 +175,8 @@ query recall_rrf($q: String) {
       from rrf(bm25($all, $c.text, $q), bm25($all, $c.text, "needle needle"), k: 60) as $score,
       $c: Chunk,
       $c chunkOfArtifact $a,
+      match_terms($c.text, terms($q, mode: any)),
     }
-    where match_terms($c.text, terms($q, mode: any))
     return { $c.slug, $a.slug }
     order { $score desc }
     limit 2
@@ -454,7 +454,7 @@ const ISSUE_567_FAR_QUERY: [f32; 4] = [13_300.0, 0.0, 0.0, 0.0];
 #[cfg(feature = "failpoints")]
 const ISSUE_567_QUERIES: &str = r#"
 query filtered_nearest($q: Vector(4)) {
-    match { let $pop = { match { $d: Doc } where $d.keep = true return { $d } }, from nearest($pop, $d.embedding, $q, k: 10) as $distance }
+    match { let $pop = { match { $d: Doc, $d.keep = true } return { $d } }, from nearest($pop, $d.embedding, $q, k: 10) as $distance }
     return { $d.slug }
     order { $distance }
     limit 10
@@ -504,7 +504,7 @@ query rrf_friends_and_all($q: Vector(4)) {
 }
 
 query rrf_keep($q: Vector(4)) {
-    match { let $keep = { match { $d: Doc } where $d.keep = true return { $d } }, from rrf(nearest($keep, $d.embedding, $q, k: 10), nearest($keep, $d.embedding, [0.0, 0.0, 0.0, 0.0], k: 10), k: 60) as $score }
+    match { let $keep = { match { $d: Doc, $d.keep = true } return { $d } }, from rrf(nearest($keep, $d.embedding, $q, k: 10), nearest($keep, $d.embedding, [0.0, 0.0, 0.0, 0.0], k: 10), k: 60) as $score }
     return { $d.slug }
     order { $score desc }
     limit 10
@@ -521,7 +521,7 @@ query nearest_far_friends($q: Vector(4)) {
 }
 
 query nearest_far_flag($q: Vector(4)) {
-    match { let $pop = { match { $d: Doc } where $d.far = true return { $d } }, from nearest($pop, $d.embedding, $q, k: 10) as $distance }
+    match { let $pop = { match { $d: Doc, $d.far = true } return { $d } }, from nearest($pop, $d.embedding, $q, k: 10) as $distance }
     return { $d.slug }
     order { $distance }
     limit 10
@@ -619,7 +619,7 @@ edge Far: Doc -> Doc {
 "#;
     let delete_query = r#"
 query delete_middle() {
-    match { $x: Doc } where $x.drop = true
+    match { $x: Doc, $x.drop = true }
     delete $x
 }
 "#;
@@ -2364,7 +2364,7 @@ async fn capped_bm25_matches_uncapped_prefix_on_partially_covered_index() {
     const PREFIX_QUERIES: &str = r#"
 query capped($q: String) {
     match {
-      let $pop = { match { $c: Chunk } where match_terms($c.text, terms($q, mode: any)) return { $c } },
+      let $pop = { match { $c: Chunk, match_terms($c.text, terms($q, mode: any)) } return { $c } },
       from bm25($pop, $c.text, $q) as $score,
     }
     return { $c.slug }
@@ -2374,7 +2374,7 @@ query capped($q: String) {
 
 query uncapped_all($q: String) {
     match {
-      let $pop = { match { $c: Chunk } where match_terms($c.text, terms($q, mode: any)) return { $c } },
+      let $pop = { match { $c: Chunk, match_terms($c.text, terms($q, mode: any)) } return { $c } },
       from bm25($pop, $c.text, $q) as $score,
     }
     return { $c.slug }
@@ -2863,11 +2863,11 @@ node Note {
 
 const ANALYZER_QUERIES: &str = r#"
 query docs($q: String) {
-    match { $d: Doc } where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
 }
 query notes($q: String) {
-    match { $n: Note } where match_terms($n.body, terms($q, mode: any))
+    match { $n: Note, match_terms($n.body, terms($q, mode: any)) }
     return { $n.slug }
 }
 "#;
@@ -3020,7 +3020,7 @@ node Doc {
 
 const DECLARED_ANALYZER_QUERIES: &str = r#"
 query docs($q: String) {
-    match { $d: Doc } where match_terms($d.body, terms($q, mode: any, max_edits: 1))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any, max_edits: 1)) }
     return { $d.slug }
 }
 query ranked($q: String) {

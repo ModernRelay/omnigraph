@@ -43,7 +43,7 @@ edge Knows: Person -> Person
 
 --- query
 query computed_items() {
-    match { $p: Person } where $p.age * 2 > 40
+    match { $p: Person, $p.age * 2 > 40 }
     return {
         $p.handle,
         $p.age + 1 as next,
@@ -83,7 +83,7 @@ n: I64
 
 --- query
 query aggregate_under_a_call_over_no_rows() {
-    match { $p: Person } where $p.handle = "zz"
+    match { $p: Person, $p.handle = "zz" }
     return { coalesce(max($p.age), 0) as top }
 }
 

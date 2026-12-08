@@ -1,6 +1,6 @@
 # issue: none
 # notes: A block read as the aggregate argument of another block, in a return item
-# notes: and in a `where`: the inner block correlates on the outer block's rows. Found by
+# notes: and in a test: the inner block correlates on the outer block's rows. Found by
 # notes: the generated engine-equals-reference law (law_engine_reference.rs).
 
 --- runner
@@ -56,8 +56,7 @@ c1: F64?
 
 --- query
 query q() {
-  match { $n1: A }
-  where (sum((count { $n4: A, $n4 rel0 $n3 })) { $n3: A, $n3 rel0 $n1 }) > 1
+  match { $n1: A, (sum((count { $n4: A, $n4 rel0 $n3 })) { $n3: A, $n3 rel0 $n1 }) > 1 }
   return { $n1.k as k }
 }
 

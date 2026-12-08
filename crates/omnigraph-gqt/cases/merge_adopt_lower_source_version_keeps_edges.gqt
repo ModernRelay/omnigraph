@@ -46,7 +46,7 @@ query add_c_a() {
 
 --- mutate branch: feature
 query drop_b_c() {
-    match { $x: Knows } where $x.@src = "b"
+    match { $x: Knows, $x.@src = "b" }
     delete $x
 }
 

@@ -18,7 +18,7 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 edge HasPassage: SourceRevision -> Passage
 "#;
 
@@ -58,7 +58,7 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 
 "#;
 
@@ -181,7 +181,7 @@ pub(super) const ROWS: &[Row] = &[
         code: "Q001",
         shape: "non ascii name (4)",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where $p.name = "Zoë return { $p.handle } }"#,
+        source: r#"query q() { match { $p: Person, $p.name = "Zoë return { $p.handle } } }"#,
         message: r#"expected an expression; found `"`"#,
         fix: None,
         intended: None,
@@ -268,11 +268,11 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "Q005",
         shape: "untyped parameter",
         schema: COMMON,
-        source: "query q($h) { match { $p: Person } where $p.handle = $h return { $p.name } }",
+        source: "query q($h) { match { $p: Person, $p.handle = $h } return { $p.name } }",
         message: "",
         fix: Some("$h: String"),
         intended: Some(
-            "query q($h: String) { match { $p: Person } where $p.handle = $h return { $p.name } }",
+            "query q($h: String) { match { $p: Person, $p.handle = $h } return { $p.name } }",
         ),
     },
     Row {
@@ -280,14 +280,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "an exponent without a fraction",
         schema: CHECKED,
         source: r#"query q() {
-  match { $d: Doc }
-  where $d.year * 1.0 > 2e3
+  match { $d: Doc, $d.year * 1.0 > 2e3 }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("2.0e3"),
         intended: Some(
-            "query q() { match { $d: Doc } where $d.year * 1.0 > 2000.0 return { $d.title } }",
+            "query q() { match { $d: Doc, $d.year * 1.0 > 2000.0 } return { $d.title } }",
         ),
     },
     Row {
@@ -325,15 +324,14 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a reserved alias with `order { … }` written in a string before the order",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.note = "order { in }"
+  match { $p: Person, $p.note = "order { in }" }
   return { $p.age as in }
   order { in }
 }"#,
         message: "",
         fix: Some("as in_; and `in_` for `in`"),
         intended: Some(
-            r#"query q() { match { $p: Person } where $p.note = "order { in }" return { $p.age as in_ } order { in_ } }"#,
+            r#"query q() { match { $p: Person, $p.note = "order { in }" } return { $p.age as in_ } order { in_ } }"#,
         ),
     },
     Row {
@@ -355,13 +353,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "an assignment with =",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   update $p set { age = 3 }
 }"#,
         message: "",
         fix: Some("age: 3"),
         intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
         ),
     },
     Row {
@@ -369,13 +367,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a qualified assignment target",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   update $p set { $p.age: 3 }
 }"#,
         message: "",
         fix: Some("age: 3"),
         intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
         ),
     },
     Row {
@@ -383,13 +381,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "update without set",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   update $p { age: 3 }
 }"#,
         message: "",
         fix: Some("update $p set { age: 3 }"),
         intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
         ),
     },
     Row {
@@ -397,20 +395,20 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "an untyped parameter",
         schema: CHECKED,
         source: r#"query q($h) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("$h: String"),
         intended: Some(
-            "query q($h: String) { match { $p: Person } where $p.handle = $h return { $p.name } }",
+            "query q($h: String) { match { $p: Person, $p.handle = $h } return { $p.name } }",
         ),
     },
     Row {
         code: "Q006",
         shape: "a source nesting deeper than the compiler accepts",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where ⟨nest⟩ return { $p.name } }",
+        source: "query q() { match { $p: Person, ⟨nest⟩ } return { $p.name } }",
         message: "",
         fix: Some(
             "write a long `or` chain over one property as `$p.name in [...]`, and split deep nesting or a long arithmetic chain into simpler predicates",
@@ -494,10 +492,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COMMON,
         source: "query w($h: String) { delete Person where handle = $h }",
         message: "",
-        fix: Some("match { $x: Person } where $x.handle = $h  delete $x"),
-        intended: Some(
-            "query w($h: String) { match { $x: Person } where $x.handle = $h  delete $x }",
-        ),
+        fix: Some("match { $x: Person, $x.handle = $h }  delete $x"),
+        intended: Some("query w($h: String) { match { $x: Person, $x.handle = $h }  delete $x }"),
     },
     Row {
         code: "Q008",
@@ -507,10 +503,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   delete Person where handle = $h
 }"#,
         message: "",
-        fix: Some("match { $x: Person } where $x.handle = $h  delete $x"),
-        intended: Some(
-            "query w($h: String) { match { $x: Person } where $x.handle = $h delete $x }",
-        ),
+        fix: Some("match { $x: Person, $x.handle = $h }  delete $x"),
+        intended: Some("query w($h: String) { match { $x: Person, $x.handle = $h } delete $x }"),
     },
     Row {
         code: "Q008",
@@ -520,9 +514,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   update Person set { age: 3 } where handle = $h
 }"#,
         message: "",
-        fix: Some("match { $x: Person } where $x.handle = $h  update $x set { age: 3 }"),
+        fix: Some("match { $x: Person, $x.handle = $h }  update $x set { age: 3 }"),
         intended: Some(
-            "query w($h: String) { match { $x: Person } where $x.handle = $h update $x set { age: 3 } }",
+            "query w($h: String) { match { $x: Person, $x.handle = $h } update $x set { age: 3 } }",
         ),
     },
     Row {
@@ -534,21 +528,21 @@ query q() { match { $p: Person } return { $p.name } }"#,
   delete $p where $p.age > 90
 }"#,
         message: "",
-        fix: Some("delete $p; and ` where $p.age > 90` for ``"),
-        intended: Some("query w() { match { $p: Person } where $p.age > 90 delete $p }"),
+        fix: Some("delete $p; and `, $p.age > 90` for ``"),
+        intended: Some("query w() { match { $p: Person, $p.age > 90 } delete $p }"),
     },
     Row {
         code: "Q008",
-        shape: "delete $x where beside the group's where",
+        shape: "delete $x where beside the group's test",
         schema: CHECKED,
         source: r#"query w() {
-  match { $p: Person } where $p.age < 100 or $p.age > 120
+  match { $p: Person, $p.age < 100 or $p.age > 120 }
   delete $p where $p.age > 90 or $p.age < 3
 }"#,
         message: "",
-        fix: Some("delete $p; and `(` for ``; and `) and ($p.age > 90 or $p.age < 3)` for ``"),
+        fix: Some("delete $p; and `, $p.age > 90 or $p.age < 3` for ``"),
         intended: Some(
-            "query w() { match { $p: Person } where ($p.age < 100 or $p.age > 120) and ($p.age > 90 or $p.age < 3) delete $p }",
+            "query w() { match { $p: Person, $p.age < 100 or $p.age > 120, $p.age > 90 or $p.age < 3 } delete $p }",
         ),
     },
     Row {
@@ -559,10 +553,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   delete WorksAt where @src = $h
 }"#,
         message: "",
-        fix: Some("match { $x: WorksAt } where $x.@src = $h  delete $x"),
-        intended: Some(
-            "query w($h: String) { match { $x: WorksAt } where $x.@src = $h delete $x }",
-        ),
+        fix: Some("match { $x: WorksAt, $x.@src = $h }  delete $x"),
+        intended: Some("query w($h: String) { match { $x: WorksAt, $x.@src = $h } delete $x }"),
     },
     Row {
         code: "Q008",
@@ -572,10 +564,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   delete Person where handle = $x
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.handle = $x  delete $p"),
-        intended: Some(
-            "query w($x: String) { match { $p: Person } where $p.handle = $x delete $p }",
-        ),
+        fix: Some("match { $p: Person, $p.handle = $x }  delete $p"),
+        intended: Some("query w($x: String) { match { $p: Person, $p.handle = $x } delete $p }"),
     },
     Row {
         code: "Q008",
@@ -585,21 +575,19 @@ query q() { match { $p: Person } return { $p.name } }"#,
   update Person set { name: handle } where age > 3
 }"#,
         message: "",
-        fix: Some("match { $x: Person } where $x.age > 3  update $x set { name: $x.handle }"),
+        fix: Some("match { $x: Person, $x.age > 3 }  update $x set { name: $x.handle }"),
         intended: Some(
-            "query w() { match { $x: Person } where $x.age > 3 update $x set { name: $x.handle } }",
+            "query w() { match { $x: Person, $x.age > 3 } update $x set { name: $x.handle } }",
         ),
     },
     Row {
         code: "Q009",
         shape: "mutation keyword",
         schema: COMMON,
-        source: "mutation w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
+        source: "mutation w($h: String) { match { $p: Person, $p.handle = $h } delete $p }",
         message: "",
         fix: Some("query"),
-        intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
-        ),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
     },
     Row {
         code: "Q009",
@@ -630,8 +618,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COMMON,
         source: "query q() { match { $d: Doc { year >= 2025 } } return { $d.title } }",
         message: "",
-        fix: Some("match { $d: Doc } where $d.year >= 2025"),
-        intended: Some("query q() { match { $d: Doc } where $d.year >= 2025 return { $d.title } }"),
+        fix: Some("match { $d: Doc, $d.year >= 2025 }"),
+        intended: Some("query q() { match { $d: Doc, $d.year >= 2025 } return { $d.title } }"),
     },
     Row {
         code: "Q010",
@@ -642,9 +630,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $q.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person, $p knows $q } where $p.handle = $h"),
+        fix: Some("match { $p: Person, $p.handle = $h, $p knows $q }"),
         intended: Some(
-            "query q($h: String) { match { $p: Person, $p knows $q } where $p.handle = $h return { $q.name } }",
+            "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q } return { $q.name } }",
         ),
     },
     Row {
@@ -656,8 +644,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
+        fix: Some("match { $p: Person, $p.age > 30 }"),
+        intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
     },
     Row {
         code: "Q010",
@@ -668,8 +656,8 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
+        fix: Some("match { $p: Person, $p.age > 30 }"),
+        intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
     },
     Row {
         code: "Q011",
@@ -706,14 +694,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a chained comparison under `not`",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where not 1 < $p.age < 5
+  match { $p: Person, not 1 < $p.age < 5 }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("(1 < $p.age and $p.age < 5)"),
         intended: Some(
-            "query q() { match { $p: Person } where not (1 < $p.age and $p.age < 5) return { $p.name } }",
+            "query q() { match { $p: Person, not (1 < $p.age and $p.age < 5) } return { $p.name } }",
         ),
     },
     Row {
@@ -763,14 +750,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a chained comparison",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where 18 <= $p.age < 65
+  match { $p: Person, 18 <= $p.age < 65 }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("(18 <= $p.age and $p.age < 65)"),
         intended: Some(
-            "query q() { match { $p: Person } where 18 <= $p.age and $p.age < 65 return { $p.name } }",
+            "query q() { match { $p: Person, 18 <= $p.age and $p.age < 65 } return { $p.name } }",
         ),
     },
     Row {
@@ -782,9 +768,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where not exists { $p worksAt $c }"),
+        fix: Some("match { $p: Person, not exists { $p worksAt $c } }"),
         intended: Some(
-            "query q() { match { $p: Person } where not exists { $p worksAt $c } return { $p.name } }",
+            "query q() { match { $p: Person, not exists { $p worksAt $c } } return { $p.name } }",
         ),
     },
     Row {
@@ -792,14 +778,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "not { } in where",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.age > 3 and not { $p worksAt $c }
+  match { $p: Person, $p.age > 3 and not { $p worksAt $c } }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("not exists { $p worksAt $c }"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.age > 3 and not exists { $p worksAt $c } return { $p.name } }",
+            "query q() { match { $p: Person, $p.age > 3 and not exists { $p worksAt $c } } return { $p.name } }",
         ),
     },
     Row {
@@ -818,13 +803,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "Q013",
         shape: "element after the last statement",
         schema: COMMON,
-        source: "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p  $q: Person }",
+        source: "query w($h: String) { match { $p: Person, $p.handle = $h } delete $p  $q: Person }",
         message: "",
         fix: Some(
-            "delete $p; and `match { $p: Person, $q: Person } where $p.handle = $h` for `match { $p: Person } where $p.handle = $h`",
+            "delete $p; and `match { $p: Person, $p.handle = $h, $q: Person }` for `match { $p: Person, $p.handle = $h }`",
         ),
         intended: Some(
-            "query w($h: String) { match { $p: Person, $q: Person } where $p.handle = $h delete $p }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h, $q: Person } delete $p }",
         ),
     },
     Row {
@@ -847,11 +832,11 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a match after its statement",
         schema: CHECKED,
         source: r#"query w() {
-  delete $p  match { $p: Person } where $p.age > 3
+  delete $p  match { $p: Person, $p.age > 3 }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.age > 3  delete $p"),
-        intended: Some("query w() { match { $p: Person } where $p.age > 3 delete $p }"),
+        fix: Some("match { $p: Person, $p.age > 3 }  delete $p"),
+        intended: Some("query w() { match { $p: Person, $p.age > 3 } delete $p }"),
     },
     Row {
         code: "Q013",
@@ -862,21 +847,17 @@ query q() { match { $p: Person } return { $p.name } }"#,
   delete $p
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.handle = $h"),
-        intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
-        ),
+        fix: Some("match { $p: Person, $p.handle = $h }"),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
     },
     Row {
         code: "Q013",
         shape: "a write's elements without match, then a where",
         schema: CHECKED,
         source: "query w($h: String) { $p: Person where $p.handle = $h  delete $p }",
-        message: "a write's elements are written in `match { … }`",
-        fix: Some("match { $p: Person } where $p.handle = $h"),
-        intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
-        ),
+        message: "a write's elements, its tests among them, are written in `match { … }`",
+        fix: Some("match { $p: Person, $p.handle = $h }"),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
     },
     Row {
         code: "Q013",
@@ -887,9 +868,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   update $p set { age: 3 }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.handle = $h"),
+        fix: Some("match { $p: Person, $p.handle = $h }"),
         intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
         ),
     },
     Row {
@@ -897,14 +878,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "`between` under `not`",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where not $p.age between 1 and 5
+  match { $p: Person, not $p.age between 1 and 5 }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("($p.age >= 1 and $p.age <= 5)"),
         intended: Some(
-            "query q() { match { $p: Person } where not ($p.age >= 1 and $p.age <= 5) return { $p.name } }",
+            "query q() { match { $p: Person, not ($p.age >= 1 and $p.age <= 5) } return { $p.name } }",
         ),
     },
     Row {
@@ -952,13 +932,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: CHECKED,
         source: r#"query q() {
   match { $p worksAt $c, with $c, count($p) as n }
-  where $n > 3
   return { $c.name }
 }"#,
         message: "",
         fix: Some("from { match { $p worksAt $c } return { $c, count($p) as n } }"),
         intended: Some(
-            "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as n } } } where $n > 3 return { $c.name } }",
+            "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as n } } } return { $c.name } }",
         ),
     },
     Row {
@@ -966,14 +945,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "STARTS WITH",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.name STARTS WITH "A"
+  match { $p: Person, $p.name STARTS WITH "A" }
   return { $p.name }
 }"#,
         message: "",
         fix: Some(r#"starts_with($p.name, "A")"#),
         intended: Some(
-            r#"query q() { match { $p: Person } where starts_with($p.name, "A") return { $p.name } }"#,
+            r#"query q() { match { $p: Person, starts_with($p.name, "A") } return { $p.name } }"#,
         ),
     },
     Row {
@@ -1003,13 +981,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "SET",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   set $p.age = 3
 }"#,
         message: "",
         fix: Some("update $p set { age: 3 }"),
         intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
         ),
     },
     Row {
@@ -1017,14 +995,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "DETACH DELETE",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   detach delete $p
 }"#,
         message: "",
         fix: Some("remove `detach`"),
-        intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
-        ),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
     },
     Row {
         code: "Q014",
@@ -1059,14 +1035,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "==",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.city == "Berlin"
+  match { $p: Person, $p.city == "Berlin" }
   return { $p.name }
 }"#,
         message: "",
-        fix: Some(r#"where $p.city = "Berlin""#),
+        fix: Some(r#"$p.city = "Berlin""#),
         intended: Some(
-            r#"query q() { match { $p: Person } where $p.city = "Berlin" return { $p.name } }"#,
+            r#"query q() { match { $p: Person, $p.city = "Berlin" } return { $p.name } }"#,
         ),
     },
     Row {
@@ -1086,7 +1061,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "Q014",
         shape: "`=~`",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where $p.name =~ "A.*" return { $p.name } }"#,
+        source: r#"query q() { match { $p: Person, $p.name =~ "A.*" } return { $p.name } }"#,
         message: "`=~` is not GQ; the string registry rows are `contains` and `starts_with`, and a lexical search is `match_terms`",
         fix: Some(r#"contains($p.name, "…")"#),
         intended: None,
@@ -1096,14 +1071,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "LIKE",
         schema: CHECKED,
         source: r#"query q() {
-  match { $d: Doc }
-  where $d.title LIKE '%graph%'
+  match { $d: Doc, $d.title LIKE '%graph%' }
   return { $d.title }
 }"#,
         message: "",
         fix: Some(r#"contains($d.title, "graph")"#),
         intended: Some(
-            r#"query q() { match { $d: Doc } where contains($d.title, "graph") return { $d.title } }"#,
+            r#"query q() { match { $d: Doc, contains($d.title, "graph") } return { $d.title } }"#,
         ),
     },
     Row {
@@ -1111,14 +1085,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "BETWEEN",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.age BETWEEN 18 AND 65
+  match { $p: Person, $p.age BETWEEN 18 AND 65 }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("($p.age >= 18 and $p.age <= 65)"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.age >= 18 and $p.age <= 65 return { $p.name } }",
+            "query q() { match { $p: Person, $p.age >= 18 and $p.age <= 65 } return { $p.name } }",
         ),
     },
     Row {
@@ -1126,29 +1099,25 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "in over a parenthesised list",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.age in (30, 40)
+  match { $p: Person, $p.age in (30, 40) }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("$p.age in [30, 40]"),
-        intended: Some(
-            "query q() { match { $p: Person } where $p.age in [30, 40] return { $p.name } }",
-        ),
+        intended: Some("query q() { match { $p: Person, $p.age in [30, 40] } return { $p.name } }"),
     },
     Row {
         code: "Q014",
         shape: "not in",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.city not in ["Berlin"]
+  match { $p: Person, $p.city not in ["Berlin"] }
   return { $p.name }
 }"#,
         message: "",
         fix: Some(r#"not $p.city in ["Berlin"]"#),
         intended: Some(
-            r#"query q() { match { $p: Person } where not $p.city in ["Berlin"] return { $p.name } }"#,
+            r#"query q() { match { $p: Person, not $p.city in ["Berlin"] } return { $p.name } }"#,
         ),
     },
     Row {
@@ -1156,14 +1125,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "&&",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where $p.age >= 18 && $p.age < 65
+  match { $p: Person, $p.age >= 18 && $p.age < 65 }
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("where $p.age >= 18 and $p.age < 65"),
+        fix: Some("$p.age >= 18 and $p.age < 65"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.age >= 18 and $p.age < 65 return { $p.name } }",
+            "query q() { match { $p: Person, $p.age >= 18 and $p.age < 65 } return { $p.name } }",
         ),
     },
     Row {
@@ -1171,15 +1139,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "! for not",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where !($p.age > 3)
+  match { $p: Person, !($p.age > 3) }
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("where not ($p.age > 3)"),
-        intended: Some(
-            "query q() { match { $p: Person } where not $p.age > 3 return { $p.name } }",
-        ),
+        fix: Some("not ($p.age > 3)"),
+        intended: Some("query q() { match { $p: Person, not $p.age > 3 } return { $p.name } }"),
     },
     Row {
         code: "Q014",
@@ -1190,9 +1155,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person } where $p.handle = $h"),
+        fix: Some("match { $p: Person, $p.handle = $h }"),
         intended: Some(
-            "query q($h: String) { match { $p: Person } where $p.handle = $h return { $p.name } }",
+            "query q($h: String) { match { $p: Person, $p.handle = $h } return { $p.name } }",
         ),
     },
     Row {
@@ -1260,17 +1225,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a SQL comment",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where -- adults only
-  $p.age > 18
+  match { $p: Person, -- adults only
+  $p.age > 18 }
   return { $p.name }
 }"#,
         message: "",
-        fix: Some(
-            r#"where // adults only
-  $p.age > 18"#,
-        ),
-        intended: Some("query q() { match { $p: Person } where $p.age > 18 return { $p.name } }"),
+        fix: Some("match { $p: Person, // adults only\n  $p.age > 18 }"),
+        intended: Some("query q() { match { $p: Person, $p.age > 18 } return { $p.name } }"),
     },
     Row {
         code: "Q014",
@@ -1307,9 +1268,9 @@ query q() { match { $p: Person } return { $p.name } }"#,
   return { $p.name }
 }"#,
         message: "",
-        fix: Some("match { $p: Person, $q: Person } where not exists { $p knows $q }"),
+        fix: Some("match { $p: Person, $q: Person, not exists { $p knows $q } }"),
         intended: Some(
-            "query q() { match { $p: Person, $q: Person } where not exists { $p knows $q } return { $p.name } }",
+            "query q() { match { $p: Person, $q: Person, not exists { $p knows $q } } return { $p.name } }",
         ),
     },
     Row {
@@ -1355,22 +1316,22 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "Q014",
         shape: "`&&` in a parenthesized predicate of a `union` arm, which a read that begins with `match` never reads as one without it",
         schema: COMMON,
-        source: "query q() { match { $a: Person, from union({ match { $b: Person } where ($b.age = 1 && true) return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
+        source: "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 && true) } return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
         message: "",
-        fix: Some("where ($b.age = 1 and true)"),
+        fix: Some("($b.age = 1 and true)"),
         intended: Some(
-            "query q() { match { $a: Person, from union({ match { $b: Person } where ($b.age = 1 and true) return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
+            "query q() { match { $a: Person, from union({ match { $b: Person, ($b.age = 1 and true) } return { $b as u } }, { match { $c: Person } return { $c as u } }) } return { $a.name } }",
         ),
     },
     Row {
         code: "Q014",
         shape: "`starts with` in words",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where $p.name starts with "A" return { $p.name } }"#,
+        source: r#"query q() { match { $p: Person, $p.name starts with "A" } return { $p.name } }"#,
         message: "",
         fix: Some(r#"starts_with($p.name, "A")"#),
         intended: Some(
-            r#"query q() { match { $p: Person } where starts_with($p.name, "A") return { $p.name } }"#,
+            r#"query q() { match { $p: Person, starts_with($p.name, "A") } return { $p.name } }"#,
         ),
     },
     Row {
@@ -1399,15 +1360,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "returning, a later stage",
         schema: CHECKED,
         source: r#"query w($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   delete $p
   returning { @id }
 }"#,
         message: "",
         fix: Some("remove `returning { @id }`"),
-        intended: Some(
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
-        ),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
     },
     Row {
         code: "Q015",
@@ -1512,14 +1471,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "a missing comma between arguments",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where contains($p.name "a")
+  match { $p: Person, contains($p.name "a") }
   return { $p.name }
 }"#,
         message: "",
         fix: Some(r#"$p.name, "a""#),
         intended: Some(
-            r#"query q() { match { $p: Person } where contains($p.name, "a") return { $p.name } }"#,
+            r#"query q() { match { $p: Person, contains($p.name, "a") } return { $p.name } }"#,
         ),
     },
     Row {
@@ -1603,115 +1561,49 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some(r#"query w() { insert Person { handle: "h", name: "n" } }"#),
     },
     Row {
-        code: "Q017",
-        shape: "filter inside match",
-        schema: COMMON,
-        source: "query q() { match { $p: Person, $p.age > 30 } return { $p.name } }",
-        message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
-    },
-    Row {
-        code: "Q017",
-        shape: "an uppercase WHERE inside match",
-        schema: CHECKED,
-        source: r#"query q() {
-  match { $p: Person WHERE $p.age > 30 }
-  return { $p.name }
-}"#,
-        message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
-    },
-    Row {
-        code: "Q017",
-        shape: "a filter among the elements",
-        schema: CHECKED,
-        source: r#"query q() {
-  match { $p: Person, $p.age > 30 }
-  return { $p.name }
-}"#,
-        message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
-    },
-    Row {
-        code: "Q017",
-        shape: "a where inside the match braces",
-        schema: CHECKED,
-        source: r#"query q() {
-  match { $p: Person where $p.age > 30 }
-  return { $p.name }
-}"#,
-        message: "",
-        fix: Some("match { $p: Person } where $p.age > 30"),
-        intended: Some("query q() { match { $p: Person } where $p.age > 30 return { $p.name } }"),
-    },
-    Row {
-        code: "Q017",
-        shape: "a filter among a block's elements",
-        schema: CHECKED,
-        source: r#"query q() {
-  match { $p: Person }
-  where exists { $p knows $q, $q.age > 3 }
-  return { $p.name }
-}"#,
-        message: "",
-        fix: Some("$p knows $q where $q.age > 3"),
-        intended: Some(
-            "query q() { match { $p: Person } where exists { $p knows $q where $q.age > 3 } return { $p.name } }",
-        ),
-    },
-    Row {
         code: "Q018",
         shape: "bare name",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where name = "x" return { $p.name } }"#,
+        source: r#"query q() { match { $p: Person, name = "x" } return { $p.name } }"#,
         message: "",
         fix: Some("$p.name"),
-        intended: Some(
-            r#"query q() { match { $p: Person } where $p.name = "x" return { $p.name } }"#,
-        ),
+        intended: Some(r#"query q() { match { $p: Person, $p.name = "x" } return { $p.name } }"#),
     },
     Row {
         code: "Q018",
         shape: "a bare property name",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where name = "x"
+  match { $p: Person, name = "x" }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("$p.name"),
-        intended: Some(
-            r#"query q() { match { $p: Person } where $p.name = "x" return { $p.name } }"#,
-        ),
+        intended: Some(r#"query q() { match { $p: Person, $p.name = "x" } return { $p.name } }"#),
     },
     Row {
         code: "Q018",
         shape: "a bare parameter name",
         schema: CHECKED,
         source: r#"query q($h: String) {
-  match { $p: Person }
-  where $p.handle = h
+  match { $p: Person, $p.handle = h }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("$h"),
         intended: Some(
-            "query q($h: String) { match { $p: Person } where $p.handle = $h return { $p.name } }",
+            "query q($h: String) { match { $p: Person, $p.handle = $h } return { $p.name } }",
         ),
     },
     Row {
         code: "Q019",
         shape: "element keyword call",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where exists($p.city) return { $p.name } }",
+        source: "query q() { match { $p: Person, exists($p.city) } return { $p.name } }",
         message: "",
         fix: Some("$p.city is not null"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.city is not null return { $p.name } }",
+            "query q() { match { $p: Person, $p.city is not null } return { $p.name } }",
         ),
     },
     Row {
@@ -1720,18 +1612,18 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COMMON,
         source: "query q() { match { $p: Person } return { $p.name, where($p.city) as w } }",
         message: "`where` is a keyword, and a call is never named one",
-        fix: Some("match { … } where <predicate>"),
+        fix: Some("match { …, <predicate> }"),
         intended: None,
     },
     Row {
         code: "Q019",
         shape: "element keyword call (3)",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where and($p.age > 30, $p.city is null) return { $p.name } }",
+        source: "query q() { match { $p: Person, and($p.age > 30, $p.city is null) } return { $p.name } }",
         message: "`and` is a reserved word, and a call is never named one",
         fix: Some("$p.age > 30 and $p.city is null"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.age > 30 and $p.city is null return { $p.name } }",
+            "query q() { match { $p: Person, $p.age > 30 and $p.city is null } return { $p.name } }",
         ),
     },
     Row {
@@ -1753,14 +1645,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "exists as a function",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person }
-  where exists($p.city)
+  match { $p: Person, exists($p.city) }
   return { $p.name }
 }"#,
         message: "",
         fix: Some("$p.city is not null"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.city is not null return { $p.name } }",
+            "query q() { match { $p: Person, $p.city is not null } return { $p.name } }",
         ),
     },
     Row {
@@ -1868,6 +1759,69 @@ query q() { match { $p: Person } return { $p.name } }"#,
         ),
     },
     Row {
+        code: "Q025",
+        shape: "a where after the match braces",
+        schema: COMMON,
+        source: "query q() { match { $p: Person } where $p.age > 30 return { $p.name } }",
+        message: "`where` is not GQ 3",
+        fix: Some("match { $p: Person, $p.age > 30 }"),
+        intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
+    },
+    Row {
+        code: "Q025",
+        shape: "a where inside the match braces",
+        schema: CHECKED,
+        source: r#"query q() {
+  match { $p: Person where $p.age > 30 }
+  return { $p.name }
+}"#,
+        message: "",
+        fix: Some("match { $p: Person, $p.age > 30 }"),
+        intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
+    },
+    Row {
+        code: "Q025",
+        shape: "two `where`s after the match braces",
+        schema: CHECKED,
+        source: r#"query q() {
+  match { $p: Person }
+  where $p.age > 30
+  where $p.age < 60
+  return { $p.name }
+}"#,
+        message: "",
+        fix: Some("match { $p: Person, $p.age > 30, $p.age < 60 }"),
+        intended: Some(
+            "query q() { match { $p: Person, $p.age > 30, $p.age < 60 } return { $p.name } }",
+        ),
+    },
+    Row {
+        code: "Q025",
+        shape: "a where inside a block's braces",
+        schema: CHECKED,
+        source: r#"query q() {
+  match { $p: Person, exists { $p knows $q where $q.age > 3 } }
+  return { $p.name }
+}"#,
+        message: "",
+        fix: Some("$p knows $q, $q.age > 3"),
+        intended: Some(
+            "query q() { match { $p: Person, exists { $p knows $q, $q.age > 3 } } return { $p.name } }",
+        ),
+    },
+    Row {
+        code: "Q025",
+        shape: "a where in a write group",
+        schema: CHECKED,
+        source: r#"query w($h: String) {
+  match { $p: Person } where $p.handle = $h
+  delete $p
+}"#,
+        message: "",
+        fix: Some("match { $p: Person, $p.handle = $h }"),
+        intended: Some("query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }"),
+    },
+    Row {
         code: "T1",
         shape: "unknown node type",
         schema: COMMON,
@@ -1880,11 +1834,11 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T3",
         shape: "an integer literal outside its property's type",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where $p.age = 99999999999 return { $p.name } }",
+        source: "query q() { match { $p: Person, $p.age = 99999999999 } return { $p.name } }",
         message: "",
         fix: Some("2147483647"),
         intended: Some(
-            "query q() { match { $p: Person } where $p.age = 2147483647 return { $p.name } }",
+            "query q() { match { $p: Person, $p.age = 2147483647 } return { $p.name } }",
         ),
     },
     Row {
@@ -1909,40 +1863,40 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T6",
         shape: "fuzzy is not a registry row",
         schema: FULL_TEXT_TITLE,
-        source: r#"query q() { match { $d: Doc } where fuzzy($d.title, "graf") return { $d.slug } }"#,
+        source: r#"query q() { match { $d: Doc, fuzzy($d.title, "graf") } return { $d.slug } }"#,
         message: "`fuzzy` is not a registry row; the lexical predicate is `match_terms",
         fix: Some(r#"match_terms($d.title, terms("graf", mode: any, max_edits: 2))"#),
         intended: Some(
-            r#"query q() { match { $d: Doc } where match_terms($d.title, terms("graf", mode: any, max_edits: 2)) return { $d.slug } }"#,
+            r#"query q() { match { $d: Doc, match_terms($d.title, terms("graf", mode: any, max_edits: 2)) } return { $d.slug } }"#,
         ),
     },
     Row {
         code: "T6",
         shape: "match text is not a registry row",
         schema: FULL_TEXT_TITLE,
-        source: r#"query q() { match { $d: Doc } where match_text($d.title, "graph") return { $d.slug } }"#,
+        source: r#"query q() { match { $d: Doc, match_text($d.title, "graph") } return { $d.slug } }"#,
         message: "`match_text` is not a registry row; the lexical predicate is `match_terms",
         fix: Some(r#"match_terms($d.title, terms("graph", mode: any))"#),
         intended: Some(
-            r#"query q() { match { $d: Doc } where match_terms($d.title, terms("graph", mode: any)) return { $d.slug } }"#,
+            r#"query q() { match { $d: Doc, match_terms($d.title, terms("graph", mode: any)) } return { $d.slug } }"#,
         ),
     },
     Row {
         code: "T6",
         shape: "search is not a registry row",
         schema: FULL_TEXT_TITLE,
-        source: r#"query q() { match { $d: Doc } where search($d.title, "graph") return { $d.slug } }"#,
+        source: r#"query q() { match { $d: Doc, search($d.title, "graph") } return { $d.slug } }"#,
         message: "`search` is not a registry row; the lexical predicate is `match_terms",
         fix: Some(r#"match_terms($d.title, terms("graph", mode: any))"#),
         intended: Some(
-            r#"query q() { match { $d: Doc } where match_terms($d.title, terms("graph", mode: any)) return { $d.slug } }"#,
+            r#"query q() { match { $d: Doc, match_terms($d.title, terms("graph", mode: any)) } return { $d.slug } }"#,
         ),
     },
     Row {
         code: "T6",
         shape: "unbound variable",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where $q.age > 1 return { $p.name } }",
+        source: "query q() { match { $p: Person, $q.age > 1 } return { $p.name } }",
         message: "",
         fix: None,
         intended: None,
@@ -1952,13 +1906,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "search",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where search($d.body, $s)
+  match { $d: Doc, search($d.body, $s) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any)) } return { $d.title } }",
         ),
     },
     Row {
@@ -1966,13 +1920,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "match_text",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where not match_text($d.body, $s)
+  match { $d: Doc, not match_text($d.body, $s) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where not match_terms($d.body, terms($s, mode: any)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, not match_terms($d.body, terms($s, mode: any)) } return { $d.title } }",
         ),
     },
     Row {
@@ -1980,13 +1934,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "fuzzy without a budget",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where fuzzy($d.body, $s)
+  match { $d: Doc, fuzzy($d.body, $s) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any, max_edits: 2))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any, max_edits: 2)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any, max_edits: 2)) } return { $d.title } }",
         ),
     },
     Row {
@@ -1994,13 +1948,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "fuzzy with a budget",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where fuzzy($d.body, $s, max_edits: 1)
+  match { $d: Doc, fuzzy($d.body, $s, max_edits: 1) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any, max_edits: 1))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any, max_edits: 1)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any, max_edits: 1)) } return { $d.title } }",
         ),
     },
     Row {
@@ -2008,13 +1962,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "fuzzy with a positional budget",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where fuzzy($d.body, $s, 1)
+  match { $d: Doc, fuzzy($d.body, $s, 1) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any, max_edits: 1))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any, max_edits: 1)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any, max_edits: 1)) } return { $d.title } }",
         ),
     },
     Row {
@@ -2022,13 +1976,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "fuzzy with a positional parameter budget",
         schema: CHECKED,
         source: r#"query q($s: String, $n: I64) {
-  match { $d: Doc } where fuzzy($d.body, $s, $n)
+  match { $d: Doc, fuzzy($d.body, $s, $n) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any, max_edits: $n))"),
         intended: Some(
-            "query q($s: String, $n: I64) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any, max_edits: $n)) return { $d.title } }",
+            "query q($s: String, $n: I64) { match { $d: Doc, match_terms($d.body, terms($s, mode: any, max_edits: $n)) } return { $d.title } }",
         ),
     },
     Row {
@@ -2036,66 +1990,48 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "fuzzy with a positional budget of zero",
         schema: CHECKED,
         source: r#"query q($s: String) {
-  match { $d: Doc } where fuzzy($d.body, $s, 0)
+  match { $d: Doc, fuzzy($d.body, $s, 0) }
   return { $d.title }
 }"#,
         message: "",
         fix: Some("match_terms($d.body, terms($s, mode: any))"),
         intended: Some(
-            "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any)) return { $d.title } }",
+            "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any)) } return { $d.title } }",
         ),
     },
     Row {
         code: "T7",
         shape: "infix contains",
         schema: COMMON,
-        source: r#"query q() { match { $d: Doc } where $d.tags contains "rust" return { $d.title } }"#,
+        source: r#"query q() { match { $d: Doc, $d.tags contains "rust" } return { $d.title } }"#,
         message: "",
         fix: Some(r#""rust" in $d.tags"#),
-        intended: Some(
-            r#"query q() { match { $d: Doc } where "rust" in $d.tags return { $d.title } }"#,
-        ),
-    },
-    Row {
-        code: "T7",
-        shape: "in over a list inside match",
-        schema: CHECKED,
-        source: r#"query q($names: [String]) {
-  match { $p: Person, let $n = $p.name, $n in $names }
-  return { $p.name }
-}"#,
-        message: "",
-        fix: Some("where $n in $names"),
-        intended: Some(
-            "query q($names: [String]) { match { $p: Person, let $n = $p.name } where $n in $names return { $p.name } }",
-        ),
+        intended: Some(r#"query q() { match { $d: Doc, "rust" in $d.tags } return { $d.title } }"#),
     },
     Row {
         code: "T7",
         shape: "infix contains over a list",
         schema: CHECKED,
         source: r#"query q() {
-  match { $d: Doc } where $d.tags contains "rust"
+  match { $d: Doc, $d.tags contains "rust" }
   return { $d.title }
 }"#,
         message: "",
         fix: Some(r#""rust" in $d.tags"#),
-        intended: Some(
-            r#"query q() { match { $d: Doc } where "rust" in $d.tags return { $d.title } }"#,
-        ),
+        intended: Some(r#"query q() { match { $d: Doc, "rust" in $d.tags } return { $d.title } }"#),
     },
     Row {
         code: "T7",
         shape: "infix contains over a String",
         schema: CHECKED,
         source: r#"query q() {
-  match { $d: Doc } where $d.title contains "graph"
+  match { $d: Doc, $d.title contains "graph" }
   return { $d.title }
 }"#,
         message: "",
         fix: Some(r#"contains($d.title, "graph")"#),
         intended: Some(
-            r#"query q() { match { $d: Doc } where contains($d.title, "graph") return { $d.title } }"#,
+            r#"query q() { match { $d: Doc, contains($d.title, "graph") } return { $d.title } }"#,
         ),
     },
     Row {
@@ -2103,13 +2039,13 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "infix starts_with",
         schema: CHECKED,
         source: r#"query q() {
-  match { $p: Person } where $p.name starts_with "A"
+  match { $p: Person, $p.name starts_with "A" }
   return { $p.name }
 }"#,
         message: "",
         fix: Some(r#"starts_with($p.name, "A")"#),
         intended: Some(
-            r#"query q() { match { $p: Person } where starts_with($p.name, "A") return { $p.name } }"#,
+            r#"query q() { match { $p: Person, starts_with($p.name, "A") } return { $p.name } }"#,
         ),
     },
     Row {
@@ -2128,7 +2064,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T8",
         shape: "aggregate in a filter",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where count($p) > 1 return { $p.name } }",
+        source: "query q() { match { $p: Person, count($p) > 1 } return { $p.name } }",
         message: "",
         fix: Some("return { count($p) as count_p }"),
         intended: None,
@@ -2137,7 +2073,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T9",
         shape: "uncorrelated not",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where not exists { $c: Company } return { $p.name } }",
+        source: "query q() { match { $p: Person, not exists { $c: Company } } return { $p.name } }",
         message: "",
         fix: None,
         intended: None,
@@ -2209,7 +2145,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T19",
         shape: "terms without text",
         schema: COMMON,
-        source: "query q() { match { $d: Doc } where match_terms($d.body, terms()) return { $d.title } }",
+        source: "query q() { match { $d: Doc, match_terms($d.body, terms()) } return { $d.title } }",
         message: "",
         fix: None,
         intended: None,
@@ -2254,7 +2190,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T24",
         shape: "blob compared in where",
         schema: COMMON,
-        source: "query q($b: String) { match { $d: Doc } where $d.payload = $b return { $d.title } }",
+        source: "query q($b: String) { match { $d: Doc, $d.payload = $b } return { $d.title } }",
         message: "",
         fix: None,
         intended: None,
@@ -2290,7 +2226,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T24",
         shape: "blob under coalesce in where",
         schema: COMMON,
-        source: "query q() { match { $d: Doc, $d cites $e } where coalesce($d.payload, $e.payload) is null return { $d.title } }",
+        source: "query q() { match { $d: Doc, $d cites $e, coalesce($d.payload, $e.payload) is null } return { $d.title } }",
         message: "Blob property `d.payload` is not a read value",
         fix: None,
         intended: None,
@@ -2326,7 +2262,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T39",
         shape: "uncorrelated count block",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where count { $c: Company } > 0 return { $p.name } }",
+        source: "query q() { match { $p: Person, count { $c: Company } > 0 } return { $p.name } }",
         message: "",
         fix: None,
         intended: None,
@@ -2335,7 +2271,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T40",
         shape: "sum block without its argument",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where sum { $q: Person, $p knows $q } > 0 return { $p.name } }",
+        source: "query q() { match { $p: Person, sum { $q: Person, $p knows $q } > 0 } return { $p.name } }",
         message: "",
         fix: None,
         intended: None,
@@ -2344,7 +2280,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T41",
         shape: "non boolean filter",
         schema: COMMON,
-        source: "query q() { match { $p: Person } where $p.name return { $p.handle } }",
+        source: "query q() { match { $p: Person, $p.name } return { $p.handle } }",
         message: "",
         fix: None,
         intended: None,
@@ -2355,7 +2291,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         schema: COMMON,
         // A top-level `and` of `where` splits into conjuncts, each a filter;
         // under `or` it is one operand whose own operands must be Booleans.
-        source: "query q() { match { $p: Person } where ($p.age > 1 and $p.name) or $p.handle = \"x\" return { $p.handle } }",
+        source: "query q() { match { $p: Person, ($p.age > 1 and $p.name) or $p.handle = \"x\" } return { $p.handle } }",
         message: "`and` needs a Bool, got String",
         fix: None,
         intended: None,
@@ -2391,7 +2327,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T47",
         shape: "a parameter named as the timestamp the engine injects",
         schema: COMMON,
-        source: "query q($__nanograph_now: String) { match { $p: Person } where $p.name = $__nanograph_now return { $p.name } }",
+        source: "query q($__nanograph_now: String) { match { $p: Person, $p.name = $__nanograph_now } return { $p.name } }",
         message: "",
         fix: None,
         intended: None,
@@ -2427,7 +2363,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T52",
         shape: "a nested list literal",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where $p.name in [["ada"]] return { $p.name } }"#,
+        source: r#"query q() { match { $p: Person, $p.name in [["ada"]] } return { $p.name } }"#,
         message: "",
         fix: None,
         intended: None,
@@ -2436,7 +2372,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T53",
         shape: "a list literal of two scalar types",
         schema: COMMON,
-        source: r#"query q() { match { $p: Person } where $p.name in ["ada", 1] return { $p.name } }"#,
+        source: r#"query q() { match { $p: Person, $p.name in ["ada", 1] } return { $p.name } }"#,
         message: "",
         fix: None,
         intended: None,
@@ -2485,22 +2421,22 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T68",
         shape: "block binds an outer name",
         schema: OPTIONAL_SCOPES,
-        source: r#"query not_bob() { match { $p: Person } where not exists { $p: Person where $p.name = "Bob" } return { $p.name } }"#,
+        source: r#"query not_bob() { match { $p: Person, not exists { $p: Person, $p.name = "Bob" } } return { $p.name } }"#,
         message: "`$p` is bound inside a block, but the scope where the block is written already holds `$p` (node Person)",
         fix: Some(r#"write `($p.name = "Bob")` in the block's place"#),
         intended: Some(
-            r#"query not_bob() { match { $p: Person } where not ($p.name = "Bob") return { $p.name } }"#,
+            r#"query not_bob() { match { $p: Person, not ($p.name = "Bob") } return { $p.name } }"#,
         ),
     },
     Row {
         code: "T68",
         shape: "block binds an outer name (2)",
         schema: OPTIONAL_SCOPES,
-        source: "query knows_someone() { match { $p: Person } where exists { $p: Person, $q: Person, $p knows $q } return { $p.name } }",
+        source: "query knows_someone() { match { $p: Person, exists { $p: Person, $q: Person, $p knows $q } } return { $p.name } }",
         message: "`$p` is bound inside a block, but the scope where the block is written already holds `$p` (node Person)",
         fix: Some("read the outer `$p` without binding it: drop `$p: Person`"),
         intended: Some(
-            "query knows_someone() { match { $p: Person } where exists { $q: Person, $p knows $q } return { $p.name } }",
+            "query knows_someone() { match { $p: Person, exists { $q: Person, $p knows $q } } return { $p.name } }",
         ),
     },
     Row {
@@ -2527,7 +2463,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T69",
         shape: "relation where a scalar is read",
         schema: COMMON,
-        source: "query q() { match { let $r = { match { $p: Person } return { $p } } } where $r = 1 return { 1 as one } }",
+        source: "query q() { match { let $r = { match { $p: Person } return { $p } }, $r = 1 } return { 1 as one } }",
         message: "",
         fix: Some("draw it with `from $r`, or aggregate over it: `count { from $r }`"),
         intended: None,
@@ -2592,7 +2528,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T76",
         shape: "write mixing kinds",
         schema: COMMON,
-        source: r#"query w($h: String) { match { $p: Person, $p $k:worksAt $c } where $p.handle = $h  delete $k  update $p set { city: "x" } }"#,
+        source: r#"query w($h: String) { match { $p: Person, $p $k:worksAt $c, $p.handle = $h }  delete $k  update $p set { city: "x" } }"#,
         message: "",
         fix: None,
         intended: None,
@@ -2601,7 +2537,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T77",
         shape: "statement over a scalar",
         schema: COMMON,
-        source: "query w($h: String) { match { $p: Person, let $n = $p.name } where $p.handle = $h  delete $n }",
+        source: "query w($h: String) { match { $p: Person, let $n = $p.name, $p.handle = $h }  delete $n }",
         message: "",
         fix: None,
         intended: None,
@@ -2650,7 +2586,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         shape: "pattern components share no variable",
         schema: PRODUCTS,
         source: "query staff() { match { $c: Company, $p: Person } return { $p.name, $c.name } }",
-        message: "`$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter",
+        message: "`$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter",
         fix: Some(
             "join them through the edge, `$p worksAt $c`, or write the intended product as a named relation, `let $ps = { match { $p: Person } return { $p } }, from $ps`",
         ),
@@ -2662,48 +2598,48 @@ query q() { match { $p: Person } return { $p.name } }"#,
         code: "T81",
         shape: "pattern components share no variable (2)",
         schema: PRODUCTS,
-        source: r#"query shelved() { match { $p: Person, $s: Collection } where $p.name = "Ada" return { $p.name, $s.slug } }"#,
-        message: "`$s: Collection` shares no variable with `$p: Person`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter",
+        source: r#"query shelved() { match { $p: Person, $s: Collection, $p.name = "Ada" } return { $p.name, $s.slug } }"#,
+        message: "`$s: Collection` shares no variable with `$p: Person`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter",
         fix: Some(
             "write the intended product as a named relation, `let $ss = { match { $s: Collection } return { $s } }, from $ss`, or join the components through a triple",
         ),
         intended: Some(
-            r#"query shelved() { match { $p: Person, let $ss = { match { $s: Collection } return { $s } }, from $ss } where $p.name = "Ada" return { $p.name, $s.slug } }"#,
+            r#"query shelved() { match { $p: Person, let $ss = { match { $s: Collection } return { $s } }, from $ss, $p.name = "Ada" } return { $p.name, $s.slug } }"#,
         ),
     },
     Row {
         code: "T81",
         shape: "pattern components share no variable (3)",
         schema: PRODUCTS,
-        source: r#"query employer_beside() { match { $p: Person, $p worksAt $w, $s: Collection } where $p.handle = "ada" return { $w.name, $s.slug } }"#,
-        message: "`$s: Collection` shares no variable with `$p: Person, $p worksAt $w`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter",
+        source: r#"query employer_beside() { match { $p: Person, $p worksAt $w, $s: Collection, $p.handle = "ada" } return { $w.name, $s.slug } }"#,
+        message: "`$s: Collection` shares no variable with `$p: Person, $p worksAt $w`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter",
         fix: Some(
             "write the intended product as a named relation, `let $ss = { match { $s: Collection } return { $s } }, from $ss`, or join the components through a triple",
         ),
         intended: Some(
-            r#"query employer_beside() { match { $p: Person, $p worksAt $w, let $ss = { match { $s: Collection } return { $s } }, from $ss } where $p.handle = "ada" return { $w.name, $s.slug } }"#,
+            r#"query employer_beside() { match { $p: Person, $p worksAt $w, let $ss = { match { $s: Collection } return { $s } }, from $ss, $p.handle = "ada" } return { $w.name, $s.slug } }"#,
         ),
     },
     Row {
         code: "T82",
         shape: "triple written against its edge direction",
         schema: DIRECTIONS,
-        source: "query staff($slug: String) { match { $c: Company, $c worksAt $p } where $c.slug = $slug return { $p.name } }",
+        source: "query staff($slug: String) { match { $c: Company, $c worksAt $p, $c.slug = $slug } return { $p.name } }",
         message: "`$c worksAt $p` is written against the declared direction of `WorksAt: Person -> Company`",
         fix: Some("write the source first: `$p worksAt $c`"),
         intended: Some(
-            "query staff($slug: String) { match { $c: Company, $p worksAt $c } where $c.slug = $slug return { $p.name } }",
+            "query staff($slug: String) { match { $c: Company, $p worksAt $c, $c.slug = $slug } return { $p.name } }",
         ),
     },
     Row {
         code: "T82",
         shape: "triple written against its edge direction (2)",
         schema: DIRECTIONS,
-        source: "query ties() { match { $c: Company } where exists { $p: Person, $c $k:(worksAt | founded) $p } return { $c.name } }",
+        source: "query ties() { match { $c: Company, exists { $p: Person, $c $k:(worksAt | founded) $p } } return { $c.name } }",
         message: "no member of `$c $k:(worksAt | founded) $p` points along its written order, which is against the declared direction of `Founded: Person -> Company`, `WorksAt: Person -> Company`",
         fix: Some("write the source first: `$p $k:(worksAt | founded) $c`"),
         intended: Some(
-            "query ties() { match { $c: Company } where exists { $p: Person, $p $k:(worksAt | founded) $c } return { $c.name } }",
+            "query ties() { match { $c: Company, exists { $p: Person, $p $k:(worksAt | founded) $c } } return { $c.name } }",
         ),
     },
     Row {
@@ -2736,11 +2672,11 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         code: "T84",
         shape: "triple names a name no binding introduces",
         schema: OPTIONAL_SCOPES,
-        source: "query loners() { match { $p: Person } where not exists { $p knows $q } return { $p.name } }",
+        source: "query loners() { match { $p: Person, not exists { $p knows $q } } return { $p.name } }",
         message: "`$q` is named in a triple of this block but bound nowhere",
         fix: Some("bind it in the block: `$q: Person`"),
         intended: Some(
-            "query loners() { match { $p: Person } where not exists { $q: Person, $p knows $q } return { $p.name } }",
+            "query loners() { match { $p: Person, not exists { $q: Person, $p knows $q } } return { $p.name } }",
         ),
     },
     Row {
@@ -2884,7 +2820,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         source: r#"query reachable($from: String) {
     match {
         from union(
-            { match { $p: Person } where $p.handle = $from return { $p as q } },
+            { match { $p: Person, $p.handle = $from } return { $p as q } },
             { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
     }
     return distinct { $q }
@@ -2900,7 +2836,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         source: "query ranked($q: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $q) as $score } return { $d.slug, $score } order { $score desc } limit 2 }",
         message: "",
         fix: Some(
-            r#"match without a score, `match_terms($d.body, terms(…))` in `where`, or declare `scorer = "bm25_v1"` on the index"#,
+            r#"match without a score, `match_terms($d.body, terms(…))` as a test, or declare `scorer = "bm25_v1"` on the index"#,
         ),
         intended: None,
     },
@@ -2908,7 +2844,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         code: "T88",
         shape: "defaulted parameter before a required one",
         schema: COMMON,
-        source: "query q($min: I32 = 30, $city: String) { match { $p: Person } where $p.age >= $min and $p.city = $city return { $p.name } }",
+        source: "query q($min: I32 = 30, $city: String) { match { $p: Person, $p.age >= $min and $p.city = $city } return { $p.name } }",
         message: "`q`'s parameter `$min` has a default and `$city` after it has none",
         fix: Some("($city: String, $min: I32 = 30)"),
         intended: None,
@@ -2966,7 +2902,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         shape: "a write group selecting on a type an earlier group changes",
         schema: COMMON,
         source: r#"query w() {
-  match { $p: Person } where $p.name = "Ada"
+  match { $p: Person, $p.name = "Ada" }
   update $p set { city: "x" }
   match { $q: Person, $q worksAt $c }
   update $c set { name: $q.name }
@@ -2999,7 +2935,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
         code: "T93",
         shape: "update of a key or an endpoint",
         schema: COMMON,
-        source: r#"query rename() { match { $p: Person } where $p.handle = "ada"  update $p set { handle: "lovelace" } }"#,
+        source: r#"query rename() { match { $p: Person, $p.handle = "ada" }  update $p set { handle: "lovelace" } }"#,
         message: "`update $p` assigns `handle`, a key property of `Person`",
         fix: Some(
             "insert an entity with the new key and delete the old one, or leave `handle` out of the `set`",

@@ -32,11 +32,11 @@ edge Knows: Person -> Person
 
 --- mutate
 query delete_three_overlapping($threshold: I32) {
-    match { $x: Person } where $x.team = "red"
+    match { $x: Person, $x.team = "red" }
     delete $x
-    match { $x: Person } where $x.age > $threshold
+    match { $x: Person, $x.age > $threshold }
     delete $x
-    match { $x: Person } where $x.name = "Alice"
+    match { $x: Person, $x.name = "Alice" }
     delete $x
 }
 
@@ -47,7 +47,7 @@ query delete_three_overlapping($threshold: I32) {
 
 --- mutate
 query delete_overlapping($threshold: I32) {
-    match { $x: Person } where $x.team = "red" or $x.age > $threshold or $x.name = "Alice"
+    match { $x: Person, $x.team = "red" or $x.age > $threshold or $x.name = "Alice" }
     delete $x
 }
 

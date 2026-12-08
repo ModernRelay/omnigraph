@@ -26,7 +26,7 @@ edge Knows: Person -> Person
 
 --- query
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "start" }
     return { $b.name }
 }
 --- expect unordered
@@ -52,7 +52,7 @@ query link_side() {
 
 --- query
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "start" }
     return { $b.name }
 }
 --- expect unordered
@@ -69,7 +69,7 @@ pass expand_mode
 
 --- query
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "start" }
     return { $b.name }
 }
 --- expect unordered
@@ -86,7 +86,7 @@ pass expand_mode
 
 --- query
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "start"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "start" }
     return { $b.name }
 }
 --- expect unordered
@@ -107,7 +107,7 @@ query link_end() {
 
 --- query
 query from_side() {
-    match { $a: Person, $a knows $b } where $a.name = "side"
+    match { $a: Person, $a knows $b, $a.name = "side" }
     return { $b.name }
 }
 --- expect unordered

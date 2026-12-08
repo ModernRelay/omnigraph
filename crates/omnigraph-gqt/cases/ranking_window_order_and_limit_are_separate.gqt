@@ -3,7 +3,7 @@
 # notes: scan runs the one combination where they coincide: the score leads the `order` in its ranking's
 # notes: direction and the `nearest` window is the `limit`. Every other combination draws the ranking as a
 # notes: step over its population: `nearest` keeps every row of its `k` nearest targets (a cut by target,
-# notes: not by row), the elements and `where` after it run over the selected rows and nothing refills a
+# notes: not by row), the elements after it, tests included, run over the selected rows and nothing refills a
 # notes: target they remove (law 2), and the `order` is a plain sort that may read the score anywhere.
 # notes: `bm25` has no window; `rrf` windows each `nearest` arm at its own `k`. An aggregate reads the
 # notes: score as a column of every row the ranking keeps.
@@ -105,8 +105,7 @@ distance: F32
 
 --- query
 query a_where_after_the_window_is_not_refilled() {
-    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance }
-    where $d.slug != "a"
+    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, [0.0, 1.0], k: 2) as $distance, $d.slug != "a" }
     return { $d.slug }
 }
 
@@ -161,7 +160,7 @@ e.slug: String
 --- query
 query the_ladder_fills_a_window_its_population_thins() {
     match {
-        let $pop = { match { $d: Doc } where not exists { $x: Doc, $d cites $x } return { $d } },
+        let $pop = { match { $d: Doc, not exists { $x: Doc, $d cites $x } } return { $d } },
         from nearest($pop, $d.embedding, [0.0, 1.0], k: 1) as $distance,
     }
     return { $d.slug, $distance }
@@ -204,8 +203,7 @@ d.slug: String
 
 --- query
 query bm25_where_on_the_score() {
-    match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, "needle") as $score }
-    where $d.slug != "a"
+    match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, "needle") as $score, $d.slug != "a" }
     return { $d.slug }
 }
 

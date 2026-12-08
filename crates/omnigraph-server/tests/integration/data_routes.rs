@@ -2512,7 +2512,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
                 assert_eq!(status, StatusCode::NOT_FOUND, "the clear published");
             }
         } else {
-            let (status, rows) = json_response(&app, json_post("/query", &json!({"query": "query q() { match { $p: Person, $p worksAt $c } where $p.name = \"Owned\" return { $p.name, $c.name } }"}))).await;
+            let (status, rows) = json_response(&app, json_post("/query", &json!({"query": "query q() { match { $p: Person, $p worksAt $c, $p.name = \"Owned\" } return { $p.name, $c.name } }"}))).await;
             assert_eq!(status, StatusCode::OK, "{rows}");
             assert_eq!(
                 rows["rows"],
@@ -3599,12 +3599,12 @@ async fn parse_error_precedes_policy_denial_on_every_door() {
         // recurses over it; parsed, it would exhaust the worker's stack and
         // abort the server for every caller.
         let deep = format!(
-            "query q() {{ match {{ $p: Person }} where {} and $p.age > 1 and {} return {{ $p.name }} }}",
+            "query q() {{ match {{ $p: Person, {} and $p.age > 1 and {} }} return {{ $p.name }} }}",
             "(".repeat(100_000),
             ")".repeat(100_000)
         );
         let chain = format!(
-            "query q() {{ match {{ $p: Person }} where {} return {{ $p.name }} }}",
+            "query q() {{ match {{ $p: Person, {} }} return {{ $p.name }} }}",
             vec!["$p.age > 1"; 50_000].join(" or ")
         );
         for source in [deep, chain] {
@@ -5017,7 +5017,7 @@ async fn load_routes_take_the_write_statement_modes_issue_1278() {
             &app,
             json_post(
                 "/query",
-                &json!({"query": "query q() { match { $p: Person } where $p.name = \"Alice\" return { $p.age } }"}),
+                &json!({"query": "query q() { match { $p: Person, $p.name = \"Alice\" } return { $p.age } }"}),
             ),
         )
         .await;
@@ -5466,7 +5466,8 @@ async fn query_endpoint_runs_inline_read() {
     assert_eq!(body["rows"][0]["p.name"], "Alice");
 }
 
-const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person }\n    where $p.age > 30\n    return { $p.name }\n}\n";
+const EXPLAIN_ADULTS: &str =
+    "explain query adults() {\n    match { $p: Person, $p.age > 30 }\n    return { $p.name }\n}\n";
 
 /// One tree of an `explain` answer, rebuilt from its pre-order rows: a node
 /// is its `detail` fields plus `node`, its children the rows one level deeper
@@ -5708,7 +5709,7 @@ async fn query_endpoint_answers_an_explain_statement_as_rows() {
 
 const EXPLAIN_INSERT_PERSON: &str = "explain query insert_person($name: String, $age: I32) {\n    replace Person { name: $name, age: $age }\n}\n";
 
-const EXPLAIN_OLDER_PAIRS: &str = "explain query older_pairs() {\n    match { $a: Person, let $bs = { match { $b: Person } return { $b } }, from $bs }\n    where $a.age > $b.age\n    return { $a.name, $b.name }\n}\n";
+const EXPLAIN_OLDER_PAIRS: &str = "explain query older_pairs() {\n    match { $a: Person, let $bs = { match { $b: Person } return { $b } }, from $bs, $a.age > $b.age }\n    return { $a.name, $b.name }\n}\n";
 
 /// The `explain` answer lists the lowered DataFusion tree after the physical
 /// tree: a filter over two bindings, which no scan can take, runs in the
@@ -7589,9 +7590,9 @@ async fn removed_id_memory_refusals_keep_graph_and_admission_usable() {
         (
             "/mutate",
             json!({"query": "query clear() {\n\
-                match { $x: First } where $x.name != \"\"\n\
+                match { $x: First, $x.name != \"\" }\n\
                 delete $x\n\
-                match { $y: Second } where $y.name != \"\"\n\
+                match { $y: Second, $y.name != \"\" }\n\
                 delete $y\n\
             }"}),
         ),

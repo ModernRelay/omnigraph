@@ -29,7 +29,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query typed() {
-    match { $x: Person } where $x is Person
+    match { $x: Person, $x is Person }
     return { $x.name }
 }
 

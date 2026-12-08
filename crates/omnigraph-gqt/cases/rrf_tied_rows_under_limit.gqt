@@ -96,8 +96,8 @@ query fused_v2($t: String) {
       from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
       $d: Doc,
       $p: Probe,
+      $d.n = $p.n,
     }
-    where $d.n = $p.n
     return { $p.slug }
     order { $score desc }
     limit 5
@@ -123,8 +123,8 @@ query fused_explicit_id($t: String) {
       from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
       $d: Doc,
       $p: Probe,
+      $d.n = $p.n,
     }
-    where $d.n = $p.n
     return { $p.slug }
     order { $score desc, $p.@id }
     limit 1
@@ -149,8 +149,8 @@ query fused_covered_return($t: String) {
       from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "hay"), k: 60) as $score,
       $d: Doc,
       $p: Probe,
+      $d.n = $p.n,
     }
-    where $d.n = $p.n
     return { $p.slug }
     order { $score desc, $p.slug }
     limit 1

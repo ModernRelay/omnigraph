@@ -29,8 +29,7 @@ edge Rel0: A -> A
 
 --- query
 query q() {
-  match { $n1: A, let $l2 = $n1.p0, $n1 rel0 $n4 }
-  where ((10 / $n4.p0) > 1) and (not exists { $n7: A, $n1 rel0 $n7 where ((10 / $l2) > 3) }) and ((10 / $n1.p0) > 1)
+  match { $n1: A, let $l2 = $n1.p0, $n1 rel0 $n4, ((10 / $n4.p0) > 1) and (not exists { $n7: A, $n1 rel0 $n7, ((10 / $l2) > 3) }) and ((10 / $n1.p0) > 1) }
   return { $n1.k }
 }
 

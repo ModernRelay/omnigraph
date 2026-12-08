@@ -27,7 +27,7 @@ node Person {
 
 --- query
 query a_list_parameter_element($a: I32, $l: [I32]) {
-    match { $p: Person } where $p.age in [$a, $l]
+    match { $p: Person, $p.age in [$a, $l] }
     return { $p.handle }
 }
 
@@ -35,7 +35,7 @@ query a_list_parameter_element($a: I32, $l: [I32]) {
 
 --- query
 query a_nullable_parameter_element($a: I32, $b: I32?) {
-    match { $p: Person } where $p.age in [$a, $b]
+    match { $p: Person, $p.age in [$a, $b] }
     return { $p.handle }
 }
 
@@ -43,7 +43,7 @@ query a_nullable_parameter_element($a: I32, $b: I32?) {
 
 --- query
 query two_parameter_types($a: I32, $b: I64) {
-    match { $p: Person } where $p.age in [$a, $b]
+    match { $p: Person, $p.age in [$a, $b] }
     return { $p.handle }
 }
 
@@ -51,7 +51,7 @@ query two_parameter_types($a: I32, $b: I64) {
 
 --- query
 query a_literal_of_another_type($a: I32) {
-    match { $p: Person } where $p.age in [$a, "36"]
+    match { $p: Person, $p.age in [$a, "36"] }
     return { $p.handle }
 }
 
@@ -59,7 +59,7 @@ query a_literal_of_another_type($a: I32) {
 
 --- query
 query a_float_literal_beside_an_integer($a: I32) {
-    match { $p: Person } where $p.age in [$a, 36.5]
+    match { $p: Person, $p.age in [$a, 36.5] }
     return { $p.handle }
 }
 
@@ -67,7 +67,7 @@ query a_float_literal_beside_an_integer($a: I32) {
 
 --- query
 query a_literal_outside_the_element_range($a: I32) {
-    match { $p: Person } where $p.age in [$a, 3000000000]
+    match { $p: Person, $p.age in [$a, 3000000000] }
     return { $p.handle }
 }
 
@@ -75,7 +75,7 @@ query a_literal_outside_the_element_range($a: I32) {
 
 --- query
 query a_binding_element($a: String) {
-    match { $p: Person } where $p.handle in [$a, $p]
+    match { $p: Person, $p.handle in [$a, $p] }
     return { $p.handle }
 }
 
@@ -83,7 +83,7 @@ query a_binding_element($a: String) {
 
 --- query
 query a_let_element($a: I32) {
-    match { $p: Person, let $n = $p.age + 1 } where $p.age in [$a, $n]
+    match { $p: Person, let $n = $p.age + 1, $p.age in [$a, $n] }
     return { $p.handle }
 }
 
@@ -91,7 +91,7 @@ query a_let_element($a: I32) {
 
 --- query
 query an_unknown_element($a: I32) {
-    match { $p: Person } where $p.age in [$a, $zz]
+    match { $p: Person, $p.age in [$a, $zz] }
     return { $p.handle }
 }
 
@@ -99,7 +99,7 @@ query an_unknown_element($a: I32) {
 
 --- query
 query a_negated_parameter_element($a: I32) {
-    match { $p: Person } where $p.age in [-$a]
+    match { $p: Person, $p.age in [-$a] }
     return { $p.handle }
 }
 

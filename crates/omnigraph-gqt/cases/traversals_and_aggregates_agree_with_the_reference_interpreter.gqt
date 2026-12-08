@@ -192,8 +192,7 @@ q.handle: String
 
 --- query
 query q() {
-    match { $p: Person }
-    where exists { $c: Company, $p worksAt $c } and not exists { $q: Person, $q knows $p }
+    match { $p: Person, exists { $c: Company, $p worksAt $c } and not exists { $q: Person, $q knows $p } }
     return { $p.handle }
 }
 
@@ -225,7 +224,7 @@ ages: I64
 
 --- query
 query q() {
-    match { $p: Person } where $p.age > 99
+    match { $p: Person, $p.age > 99 }
     return { count($p) as n, sum($p.quota) as total, min($p.age) as youngest }
 }
 
@@ -239,8 +238,7 @@ youngest: I32?
 
 --- query
 query q() {
-    match { $c: Company }
-    where sum($w.since) { $p: Person, $p $w:worksAt $c } > 2015
+    match { $c: Company, sum($w.since) { $p: Person, $p $w:worksAt $c } > 2015 }
     return { $c.slug }
 }
 
@@ -285,7 +283,7 @@ staff: I64
 
 --- query
 query q() {
-    match { $p: Person, $p $k:knows $q } where $k.weight * 2 + $p.quota > 4
+    match { $p: Person, $p $k:knows $q, $k.weight * 2 + $p.quota > 4 }
     return { $p.handle, $q.handle, $k.weight - 1 as less, $k.weight % 2 as odd }
 }
 
@@ -300,7 +298,7 @@ odd: I64
 
 --- query
 query q() {
-    match { $p: Person } where $p.handle in ["ada", "cy", "zed"] or starts_with($p.handle, "e") or contains($p.city, "ari")
+    match { $p: Person, $p.handle in ["ada", "cy", "zed"] or starts_with($p.handle, "e") or contains($p.city, "ari") }
     return { $p.handle }
 }
 

@@ -21,7 +21,7 @@ node Person {
 
 --- query
 query either() {
-    match { $p: Person } where ($p.slug = "alpha" or $p.slug = "beta")
+    match { $p: Person, ($p.slug = "alpha" or $p.slug = "beta") }
     return { $p.age }
 }
 --- expect unordered
@@ -34,7 +34,7 @@ not pass key_to_id
 
 --- query
 query nested() {
-    match { $p: Person } where (($p.slug = "alpha" and $p.age = 11) or $p.slug = "gamma")
+    match { $p: Person, (($p.slug = "alpha" and $p.age = 11) or $p.slug = "gamma") }
     return { $p.age }
 }
 --- expect unordered
@@ -47,7 +47,7 @@ not pass key_to_id
 
 --- query
 query negated() {
-    match { $p: Person } where not $p.slug = "alpha"
+    match { $p: Person, not $p.slug = "alpha" }
     return { $p.age }
 }
 --- expect unordered
@@ -60,7 +60,7 @@ not pass key_to_id
 
 --- query
 query unequal() {
-    match { $p: Person } where $p.slug != "alpha"
+    match { $p: Person, $p.slug != "alpha" }
     return { $p.age }
 }
 --- expect unordered
@@ -73,7 +73,7 @@ not pass key_to_id
 
 --- query
 query contradictory() {
-    match { $p: Person } where $p.slug = "alpha" and $p.slug = "beta"
+    match { $p: Person, $p.slug = "alpha" and $p.slug = "beta" }
     return { $p.age }
 }
 --- expect unordered
@@ -83,7 +83,7 @@ p.age: I32
 
 --- query
 query contradictory_reversed() {
-    match { $p: Person } where $p.slug = "beta" and $p.slug = "alpha"
+    match { $p: Person, $p.slug = "beta" and $p.slug = "alpha" }
     return { $p.age }
 }
 --- expect unordered
@@ -93,7 +93,7 @@ p.age: I32
 
 --- query
 query repeated() {
-    match { $p: Person } where $p.slug = "alpha" and $p.slug = "alpha"
+    match { $p: Person, $p.slug = "alpha" and $p.slug = "alpha" }
     return { $p.age }
 }
 --- expect unordered
@@ -105,7 +105,7 @@ pass key_to_id
 
 --- query
 query after_a_negative_literal() {
-    match { $p: Person } where $p.age > -1 and $p.slug = "beta"
+    match { $p: Person, $p.age > -1 and $p.slug = "beta" }
     return { $p.age }
 }
 --- expect unordered

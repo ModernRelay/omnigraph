@@ -2,8 +2,8 @@
 # notes: `optional { p }` keeps every outer row: a row with matches once per
 # notes: match, a row with none once, the names the optional introduces null
 # notes: on it and nullable in the result (`Correlate(R, Union(p,
-# notes: Project(Filter(Env, ¬ exists p), nulls)))`). A `where` after it filters the
-# notes: joined rows, a filter inside it decides only the matches, and a
+# notes: Project(Filter(Env, ¬ exists p), nulls)))`). A test after it filters the
+# notes: joined rows, a test inside it decides only the matches, and a
 # notes: traversal from a name it introduces belongs inside it: written after
 # notes: it, the traversal would drop the rows it pads (`T90`). A write
 # notes: group's selection runs it too. A `let` inside it is a column of its
@@ -63,7 +63,7 @@ p.handle: String
 c.slug: String?
 
 --- query
-query filtered_inside() { match { $p: Person, optional { $c: Company, $p worksAt $c where $c.slug = "bolt" } } return { $p.handle, $c.name } }
+query filtered_inside() { match { $p: Person, optional { $c: Company, $p worksAt $c, $c.slug = "bolt" } } return { $p.handle, $c.name } }
 
 --- expect unordered
 {"c.name":"Bolt","p.handle":"ada"}
@@ -75,7 +75,7 @@ p.handle: String
 c.name: String?
 
 --- query
-query filtered_after() { match { $p: Person, optional { $c: Company, $p worksAt $c } } where $c is null or $c.slug = "bolt" return { $p.handle, $c.slug } }
+query filtered_after() { match { $p: Person, optional { $c: Company, $p worksAt $c }, $c is null or $c.slug = "bolt" } return { $p.handle, $c.slug } }
 
 --- expect unordered
 {"c.slug":"bolt","p.handle":"ada"}
@@ -133,7 +133,7 @@ employers: I64
 
 --- mutate
 query unemployed_age() {
-  match { $p: Person, optional { $c: Company, $p worksAt $c } } where $c is null
+  match { $p: Person, optional { $c: Company, $p worksAt $c }, $c is null }
   update $p set { age: 0 }
 }
 
@@ -188,7 +188,7 @@ one: I64?
 query acme_or_none() {
     match {
         $p: Person,
-        optional { $c: Company, $p worksAt $c, let $n = $c.name where $n = "Acme" },
+        optional { $c: Company, $p worksAt $c, let $n = $c.name, $n = "Acme" },
         let $label = coalesce($n, "none"),
     }
     return { $p.handle, $label }

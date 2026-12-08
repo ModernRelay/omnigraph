@@ -2,8 +2,9 @@
 # red_on: 8bc9aa5f; step 1 fails with `type error: T41: a filter must be Boolean, got String`: with no `in` operator the match body parses as three filter clauses `$m.number`, `in`, `$ms` (v0.11.0: parse error `expected comp_op` at `in`).
 # notes: `expr in $list` and `expr in [..]` select the members of the set and push the test into the scan, on a plain
 # notes: scan and a traversal destination; a null needle reads null and an empty set matches nothing, under `not` too,
-# notes: in a read and in a mutation `where`. Both `in` and `=` use the declared numeric domain; F32 0.1 differs from the F64 literal 0.1.
-# notes: The edge `In` is followed as `$p "in" $m`; a bare `$p in $m` is the membership test.
+# notes: in a read and in a write's selection. Both `in` and `=` use the declared numeric domain; F32 0.1 differs from the F64 literal 0.1.
+# notes: A reserved word names no edge, so `in` is membership in every scope: the edge `InMatter` is followed as
+# notes: `$p inMatter $m`, and `$p in $m` over a node is refused for want of a list on the right.
 
 --- runner
 timeout_ms: 10000
@@ -22,7 +23,7 @@ node Passage {
     pid: String @key
 }
 edge PassageOf: Passage -> Matter
-edge In: Passage -> Matter
+edge InMatter: Passage -> Matter
 
 --- seed
 {"type":"Matter","data":{"mid":"m1","number":"M-1","code":1,"weight":0.1}}
@@ -35,11 +36,11 @@ edge In: Passage -> Matter
 {"edge":"PassageOf","from":"p1","to":"m1"}
 {"edge":"PassageOf","from":"p2","to":"m2"}
 {"edge":"PassageOf","from":"p3","to":"m3"}
-{"edge":"In","from":"p1","to":"m2"}
-{"edge":"In","from":"p2","to":"m4"}
+{"edge":"InMatter","from":"p1","to":"m2"}
+{"edge":"InMatter","from":"p2","to":"m4"}
 
 --- query
-query q($ms: [String]) { match { $m: Matter } where $m.number in $ms return { $m.number } limit 5 }
+query q($ms: [String]) { match { $m: Matter, $m.number in $ms } return { $m.number } limit 5 }
 
 --- params
 {"ms": ["M-1", "M-3", "M-9"]}
@@ -56,8 +57,7 @@ scan Matter as $m: filter reads [m.number]
 
 --- query
 query literal_list() {
-    match { $m: Matter }
-    where $m.number in ["M-1", "M-3", "M-9"]
+    match { $m: Matter, $m.number in ["M-1", "M-3", "M-9"] }
     return { $m.number }
 }
 
@@ -73,8 +73,7 @@ scan Matter as $m: filter reads [m.number]
 
 --- query
 query traversal_destination($ms: [String]) {
-    match { $p: Passage, $p passageOf $m }
-    where $m.number in $ms
+    match { $p: Passage, $p passageOf $m, $m.number in $ms }
     return { $p.pid }
 }
 
@@ -92,9 +91,8 @@ p.pid: String
 scan Matter as $m: filter reads [m.number]
 
 --- query
-query edge_a_reserved_word_names($ms: [String]) {
-    match { $p: Passage, $p in $m }
-    where $m.number in $ms
+query edge_followed_by_its_triple_spelling($ms: [String]) {
+    match { $p: Passage, $p inMatter $m, $m.number in $ms }
     return { $p.pid, $m.number }
 }
 
@@ -109,18 +107,16 @@ p.pid: String
 m.number: String
 
 --- query
-query bare_word_is_the_membership_test() {
-    match { $p: Passage }
-    where $p in $m
+query in_is_the_membership_test() {
+    match { $p: Passage, $m: Matter, $p in $m }
     return { $p.pid }
 }
 
---- expect error: T7: `$m` is bound by nothing but the edge named `in`, so `$p in $m` is a triple over it, an element of `match { … }`, not a predicate
+--- expect error: T7: `in` needs a list on the right, not a node
 
 --- query
 query contains_spelling($ms: [String]) {
-    match { $m: Matter }
-    where ($m.number in $ms)
+    match { $m: Matter, ($m.number in $ms) }
     return { $m.number }
 }
 
@@ -139,8 +135,7 @@ scan Matter as $m: filter reads [m.number]
 
 --- query
 query null_needle_under_not($cs: [I64]) {
-    match { $m: Matter }
-    where not ($m.code in $cs)
+    match { $m: Matter, not ($m.code in $cs) }
     return { $m.mid }
 }
 
@@ -158,8 +153,7 @@ scan Matter as $m: filter reads [m.code]
 
 --- query
 query empty_set_under_not($cs: [I64]) {
-    match { $m: Matter }
-    where not ($m.code in $cs)
+    match { $m: Matter, not ($m.code in $cs) }
     return { $m.mid }
 }
 
@@ -178,8 +172,7 @@ scan Matter as $m: filter reads [m.code]
 
 --- query
 query empty_literal_on_an_integer_column() {
-    match { $m: Matter }
-    where $m.code in []
+    match { $m: Matter, $m.code in [] }
     return { $m.mid }
 }
 
@@ -193,8 +186,7 @@ scan Matter as $m: filter reads [m.code]
 
 --- query
 query constant_date_member() {
-    match { $m: Matter }
-    where date("2026-01-01") in [date("2026-02-01"), date("2026-01-01")]
+    match { $m: Matter, date("2026-01-01") in [date("2026-02-01"), date("2026-01-01")] }
     return { $m.mid }
 }
 
@@ -225,8 +217,7 @@ member: Bool?
 
 --- query
 query member_of_an_f32_column() {
-    match { $m: Matter }
-    where $m.weight in [0.1, 0.7]
+    match { $m: Matter, $m.weight in [0.1, 0.7] }
     return { $m.mid }
 }
 
@@ -242,8 +233,7 @@ type [0.1, 0.7]: [F64]
 
 --- query
 query equal_on_an_f32_column() {
-    match { $m: Matter }
-    where $m.weight = 0.1
+    match { $m: Matter, $m.weight = 0.1 }
     return { $m.mid }
 }
 
@@ -258,8 +248,7 @@ type 0.1: F64
 
 --- query
 query float_members_of_an_integer_column() {
-    match { $m: Matter }
-    where $m.code in [1.0, 2.5]
+    match { $m: Matter, $m.code in [1.0, 2.5] }
     return { $m.mid }
 }
 
@@ -274,8 +263,7 @@ scan Matter as $m: filter reads [m.code]
 
 --- query
 query type_mismatch($ns: [I64]) {
-    match { $m: Matter }
-    where $m.number in $ns
+    match { $m: Matter, $m.number in $ns }
     return { $m.number }
 }
 
@@ -286,8 +274,7 @@ query type_mismatch($ns: [I64]) {
 
 --- query
 query scalar_on_the_right() {
-    match { $m: Matter }
-    where $m.number in $m.mid
+    match { $m: Matter, $m.number in $m.mid }
     return { $m.number }
 }
 
@@ -295,7 +282,7 @@ query scalar_on_the_right() {
 
 --- mutate
 query recode($ms: [String]) {
-    match { $x: Matter } where $x.number in $ms
+    match { $x: Matter, $x.number in $ms }
     update $x set { code: 9 }
 }
 
@@ -306,8 +293,7 @@ query recode($ms: [String]) {
 
 --- query
 query recoded() {
-    match { $m: Matter }
-    where $m.code = 9
+    match { $m: Matter, $m.code = 9 }
     return { $m.mid }
 }
 
@@ -320,7 +306,7 @@ m.mid: String
 
 --- mutate
 query recode_no_member($ms: [String]) {
-    match { $x: Matter } where $x.number in $ms
+    match { $x: Matter, $x.number in $ms }
     update $x set { code: 7 }
 }
 
@@ -331,7 +317,7 @@ query recode_no_member($ms: [String]) {
 
 --- mutate
 query recode_outside_the_empty_set($cs: [I64]) {
-    match { $x: Matter } where not ($x.code in $cs)
+    match { $x: Matter, not ($x.code in $cs) }
     update $x set { code: 7 }
 }
 
@@ -342,8 +328,7 @@ query recode_outside_the_empty_set($cs: [I64]) {
 
 --- query
 query recoded_outside_the_empty_set() {
-    match { $m: Matter }
-    where $m.code = 7
+    match { $m: Matter, $m.code = 7 }
     return { $m.mid }
 }
 

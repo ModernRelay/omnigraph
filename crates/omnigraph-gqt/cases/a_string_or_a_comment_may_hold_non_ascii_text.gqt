@@ -37,14 +37,14 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 
 --- seed
 {"type":"Person","data":{"handle":"ada","name":"Zoë","age":36}}
 {"type":"Company","data":{"slug":"acme","name":"Acme"}}
 
 --- query
-query q() { match { $p: Person } where $p.name = "Zoë" /* naïve */ return { $p.handle } }
+query q() { match { $p: Person, $p.name = "Zoë" } /* naïve */ return { $p.handle } }
 
 --- expect unordered
 {"p.handle":"ada"}

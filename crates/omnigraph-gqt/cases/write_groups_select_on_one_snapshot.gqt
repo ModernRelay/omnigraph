@@ -39,16 +39,16 @@ edge WorksAt: Person -> Company
 
 --- mutate
 query staged_scan_after_an_update() {
-    match { $p: Person } where $p.name = "ada"
+    match { $p: Person, $p.name = "ada" }
     update $p set { city: "rome" }
-    match { $q: Person } where $q.name = "ada"
+    match { $q: Person, $q.name = "ada" }
     update $q set { city: "oslo" }
 }
 --- expect error: T91: `staged_scan_after_an_update`: group 2 selects on type `Person`, which an earlier group of the write changes
 
 --- mutate
 query selection_read_after_an_update() {
-    match { $c: Company } where $c.slug = "acme"
+    match { $c: Company, $c.slug = "acme" }
     update $c set { name: "Acme Two" }
     match { $p: Person, $p worksAt $c }
     update $p set { city: $c.name }
@@ -57,7 +57,7 @@ query selection_read_after_an_update() {
 
 --- mutate
 query traversal_after_a_node_delete() {
-    match { $p: Person } where $p.name = "bob"
+    match { $p: Person, $p.name = "bob" }
     delete $p
     match { $c: Company, $p $k:worksAt $c }
     delete $k
@@ -75,9 +75,9 @@ p.city: String?
 
 --- mutate
 query copy_then_rename() {
-    match { $p: Person, $p worksAt $c } where $c.slug = "acme"
+    match { $p: Person, $p worksAt $c, $c.slug = "acme" }
     update $p set { city: $c.name }
-    match { $c: Company } where $c.slug = "acme"
+    match { $c: Company, $c.slug = "acme" }
     update $c set { name: "Acme Two" }
 }
 --- expect affected: nodes=2 edges=0
@@ -94,7 +94,7 @@ c.name: String
 --- mutate
 query hire_by_key() {
     replace Person { name: "cy", city: "lima" }
-    match { $c: Company } where $c.slug = "acme"
+    match { $c: Company, $c.slug = "acme" }
     insert WorksAt { @src: "cy", @dst: $c }
 }
 --- expect affected: nodes=1 edges=1

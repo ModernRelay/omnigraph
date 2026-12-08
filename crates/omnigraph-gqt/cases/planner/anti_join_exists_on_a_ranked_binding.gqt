@@ -63,9 +63,9 @@ edge Tagged: Section -> Tag
 
 --- query
 query tagged_by_text($t: String, $tag: String) {
-    match { let $pop = { match { $d: Doc } where exists {
-            $s: Section, $g: Tag, $s tagged $g, $d holds $s where $g.slug = $tag
-        } return { $d } }, from bm25($pop, $d.text, $t) as $score }
+    match { let $pop = { match { $d: Doc, exists {
+            $s: Section, $g: Tag, $s tagged $g, $d holds $s, $g.slug = $tag
+        } } return { $d } }, from bm25($pop, $d.text, $t) as $score }
     return { $d.slug }
     order { $score desc }
     limit 2
@@ -82,9 +82,9 @@ anti join $d: key_set
 
 --- query
 query tagged_by_vector($q: Vector(4), $tag: String) {
-    match { let $pop = { match { $d: Doc } where exists {
-            $s: Section, $g: Tag, $s tagged $g, $d holds $s where $g.slug = $tag
-        } return { $d } }, from nearest($pop, $d.embedding, $q, k: 2) as $distance }
+    match { let $pop = { match { $d: Doc, exists {
+            $s: Section, $g: Tag, $s tagged $g, $d holds $s, $g.slug = $tag
+        } } return { $d } }, from nearest($pop, $d.embedding, $q, k: 2) as $distance }
     return { $d.slug }
     order { $distance }
     limit 2
@@ -101,9 +101,9 @@ anti join $d: key_set
 
 --- query
 query tagged_by_fusion($q: Vector(4), $t: String, $tag: String) {
-    match { let $pop = { match { $d: Doc } where exists {
-            $s: Section, $g: Tag, $s tagged $g, $d holds $s where $g.slug = $tag
-        } return { $d } }, from rrf(nearest($pop, $d.embedding, $q, k: 2), bm25($pop, $d.text, $t)) as $score }
+    match { let $pop = { match { $d: Doc, exists {
+            $s: Section, $g: Tag, $s tagged $g, $d holds $s, $g.slug = $tag
+        } } return { $d } }, from rrf(nearest($pop, $d.embedding, $q, k: 2), bm25($pop, $d.text, $t)) as $score }
     return { $d.slug }
     order { $score desc }
     limit 2

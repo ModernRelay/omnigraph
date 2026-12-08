@@ -24,7 +24,7 @@ node Number {
 
 --- query
 query equals_a_whole_float() {
-    match { $x: Number } where $x.n = 9007199254740992.0
+    match { $x: Number, $x.n = 9007199254740992.0 }
     return { $x.key }
 }
 --- expect unordered
@@ -39,7 +39,7 @@ type 9007199254740992.0: F64
 
 --- query
 query above_a_whole_float() {
-    match { $x: Number } where $x.n > 9007199254740992.0
+    match { $x: Number, $x.n > 9007199254740992.0 }
     return { $x.key }
 }
 --- expect unordered
@@ -53,7 +53,7 @@ no cast 9007199254740992.0
 
 --- query
 query equals_the_float_above_its_neighbours() {
-    match { $x: Number } where $x.n = 9007199254740996.0
+    match { $x: Number, $x.n = 9007199254740996.0 }
     return { $x.key }
 }
 --- expect unordered
@@ -83,7 +83,7 @@ no cast 9007199254740994.0
 
 --- query
 query an_integer_literal_compares_exactly() {
-    match { $x: Number } where $x.n = 9007199254740993
+    match { $x: Number, $x.n = 9007199254740993 }
     return { $x.key }
 }
 --- expect unordered

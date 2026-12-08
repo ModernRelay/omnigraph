@@ -69,7 +69,7 @@ edge Cites: Passage -> Passage
 --- query
 query one_hop_nearest($q: Vector(2)) {
     match {
-      let $pop = { match { $p: Passage, $p cites $c, $c: Passage } where $c.mat = 3 return { $p, $c } },
+      let $pop = { match { $p: Passage, $p cites $c, $c: Passage, $c.mat = 3 } return { $p, $c } },
       from nearest($pop, $p.v, $q, k: 10) as $distance,
     }
     return { $p.slug, $c.slug }

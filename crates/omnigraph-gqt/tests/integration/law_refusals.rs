@@ -541,16 +541,16 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "boolean_literal_refused_where_a_property_is_named_false.gqt step 3",
         r#"query shadowed_property() {
-    match { $x: Flag } where false = false  delete $x
+    match { $x: Flag, false = false }  delete $x
 }"#,
     ),
     (
         "null_literal_takes_its_contexts_type.gqt step 18",
-        r#"query equals_null() { match { $p: Person } where $p.city is null return { $p.handle } }"#,
+        r#"query equals_null() { match { $p: Person, $p.city is null } return { $p.handle } }"#,
     ),
     (
         "null_literal_takes_its_contexts_type.gqt step 20",
-        r#"query differs_from_null() { match { $p: Person } where $p.city is not null return { $p.handle } }"#,
+        r#"query differs_from_null() { match { $p: Person, $p.city is not null } return { $p.handle } }"#,
     ),
     (
         "issue_640_search_score_projection.gqt step 23",
@@ -593,21 +593,21 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "traversal_from_an_optional_node.gqt step 3",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n2 $k4:rel0 $n5 where $n2.p0 is null } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 $k4:rel0 $n5 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 5",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n2 rel0{1,2} $n5 where $n2.p0 is null } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 rel0{1,2} $n5 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 7",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n5 rel0 $n2 where $n2.p0 is null } }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n5 rel0 $n2 } }
   return { $n1.k as a, $n2.k as b, $n5.k as c }
 }"#,
     ),
@@ -729,16 +729,16 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
 /// written the way GQ 2 wrote one (a block compared among the elements,
 /// `not { }`, `optional { }`).
 const BLOCK_CONTEXTS: &[&str] = &[
-    "match { $p: Person } where exists { ⟨⟩ }",
-    "match { $p: Person } where not exists { ⟨⟩ }",
-    "match { $p: Person } where count { ⟨⟩ } != 0",
-    "match { $p: Person } where count { ⟨⟩ } > 0",
-    "match { $p: Person } where count($p.age) { ⟨⟩ } > 0",
-    "match { $p: Person } where sum($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where avg($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where min($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where max($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where collect($p.age) { ⟨⟩ } = [1]",
+    "match { $p: Person, exists { ⟨⟩ } }",
+    "match { $p: Person, not exists { ⟨⟩ } }",
+    "match { $p: Person, count { ⟨⟩ } != 0 }",
+    "match { $p: Person, count { ⟨⟩ } > 0 }",
+    "match { $p: Person, count($p.age) { ⟨⟩ } > 0 }",
+    "match { $p: Person, sum($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, avg($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, min($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, max($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, collect($p.age) { ⟨⟩ } = [1] }",
     "match { $p: Person, exists { ⟨⟩ } }",
     "match { $p: Person  count { ⟨⟩ } != 0 }",
     "match { $p: Person, not { ⟨⟩ } }",
@@ -774,14 +774,14 @@ const STATEMENT_BODIES: &[&str] = &[
     "update Person set { age: 1 } where age > 3  update Company set { name: \"m\" } where slug = \"s\"",
     "delete Person where age > 3",
     "insert Company { slug: \"s\", name: \"n\" }  update Person set { age: 1 } where age > 3  insert Company { slug: \"t\", name: \"n\" }",
-    "match { $p: Person } where $p.age > 3  update $p set { age: 1 }  update Company set { name: \"m\" } where slug = \"s\"",
+    "match { $p: Person, $p.age > 3 }  update $p set { age: 1 }  update Company set { name: \"m\" } where slug = \"s\"",
     "match { $p: Person  $p.age > 3 }  update $p set { city: \"x\" }",
 ];
 
 /// Reads whose ranking `T65` draws with `from`, under [`rows::CHECKED`].
 const RANKED_READS: &[&str] = &[
     "query q($v: Vector(3)) { match { $d: Doc  $d.year > 2000 } return { $d.title, nearest($d.embedding, $v) } order { nearest($d.embedding, $v) } limit 3 }",
-    "query q($s: String) { match { $p: Person, $p authored $d } where $d.year > 1 return { $d.title } order { bm25($d.body, $s) } limit 3 }",
+    "query q($s: String) { match { $p: Person, $p authored $d, $d.year > 1 } return { $d.title } order { bm25($d.body, $s) } limit 3 }",
     "query q($s: String, $v: Vector(3)) { match { $p: Person  $p authored $d } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), 60) } limit 3 }",
 ];
 

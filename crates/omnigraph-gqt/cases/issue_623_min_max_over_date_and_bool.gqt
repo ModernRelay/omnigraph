@@ -44,8 +44,7 @@ last_registered: DateTime
 
 --- query
 query zero_rows_one_null_row() {
-    match { $p: Person }
-    where $p.name = "nobody"
+    match { $p: Person, $p.name = "nobody" }
     return { count($p) as n, min($p.birthdate) as min_birthdate, max($p.isStudent) as max_is_student, min($p.registered) as first_registered }
 }
 
@@ -60,8 +59,7 @@ first_registered: DateTime?
 
 --- query
 query null_only_group_yields_null() {
-    match { $p: Person }
-    where $p.name = "carol"
+    match { $p: Person, $p.name = "carol" }
     return { count($p) as n, max($p.isStudent) as max_is_student, min($p.birthdate) as min_birthdate }
 }
 
